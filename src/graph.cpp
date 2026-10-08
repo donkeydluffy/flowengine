@@ -274,41 +274,48 @@ class Validator {
   // incoming edge or binding, whose upstream counts are incomplete).
   bool check_inputs() {
     for (std::size_t n = 0; n < data_->nodes.size(); ++n) {
-      const GraphNode& node = data_->nodes[n];
-      if (incomplete_.count(node.id) != 0) {
-        continue;
+      if (incomplete_.count(data_->nodes[n].id) == 0 && (!check_ports(n) || !check_groups(n))) {
+        return false;
       }
-      const auto fail = [&](GraphCheck check, const std::string& message) {
-        return record(GraphElement::Node, node_calls_[n], check, invalid_argument_error(message));
-      };
-      for (std::size_t p = 0; p < node.descriptor.inputs.size(); ++p) {
-        const PortDescriptor& port = node.descriptor.inputs[p];
-        const std::size_t count = upstreams_[n][p];
-        const std::string name = "input port '" + node.id + "." + port.id + "'";
-        if (count > 1 && port.fan_in == FanIn::Single &&
-            !fail(GraphCheck::FanIn, prefix_ + name + " has " + std::to_string(count) +
-                                         " upstream edges but declares FanIn::Single")) {
-          return false;
-        }
-        if (count == 0 && port.required &&
-            !fail(GraphCheck::RequiredInput, prefix_ + "required " + name + " is not connected")) {
-          return false;
-        }
+    }
+    return true;
+  }
+
+  bool check_ports(std::size_t n) {
+    const GraphNode& node = data_->nodes[n];
+    for (std::size_t p = 0; p < node.descriptor.inputs.size(); ++p) {
+      const PortDescriptor& port = node.descriptor.inputs[p];
+      const std::size_t count = upstreams_[n][p];
+      const std::string name = "input port '" + node.id + "." + port.id + "'";
+      if (count > 1 && port.fan_in == FanIn::Single &&
+          !record(GraphElement::Node, node_calls_[n], GraphCheck::FanIn,
+                  invalid_argument_error(prefix_ + name + " has " + std::to_string(count) +
+                                         " upstream edges but declares FanIn::Single"))) {
+        return false;
       }
-      for (const InputGroupSpec& spec : node.input_groups) {
-        for (const std::string& port : spec.ports) {
-          const std::size_t p = node.descriptor.input_index(port);
-          if (upstreams_[n][p] == 0 && spec.config.role_of(port) == PortRole::Required &&
-              node.descriptor.inputs[p].required) {
-            // A required port was reported above already.
-            continue;
-          }
-          if (upstreams_[n][p] == 0 && spec.config.role_of(port) == PortRole::Required &&
-              !fail(GraphCheck::RequiredInput, prefix_ + "input port '" + node.id + "." + port +
-                                                   "' is Required in input group '" + spec.id +
-                                                   "' but is not connected")) {
-            return false;
-          }
+      if (count == 0 && port.required &&
+          !record(GraphElement::Node, node_calls_[n], GraphCheck::RequiredInput,
+                  invalid_argument_error(prefix_ + "required " + name + " is not connected"))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Required Input Group ports; a port that is itself required was reported by check_ports.
+  bool check_groups(std::size_t n) {
+    const GraphNode& node = data_->nodes[n];
+    for (const InputGroupSpec& spec : node.input_groups) {
+      for (const std::string& port : spec.ports) {
+        const std::size_t p = node.descriptor.input_index(port);
+        const bool missing = upstreams_[n][p] == 0 &&
+                             spec.config.role_of(port) == PortRole::Required &&
+                             !node.descriptor.inputs[p].required;
+        if (missing && !record(GraphElement::Node, node_calls_[n], GraphCheck::RequiredInput,
+                               invalid_argument_error(prefix_ + "input port '" + node.id + "." +
+                                                      port + "' is Required in input group '" +
+                                                      spec.id + "' but is not connected"))) {
+          return false;
         }
       }
     }
