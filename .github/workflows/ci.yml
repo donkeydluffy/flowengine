@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: build-test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Install Ninja (macOS)
+        if: runner.os == 'macOS'
+        run: brew list ninja >/dev/null 2>&1 || brew install ninja
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Core-only build (tests off)
+        run: |
+          cmake -S . -B build-min -G Ninja -DFE_BUILD_TESTS=OFF -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          cmake --build build-min
+
+  sanitizers:
+    name: sanitize (${{ matrix.sanitizer }})
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [thread, address, undefined]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Reduce ASLR entropy for TSan/ASan
+        # Newer kernels use 32 bits of mmap randomness, which older sanitizer runtimes
+        # cannot map ("unexpected memory mapping").
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Configure
+        # Buffer tracking is enabled here so the leak-detection test runs under sanitizers.
+        run: >
+          cmake -S . -B build-san -G Ninja -DFE_BUILD_TESTS=ON
+          -DFE_SANITIZE=${{ matrix.sanitizer }} -DFE_DEBUG_BUFFER_TRACKING=ON
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build
+        run: cmake --build build-san
+      - name: Test
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build-san --output-on-failure
+
+  no-exceptions:
+    name: no-exceptions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure (fe_core with -fno-exceptions)
+        run: >
+          cmake -S . -B build-noexc -G Ninja -DFE_BUILD_TESTS=ON -DFE_NO_EXCEPTIONS=ON
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build
+        run: cmake --build build-noexc
+      - name: Test
+        run: ctest --test-dir build-noexc --output-on-failure
+
+  lint:
+    name: lint (format, tidy, public headers)
+    runs-on: ubuntu-latest
+    env:
+      LLVM_VERSION: "22"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM ${{ env.LLVM_VERSION }} and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build lsb-release wget software-properties-common gnupg
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh "$LLVM_VERSION"
+          sudo apt-get install -y "clang-format-$LLVM_VERSION" "clang-tidy-$LLVM_VERSION"
+          "clang-format-$LLVM_VERSION" --version
+          "clang-tidy-$LLVM_VERSION" --version
+      - name: Public header check
+        run: python3 tools/ci/check_public_headers.py
+      - name: clang-format
+        run: |
+          git ls-files '*.h' '*.cpp' ':!tests/third_party' \
+            | xargs "clang-format-$LLVM_VERSION" --dry-run --Werror
+      - name: Configure (compile_commands.json for clang-tidy)
+        run: >
+          cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON
+          -DCMAKE_CXX_COMPILER=clang++-${{ env.LLVM_VERSION }}
+      - name: clang-tidy
+        run: |
+          "run-clang-tidy-$LLVM_VERSION" -quiet -p build \
+            -clang-tidy-binary "clang-tidy-$LLVM_VERSION" '/src/'
