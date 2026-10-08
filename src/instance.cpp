@@ -823,6 +823,7 @@ void InstanceCore::release_slot_locked(const ActivationState& state) {
   }
   if (in_flight_ == 0) {
     notify_controller_locked();
+    state_cv_.notify_all();  // a Warm update waits for quiescence
   }
 }
 

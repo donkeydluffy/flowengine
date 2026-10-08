@@ -533,7 +533,10 @@ bool InstanceCore::quiesce_locked(std::unique_lock<std::mutex>& lock, std::int64
     set_state_locked(RunState::Pausing);
     notify_controller_locked();
   }
-  return wait_for(state_cv_, lock, deadline, [&] { return settled(RunState::Paused); });
+  // Paused: nothing dispatched and nothing in flight (also when a graceful stop requested
+  // meanwhile moved the state to Stopping).
+  return wait_for(state_cv_, lock, deadline,
+                  [&] { return !busy_ || (!ending() && paused_ && in_flight_ == 0); });
 }
 
 void InstanceCore::resume_after_warm_locked(WarmResume resume) {
@@ -543,6 +546,7 @@ void InstanceCore::resume_after_warm_locked(WarmResume resume) {
     } else if (resume == WarmResume::Paused) {
       paused_ = true;
       draining_ = false;
+      set_state_locked(in_flight_ == 0 ? RunState::Paused : RunState::Pausing);
     } else {
       paused_ = false;
       draining_ = resume == WarmResume::Drained;

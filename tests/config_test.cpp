@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -605,6 +606,28 @@ TEST_CASE("A Warm update keeps a run the user paused paused") {
   REQUIRE(fe_test::wait_count(chain.probe, after + 10));
   const std::vector<Seen> seen = chain.stop();
   CHECK(seen.back().epoch == 2);
+}
+
+TEST_CASE("A graceful stop racing a Warm update ends both") {
+  for (int round = 0; round < 5; ++round) {
+    CAPTURE(round);
+    Chain chain;
+    chain.start();
+    fe::ConfigTransaction txn;
+    txn.expected_epoch = 1;
+    txn.set["a"].set("mode", std::string("precise"));
+    txn.warm_timeout_ns = 30 * kSecond;
+    fe::Status committed;
+    std::thread warm([&] { committed = chain.instance->commit_config(txn).status(); });
+    std::this_thread::sleep_for(std::chrono::microseconds(200 * round));
+    (void)chain.instance->stop(fe::StopRequest::graceful(30 * kSecond));
+    warm.join();
+    // Either the update applied, or it found the run stopping.
+    CHECK((committed.ok() || committed.code() == fe::StatusCode::FailedPrecondition));
+    CHECK_FALSE(chain.probe.overlap.load());
+    const fe::RunResult result = fe_test::wait_result(*chain.instance);
+    CHECK(result.state == fe::RunState::Completed);
+  }
 }
 
 TEST_CASE("Side inputs may cross epochs, normal inputs never mix them") {
