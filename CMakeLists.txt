@@ -16,6 +16,7 @@ endif()
 option(FE_BUILD_TESTS "Build FlowEngine unit tests" ${FE_IS_TOP_LEVEL})
 option(FE_DEBUG_BUFFER_TRACKING "Track buffer allocation/reference/release and report leaks" OFF)
 option(FE_NO_EXCEPTIONS "Compile fe_core with C++ exceptions disabled" OFF)
+option(FE_BUILD_EXAMPLES "Build the examples (examples/), linked against fe_reference_nodes" ${FE_IS_TOP_LEVEL})
 set(FE_SANITIZE "" CACHE STRING "Sanitizer for all targets: address, undefined, thread (empty = none)")
 set_property(CACHE FE_SANITIZE PROPERTY STRINGS "" address undefined thread)
 
@@ -82,7 +83,19 @@ if(FE_NO_EXCEPTIONS)
   fe_disable_exceptions(fe_core)
 endif()
 
+# Reference nodes (optional, not part of fe_core): built for the examples and the CLI.
+if(FE_BUILD_EXAMPLES)
+  add_library(fe_reference_nodes src/reference/reference_nodes.cpp)
+  add_library(flowengine::reference_nodes ALIAS fe_reference_nodes)
+  target_link_libraries(fe_reference_nodes PUBLIC fe_core)
+  fe_set_warnings(fe_reference_nodes)
+endif()
+
 if(FE_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+endif()
+
+if(FE_BUILD_EXAMPLES)
+  add_subdirectory(examples)
 endif()

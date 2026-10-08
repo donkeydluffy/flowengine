@@ -34,6 +34,8 @@ jobs:
         run: cmake --build build
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Basic graph example (capability query)
+        run: ./build/examples/fe_basic_graph
       - name: Core-only build (tests off)
         run: |
           cmake -S . -B build-min -G Ninja -DFE_BUILD_TESTS=OFF -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
@@ -115,4 +117,138 @@ jobs:
       - name: clang-tidy
         run: |
           "run-clang-tidy-$LLVM_VERSION" -quiet -p build \
-            -clang-tidy-binary "clang-tidy-$LLVM_VERSION" '/src/'
+            -clang-tidy-binary "clang-tidy-$LLVM_VERSION" '/(src|tools|examples)/'
+
+  gcc-optimized:
+    name: gcc-optimized (-O2 -Werror)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure
+        # RelWithDebInfo is -O2 with GCC; optimized builds surface warnings such as
+        # -Wmaybe-uninitialized that unoptimized builds miss.
+        run: >
+          cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON
+          -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  minimal:
+    name: minimal (optional modules off)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure (FR-DEP-001)
+        run: >
+          cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON
+          -DFE_WITH_TEXT=OFF -DFE_BUILD_CLI=OFF -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Basic graph example (capability query)
+        run: ./build/examples/fe_basic_graph
+
+  windows:
+    name: windows (MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Basic graph example (capability query)
+        run: .\build\examples\fe_basic_graph.exe
+
+  android-build:
+    name: android-build (${{ matrix.abi }}, ${{ matrix.modules }})
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, x86_64]
+        modules: [minimal, default]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure
+        run: |
+          extra=""
+          if [ "${{ matrix.modules }}" = "minimal" ]; then
+            extra="-DFE_WITH_TEXT=OFF -DFE_BUILD_CLI=OFF"
+          fi
+          cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON $extra \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=${{ matrix.abi }} -DANDROID_PLATFORM=android-24 -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build
+        run: cmake --build build
+
+  android-emulator:
+    name: android-emulator (x86_64 smoke)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build (x86_64, default modules)
+        run: |
+          cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=x86_64 -DANDROID_PLATFORM=android-24 -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          cmake --build build
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run smoke tests on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          script: bash tools/ci/android_smoke.sh build
+
+  ios:
+    name: ios (device build, simulator smoke)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: brew list ninja >/dev/null 2>&1 || brew install ninja
+      - name: Build for iOS devices (arm64)
+        run: |
+          cmake -S . -B build-device -G Ninja -DFE_BUILD_TESTS=ON \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          cmake --build build-device
+      - name: Build for the iOS simulator (arm64)
+        run: |
+          cmake -S . -B build-sim -G Ninja -DFE_BUILD_TESTS=ON \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          cmake --build build-sim
+      - name: Run smoke tests in the simulator
+        run: bash tools/ci/ios_smoke.sh build-sim

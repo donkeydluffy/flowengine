@@ -1,0 +1,8 @@
+# Executables run on Android emulators and iOS simulators (tools/ci/android_smoke.sh,
+# tools/ci/ios_smoke.sh). Paths are relative to the build directory. Only quick,
+# timing-insensitive programs belong here; the full suites run on desktop runners.
+examples/fe_basic_graph
+tests/status_test
+tests/packet_test
+tests/buffer_pool_test
+tests/graph_builder_test
