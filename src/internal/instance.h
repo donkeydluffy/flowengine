@@ -1,9 +1,17 @@
-// Graph instance runtime: node lifecycle, admission control and SingleShot runs.
+// Graph instance runtime: node lifecycle, admission control, input matching and SingleShot
+// runs.
 //
-// Concurrency: one scheduling lock (`mutex_`) guards every edge queue and all per-node
-// scheduling state of the instance. Node code (process, flush, on_cancel, lifecycle) never
-// runs with it held. Lock order: instance lock -> domain lock (domains never call back
+// Concurrency: one scheduling lock (`mutex_`) guards every edge queue, every Input Group
+// buffer and all per-node scheduling state of the instance. Node code (process, flush,
+// on_cancel, lifecycle) never runs with it held; matcher code runs under it and never
+// calls into the engine. Lock order: instance lock -> domain lock (domains never call back
 // into an instance while holding their lock).
+//
+// Timers: Input Group timeouts are wall-clock deadlines per node. The thread that drives a
+// run (the run_single_shot caller, waiting in wait_idle) sleeps until the earliest
+// deadline and then reschedules the due nodes; no extra thread and no polling. A node's
+// deadline is only armed while it can accept an activation: a busy or backpressured node
+// re-evaluates its groups when it becomes schedulable again.
 #pragma once
 
 #include <atomic>
@@ -29,11 +37,12 @@
 
 #include "internal/domain.h"
 #include "internal/edge_queue.h"
-#include "internal/input_coordinator.h"
+#include "internal/input_group.h"
 
 namespace fe::detail {
 
 class InstanceCore;
+struct GraphData;
 
 enum class ActivationKind : std::uint8_t { Process = 0, Flush = 1 };
 
@@ -49,6 +58,8 @@ class ActivationState : public std::enable_shared_from_this<ActivationState> {
   std::uint64_t key = 0;
   // Per input port; immutable from enqueue until the activation finishes.
   std::vector<std::vector<PacketRef>> inputs;
+  // The bundle's group, trigger and reason (default for source/flush activations).
+  MatchInfo match;
 
   // Guarded by the instance lock.
   bool deferred = false;
@@ -71,6 +82,22 @@ struct ContextAccess {
   }
 };
 
+// Engine-wide matcher budget (FR-MATCH-023): graph instances reserve their demand while
+// they exist. Thread-safe.
+class MatcherBudgetPool {
+ public:
+  explicit MatcherBudgetPool(MatcherBudget limit) noexcept : limit_(limit) {}
+
+  // ResourceExhausted when `demand` does not fit what is left.
+  Status reserve(const MatcherBudget& demand, const std::string& graph_name);
+  void release(const MatcherBudget& demand) noexcept;
+
+ private:
+  std::mutex mutex_;
+  MatcherBudget limit_;
+  MatcherBudget used_;
+};
+
 // What a graph instance takes from its engine.
 struct EngineEnvironment {
   RuntimeHooks hooks;
@@ -78,6 +105,7 @@ struct EngineEnvironment {
   // Path prefix for spill files (directory + engine-unique stem).
   std::string spill_prefix;
   BufferPool spill_pool;
+  std::shared_ptr<MatcherBudgetPool> matcher_budget;
 };
 
 class GraphInputNode;
@@ -104,7 +132,11 @@ struct NodeRuntime {
   // Edge indices per input / output port.
   std::vector<std::vector<std::size_t>> input_edges;
   std::vector<std::vector<std::size_t>> output_edges;
-  std::unique_ptr<InputCoordinator> coordinator;
+  // Input Groups (FR-MATCH-001), and the group polled first next time (round-robin).
+  std::vector<std::unique_ptr<InputGroupRuntime>> groups;
+  std::size_t next_group = 0;
+  // Any input port connected.
+  bool has_inputs = false;
   std::uint64_t arrival_counter = 0;
 
   // Scheduling state, guarded by the instance lock.
@@ -114,6 +146,10 @@ struct NodeRuntime {
   bool flush_pending = false;
   bool dirty = false;
   bool started = false;
+  // A formed bundle waiting for its KeySerial key (or a free slot).
+  std::unique_ptr<MatchBundle> parked;
+  // Earliest Input Group timeout while the node is schedulable, else kNever.
+  std::int64_t deadline = kNever;
 };
 
 class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
@@ -140,6 +176,7 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
 
   const GraphRevision& revision() const noexcept { return graph_; }
   std::vector<EdgeMetrics> edge_metrics() const;
+  std::vector<InputGroupMetrics> input_group_metrics() const;
   std::vector<DomainMetrics> dedicated_domain_metrics() const;
 
   // Activation callbacks (from contexts and workers).
@@ -160,6 +197,12 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Construction.
   Status add_user_node(const GraphNode& node, NodeFactory factory);
   void add_internal_node(NodeRole role, const std::string& name);
+  static Status create_groups(NodeRuntime& node, const std::vector<InputGroupSpec>& specs);
+  Status reserve_matcher_budget();
+  // Creates the queues of the graph's edges and of its input/output bindings.
+  void wire_edges(const GraphData& data);
+  // Source flags, Input Groups and domains of every node, once edges are wired.
+  Status finish_nodes(const GraphData& data);
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): private, called with named indices.
   void add_edge(std::string id, std::size_t from, std::size_t from_port, std::size_t to,
                 std::size_t to_port, const EdgeOptions& options);
@@ -170,9 +213,13 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Run control (controller thread).
   Status start_nodes();
   Status stop_nodes(StopMode mode);
+  // Waits until no activation is in flight and no Input Group timer is pending (or the
+  // run ended), firing timers as they fall due.
   void wait_idle(std::unique_lock<std::mutex>& lock);
   void detect_stall_locked();
   void flush_nodes(std::unique_lock<std::mutex>& lock);
+  // Discards every Input Group buffer and parked bundle; returns the packets discarded.
+  std::size_t clear_groups_locked();
   void notify_cancel() noexcept;
 
   // Scheduling (instance lock held).
@@ -184,7 +231,25 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   bool dispatch_locked(std::size_t node, Readiness readiness, std::int64_t now);
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
   bool outputs_accept_locked(std::size_t node, std::int64_t now);
-  bool take_inputs_locked(ActivationState& state, const InputPlan& plan, std::int64_t now);
+  bool has_pending_input_locked(std::size_t node) const;
+  bool node_key_busy_locked(std::size_t node) const;
+  // Makes sure the node has a parked bundle (ingesting and polling its groups); false when
+  // none can be formed now or the run failed.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
+  bool next_bundle_locked(std::size_t node, std::int64_t now);
+  Status ingest_locked(std::size_t node, InputGroupRuntime& group, std::int64_t now);
+  // Moves the oldest packet of group port `local` into the group; false when it took none.
+  Result<bool> ingest_one_locked(const NodeRuntime& node, InputGroupRuntime& group,
+                                 std::size_t local, std::int64_t now);
+  // Edge of input `port` whose head arrived first, or kNoIndex when all are empty.
+  std::size_t oldest_edge_locked(const NodeRuntime& node, std::size_t port) const;
+  // Pushes `packet` to the edges of output `port` (shared by emit and late side outputs).
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node, port, time.
+  Status emit_locked(std::size_t node, std::size_t port, const PacketRef& packet, std::int64_t now);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
+  void set_deadline_locked(std::size_t node, std::int64_t deadline);
+  std::int64_t earliest_deadline_locked() const;
+  void fire_timers_locked(std::int64_t now);
   void finalize_locked(ActivationState& state, const Status& status);
   void fail_locked(Status status);
   void release_slot_locked(const ActivationState& state);
@@ -210,7 +275,15 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   mutable std::mutex mutex_;
   std::condition_variable idle_;
   std::deque<std::size_t> worklist_;
-  InputPlan plan_;
+  MatchBundle bundle_;
+  std::vector<SideOutput> side_outputs_;
+  // The controller sleeps in wait_idle until wake_at_ (when timer_waiter_); an earlier
+  // deadline sets timers_changed_ and wakes it.
+  bool timer_waiter_ = false;
+  std::int64_t wake_at_ = kNever;
+  bool timers_changed_ = false;
+  // Matcher demand reserved against the engine budget.
+  MatcherBudget reserved_;
   // Admissions are open (between start and wind-down of a run).
   bool run_active_ = false;
   // A run_single_shot() call owns the instance, from reservation until its nodes stopped.

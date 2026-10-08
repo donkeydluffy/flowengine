@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -22,7 +23,7 @@
 #include "internal/domain.h"
 #include "internal/edge_queue.h"
 #include "internal/graph_data.h"
-#include "internal/input_coordinator.h"
+#include "internal/input_group.h"
 
 namespace fe::detail {
 
@@ -110,6 +111,28 @@ std::uint32_t slot_limit_for(const Concurrency& concurrency, const Domain& domai
 
 }  // namespace
 
+// ---- Matcher budget ----
+
+Status MatcherBudgetPool::reserve(const MatcherBudget& demand, const std::string& graph_name) {
+  const std::scoped_lock lock(mutex_);
+  const MatcherBudget total = add_demand(used_, demand);
+  const std::string excess = budget_excess(total, limit_);
+  if (!excess.empty()) {
+    return resource_exhausted_error("graph '" + graph_name +
+                                    "': the engine's matcher budget is exhausted: with the "
+                                    "graph instances already created, " +
+                                    excess);
+  }
+  used_ = total;
+  return {};
+}
+
+void MatcherBudgetPool::release(const MatcherBudget& demand) noexcept {
+  const std::scoped_lock lock(mutex_);
+  used_.max_packets -= std::min(used_.max_packets, demand.max_packets);
+  used_.max_bytes -= std::min(used_.max_bytes, demand.max_bytes);
+}
+
 void execute_activation(const std::shared_ptr<ActivationState>& state) {
   const std::shared_ptr<InstanceCore> instance = state->instance;
   instance->execute(state);
@@ -122,12 +145,17 @@ InstanceCore::InstanceCore(GraphRevision graph, EngineEnvironment environment)
       environment_(std::move(environment)),
       serial_(next_instance_serial()) {}
 
-InstanceCore::~InstanceCore() = default;
+InstanceCore::~InstanceCore() {
+  if (environment_.matcher_budget != nullptr) {
+    environment_.matcher_budget->release(reserved_);
+  }
+}
 
 Result<std::shared_ptr<InstanceCore>> InstanceCore::create(const GraphRevision& graph,
                                                            EngineEnvironment environment) {
   std::shared_ptr<InstanceCore> core(new InstanceCore(graph, std::move(environment)));
   const GraphData& data = GraphAccess::data(graph);
+  FE_RETURN_IF_ERROR(core->reserve_matcher_budget());
   for (std::size_t i = 0; i < data.nodes.size(); ++i) {
     FE_RETURN_IF_ERROR(core->add_user_node(data.nodes[i], data.factories[i]));
   }
@@ -140,45 +168,8 @@ Result<std::shared_ptr<InstanceCore>> InstanceCore::create(const GraphRevision& 
     core->add_internal_node(NodeRole::GraphOutput, binding.name);
   }
 
-  const auto index_of = [&data](const std::string& id) {
-    for (std::size_t i = 0; i < data.nodes.size(); ++i) {
-      if (data.nodes[i].id == id) {
-        return i;
-      }
-    }
-    return std::size_t{0};  // unreachable: the revision is validated
-  };
-  for (const GraphEdge& edge : data.edges) {
-    const std::size_t from = index_of(edge.from.node);
-    const std::size_t to = index_of(edge.to.node);
-    core->add_edge(edge.id, from, data.nodes[from].descriptor.output_index(edge.from.port), to,
-                   data.nodes[to].descriptor.input_index(edge.to.port), edge.options);
-  }
-  for (std::size_t i = 0; i < data.inputs.size(); ++i) {
-    const GraphPortBinding& binding = data.inputs[i];
-    const std::size_t to = index_of(binding.node);
-    core->add_edge("input:" + binding.name + "->" + binding.node + "." + binding.port,
-                   core->input_nodes_[i], 0, to,
-                   data.nodes[to].descriptor.input_index(binding.port), binding.options);
-  }
-  for (std::size_t i = 0; i < data.outputs.size(); ++i) {
-    const GraphPortBinding& binding = data.outputs[i];
-    const std::size_t from = index_of(binding.node);
-    core->add_edge(binding.node + "." + binding.port + "->output:" + binding.name, from,
-                   data.nodes[from].descriptor.output_index(binding.port), core->output_nodes_[i],
-                   0, binding.options);
-  }
-
-  for (const auto& node : core->nodes_) {
-    // Only nodes without input ports are sources. A node whose (optional) inputs are all
-    // unconnected never receives data, so it only gets its flush activation.
-    node->is_source = node->descriptor.inputs.empty();
-    node->coordinator = make_all_ports_coordinator();
-    if (std::find(core->domains_used_.begin(), core->domains_used_.end(), node->domain) ==
-        core->domains_used_.end()) {
-      core->domains_used_.push_back(node->domain);
-    }
-  }
+  core->wire_edges(data);
+  FE_RETURN_IF_ERROR(core->finish_nodes(data));
   core->order_ = core->input_nodes_;
   core->order_.insert(core->order_.end(), data.topological_order.begin(),
                       data.topological_order.end());
@@ -191,6 +182,76 @@ Result<std::shared_ptr<InstanceCore>> InstanceCore::create(const GraphRevision& 
     }
   }
   return core;
+}
+
+void InstanceCore::wire_edges(const GraphData& data) {
+  const auto index_of = [&data](const std::string& id) {
+    for (std::size_t i = 0; i < data.nodes.size(); ++i) {
+      if (data.nodes[i].id == id) {
+        return i;
+      }
+    }
+    return std::size_t{0};  // unreachable: the revision is validated
+  };
+  for (const GraphEdge& edge : data.edges) {
+    const std::size_t from = index_of(edge.from.node);
+    const std::size_t to = index_of(edge.to.node);
+    add_edge(edge.id, from, data.nodes[from].descriptor.output_index(edge.from.port), to,
+             data.nodes[to].descriptor.input_index(edge.to.port), edge.options);
+  }
+  for (std::size_t i = 0; i < data.inputs.size(); ++i) {
+    const GraphPortBinding& binding = data.inputs[i];
+    const std::size_t to = index_of(binding.node);
+    add_edge("input:" + binding.name + "->" + binding.node + "." + binding.port, input_nodes_[i], 0,
+             to, data.nodes[to].descriptor.input_index(binding.port), binding.options);
+  }
+  for (std::size_t i = 0; i < data.outputs.size(); ++i) {
+    const GraphPortBinding& binding = data.outputs[i];
+    const std::size_t from = index_of(binding.node);
+    add_edge(binding.node + "." + binding.port + "->output:" + binding.name, from,
+             data.nodes[from].descriptor.output_index(binding.port), output_nodes_[i], 0,
+             binding.options);
+  }
+}
+
+Status InstanceCore::reserve_matcher_budget() {
+  if (environment_.matcher_budget == nullptr) {
+    return {};
+  }
+  const MatcherBudget demand = graph_.matcher_demand();
+  FE_RETURN_IF_ERROR(environment_.matcher_budget->reserve(demand, graph_.name()));
+  reserved_ = demand;
+  return {};
+}
+
+Status InstanceCore::finish_nodes(const GraphData& data) {
+  for (std::size_t n = 0; n < nodes_.size(); ++n) {
+    NodeRuntime* node = nodes_[n].get();
+    // Only nodes without input ports are sources. A node whose (optional) inputs are all
+    // unconnected never receives data, so it only gets its flush activation.
+    node->is_source = node->descriptor.inputs.empty();
+    node->has_inputs = std::any_of(node->input_edges.begin(), node->input_edges.end(),
+                                   [](const auto& edges) { return !edges.empty(); });
+    if (node->role == NodeRole::User) {
+      FE_RETURN_IF_ERROR(create_groups(*node, data.nodes[n].input_groups));
+    } else if (!node->descriptor.inputs.empty()) {
+      FE_RETURN_IF_ERROR(create_groups(*node, {implicit_input_group(node->descriptor)}));
+    }
+    if (std::find(domains_used_.begin(), domains_used_.end(), node->domain) ==
+        domains_used_.end()) {
+      domains_used_.push_back(node->domain);
+    }
+  }
+  return {};
+}
+
+Status InstanceCore::create_groups(NodeRuntime& node, const std::vector<InputGroupSpec>& specs) {
+  for (std::size_t g = 0; g < specs.size(); ++g) {
+    FE_ASSIGN_OR_RETURN(std::unique_ptr<InputGroupRuntime> group,
+                        InputGroupRuntime::create(node.descriptor, g, specs[g]));
+    node.groups.push_back(std::move(group));
+  }
+  return {};
 }
 
 Status InstanceCore::add_user_node(const GraphNode& node, NodeFactory factory) {
@@ -381,16 +442,85 @@ void InstanceCore::notify_cancel() noexcept {
 
 void InstanceCore::wait_idle(std::unique_lock<std::mutex>& lock) {
   for (;;) {
-    idle_.wait(lock, [this] { return in_flight_ == 0 || (cancelled() && !cancel_notified_); });
-    if (cancelled() && !cancel_notified_) {
-      cancel_notified_ = true;
-      lock.unlock();
-      notify_cancel();
-      lock.lock();
+    if (cancelled()) {
+      if (!cancel_notified_) {
+        cancel_notified_ = true;
+        lock.unlock();
+        notify_cancel();
+        lock.lock();
+        continue;
+      }
+      idle_.wait(lock, [this] { return in_flight_ == 0; });
+      return;
+    }
+    const std::int64_t deadline = earliest_deadline_locked();
+    if (in_flight_ == 0 && deadline == kNever) {
+      return;
+    }
+    const std::int64_t now = monotonic_ns();
+    if (deadline <= now) {
+      fire_timers_locked(now);
       continue;
     }
-    return;
+    const bool activations = in_flight_ > 0;
+    const auto wake = [this, activations] {
+      return cancelled() || timers_changed_ || (activations && in_flight_ == 0);
+    };
+    timer_waiter_ = true;
+    wake_at_ = deadline;
+    timers_changed_ = false;
+    if (deadline == kNever) {
+      idle_.wait(lock, wake);
+    } else {
+      const std::chrono::steady_clock::time_point until{std::chrono::nanoseconds(deadline)};
+      idle_.wait_until(lock, until, wake);
+    }
+    timer_waiter_ = false;
+    wake_at_ = kNever;
   }
+}
+
+void InstanceCore::set_deadline_locked(std::size_t node, std::int64_t deadline) {
+  nodes_[node]->deadline = deadline;
+  if (timer_waiter_ && deadline < wake_at_) {
+    timers_changed_ = true;
+    idle_.notify_all();
+  }
+}
+
+std::int64_t InstanceCore::earliest_deadline_locked() const {
+  std::int64_t earliest = kNever;
+  for (const auto& node : nodes_) {
+    earliest = std::min(earliest, node->deadline);
+  }
+  return earliest;
+}
+
+void InstanceCore::fire_timers_locked(std::int64_t now) {
+  for (std::size_t n = 0; n < nodes_.size(); ++n) {
+    if (nodes_[n]->deadline <= now) {
+      nodes_[n]->deadline = kNever;
+      mark_dirty_locked(n);
+    }
+  }
+  drain_locked();
+}
+
+std::size_t InstanceCore::clear_groups_locked() {
+  std::size_t discarded = 0;
+  for (const auto& node : nodes_) {
+    for (const auto& group : node->groups) {
+      discarded += group->clear();
+    }
+    if (node->parked != nullptr) {
+      for (const auto& port : node->parked->inputs) {
+        discarded += port.size();
+      }
+      node->parked.reset();
+    }
+    node->deadline = kNever;
+  }
+  return discarded;
 }
 
 void InstanceCore::detect_stall_locked() {
@@ -433,6 +563,16 @@ void InstanceCore::flush_nodes(std::unique_lock<std::mutex>& lock) {
     }
     if (nodes_[n]->role != NodeRole::User) {
       continue;
+    }
+    // End of input for this node: its upstream nodes have all been flushed.
+    for (const auto& group : nodes_[n]->groups) {
+      group->close();
+    }
+    mark_dirty_locked(n);
+    drain_locked();
+    wait_idle(lock);
+    if (cancelled()) {
+      return;
     }
     nodes_[n]->flush_pending = true;
     mark_dirty_locked(n);
@@ -517,6 +657,7 @@ Result<SingleShotResult> InstanceCore::run_single_shot(SingleShotRequest request
   for (const auto& edge : edges_) {
     unconsumed_ += edge->clear(now);
   }
+  unconsumed_ += clear_groups_locked();
   SingleShotResult result;
   for (std::size_t i = 0; i < output_nodes_.size(); ++i) {
     auto& output = *nodes_[output_nodes_[i]]->graph_output;
@@ -589,6 +730,22 @@ std::vector<EdgeMetrics> InstanceCore::edge_metrics() const {
   return metrics;
 }
 
+std::vector<InputGroupMetrics> InstanceCore::input_group_metrics() const {
+  const std::scoped_lock lock(mutex_);
+  std::vector<InputGroupMetrics> metrics;
+  for (const auto& node : nodes_) {
+    if (node->role != NodeRole::User) {
+      continue;
+    }
+    for (const auto& group : node->groups) {
+      InputGroupMetrics m = group->metrics();
+      m.node = node->id;
+      metrics.push_back(std::move(m));
+    }
+  }
+  return metrics;
+}
+
 std::vector<DomainMetrics> InstanceCore::dedicated_domain_metrics() const {
   std::vector<DomainMetrics> metrics;
   for (const auto& node : nodes_) {
@@ -630,23 +787,116 @@ bool InstanceCore::outputs_accept_locked(std::size_t node, std::int64_t now) {
   return true;
 }
 
-bool InstanceCore::take_inputs_locked(ActivationState& state, const InputPlan& plan,
-                                      std::int64_t now) {
-  state.inputs.resize(nodes_[state.node]->descriptor.inputs.size());
-  for (const InputPick& pick : plan.picks) {
-    Result<PacketRef> packet = edges_[pick.edge]->take(pick.position, now);
-    mark_dirty_locked(edge_producer_[pick.edge]);
-    if (!packet.ok()) {
-      fail_locked(packet.status());
-      return false;
-    }
-    state.inputs[pick.port].push_back(std::move(packet).value());
+bool InstanceCore::has_pending_input_locked(std::size_t n) const {
+  const NodeRuntime& node = *nodes_[n];
+  if (node.parked != nullptr) {
+    return true;
   }
+  for (const auto& group : node.groups) {
+    if (group->buffered_packets() > 0) {
+      return true;
+    }
+  }
+  for (const auto& port : node.input_edges) {
+    for (const std::size_t e : port) {
+      if (!edges_[e]->empty()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::size_t InstanceCore::oldest_edge_locked(const NodeRuntime& node, std::size_t port) const {
+  std::size_t best = kNoIndex;
+  for (const std::size_t e : node.input_edges[port]) {
+    if (!edges_[e]->empty() &&
+        (best == kNoIndex || edges_[e]->at(0).arrival < edges_[best]->at(0).arrival)) {
+      best = e;
+    }
+  }
+  return best;
+}
+
+Result<bool> InstanceCore::ingest_one_locked(const NodeRuntime& node, InputGroupRuntime& group,
+                                             std::size_t local, std::int64_t now) {
+  if (!group.wants(local)) {
+    return false;
+  }
+  const std::size_t best = oldest_edge_locked(node, group.node_port(local));
+  if (best == kNoIndex) {
+    return false;
+  }
+  const QueuedPacket& head = edges_[best]->at(0);
+  const std::size_t bytes = head.bytes;
+  if (group.must_wait(local, *head.packet, bytes)) {
+    return false;  // Block: the packet stays in its edge (backpressure)
+  }
+  Result<PacketRef> packet = edges_[best]->take(0, now);
+  mark_dirty_locked(edge_producer_[best]);
+  if (!packet.ok()) {
+    return packet.status();
+  }
+  FE_RETURN_IF_ERROR(group.admit(local, std::move(packet).value(), bytes, now, side_outputs_));
   return true;
 }
 
-InstanceCore::Readiness InstanceCore::readiness_locked(std::size_t n) {
+Status InstanceCore::ingest_locked(std::size_t n, InputGroupRuntime& group, std::int64_t now) {
+  const NodeRuntime& node = *nodes_[n];
+  // Round-robin over the group's ports, one packet per port and round, so ports share
+  // the group buffer fairly; fan-in edges of a port merge by arrival.
+  for (bool progressed = true; progressed;) {
+    progressed = false;
+    for (std::size_t local = 0; local < group.port_count(); ++local) {
+      FE_ASSIGN_OR_RETURN(const bool taken, ingest_one_locked(node, group, local, now));
+      progressed = progressed || taken;
+    }
+    for (const SideOutput& late : side_outputs_) {
+      FE_RETURN_IF_ERROR(emit_locked(n, late.port, late.packet, now));
+    }
+    side_outputs_.clear();
+  }
+  return {};
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
+bool InstanceCore::next_bundle_locked(std::size_t n, std::int64_t now) {
   NodeRuntime& node = *nodes_[n];
+  if (node.parked != nullptr) {
+    return true;
+  }
+  const std::size_t count = node.groups.size();
+  for (std::size_t step = 0; step < count; ++step) {
+    const std::size_t g = (node.next_group + step) % count;
+    InputGroupRuntime& group = *node.groups[g];
+    for (;;) {
+      Status status = ingest_locked(n, group, now);
+      if (!status.ok()) {
+        side_outputs_.clear();
+        fail_locked(annotate(n, "input matching failed", status));
+        return false;
+      }
+      Result<PollResult> result = group.poll(now, bundle_);
+      if (!result.ok()) {
+        fail_locked(annotate(n, "input matching failed", result.status()));
+        return false;
+      }
+      if (*result == PollResult::Bundle) {
+        node.next_group = (g + 1) % count;
+        node.parked = std::make_unique<MatchBundle>(std::move(bundle_));
+        bundle_ = MatchBundle{};
+        return true;
+      }
+      if (*result == PollResult::Idle) {
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+InstanceCore::Readiness InstanceCore::readiness_locked(std::size_t n) {
+  const NodeRuntime& node = *nodes_[n];
   if (!run_active_ || cancelled() || node.in_flight >= node.slot_limit) {
     return Readiness::None;
   }
@@ -659,17 +909,11 @@ InstanceCore::Readiness InstanceCore::readiness_locked(std::size_t n) {
     }
     return Readiness::Source;
   }
-  if (std::all_of(node.input_edges.begin(), node.input_edges.end(),
-                  [](const auto& edges) { return edges.empty(); })) {
+  if (!node.has_inputs || !has_pending_input_locked(n)) {
     return Readiness::None;
   }
-  const InputQueuesView view(node.descriptor, node.input_edges, edges_);
-  if (!node.coordinator->plan(view, plan_)) {
-    return Readiness::None;
-  }
-  if (node.key_serial &&
-      std::find(node.busy_keys.begin(), node.busy_keys.end(), plan_.key) != node.busy_keys.end()) {
-    return Readiness::None;  // KeySerial: wait for the activation holding this key
+  if (node_key_busy_locked(n)) {
+    return Readiness::None;  // KeySerial: the parked bundle waits for its key
   }
   return Readiness::Inputs;
 }
@@ -678,18 +922,43 @@ void InstanceCore::schedule_locked(std::size_t n) {
   for (;;) {
     const Readiness readiness = readiness_locked(n);
     if (readiness == Readiness::None) {
+      // Timers re-arm when the node becomes schedulable again (slot freed, key released,
+      // outputs drained, new input), which always marks it dirty.
+      set_deadline_locked(n, kNever);
       return;
     }
     const std::int64_t now = monotonic_ns();
     // Flush runs once at quiescence even under backpressure; what it cannot deliver is
     // staged (bounded) and counted as unconsumed when the run ends.
     if (readiness != Readiness::Flush && !outputs_accept_locked(n, now)) {
+      set_deadline_locked(n, kNever);
       return;  // backpressure; rescheduled when a consumer drains the edge
+    }
+    if (readiness == Readiness::Inputs && !next_bundle_locked(n, now)) {
+      std::int64_t deadline = kNever;
+      if (!cancelled()) {
+        for (const auto& group : nodes_[n]->groups) {
+          deadline = std::min(deadline, group->next_deadline());
+        }
+      }
+      set_deadline_locked(n, deadline);
+      return;
+    }
+    if (readiness == Readiness::Inputs && node_key_busy_locked(n)) {
+      set_deadline_locked(n, kNever);
+      return;  // the parked bundle waits for its key
     }
     if (!dispatch_locked(n, readiness, now)) {
       return;
     }
   }
+}
+
+bool InstanceCore::node_key_busy_locked(std::size_t n) const {
+  const NodeRuntime& node = *nodes_[n];
+  return node.key_serial && node.parked != nullptr &&
+         std::find(node.busy_keys.begin(), node.busy_keys.end(), node.parked->info.key) !=
+             node.busy_keys.end();
 }
 
 bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int64_t now) {
@@ -708,10 +977,10 @@ bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int6
   }
   if (readiness == Readiness::Inputs) {
     state->keyed = node.key_serial;
-    state->key = plan_.key;
-    if (!take_inputs_locked(*state, plan_, now)) {
-      return false;
-    }
+    state->key = node.parked->info.key;
+    state->inputs = std::move(node.parked->inputs);
+    state->match = node.parked->info;
+    node.parked.reset();
   }
   ++node.in_flight;
   ++in_flight_;
@@ -770,6 +1039,7 @@ void InstanceCore::fail_locked(Status status) {
   for (const auto& edge : edges_) {
     unconsumed_ += edge->clear(now);
   }
+  unconsumed_ += clear_groups_locked();
   idle_.notify_all();
 }
 
@@ -822,7 +1092,7 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
 
 Status InstanceCore::emit(ActivationState& state, std::size_t port, const PacketRef& packet) {
   const std::scoped_lock lock(mutex_);
-  NodeRuntime& node = *nodes_[state.node];
+  const NodeRuntime& node = *nodes_[state.node];
   if (state.finished || (state.deferred && state.completed)) {
     return failed_precondition_error("node '" + node.id + "': emit after the activation completed");
   }
@@ -836,19 +1106,27 @@ Status InstanceCore::emit(ActivationState& state, std::size_t port, const Packet
   if (packet == nullptr) {
     return invalid_argument_error("node '" + node.id + "': emit of an empty PacketRef");
   }
-  const std::int64_t now = monotonic_ns();
-  for (const std::size_t e : node.output_edges[port]) {
+  Status status = emit_locked(state.node, port, packet, monotonic_ns());
+  if (!status.ok()) {
+    fail_locked(status);
+    return status;
+  }
+  drain_locked();
+  return {};
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node, port, time.
+Status InstanceCore::emit_locked(std::size_t node, std::size_t port, const PacketRef& packet,
+                                 std::int64_t now) {
+  for (const std::size_t e : nodes_[node]->output_edges[port]) {
     Result<PushOutcome> outcome = edges_[e]->push(packet, now);
     if (!outcome.ok()) {
-      Status error = outcome.status();
-      fail_locked(error);
-      return error;
+      return outcome.status();
     }
     if (*outcome == PushOutcome::Queued) {
       mark_dirty_locked(edge_consumer_[e]);
     }
   }
-  drain_locked();
   return {};
 }
 

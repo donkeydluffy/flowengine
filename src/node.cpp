@@ -10,6 +10,7 @@
 #include "flowengine/status.h"
 
 #include "internal/identifiers.h"
+#include "internal/input_group.h"
 
 namespace fe {
 namespace {
@@ -105,7 +106,7 @@ Status validate_descriptor(const NodeDescriptor& descriptor) {
                                   "': " + std::string(concurrency_model_name(model)) +
                                   " needs a limit >= 1");
   }
-  return {};
+  return detail::validate_input_group_declarations(descriptor);
 }
 
 void LifecycleContext::log(LogLevel level, std::string_view message) const noexcept {

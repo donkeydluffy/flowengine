@@ -1,0 +1,341 @@
+// Input Group runtime: engine-owned group buffers, watermarks, timeouts, policies and the
+// built-in matchers (PRD §10). Not thread-safe: the owning graph instance serializes all
+// calls with its scheduling lock, and matcher code never calls into the engine.
+//
+// The scheduler drives a group in two steps while the node can accept an activation:
+//   1. ingestion: for each port that still wants packets (wants()), the oldest packet of
+//      the port's edges is moved into the group buffer with admit(), unless the group's
+//      overflow policy is Block and the packet does not fit (must_wait());
+//   2. poll(): resolves expired matches and forms at most one MatchBundle.
+// It repeats both while poll() reports progress, and arms a timer for next_deadline().
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <limits>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "flowengine/engine.h"
+#include "flowengine/graph.h"
+#include "flowengine/input_group.h"
+#include "flowengine/node.h"
+#include "flowengine/status.h"
+
+namespace fe::detail {
+
+inline constexpr std::size_t kNoIndex = static_cast<std::size_t>(-1);
+inline constexpr std::int64_t kNever = std::numeric_limits<std::int64_t>::max();
+inline constexpr std::int64_t kForever = std::numeric_limits<std::int64_t>::max();
+
+// ---- Configuration (shared by descriptor validation, GraphBuilder and the runtime) ----
+
+// The implicit group of a node type without declared groups (kDefaultInputGroup).
+InputGroupSpec implicit_input_group(const NodeDescriptor& descriptor);
+
+// Checks group declarations of a descriptor (IDs, port membership, default configs).
+Status validate_input_group_declarations(const NodeDescriptor& descriptor);
+
+// Checks `config` for a group with `ports` of `descriptor`; `declared` is null for the
+// implicit group. Messages carry no location prefix.
+Status validate_group_config(const NodeDescriptor& descriptor, const InputGroupDescriptor* declared,
+                             const std::vector<std::string>& ports, const InputGroupConfig& config);
+
+// Effective groups of a node instance: declared defaults overridden by `options`.
+// NotFound for an option naming an unknown group; InvalidArgument for invalid configs.
+Result<std::vector<InputGroupSpec>> resolve_input_groups(const NodeDescriptor& descriptor,
+                                                         const NodeOptions& options);
+
+// Contribution of `spec` to node/graph/engine budgets.
+MatcherBudget group_demand(const InputGroupSpec& spec) noexcept;
+// Sum of two budgets (saturating).
+MatcherBudget add_demand(const MatcherBudget& a, const MatcherBudget& b) noexcept;
+// Empty when `demand` fits `budget`, otherwise a description of the excess.
+std::string budget_excess(const MatcherBudget& demand, const MatcherBudget& budget);
+
+// ---- Runtime ----
+
+// A packet in a group buffer with the fields the matcher extracted on admission.
+struct GroupPacket {
+  PacketRef packet;
+  std::size_t bytes = 0;
+  std::int64_t ingest_ns = 0;
+  // Admission order within the group.
+  std::uint64_t seq = 0;
+  // Timestamp field (time-based matchers only).
+  std::int64_t time = 0;
+  // Epoch fields selected by the epoch rule.
+  std::uint64_t config_epoch = 0;
+  std::uint64_t membership_epoch = 0;
+  // ExactKey: encoded key and its hash.
+  std::string key;
+  std::uint64_t key_hash = 0;
+  // BarrierAll: flagged Barrier, and its id.
+  bool barrier = false;
+  std::uint64_t barrier_id = 0;
+  // Delivered in at least one bundle.
+  bool used = false;
+};
+
+struct MatchBundle {
+  // Per node input port.
+  std::vector<std::vector<PacketRef>> inputs;
+  MatchInfo info;
+};
+
+// A late packet forwarded to a node output port (LatePolicy::SideOutput).
+struct SideOutput {
+  std::size_t port = 0;
+  PacketRef packet;
+};
+
+enum class PollResult : std::uint8_t {
+  // Nothing to do until more input, time or a closed port.
+  Idle = 0,
+  // State changed (packets dropped/resolved) without a bundle; ingest and poll again.
+  Progress = 1,
+  // `out` holds a bundle.
+  Bundle = 2,
+};
+
+// Run state of a group for checkpointing (FR-MATCH-025). Buffered packets are kept by
+// reference (no payload copy); counters are not part of the state.
+struct GroupSnapshot {
+  struct Port {
+    std::vector<PacketRef> packets;
+    std::vector<bool> used;
+    std::int64_t observed_max = kNoWatermark;
+    std::int64_t explicit_watermark = kNoWatermark;
+    bool closed = false;
+    bool blocked = false;
+  };
+  std::string group;
+  MatcherKind matcher = MatcherKind::ZipByOrder;
+  std::vector<Port> ports;
+  // WindowJoin: per epoch (config, membership) the end of the last fired window.
+  std::vector<std::pair<std::pair<std::uint64_t, std::uint64_t>, std::int64_t>> fired_end;
+  // BarrierAll alignment.
+  bool aligning = false;
+  std::uint64_t aligning_id = 0;
+  std::int64_t aligning_since_ns = 0;
+  bool has_completed = false;
+  std::uint64_t last_completed_id = 0;
+};
+
+class InputGroupRuntime {
+ public:
+  // `index` is the group's index in the node; `spec` must have been validated.
+  static Result<std::unique_ptr<InputGroupRuntime>> create(const NodeDescriptor& descriptor,
+                                                           std::size_t index,
+                                                           const InputGroupSpec& spec);
+
+  InputGroupRuntime(const InputGroupRuntime&) = delete;
+  InputGroupRuntime& operator=(const InputGroupRuntime&) = delete;
+  InputGroupRuntime(InputGroupRuntime&&) = delete;
+  InputGroupRuntime& operator=(InputGroupRuntime&&) = delete;
+  virtual ~InputGroupRuntime() = default;
+
+  std::size_t index() const noexcept { return index_; }
+  const std::string& id() const noexcept { return id_; }
+  const InputGroupConfig& config() const noexcept { return config_; }
+  std::size_t port_count() const noexcept { return ports_.size(); }
+  // Node input port index of group-local port `local`.
+  std::size_t node_port(std::size_t local) const noexcept { return ports_[local].node_port; }
+
+  // Ingestion.
+  bool wants(std::size_t local) const;
+  // True when the Block overflow policy keeps `packet` in its edge for now.
+  bool must_wait(std::size_t local, const Packet& packet, std::size_t bytes) const;
+  // Admits a packet taken from an edge of `local`: late, duplicate and overflow policies
+  // apply. An error must fail the run.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): port, packet, size, time.
+  Status admit(std::size_t local, PacketRef packet, std::size_t bytes, std::int64_t now,
+               std::vector<SideOutput>& side);
+
+  // Resolves expired matches and forms at most one bundle. An error must fail the run.
+  Result<PollResult> poll(std::int64_t now, MatchBundle& out);
+  // Earliest wall-clock time at which poll() has a timeout to apply, or kNever.
+  std::int64_t next_deadline() const;
+
+  // End of input on every port (SingleShot quiescence): incomplete matches resolve with
+  // MatchReason::EndOfInput. A4 hook: close_port() for a per-port End-of-Stream.
+  void close();
+  void close_port(std::size_t local);
+  // A4 hook for explicit Watermark packets: no packet with a smaller time follows.
+  void advance_watermark(std::size_t local, std::int64_t watermark);
+
+  // Discards every buffered packet and the run state (watermarks, alignment, windows,
+  // closed ports). Returns the number of packets discarded.
+  std::size_t clear();
+  std::size_t buffered_packets() const noexcept { return total_packets_; }
+
+  InputGroupMetrics metrics() const;
+  GroupSnapshot snapshot() const;
+  // Replaces the run state; InvalidArgument when the snapshot belongs to another group
+  // layout. Packets are re-admitted at `now` without late/duplicate/overflow checks.
+  Status restore(const GroupSnapshot& snapshot, std::int64_t now);
+
+ protected:
+  struct Port {
+    std::size_t node_port = 0;
+    std::string id;
+    PortRole role = PortRole::Required;
+    std::deque<GroupPacket> packets;
+    std::int64_t observed_max = kNoWatermark;
+    std::int64_t explicit_watermark = kNoWatermark;
+    bool closed = false;
+    // BarrierAll: holds a barrier and takes no packets until alignment ends.
+    bool blocked = false;
+  };
+  // Indices into Port::packets, per group-local port.
+  using Picks = std::vector<std::vector<std::size_t>>;
+  // A late packet that reopens its window (LatePolicy::ReopenWindow).
+  struct ReopenedWindow {
+    std::size_t local = 0;
+    GroupPacket packet;
+    std::int64_t start_ns = 0;
+    std::int64_t end_ns = 0;
+  };
+
+  InputGroupRuntime(const NodeDescriptor& descriptor, std::size_t index,
+                    const InputGroupSpec& spec);
+
+  // ---- Matcher hooks ----
+  // Packets a normal (Required/Optional) port still wants.
+  virtual std::size_t normal_demand(std::size_t local) const = 0;
+  // Whether the matcher reads packet times (and maintains watermarks).
+  virtual bool uses_time() const = 0;
+  // Duplicate detection: true when `a` and `b` (same port, same epoch) are duplicates.
+  virtual bool duplicates(const GroupPacket& a, const GroupPacket& b) const;
+  // Matcher-specific lateness (windows already fired, stale barriers).
+  virtual bool matcher_late(std::size_t local, const GroupPacket& packet) const;
+  virtual Result<PollResult> match(std::int64_t now, MatchBundle& out) = 0;
+  virtual std::int64_t match_deadline() const = 0;
+  // Whether bundles consume (remove) the packets of `local`.
+  virtual bool consumes(std::size_t local) const;
+  // ReopenWindow: fills the window bounds; false when the packet must be dropped instead.
+  virtual bool reopen(std::size_t local, const GroupPacket& packet, ReopenedWindow& window) const;
+  virtual void reset_matcher() {}
+  virtual void snapshot_matcher(GroupSnapshot& /*snapshot*/) const {}
+  virtual void restore_matcher(const GroupSnapshot& /*snapshot*/) {}
+
+  // ---- Helpers for matchers ----
+  std::vector<Port>& ports() noexcept { return ports_; }
+  const std::vector<Port>& ports() const noexcept { return ports_; }
+  // Group-local index of the primary port (kNoIndex when the matcher has none).
+  std::size_t primary() const noexcept { return primary_; }
+  const std::vector<std::size_t>& required() const noexcept { return required_; }
+  // Required and Optional ports.
+  const std::vector<std::size_t>& normal() const noexcept { return normal_; }
+  bool is_normal(std::size_t local) const noexcept;
+  bool is_required(std::size_t local) const noexcept {
+    return ports_[local].role == PortRole::Required;
+  }
+  // Event-time progress of a port: no later packet has a smaller time (kNoWatermark if
+  // unknown). Packets below it are late.
+  std::int64_t progress(std::size_t local) const noexcept;
+  // Progress for decisions: kForever once the port is closed.
+  std::int64_t port_watermark(std::size_t local) const noexcept;
+  // Minimum port watermark over the Required ports (kNoWatermark if any is unknown).
+  std::int64_t group_watermark() const noexcept;
+  static bool same_epoch(const GroupPacket& a, const GroupPacket& b) noexcept;
+  // Epoch order (config, then membership).
+  static bool epoch_before(const GroupPacket& a, const GroupPacket& b) noexcept;
+  // Every port in `locals` is closed.
+  bool all_closed(const std::vector<std::size_t>& locals) const noexcept;
+  // Required ports without a pick.
+  std::vector<std::size_t> missing_required(const Picks& picks) const;
+  Picks empty_picks() const { return Picks(ports_.size()); }
+  // Oldest admission time among the picked packets.
+  std::int64_t oldest_ingest(const Picks& picks) const noexcept;
+  // Port of the latest admitted picked packet.
+  std::size_t last_arrival_port(const Picks& picks) const noexcept;
+  bool timed_out(std::int64_t since_ns, std::int64_t now) const noexcept;
+  // Whether a timeout may resolve matches (timeout set and policy not Wait).
+  bool timeout_applies() const noexcept;
+  // Wait never resolves on timeout or end of input.
+  bool may_resolve(MatchReason reason) const noexcept;
+  std::string describe() const;
+
+  // Builds `out` from `picks` (plus Side inputs and, for missing Required ports under
+  // UseDefault, defaults), then removes consumed packets.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): reason, port, time are distinct.
+  void fill_bundle(Picks& picks, MatchReason reason, std::size_t trigger_local,
+                   std::int64_t ref_time, std::int64_t now, MatchBundle& out);
+  // Applies the missing policy to the incomplete match `picks`.
+  Result<PollResult> resolve_incomplete(Picks& picks, MatchReason reason, std::size_t trigger_local,
+                                        std::int64_t ref_time, std::int64_t now, MatchBundle& out);
+  // Removes picked packets of consuming ports (counted as dropped when never used).
+  void discard_picks(Picks& picks);
+  // Removes picked packets of every port (all_ports) or of consuming ports only.
+  void remove_picks(Picks& picks, bool all_ports);
+  // Removes packet `position` of `local` (counted as dropped when never used).
+  void discard(std::size_t local, std::size_t position);
+  // Counts a buffered packet as late and drops it.
+  void drop_late(std::size_t local, std::size_t position);
+
+ private:
+  std::size_t index_;
+  std::string id_;
+  InputGroupConfig config_;
+  std::vector<Port> ports_;
+  std::size_t primary_ = kNoIndex;
+  std::vector<std::size_t> required_;
+  std::vector<std::size_t> normal_;
+  std::vector<std::size_t> side_;
+  std::vector<std::size_t> event_;
+  // Default packet per local port (UseDefault).
+  std::vector<PacketRef> defaults_;
+  std::size_t late_output_port_ = kNoIndex;
+  std::size_t node_inputs_ = 0;
+
+  Status extract(std::size_t local, GroupPacket& packet) const;
+  Status handle_late(std::size_t local, GroupPacket packet, std::vector<SideOutput>& side);
+  // Applies the duplicate policy; false when the arriving packet is dropped.
+  Result<bool> handle_duplicate(std::size_t local, const GroupPacket& packet);
+  bool fits(std::size_t local, std::size_t bytes, std::int64_t time, bool timed) const;
+  // Applies the overflow policy; false when the arriving packet is dropped.
+  Result<bool> make_room(std::size_t local, const GroupPacket& packet);
+  void evict_oldest();
+  void push(std::size_t local, GroupPacket packet);
+  bool side_eligible(const GroupPacket& candidate, const GroupPacket* reference,
+                     std::int64_t ref_time) const;
+  void attach_side_inputs(const GroupPacket* reference, std::int64_t ref_time, MatchBundle& out);
+  void fill_missing(const Picks& picks, MatchReason reason, MatchBundle& out);
+  void prune_side_history();
+  bool poll_event(std::int64_t now, MatchBundle& out);
+  bool poll_reopened(std::int64_t now, MatchBundle& out);
+  void record_bundle(const MatchBundle& out, std::int64_t oldest_ingest, std::int64_t now);
+  Status fail_incomplete(const std::vector<std::size_t>& missing, MatchReason reason) const;
+
+  std::uint64_t next_seq_ = 0;
+  std::size_t total_packets_ = 0;
+  std::size_t total_bytes_ = 0;
+  std::vector<ReopenedWindow> reopened_;
+  // Packets removed so far (detects progress made while polling).
+  std::uint64_t removals_ = 0;
+
+  // Metrics.
+  std::uint64_t candidates_ = 0;
+  std::uint64_t bundles_ = 0;
+  std::uint64_t complete_ = 0;
+  std::uint64_t partial_ = 0;
+  std::uint64_t defaulted_ = 0;
+  std::uint64_t incomplete_ = 0;
+  std::uint64_t timeouts_ = 0;
+  std::uint64_t late_ = 0;
+  std::uint64_t duplicates_ = 0;
+  std::uint64_t overflows_ = 0;
+  std::uint64_t delivered_ = 0;
+  std::uint64_t dropped_ = 0;
+  std::uint64_t total_wait_ns_ = 0;
+  std::uint64_t max_wait_ns_ = 0;
+  std::size_t peak_packets_ = 0;
+  std::size_t peak_bytes_ = 0;
+};
+
+}  // namespace fe::detail

@@ -189,6 +189,7 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
     environment.domains.emplace(domain.name, std::make_shared<detail::Domain>(domain, false));
   }
   environment.spill_prefix = detail::spill_prefix(options.spill_directory, options.hooks);
+  environment.matcher_budget = std::make_shared<detail::MatcherBudgetPool>(options.matcher_budget);
   if (options.spill_pool.valid()) {
     environment.spill_pool = std::move(options.spill_pool);
   } else {
@@ -250,6 +251,10 @@ const GraphRevision& GraphInstance::revision() const noexcept {
 
 std::vector<EdgeMetrics> GraphInstance::edge_metrics() const {
   return core_->edge_metrics();
+}
+
+std::vector<InputGroupMetrics> GraphInstance::input_group_metrics() const {
+  return core_->input_group_metrics();
 }
 
 std::vector<DomainMetrics> GraphInstance::dedicated_domain_metrics() const {

@@ -56,6 +56,10 @@ void ProcessContext::log(LogLevel level, std::string_view message) const noexcep
   hooks().log_sink_or_default().write(record);
 }
 
+const MatchInfo& ProcessContext::match() const noexcept {
+  return state_->match;
+}
+
 bool ProcessContext::is_flush() const noexcept {
   return state_->kind == detail::ActivationKind::Flush;
 }
@@ -121,6 +125,11 @@ void AsyncCompletion::abandon() noexcept {
     state_.reset();
     state->instance->abandon(*state);
   }
+}
+
+const MatchInfo& AsyncCompletion::match() const noexcept {
+  static const MatchInfo kNone;
+  return state_ != nullptr ? state_->match : kNone;
 }
 
 std::size_t AsyncCompletion::input_count(std::size_t port) const noexcept {
