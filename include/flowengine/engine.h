@@ -1,4 +1,4 @@
-// Engine, execution domains and graph instances (PRD §12.1, §12.3, FR-MAIN-001 SingleShot).
+// Engine, execution domains, graph instances and runs (PRD §7.3, §12.1, §12.3).
 //
 // Scheduling model (FR-SCHED-001): the unit of scheduling is an Activation = node instance
 // + its consumed input packets + priority. An Activation is created only when the node is
@@ -9,10 +9,43 @@
 // highest pending priority so one busy source or long queue cannot monopolize it
 // (FR-SCHED-004). Cancelling or failing a run purges its queued activations, releases its
 // queued packets and notifies its nodes (FR-SCHED-005).
+//
+// Runs (FR-MAIN-001). A graph instance executes one run at a time, in one of three modes
+// that drive nodes through exactly the same calls (the node SDK is mode-agnostic):
+//   SingleShot        run_single_shot(): one input set in, collected outputs back; blocks.
+//   FiniteBatch       start() / run_finite_batch(): sources read a finite dataset; the run
+//                     completes once every source is done and all data drained; progress
+//                     and source positions are reported; cancel() / stop() end it early.
+//   ContinuousStream  start(): long-running; runs until stop() (or until every source is
+//                     done); supports pause(), resume(), drain() and stop modes.
+// Control calls (start, pause, resume, drain, stop, inject_barrier) only request a change
+// and return at once; state(), wait_for_state(), wait() and wait_barrier() observe it.
+// Each run is driven by a control thread of the instance (the caller's thread for
+// SingleShot), which also serves timers: Input Group timeouts, activation timeouts and
+// stop deadlines (no polling).
+//
+// End of a run. Sources end (source_done(), or a graceful stop); every node whose inputs
+// all delivered End-of-Stream is flushed and sends End-of-Stream downstream; the run
+// completes when every node finished. If the graph quiesces while some node never got
+// End-of-Stream (its input waits in an edge behind a full Wait group), the engine ends the
+// input of the remaining nodes one at a time in topological order (their groups resolve
+// with MatchReason::EndOfInput, then they are flushed), as SingleShot did before.
+//
+// Barriers (FR-QUEUE-005, Flink-style aligned barriers): inject_barrier() inserts a
+// barrier at every source between two activations. A node that received the barrier on an
+// input edge stops reading that edge until every other connected input edge delivered it
+// (or ended); it then processes everything it can form from the data before the barrier,
+// lets in-flight activations finish, and forwards the barrier on all outputs. A barrier
+// completes when it reached every sink (a node without connected outputs). Data a node
+// cannot match yet (incomplete matches in its Input Group buffers) is not forced through:
+// it is matcher state and may produce outputs after the barrier. Alignment holds back the
+// edges that delivered the barrier, so a join whose group buffer cannot absorb the skew
+// between its inputs may stall the run (reported as Aborted) while a barrier aligns.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -121,7 +154,8 @@ struct EdgeMetrics {
   QueueFullPolicy policy = QueueFullPolicy::Block;
   std::size_t max_packets = 0;
   std::size_t max_bytes = 0;
-  // Current queue depth and bytes, and their high-water marks.
+  // Current queue depth (data packets; control packets are not counted) and bytes, and
+  // their high-water marks.
   std::size_t depth = 0;
   std::size_t bytes = 0;
   std::size_t peak_depth = 0;
@@ -137,7 +171,8 @@ struct EdgeMetrics {
   // Packets discarded by DropOldest/DropNewest/LatestOnly/Sample/Coalesce.
   std::uint64_t dropped = 0;
   std::uint64_t coalesced = 0;
-  // SpillToDisk: packets written / restored, and the current spill store contents.
+  // SpillToDisk: data packets written / restored, and the current spill store contents
+  // (control packets keep their place in the store but are not counted here).
   std::uint64_t spilled = 0;
   std::uint64_t restored = 0;
   std::size_t spill_depth = 0;
@@ -165,9 +200,12 @@ struct RunStats {
   std::uint64_t run_id = 0;
   // Process and flush activations that ran.
   std::uint64_t activations = 0;
-  // Packets left in edge queues or Input Group buffers (never consumed) or discarded by
-  // cancellation/failure.
+  // Data packets left in edge queues or Input Group buffers (never consumed) or discarded
+  // by cancellation/failure. Control packets are not counted.
   std::uint64_t unconsumed_packets = 0;
+  // Activations whose NodeOptions::activation_timeout_ns expired and that the engine
+  // failed or dropped (an overrun of a running process() under Drop is only logged).
+  std::uint64_t activation_timeouts = 0;
   std::int64_t duration_ns = 0;
 };
 
@@ -177,16 +215,194 @@ struct SingleShotResult {
   RunStats stats;
 };
 
+enum class RunMode : std::uint8_t {
+  SingleShot = 0,
+  FiniteBatch = 1,
+  ContinuousStream = 2,
+};
+
+std::string_view run_mode_name(RunMode mode) noexcept;
+
+// State of a graph instance's current (or last) run.
+enum class RunState : std::uint8_t {
+  // No run was started yet.
+  Idle = 0,
+  // Nodes are being started.
+  Starting = 1,
+  Running = 2,
+  // pause() requested: no new activations; in-flight ones are finishing.
+  Pausing = 3,
+  // No activation in flight and none dispatched until resume().
+  Paused = 4,
+  // drain() requested: sources are no longer activated; the rest of the graph processes
+  // the data already emitted.
+  Draining = 5,
+  // Drained: no activation in flight and nothing more can happen without the sources
+  // (resume() continues the run). Data a node cannot match stays queued.
+  Drained = 6,
+  // stop() requested; the run is ending.
+  Stopping = 7,
+  // Terminal states. Completed: ended gracefully (all data processed). Cancelled: ended
+  // by an Immediate stop or cancel(). Aborted: ended by an Abort stop. Failed: ended by an
+  // error.
+  Completed = 8,
+  Cancelled = 9,
+  Aborted = 10,
+  Failed = 11,
+};
+
+std::string_view run_state_name(RunState state) noexcept;
+// Completed, Cancelled, Aborted or Failed.
+bool is_terminal(RunState state) noexcept;
+
+// Timeout value meaning "wait without limit".
+inline constexpr std::int64_t kWaitForever = -1;
+
+// How to end a run (FR-NODE-015, NFR-STAB-004).
+struct StopRequest {
+  // Graceful: stop the sources (no more source activations; each source is flushed and
+  // sends End-of-Stream), drain the graph, flush every node, then stop the nodes.
+  // Immediate: stop dispatching, discard queued data, notify nodes (on_cancel), wait for
+  // in-flight activations, stop the nodes. Abort: as Immediate, but deferred activations
+  // are completed by the engine instead of being waited for.
+  StopMode mode = StopMode::Graceful;
+  // Graceful only: time allowed for draining and flushing, in nanoseconds (0 = no limit).
+  // When it expires the stop escalates to `escalate_to` (Immediate or Abort).
+  std::int64_t timeout_ns = 0;
+  StopMode escalate_to = StopMode::Immediate;
+
+  static StopRequest graceful(std::int64_t timeout_ns = 0,
+                              StopMode escalate_to = StopMode::Immediate) noexcept {
+    return {StopMode::Graceful, timeout_ns, escalate_to};
+  }
+  static StopRequest immediate() noexcept { return {StopMode::Immediate, 0, StopMode::Immediate}; }
+  static StopRequest abort() noexcept { return {StopMode::Abort, 0, StopMode::Abort}; }
+};
+
+// Progress of one source node (FR-MAIN-003).
+struct SourceProgress {
+  std::string node;
+  SourceRecovery recovery = SourceRecovery::NotRecoverable;
+  bool done = false;
+  // Data packets the source emitted in this run.
+  std::uint64_t emitted = 0;
+  // The last ProcessContext::report_position(), if any.
+  bool has_position = false;
+  SourcePosition position;
+};
+
+struct RunProgress {
+  std::uint64_t run_id = 0;
+  RunMode mode = RunMode::SingleShot;
+  RunState state = RunState::Idle;
+  std::int64_t elapsed_ns = 0;
+  // Process and flush activations completed so far.
+  std::uint64_t activations = 0;
+  // Data packets emitted by sources, and data packets consumed by sinks (nodes without
+  // connected outputs, graph outputs included).
+  std::uint64_t source_packets = 0;
+  std::uint64_t sink_packets = 0;
+  // Nodes that finished (flushed and sent End-of-Stream), of `nodes`.
+  std::size_t finished_nodes = 0;
+  std::size_t nodes = 0;
+  // Sources in graph order (graph inputs, named "input:<name>", included).
+  std::vector<SourceProgress> sources;
+  // Fraction of the dataset consumed in [0, 1], from the sources that report a total
+  // (done sources count as complete); -1 when no source reports a total.
+  double fraction = -1.0;
+};
+
+// Called with every packet reaching a graph output, from an engine worker (calls for one
+// output are serialized; different outputs may be called concurrently). Never called with
+// engine locks held; must not destroy the graph instance.
+using OutputCallback = std::function<void(std::string_view output, const PacketRef& packet)>;
+// Called periodically by the run's control thread; must not call into the graph instance's
+// blocking waits.
+using ProgressCallback = std::function<void(const RunProgress& progress)>;
+
+// Options of a FiniteBatch or ContinuousStream run (start()).
+struct RunOptions {
+  RunMode mode = RunMode::ContinuousStream;
+  // Packets per graph input name, fed in order before the input ends (End-of-Stream).
+  std::map<std::string, std::vector<Packet>> inputs;
+  // Receives graph output packets. Without it they are collected into RunResult::outputs,
+  // bounded by max_output_packets per output (exceeding it fails the run with
+  // ResourceExhausted), which does not suit long streams.
+  OutputCallback on_output;
+  std::size_t max_output_packets = 4096;
+  // Periodic progress report (optional), every progress_interval_ns (> 0).
+  ProgressCallback on_progress;
+  std::int64_t progress_interval_ns = 100'000'000;
+  // Bound on barriers injected and not yet completed (>= 1).
+  std::size_t max_pending_barriers = 16;
+};
+
+// Outcome of a FiniteBatch or ContinuousStream run. Retry-friendly: on failure or early
+// stop, `progress.sources` holds the last reported position of every source, from which
+// a recoverable source can resume.
+struct RunResult {
+  // OK when the run completed; otherwise why it ended (Cancelled for an Immediate stop or
+  // cancel(), Aborted for an Abort stop or a stall, the first error otherwise).
+  Status status;
+  RunState state = RunState::Idle;
+  RunMode mode = RunMode::ContinuousStream;
+  // How the nodes were stopped.
+  StopMode stop_mode = StopMode::Graceful;
+  RunStats stats;
+  RunProgress progress;
+  // Packets per graph output name when RunOptions::on_output was not set.
+  std::map<std::string, std::vector<PacketRef>> outputs;
+};
+
+enum class BarrierState : std::uint8_t {
+  // Travelling through the graph.
+  Pending = 0,
+  // Reached every sink.
+  Completed = 1,
+  // The run ended before the barrier completed, or the engine ended a node's input at
+  // quiescence (its remaining input, possibly ahead of the barrier, was dropped).
+  Aborted = 2,
+};
+
+std::string_view barrier_state_name(BarrierState state) noexcept;
+
+// Position of a source when a barrier was inserted after its output (the checkpointable
+// Source Offset / Frame Range, FR-MAIN-003; A6 stores it with snapshots).
+struct SourceCheckpoint {
+  std::string node;
+  SourceRecovery recovery = SourceRecovery::NotRecoverable;
+  bool has_position = false;
+  SourcePosition position;
+};
+
+struct BarrierInfo {
+  std::uint64_t id = 0;
+  std::string name;
+  BarrierState state = BarrierState::Pending;
+  std::uint64_t run_id = 0;
+  // Monotonic clock, nanoseconds.
+  std::int64_t injected_ns = 0;
+  std::int64_t completed_ns = 0;
+  // Sinks the barrier reached (or that finished before it could), of `sinks_total`.
+  std::size_t sinks_reached = 0;
+  std::size_t sinks_total = 0;
+  // Sources in graph order, recorded as the barrier was inserted after each of them.
+  std::vector<SourceCheckpoint> sources;
+  // Why an Aborted barrier was aborted.
+  std::string abort_reason;
+};
+
 namespace detail {
 class EngineCore;
 class InstanceCore;
 }  // namespace detail
 
 // A graph revision instantiated on an engine: nodes created, configured, prepared, state
-// initialized and warmed up. Runs execute one at a time: a run_single_shot() call made
-// while another is still executing (including stopping its nodes) fails with
-// FailedPrecondition. Destroying the instance destroys its nodes; it must not be destroyed
-// while one of its runs is executing, nor from a node callback.
+// initialized and warmed up. Runs execute one at a time: starting a run while another is
+// still executing (including stopping its nodes) fails with FailedPrecondition. All
+// methods are thread-safe. Destroying the instance stops an active start() run (Abort),
+// waits for it to end and destroys the nodes. It must not be destroyed while a
+// run_single_shot() call is executing, nor from a node, output or progress callback.
 class GraphInstance {
  public:
   GraphInstance(const GraphInstance&) = delete;
@@ -195,18 +411,59 @@ class GraphInstance {
   GraphInstance& operator=(GraphInstance&&) = delete;
   ~GraphInstance();
 
-  // SingleShot mode: starts the nodes, feeds the request's input set, runs until no more
-  // activations are possible and no Input Group timer is pending, then, node by node in
-  // topological order, closes the node's Input Groups (MatchReason::EndOfInput) and
-  // flushes it; finally stops the nodes and returns the collected outputs. Fails with the
-  // first error of the run (node failure, Fail policy, matcher policy, ...), Cancelled
-  // after cancel(), Aborted when sources can no longer make progress (e.g. backpressure
-  // from a node that never gets matching inputs), and FailedPrecondition when another run
-  // is active or the engine was destroyed.
+  // SingleShot mode, on the calling thread: starts the nodes, feeds the request's input
+  // set (each graph input then ends with End-of-Stream), runs until every node finished
+  // (see "End of a run" above), stops the nodes and returns the collected outputs. Fails
+  // with the first error of the run (node failure, Fail policy, matcher policy, timeout,
+  // ...), Cancelled after cancel(), Aborted when sources can no longer make progress (e.g.
+  // backpressure from a node that never gets matching inputs), and FailedPrecondition
+  // when another run is active or the engine was destroyed.
   Result<SingleShotResult> run_single_shot(SingleShotRequest request);
 
-  // Cancels the active run, if any. Thread-safe.
+  // Starts a FiniteBatch or ContinuousStream run (InvalidArgument for SingleShot, unknown
+  // graph inputs or bad options; FailedPrecondition while a run is active or after the
+  // engine was destroyed). Returns once the run's control thread is launched (state
+  // Starting); a node start() failure ends the run in state Failed.
+  Status start(RunOptions options);
+  // start() + wait() for a FiniteBatch run (options.mode is forced to FiniteBatch).
+  Result<RunResult> run_finite_batch(RunOptions options);
+
+  // Run control; each returns at once (FailedPrecondition when no run is active, for a
+  // SingleShot run, or when the run is stopping; a request already in effect is a no-op).
+  //   pause()   Running/Draining/Drained -> Pausing -> Paused: no new activations.
+  //   resume()  Pausing/Paused/Draining/Drained -> Running.
+  //   drain()   Running/Pausing/Paused -> Draining -> Drained: sources are no longer
+  //             activated, the rest of the graph processes what was already emitted.
+  //   stop()    -> Stopping -> Completed / Cancelled / Aborted (see StopRequest). A later
+  //             stop() may escalate (Graceful -> Immediate -> Abort), never de-escalate.
+  Status pause();
+  Status resume();
+  Status drain();
+  Status stop(StopRequest request = {});
+  // Stops the active run, if any, like stop(StopRequest::immediate()); also cancels a
+  // SingleShot run, which then returns Cancelled.
   void cancel() noexcept;
+
+  RunState state() const;
+  // Waits until the run reaches `target` (OK with `target`), the run reaches a terminal
+  // state that is not `target` (FailedPrecondition naming the state), or `timeout_ns`
+  // passes (DeadlineExceeded). Returns at once if the state already is `target`.
+  Result<RunState> wait_for_state(RunState target, std::int64_t timeout_ns = kWaitForever);
+  // Waits for the run started by start() to end and hands over its result (once):
+  // FailedPrecondition when there is none to collect (also when another wait() collected
+  // it, or a new run discarded it uncollected), DeadlineExceeded on timeout.
+  Result<RunResult> wait(std::int64_t timeout_ns = kWaitForever);
+  // Snapshot of the current (or last) run's progress.
+  RunProgress progress() const;
+
+  // Inserts a barrier named `name` at every source that has not finished, between two of
+  // its activations, and returns its id (increasing within a run). FailedPrecondition when
+  // no run is active or it is ending; ResourceExhausted when
+  // RunOptions::max_pending_barriers barriers are still pending.
+  Result<std::uint64_t> inject_barrier(const std::string& name);
+  // Waits until barrier `id` of the current (or last) run completed or was aborted, and
+  // returns its record (NotFound for an unknown id, DeadlineExceeded on timeout).
+  Result<BarrierInfo> wait_barrier(std::uint64_t id, std::int64_t timeout_ns = kWaitForever);
 
   const GraphRevision& revision() const noexcept;
   // Metrics of every edge, including graph input/output edges.

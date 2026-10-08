@@ -73,4 +73,53 @@ Status Packet::add_payload(BufferView view) {
   return {};
 }
 
+std::string_view control_kind_name(ControlKind kind) noexcept {
+  switch (kind) {
+    case ControlKind::None:
+      return "None";
+    case ControlKind::Watermark:
+      return "Watermark";
+    case ControlKind::EndOfStream:
+      return "EndOfStream";
+    case ControlKind::Barrier:
+      return "Barrier";
+  }
+  return "Unknown";
+}
+
+ControlKind control_kind(const Packet& packet) noexcept {
+  if (packet.has_flag(PacketFlags::Barrier)) {
+    return ControlKind::Barrier;
+  }
+  if (packet.has_flag(PacketFlags::EndOfStream)) {
+    return ControlKind::EndOfStream;
+  }
+  if (packet.has_flag(PacketFlags::Watermark)) {
+    return ControlKind::Watermark;
+  }
+  return ControlKind::None;
+}
+
+Packet make_watermark(std::int64_t time_ns) {
+  Packet packet;
+  packet.header().flags = PacketFlags::Watermark;
+  packet.header().event_time_ns = time_ns;
+  return packet;
+}
+
+Packet make_end_of_stream() {
+  Packet packet;
+  packet.header().flags = PacketFlags::EndOfStream;
+  return packet;
+}
+
+Packet make_barrier(std::uint64_t id, std::string_view name) {
+  Packet packet;
+  packet.header().flags = PacketFlags::Barrier;
+  packet.header().sequence = id;
+  // A fresh packet has room for the entry; the key is not empty.
+  (void)packet.metadata().set_string(kBarrierNameKey, std::string(name));
+  return packet;
+}
+
 }  // namespace fe

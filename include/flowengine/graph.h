@@ -21,8 +21,13 @@
 namespace fe {
 
 // What an edge does when a packet arrives and its queue is full (FR-QUEUE-002). "Full"
-// means the queue holds max_packets packets, or adding the packet would exceed max_bytes
-// (an empty queue always accepts one packet, however large).
+// means the queue holds max_packets data packets, or adding the packet would exceed
+// max_bytes (an empty queue always accepts one packet, however large). Control packets
+// (Watermark, EndOfStream, Barrier; see flowengine/packet.h) are exempt (FR-QUEUE-003/005):
+// they are never dropped, sampled or coalesced, never evicted to make room, and never
+// count against max_packets or max_bytes, so they always enter the queue (behind staged or
+// spilled packets, keeping FIFO order). A watermark directly behind another queued
+// watermark replaces it with the later time, so their number stays bounded.
 enum class QueueFullPolicy : std::uint8_t {
   // Backpressure (FR-QUEUE-004): the packet is held on the producer side ("staged") and
   // the producer gets no new activation until the queue has room again; the backpressure
@@ -96,6 +101,48 @@ struct EdgeOptions {
   static EdgeOptions defaults_for(TrafficClass traffic_class);
 };
 
+// What the engine does when a lifecycle call overruns its timeout (FR-NODE-018). Node
+// code is never preempted: in both cases on_cancel() is called at the deadline and the
+// engine waits for the call to return.
+enum class TimeoutAction : std::uint8_t {
+  // The step fails with DeadlineExceeded once the call returns (instantiation fails, or
+  // the run fails and stops with StopMode::Abort).
+  Fail = 0,
+  // A warning is logged; the call's own result is used.
+  Warn = 1,
+};
+
+// Lifecycle call timeouts of a node instance in nanoseconds; 0 = no timeout. Configure,
+// Prepare, InitializeState and Warmup run in Engine::instantiate; Start and Stop at the
+// beginning and end of every run. Flush is the flush activation and is timed like one
+// (activation_timeout_ns applies when flush_ns is 0): with TimeoutAction::Fail the run
+// fails at the deadline (as ActivationTimeoutPolicy::FailRun), with Warn it is logged.
+struct LifecycleTimeouts {
+  std::int64_t configure_ns = 0;
+  std::int64_t prepare_ns = 0;
+  std::int64_t initialize_state_ns = 0;
+  std::int64_t warmup_ns = 0;
+  std::int64_t start_ns = 0;
+  std::int64_t flush_ns = 0;
+  std::int64_t stop_ns = 0;
+  TimeoutAction action = TimeoutAction::Fail;
+};
+
+// What happens to an activation that exceeds NodeOptions::activation_timeout_ns
+// (FR-NODE-017). The timeout runs from the start of process() to the activation's
+// completion (for a deferred activation: until its AsyncCompletion completes).
+enum class ActivationTimeoutPolicy : std::uint8_t {
+  // The run fails with DeadlineExceeded (and stops with StopMode::Abort). A deferred
+  // activation is completed by the engine at once; a process() call still running is
+  // waited for.
+  FailRun = 0,
+  // A deferred activation is completed by the engine as dropped (its inputs are released,
+  // its later emits fail) and the run continues; RunStats::activation_timeouts counts it.
+  // A process() call still running cannot be dropped: a warning is logged and it is
+  // waited for.
+  Drop = 1,
+};
+
 // Per-instance options of a node in a graph.
 struct NodeOptions {
   // Execution domain name (FR-EXEC-001); empty selects the "default" domain.
@@ -112,6 +159,11 @@ struct NodeOptions {
   std::map<std::string, InputGroupConfig, std::less<>> input_groups;
   // Bound on the sum of this node's group buffers (FR-MATCH-023); 0 fields = no bound.
   MatcherBudget matcher_budget;
+  // Per-activation timeout in nanoseconds (0 = none) and what happens when it expires.
+  std::int64_t activation_timeout_ns = 0;
+  ActivationTimeoutPolicy activation_timeout_policy = ActivationTimeoutPolicy::FailRun;
+  // Lifecycle call timeouts (FR-NODE-018).
+  LifecycleTimeouts lifecycle;
 };
 
 struct OutputPortRef {

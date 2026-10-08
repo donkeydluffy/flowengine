@@ -94,6 +94,10 @@ void ProcessContext::source_done() noexcept {
   state_->instance->source_done(*state_);
 }
 
+Status ProcessContext::report_position(const SourcePosition& position) {
+  return state_->instance->report_position(*state_, position);
+}
+
 AsyncCompletion ProcessContext::defer() {
   return state_->instance->defer(*state_);
 }
@@ -161,16 +165,17 @@ Status AsyncCompletion::emit(std::size_t port, const PacketRef& packet) {
 }
 
 bool AsyncCompletion::cancelled() const noexcept {
-  return state_ == nullptr || state_->instance->cancelled();
+  return state_ == nullptr || state_->instance->cancelled() ||
+         state_->engine_finished.load(std::memory_order_acquire);
 }
 
-void AsyncCompletion::complete(Status status) noexcept {
+bool AsyncCompletion::complete(Status status) noexcept {
   if (state_ == nullptr) {
-    return;
+    return false;
   }
   const std::shared_ptr<detail::ActivationState> state = std::move(state_);
   state_.reset();
-  state->instance->complete(*state, std::move(status));
+  return state->instance->complete(*state, std::move(status));
 }
 
 }  // namespace fe

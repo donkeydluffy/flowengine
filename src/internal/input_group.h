@@ -147,11 +147,12 @@ class InputGroupRuntime {
   // Earliest wall-clock time at which poll() has a timeout to apply, or kNever.
   std::int64_t next_deadline() const;
 
-  // End of input on every port (SingleShot quiescence): incomplete matches resolve with
-  // MatchReason::EndOfInput. A4 hook: close_port() for a per-port End-of-Stream.
+  // End of input on every port (the node's input ended, or was ended at quiescence):
+  // incomplete matches resolve with MatchReason::EndOfInput. close_port() closes one port
+  // whose edges all delivered End-of-Stream.
   void close();
   void close_port(std::size_t local);
-  // A4 hook for explicit Watermark packets: no packet with a smaller time follows.
+  // An explicit Watermark on the port: no packet with a smaller time follows.
   void advance_watermark(std::size_t local, std::int64_t watermark);
 
   // Discards every buffered packet and the run state (watermarks, alignment, windows,

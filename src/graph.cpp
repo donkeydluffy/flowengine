@@ -132,6 +132,12 @@ class Validator {
       return {StatusCode::AlreadyExists, prefix_ + "duplicate node id '" + node.id + "'"};
     }
     const std::string where = prefix_ + "node '" + node.id + "': ";
+    const LifecycleTimeouts& timeouts = node.options.lifecycle;
+    if (node.options.activation_timeout_ns < 0 || timeouts.configure_ns < 0 ||
+        timeouts.prepare_ns < 0 || timeouts.initialize_state_ns < 0 || timeouts.warmup_ns < 0 ||
+        timeouts.start_ns < 0 || timeouts.flush_ns < 0 || timeouts.stop_ns < 0) {
+      return invalid_argument_error(where + "timeouts must not be negative");
+    }
     Result<std::vector<InputGroupSpec>> groups =
         detail::resolve_input_groups(node.descriptor, node.options);
     if (!groups.ok()) {

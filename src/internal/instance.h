@@ -1,17 +1,36 @@
-// Graph instance runtime: node lifecycle, admission control, input matching and SingleShot
-// runs.
+// Graph instance runtime: node lifecycle, admission control, input matching, control
+// packets (Watermark / End-of-Stream / Barrier) and runs in the three modes.
 //
 // Concurrency: one scheduling lock (`mutex_`) guards every edge queue, every Input Group
-// buffer and all per-node scheduling state of the instance. Node code (process, flush,
-// on_cancel, lifecycle) never runs with it held; matcher code runs under it and never
-// calls into the engine. Lock order: instance lock -> domain lock (domains never call back
-// into an instance while holding their lock).
+// buffer and all per-node scheduling and run state of the instance. Node code (process,
+// flush, on_cancel, lifecycle) and user callbacks (outputs, progress, log sink) never run
+// with it held; matcher code runs under it and never calls into the engine. Lock order:
+// instance lock -> domain lock (domains never call back into an instance while holding
+// their lock).
 //
-// Timers: Input Group timeouts are wall-clock deadlines per node. The thread that drives a
-// run (the run_single_shot caller, waiting in wait_idle) sleeps until the earliest
-// deadline and then reschedules the due nodes; no extra thread and no polling. A node's
-// deadline is only armed while it can accept an activation: a busy or backpressured node
-// re-evaluates its groups when it becomes schedulable again.
+// Control thread and timers: every run is driven by one control thread (the
+// run_single_shot caller, or the instance's controller thread for start()). It starts and
+// stops the nodes, sleeps until the earliest timer (Input Group timeouts per node,
+// activation timeouts, the graceful-stop deadline, the next progress report) or until a
+// scheduling event wakes it, fires due timers, detects quiescence and stalls, and ends the
+// run, without polling. (A lifecycle call with a timeout gets a short-lived watchdog
+// thread, since it runs on the calling thread itself.) A node's group deadline is only armed while
+// it can accept an activation: a busy or backpressured node re-evaluates its groups when
+// it becomes schedulable again.
+//
+// Control packets: a node consumes the control packet at the head of an input edge
+// before any data behind it. Watermarks advance the consuming port's group watermark; when
+// the node's input watermark (minimum over its open input edges) rises, the node is
+// fenced: it ingests nothing more until it settled (no bundle can be formed from what it
+// buffers now, nothing parked, no activation in flight) and then forwards the watermark.
+// Incomplete matches still buffered (waiting for a timeout or more input) are matcher
+// state: they survive the fence and may produce outputs after it.
+// End-of-Stream closes the edge, the port once all its edges ended, and ends the node's
+// input once every edge ended; the node then settles, is flushed and sends End-of-Stream.
+// A barrier blocks its edge until every open input edge delivered it; the node then
+// settles, delivers the barrier to its BarrierAll groups (one activation each), settles
+// again and forwards the barrier. Settling waits for in-flight activations, so a forwarded
+// control packet always follows every output of the activations formed before it.
 #pragma once
 
 #include <atomic>
@@ -23,14 +42,18 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "flowengine/buffer.h"
 #include "flowengine/engine.h"
 #include "flowengine/graph.h"
 #include "flowengine/hooks.h"
+#include "flowengine/log.h"
 #include "flowengine/node.h"
 #include "flowengine/node_registry.h"
 #include "flowengine/status.h"
@@ -67,6 +90,14 @@ class ActivationState : public std::enable_shared_from_this<ActivationState> {
   bool completed = false;
   bool finished = false;
   Status completion_status;
+  // Timeout deadline while registered with the instance (kNever otherwise).
+  std::int64_t deadline = kNever;
+  // The engine finished a deferred activation (timeout, Abort) before its handle did.
+  std::atomic<bool> engine_finished{false};
+  // Its timeout expired while process() was running: a deferred part is completed by the
+  // engine as soon as process() returns (counted then when `overdue_counts`).
+  bool overdue = false;
+  bool overdue_counts = false;
 };
 
 // Runs a dequeued activation on the calling worker.
@@ -113,6 +144,43 @@ class GraphOutputNode;
 
 enum class NodeRole : std::uint8_t { User = 0, GraphInput = 1, GraphOutput = 2 };
 
+// Progress of a node through a run.
+enum class NodePhase : std::uint8_t {
+  // Consuming input (or, for a source, producing).
+  Active = 0,
+  // Input ended; the flush activation is dispatched once the node settled.
+  Finishing = 1,
+  // The flush activation is in flight.
+  Flushing = 2,
+  // Flushed; End-of-Stream sent on every output edge.
+  Finished = 3,
+};
+
+// Consumer-side control state of one edge.
+struct EdgeControl {
+  // End-of-Stream taken from the edge: nothing more is read from it.
+  bool eos = false;
+  // Id of the barrier taken from the edge while the consumer aligns it (0 = none); the
+  // edge is not read until the barrier is forwarded.
+  std::uint64_t barrier = 0;
+  // Highest watermark taken from the edge.
+  std::int64_t watermark = kNoWatermark;
+};
+
+// A group-local port of a node input port.
+struct GroupPort {
+  std::size_t group = 0;
+  std::size_t local = 0;
+};
+
+// A barrier of the current run.
+struct BarrierRecord {
+  BarrierInfo info;
+  PacketRef packet;
+  // Per node: the sink reached (or finished before) the barrier.
+  std::vector<bool> reached;
+};
+
 struct NodeRuntime {
   std::string id;
   NodeDescriptor descriptor;
@@ -135,8 +203,13 @@ struct NodeRuntime {
   // Input Groups (FR-MATCH-001), and the group polled first next time (round-robin).
   std::vector<std::unique_ptr<InputGroupRuntime>> groups;
   std::size_t next_group = 0;
+  // Group ports of each node input port.
+  std::vector<std::vector<GroupPort>> port_groups;
   // Any input port connected.
   bool has_inputs = false;
+  // No connected output edge (barrier completion counts sinks).
+  bool is_sink = false;
+  std::size_t input_edge_count = 0;
   std::uint64_t arrival_counter = 0;
 
   // Scheduling state, guarded by the instance lock.
@@ -150,6 +223,29 @@ struct NodeRuntime {
   std::unique_ptr<MatchBundle> parked;
   // Earliest Input Group timeout while the node is schedulable, else kNever.
   std::int64_t deadline = kNever;
+
+  // Run phase and control-packet state, guarded by the instance lock.
+  NodePhase phase = NodePhase::Active;
+  // Input ended at quiescence (see InstanceCore::force_next_locked): the remaining input
+  // is ignored and the flush ignores backpressure.
+  bool forced_end = false;
+  // Connected input edges that have not delivered End-of-Stream.
+  std::size_t open_input_edges = 0;
+  // Watermark to forward once settled (kNoWatermark = none: the node is not fenced).
+  std::int64_t pending_watermark = kNoWatermark;
+  std::int64_t forwarded_watermark = kNoWatermark;
+  // Barrier being aligned (0 = none), its packet, the edges that delivered it, and the
+  // next group considered for a BarrierAll barrier activation.
+  std::uint64_t aligning_barrier = 0;
+  PacketRef barrier_packet;
+  std::size_t aligned_edges = 0;
+  std::size_t barrier_group = 0;
+  // Sources: barriers to insert after the activations in flight.
+  std::deque<std::uint64_t> pending_barriers;
+  // Sources: data packets emitted and the last reported position.
+  std::uint64_t emitted = 0;
+  bool has_position = false;
+  SourcePosition position;
 };
 
 class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
@@ -163,15 +259,29 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   InstanceCore& operator=(const InstanceCore&) = delete;
   InstanceCore(InstanceCore&&) = delete;
   InstanceCore& operator=(InstanceCore&&) = delete;
-  // May run on any thread (including a domain worker); joins nothing.
+  // May run on any thread (including a domain worker). The control thread has been joined
+  // by destroy_nodes() (GraphInstance's destructor) before.
   ~InstanceCore();
 
   Result<SingleShotResult> run_single_shot(SingleShotRequest request);
+  Status start(RunOptions options);
+  Status pause();
+  Status resume();
+  Status drain();
+  Status stop(const StopRequest& request);
   void cancel() noexcept;
+  RunState state() const;
+  Result<RunState> wait_for_state(RunState target, std::int64_t timeout_ns);
+  Result<RunResult> wait(std::int64_t timeout_ns);
+  RunProgress progress() const;
+  Result<std::uint64_t> inject_barrier(const std::string& name);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): id, then timeout.
+  Result<BarrierInfo> wait_barrier(std::uint64_t id, std::int64_t timeout_ns);
   // Engine destruction: no new runs; cancels the active run and waits until no activation
   // of this instance is queued or running.
   void shutdown_for_engine() noexcept;
-  // Stops dedicated threads and destroys the nodes. No run may be active.
+  // Stops an active start() run (Immediate) and joins its control thread, stops dedicated
+  // threads and destroys the nodes. No run_single_shot() call may be executing.
   void destroy_nodes() noexcept;
 
   const GraphRevision& revision() const noexcept { return graph_; }
@@ -183,11 +293,16 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   void execute(const std::shared_ptr<ActivationState>& state);
   Status emit(ActivationState& state, std::size_t port, const PacketRef& packet);
   AsyncCompletion defer(ActivationState& state);
-  void complete(ActivationState& state, Status status);
+  // Returns whether this call finished the activation.
+  bool complete(ActivationState& state, Status status);
   // Completion of a handle destroyed or overwritten while pending.
   void abandon(ActivationState& state);
   void source_done(const ActivationState& state) noexcept;
+  Status report_position(const ActivationState& state, const SourcePosition& position);
   bool cancelled() const noexcept { return terminated_.load(std::memory_order_acquire); }
+  // The run is ending and deferred activations are completed by the engine instead of
+  // being waited for (Abort stop, escalation to Abort, instance destruction).
+  bool aborting_locked() const noexcept { return cancelled() && abort_deferred_; }
   const RuntimeHooks& hooks() const noexcept { return environment_.hooks; }
   std::string_view instance_id(std::size_t node) const noexcept { return nodes_[node]->id; }
 
@@ -208,31 +323,116 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
                 std::size_t to_port, const EdgeOptions& options);
   Status run_lifecycle_setup();
   Status lifecycle_error(std::size_t node, std::string_view step, const Status& status) const;
+  // Runs lifecycle call `call` of node `node` (no lock held). With a timeout, a watchdog
+  // calls on_cancel() at the deadline; an overrun then fails with DeadlineExceeded
+  // (TimeoutAction::Fail) or logs a warning (Warn) once the call returned.
+  Status call_node(std::size_t node, std::string_view step, std::int64_t timeout_ns,
+                   const std::function<Status()>& call);
   void destroy_nodes_reverse() noexcept;
+  void log(LogLevel level, std::string_view component, std::string_view message) const noexcept;
 
-  // Run control (controller thread).
+  // Run control.
+  // Validates graph input names and reserves the instance for a run (lock held).
+  Status begin_run_locked(RunMode mode, std::map<std::string, std::vector<Packet>>& inputs,
+                          std::size_t max_output_packets);
+  // Executes the reserved run on the calling thread: starts the nodes, drives the run,
+  // stops the nodes, and releases the reservation.
+  RunResult run_body();
+  void run_controller();
+  // Drives the started run until it ended (lock held; released for user code).
+  void control_loop(std::unique_lock<std::mutex>& lock);
+  enum class LoopStep : std::uint8_t { Again, Wait, Exit };
+  // Applies due activation timeouts (notifying nodes unlocked); true when it did anything.
+  bool apply_timeouts(std::unique_lock<std::mutex>& lock, std::int64_t now);
+  // One control step of a run that is ending (cancelled, stopped or failed).
+  LoopStep step_ending(std::unique_lock<std::mutex>& lock);
+  // One control step of a running run; lowers `wake` to the next timer it serves.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): lock, time, then output.
+  LoopStep step_running(std::unique_lock<std::mutex>& lock, std::int64_t now, std::int64_t& wake);
+  // Wind-down after control_loop: discards leftovers, stops the nodes, builds the result.
+  RunResult end_run(std::unique_lock<std::mutex>& lock, std::int64_t started_ns);
+  // Releases the reservation; a start() run's result is published for wait() (and an empty
+  // result returned), a SingleShot result is returned.
+  RunResult release_run_locked(RunResult result);
   Status start_nodes();
   Status stop_nodes(StopMode mode);
-  // Waits until no activation is in flight and no Input Group timer is pending (or the
-  // run ended), firing timers as they fall due.
-  void wait_idle(std::unique_lock<std::mutex>& lock);
+  void set_state_locked(RunState state);
+  // Wakes the control thread.
+  void notify_controller_locked();
+  // Earliest Input Group deadline of any node.
+  std::int64_t earliest_deadline_locked() const;
+  void fire_timers_locked(std::int64_t now);
+  // Applies due activation timeouts; returns the nodes to notify (on_cancel) and the
+  // warnings to log once the lock is released.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): time, then two outputs.
+  void fire_activation_timeouts_locked(std::int64_t now, std::vector<std::size_t>& cancel,
+                                       std::vector<std::string>& warnings);
+  // Abort stop: completes every pending deferred activation.
+  void abort_deferred_locked();
+  void escalate_stop_locked();
+  // Ends the input of the first unfinished node in lifecycle order (quiescence fallback).
+  void force_next_locked();
   void detect_stall_locked();
   // Whether the group owning `edge`'s consumer port resolves incomplete matches at the end
-  // of input (missing policy other than Wait), so flush_nodes drains the edge.
+  // of input (missing policy other than Wait), so the forced end of input drains the edge.
   bool resolves_at_end_locked(std::size_t edge) const;
-  // After flush_nodes: fails the run if an exempted edge is still staged.
+  // After the forced end of input: fails the run if an exempted edge is still staged.
   void report_unresolved_stall_locked();
-  void flush_nodes(std::unique_lock<std::mutex>& lock);
   // Discards every Input Group buffer and parked bundle; returns the packets discarded.
   std::size_t clear_groups_locked();
   void notify_cancel() noexcept;
+  RunProgress progress_locked(std::int64_t now) const;
+  bool control_api_ready_locked(Status& error, std::string_view what) const;
+
+  // Control packets and node phases (instance lock held).
+  // Consumes control packets at the heads of the node's readable input edges; returns
+  // whether any was consumed.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
+  Result<bool> take_control_heads_locked(std::size_t node, std::int64_t now);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node, edge, packet.
+  Status handle_control_locked(std::size_t node, std::size_t edge, const PacketRef& packet);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node, then port.
+  void update_port_watermark_locked(std::size_t node, std::size_t port);
+  // Fences the node when its input watermark rose above what it forwarded.
+  void maybe_fence_watermark_locked(std::size_t node);
+  // No data may be ingested: watermark fence, forced end, or a fully aligned barrier.
+  static bool ingest_blocked(const NodeRuntime& node) noexcept;
+  static bool barrier_aligned(const NodeRuntime& node) noexcept;
+  // Ingestion stopped for a control step (fence, alignment, end of input).
+  static bool control_phase(const NodeRuntime& node) noexcept;
+  // Performs the node's next control step if it settled (nothing in flight or parked, and
+  // the caller found no bundle to form); returns whether anything changed.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
+  bool try_settle_locked(std::size_t node, std::int64_t now);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
+  bool start_flush_locked(std::size_t node, std::int64_t now);
+  void finish_node_locked(std::size_t node);
+  // Pushes a control packet to every output edge of the node.
+  void forward_control_locked(std::size_t node, const PacketRef& packet);
+  // Unblocks the node's input edges after its barrier; `forward` sends it downstream (or
+  // records a sink's arrival), otherwise it is dropped (aborted barrier).
+  void forward_barrier_locked(std::size_t node, bool forward);
+  bool park_barrier_bundle_locked(std::size_t node);
+  void inject_source_barrier_locked(std::size_t node);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): barrier id, then node index.
+  void barrier_reached_locked(std::uint64_t id, std::size_t node);
+  void sink_finished_locked(std::size_t node);
+  // Marks every pending barrier Aborted with `reason`.
+  void abort_barriers_locked(const std::string& reason);
 
   // Scheduling (instance lock held).
   void mark_dirty_locked(std::size_t node);
+  void mark_all_dirty_locked();
   void drain_locked();
-  enum class Readiness : std::uint8_t { None, Source, Inputs, Flush };
-  Readiness readiness_locked(std::size_t node);
+  enum class Readiness : std::uint8_t { Source, Inputs, Flush };
   void schedule_locked(std::size_t node);
+  // Steps of schedule_locked; each returns whether to evaluate the node again.
+  // NOLINTBEGIN(bugprone-easily-swappable-parameters): node index, then time.
+  bool settle_or_idle_locked(std::size_t node, std::int64_t now);
+  bool schedule_source_locked(std::size_t node, std::int64_t now);
+  bool schedule_inputs_locked(std::size_t node, std::int64_t now);
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  void init_node_topology(NodeRuntime& node, std::size_t index);
   bool dispatch_locked(std::size_t node, Readiness readiness, std::int64_t now);
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
   bool outputs_accept_locked(std::size_t node, std::int64_t now);
@@ -258,8 +458,6 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   Status emit_locked(std::size_t node, std::size_t port, const PacketRef& packet, std::int64_t now);
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
   void set_deadline_locked(std::size_t node, std::int64_t deadline);
-  std::int64_t earliest_deadline_locked() const;
-  void fire_timers_locked(std::int64_t now);
   void finalize_locked(ActivationState& state, const Status& status);
   void fail_locked(Status status);
   void release_slot_locked(const ActivationState& state);
@@ -286,32 +484,78 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Number of nodes created by run_lifecycle_setup (destroyed in reverse order).
   std::vector<std::size_t> created_;
 
+  // Consumer-side control state per edge, and the source nodes (graph order).
+  std::vector<EdgeControl> edge_control_;
+  std::vector<std::size_t> sources_;
+  std::size_t sinks_ = 0;
+  PacketRef end_of_stream_;
+
   mutable std::mutex mutex_;
+  // Wakes the control thread (scheduling events) and shutdown_for_engine (in_flight_).
   std::condition_variable idle_;
+  // Wakes API waiters (state changes, barriers, results).
+  std::condition_variable state_cv_;
   std::deque<std::size_t> worklist_;
   MatchBundle bundle_;
   std::vector<SideOutput> side_outputs_;
-  // The controller sleeps in wait_idle until wake_at_ (when timer_waiter_); an earlier
-  // deadline sets timers_changed_ and wakes it.
-  bool timer_waiter_ = false;
+  // The control thread sleeps until wake_at_ unless events_ changes.
   std::int64_t wake_at_ = kNever;
-  bool timers_changed_ = false;
+  std::uint64_t events_ = 0;
   // Matcher demand reserved against the engine budget.
   MatcherBudget reserved_;
-  // Admissions are open (between start and wind-down of a run).
+  // Admissions are open (between the reservation and the wind-down of a run).
   bool run_active_ = false;
-  // A run_single_shot() call owns the instance, from reservation until its nodes stopped.
+  // Activations may be dispatched (between the nodes' start and the wind-down).
+  bool dispatching_ = false;
+  // A run owns the instance, from reservation until its nodes stopped.
   bool busy_ = false;
   bool shutdown_ = false;
   std::atomic<bool> terminated_{false};
   bool cancel_notified_ = false;
-  // The run ended because of cancel() or engine shutdown (not a failure).
+  // The run ended because of a stop request, cancel() or engine shutdown (not a failure).
   bool cancel_requested_ = false;
   Status run_status_;
   std::uint64_t run_id_ = 0;
   std::uint64_t in_flight_ = 0;
   std::uint64_t activations_ = 0;
   std::uint64_t unconsumed_ = 0;
+  std::uint64_t activation_timeouts_ = 0;
+  std::uint64_t source_packets_ = 0;
+  std::uint64_t sink_packets_ = 0;
+
+  // Run control state (instance lock).
+  RunMode mode_ = RunMode::SingleShot;
+  RunState state_ = RunState::Idle;
+  std::int64_t run_started_ns_ = 0;
+  bool paused_ = false;
+  bool draining_ = false;
+  // Graceful stop: sources are treated as done.
+  bool stopping_ = false;
+  std::int64_t stop_deadline_ = kNever;
+  std::int64_t stop_timeout_ns_ = 0;
+  StopMode escalate_to_ = StopMode::Immediate;
+  // How the nodes stop when cancel_requested_.
+  StopMode stop_mode_ = StopMode::Immediate;
+  // Complete pending deferred activations instead of waiting for their handles.
+  bool abort_deferred_ = false;
+  // The quiescence fallback started (stall check done; ending inputs in order).
+  bool forcing_ = false;
+  std::size_t finished_nodes_ = 0;
+  std::map<std::string, std::vector<Packet>> pending_inputs_;
+  OutputCallback on_output_;
+  ProgressCallback on_progress_;
+  std::int64_t progress_interval_ns_ = 0;
+  std::int64_t next_progress_ns_ = kNever;
+  std::size_t max_pending_barriers_ = 16;
+  std::uint64_t next_barrier_ = 0;
+  std::map<std::uint64_t, BarrierRecord> barriers_;
+  // Activation timeouts by deadline, and deferred activations waiting for their handle.
+  std::set<std::pair<std::int64_t, ActivationState*>> timed_;
+  std::set<ActivationState*> open_deferred_;
+  // The control thread of a start() run, and its result until wait() collects it.
+  std::thread controller_;
+  bool result_ready_ = false;
+  RunResult result_;
 };
 
 }  // namespace fe::detail

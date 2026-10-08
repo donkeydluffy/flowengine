@@ -62,8 +62,7 @@ bool Domain::enqueue(ReadyItem& item) {
       return queue.owner == item.owner && queue.node == item.node;
     });
     if (it == queues_.end()) {
-      queues_.push_back(NodeQueue{item.owner, item.node, item.priority, {}});
-      it = queues_.end() - 1;
+      it = queues_.insert(queues_.end(), NodeQueue{item.owner, item.node, item.priority, {}});
     }
     it->items.push_back(std::move(item));
     ++queued_;
@@ -75,23 +74,16 @@ bool Domain::enqueue(ReadyItem& item) {
 std::vector<ReadyItem> Domain::purge(const void* owner) {
   std::vector<ReadyItem> removed;
   const std::scoped_lock lock(mutex_);
-  for (std::size_t i = 0; i < queues_.size();) {
-    NodeQueue& queue = queues_[i];
-    if (queue.owner != owner) {
-      ++i;
+  for (auto it = queues_.begin(); it != queues_.end();) {
+    if (it->owner != owner) {
+      ++it;
       continue;
     }
-    for (ReadyItem& item : queue.items) {
+    for (ReadyItem& item : it->items) {
       removed.push_back(std::move(item));
     }
-    queued_ -= queue.items.size();
-    queues_.erase(queues_.begin() + static_cast<std::ptrdiff_t>(i));
-    if (cursor_ > i) {
-      --cursor_;
-    }
-  }
-  if (cursor_ >= queues_.size()) {
-    cursor_ = 0;
+    queued_ -= it->items.size();
+    it = queues_.erase(it);
   }
   return removed;
 }
@@ -104,26 +96,19 @@ bool Domain::pop_locked(ReadyItem& out) {
   for (const NodeQueue& queue : queues_) {
     best_priority = std::max(best_priority, queue.priority);
   }
-  // First queue with the best priority at or after the cursor (wrapping around).
-  std::size_t index = cursor_;
-  for (std::size_t step = 0; step < queues_.size(); ++step) {
-    index = (cursor_ + step) % queues_.size();
-    if (queues_[index].priority == best_priority) {
-      break;
-    }
-  }
-  NodeQueue& queue = queues_[index];
-  out = std::move(queue.items.front());
-  queue.items.pop_front();
+  // Node queues form a rotating FIFO: serve the first one with the best priority, then
+  // move it behind all others (or drop it once empty), so every node instance gets a turn
+  // before any gets a second one, whatever the others enqueue meanwhile.
+  const auto it = std::find_if(
+      queues_.begin(), queues_.end(),
+      [best_priority](const NodeQueue& queue) { return queue.priority == best_priority; });
+  out = std::move(it->items.front());
+  it->items.pop_front();
   --queued_;
-  if (queue.items.empty()) {
-    queues_.erase(queues_.begin() + static_cast<std::ptrdiff_t>(index));
-    cursor_ = index;  // the next queue moved into this slot
+  if (it->items.empty()) {
+    queues_.erase(it);
   } else {
-    cursor_ = index + 1;
-  }
-  if (cursor_ >= queues_.size()) {
-    cursor_ = 0;
+    queues_.splice(queues_.end(), queues_, it);  // relinks, never allocates or throws
   }
   return true;
 }

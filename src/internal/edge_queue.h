@@ -1,5 +1,11 @@
 // Bounded queue of one edge with its queue-full policy (FR-QUEUE-001..004, 006).
 // Not thread-safe: the owning graph instance serializes access with its scheduling lock.
+//
+// Control packets (FR-QUEUE-003/005) keep their position among the data packets but are
+// exempt from the policy: they never count against max_packets/max_bytes, are never
+// dropped, sampled, coalesced or evicted, and are never subject to max_staged_packets.
+// A watermark directly behind another (queued or staged) watermark replaces it with the
+// later time, so their number stays bounded by the data packets between them.
 #pragma once
 
 #include <cstddef>
@@ -25,6 +31,7 @@ struct QueuedPacket {
   std::int64_t enqueued_ns = 0;
   // Order of entry into the consumer's input queues (used to merge fan-in edges).
   std::uint64_t arrival = 0;
+  bool control = false;
 };
 
 enum class PushOutcome : std::uint8_t {
@@ -65,6 +72,8 @@ class EdgeQueue {
 
   // Consumer side.
   bool empty() const noexcept { return queue_.empty(); }
+  // Data packets in the queue (control packets excluded).
+  std::size_t data_size() const noexcept { return data_count_; }
   std::size_t size() const noexcept { return queue_.size(); }
   const QueuedPacket& at(std::size_t position) const noexcept { return queue_[position]; }
   // Removes the packet at `position`, then refills the queue from the spill store and the
@@ -73,18 +82,29 @@ class EdgeQueue {
   Result<PacketRef> take(std::size_t position, std::int64_t now_ns);
 
   std::size_t staged() const noexcept { return staged_.size(); }
-  // Discards everything (queue, staged, spilled); returns the number of packets dropped.
+  // Discards everything (queue, staged, spilled); returns the number of data packets
+  // dropped (control packets are not counted).
   std::size_t clear(std::int64_t now_ns) noexcept;
 
   EdgeMetrics metrics(std::int64_t now_ns) const;
 
  private:
+  struct StagedPacket {
+    PacketRef packet;
+    std::size_t bytes = 0;
+    bool control = false;
+  };
+
   bool fits(std::size_t bytes) const noexcept;
-  void enqueue(PacketRef packet, std::size_t bytes, std::int64_t now_ns);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): packet, size, time, kind.
+  void enqueue(PacketRef packet, std::size_t bytes, std::int64_t now_ns, bool control);
+  // Drops the oldest data packets until `bytes` fits (or no data packet is left).
   void drop_until_fits(std::size_t bytes) noexcept;
+  void drop_data_at(std::size_t position) noexcept;
+  Result<PushOutcome> push_control(PacketRef packet, std::size_t bytes, std::int64_t now_ns);
   Result<PushOutcome> stage(std::int64_t now_ns, PacketRef packet, std::size_t bytes);
   Result<PushOutcome> spill_or_stage(std::int64_t now_ns, PacketRef packet, std::size_t bytes);
-  Result<PushOutcome> coalesce(PacketRef packet, std::size_t bytes);
+  Result<PushOutcome> coalesce(PacketRef packet, std::size_t bytes, std::int64_t now_ns);
   bool spill_full() const noexcept;
   Status refill(std::int64_t now_ns);
   // Moves staged packets into the queue/spill store while there is room.
@@ -98,7 +118,8 @@ class EdgeQueue {
 
   std::deque<QueuedPacket> queue_;
   std::size_t bytes_ = 0;
-  std::deque<std::pair<PacketRef, std::size_t>> staged_;
+  std::size_t data_count_ = 0;
+  std::deque<StagedPacket> staged_;
   std::unique_ptr<SpillStore> spill_;
   std::uint64_t sample_counter_ = 0;
 

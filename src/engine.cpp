@@ -161,6 +161,67 @@ Result<BufferPool> default_spill_pool(const RuntimeHooks& hooks) {
 }  // namespace
 }  // namespace detail
 
+// ---- Names ----
+
+std::string_view run_mode_name(RunMode mode) noexcept {
+  switch (mode) {
+    case RunMode::SingleShot:
+      return "SingleShot";
+    case RunMode::FiniteBatch:
+      return "FiniteBatch";
+    case RunMode::ContinuousStream:
+      return "ContinuousStream";
+  }
+  return "Unknown";
+}
+
+std::string_view run_state_name(RunState state) noexcept {
+  switch (state) {
+    case RunState::Idle:
+      return "Idle";
+    case RunState::Starting:
+      return "Starting";
+    case RunState::Running:
+      return "Running";
+    case RunState::Pausing:
+      return "Pausing";
+    case RunState::Paused:
+      return "Paused";
+    case RunState::Draining:
+      return "Draining";
+    case RunState::Drained:
+      return "Drained";
+    case RunState::Stopping:
+      return "Stopping";
+    case RunState::Completed:
+      return "Completed";
+    case RunState::Cancelled:
+      return "Cancelled";
+    case RunState::Aborted:
+      return "Aborted";
+    case RunState::Failed:
+      return "Failed";
+  }
+  return "Unknown";
+}
+
+bool is_terminal(RunState state) noexcept {
+  return state == RunState::Completed || state == RunState::Cancelled ||
+         state == RunState::Aborted || state == RunState::Failed;
+}
+
+std::string_view barrier_state_name(BarrierState state) noexcept {
+  switch (state) {
+    case BarrierState::Pending:
+      return "Pending";
+    case BarrierState::Completed:
+      return "Completed";
+    case BarrierState::Aborted:
+      return "Aborted";
+  }
+  return "Unknown";
+}
+
 // ---- Engine ----
 
 Engine::Engine(std::shared_ptr<detail::EngineCore> core) noexcept : core_(std::move(core)) {}
@@ -241,8 +302,58 @@ Result<SingleShotResult> GraphInstance::run_single_shot(SingleShotRequest reques
   return core_->run_single_shot(std::move(request));
 }
 
+Status GraphInstance::start(RunOptions options) {
+  return core_->start(std::move(options));
+}
+
+Result<RunResult> GraphInstance::run_finite_batch(RunOptions options) {
+  options.mode = RunMode::FiniteBatch;
+  FE_RETURN_IF_ERROR(core_->start(std::move(options)));
+  return core_->wait(kWaitForever);
+}
+
+Status GraphInstance::pause() {
+  return core_->pause();
+}
+
+Status GraphInstance::resume() {
+  return core_->resume();
+}
+
+Status GraphInstance::drain() {
+  return core_->drain();
+}
+
+Status GraphInstance::stop(StopRequest request) {
+  return core_->stop(request);
+}
+
 void GraphInstance::cancel() noexcept {
   core_->cancel();
+}
+
+RunState GraphInstance::state() const {
+  return core_->state();
+}
+
+Result<RunState> GraphInstance::wait_for_state(RunState target, std::int64_t timeout_ns) {
+  return core_->wait_for_state(target, timeout_ns);
+}
+
+Result<RunResult> GraphInstance::wait(std::int64_t timeout_ns) {
+  return core_->wait(timeout_ns);
+}
+
+RunProgress GraphInstance::progress() const {
+  return core_->progress();
+}
+
+Result<std::uint64_t> GraphInstance::inject_barrier(const std::string& name) {
+  return core_->inject_barrier(name);
+}
+
+Result<BarrierInfo> GraphInstance::wait_barrier(std::uint64_t id, std::int64_t timeout_ns) {
+  return core_->wait_barrier(id, timeout_ns);
 }
 
 const GraphRevision& GraphInstance::revision() const noexcept {

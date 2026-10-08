@@ -21,6 +21,8 @@ enum class PacketFlags : std::uint32_t {  // NOLINT(performance-enum-size)
   EndOfStream = 1U << 1U,
   Partial = 1U << 2U,
   Replay = 1U << 3U,
+  // Explicit event-time watermark; see make_watermark().
+  Watermark = 1U << 4U,
 };
 
 constexpr PacketFlags operator|(PacketFlags a, PacketFlags b) noexcept {
@@ -130,5 +132,47 @@ class Packet {
   Metadata metadata_;
   std::vector<BufferView> payloads_;
 };
+
+// ---- Control packets (FR-QUEUE-005) ----
+//
+// A control packet carries no payload and exactly one of the flags Watermark, EndOfStream or
+// Barrier. Control packets flow through edges in order with data, are never dropped,
+// sampled or coalesced by a queue-full policy, never count against an edge's max_packets /
+// max_bytes, and are handled by the engine instead of being matched as data:
+//   Watermark    header.event_time_ns = W: no packet with an earlier event time follows on
+//                this edge. Feeds the Input Group watermarks of the consuming port and is
+//                forwarded downstream as the minimum over the node's inputs.
+//   EndOfStream  the edge ends. A port whose edges all ended is closed; a node whose
+//                inputs all ended is flushed, then sends EndOfStream on its outputs.
+//   Barrier      header.sequence = barrier id. Aligned at every node and forwarded; see
+//                GraphInstance::inject_barrier().
+// Nodes may emit watermarks (typically sources). EndOfStream and barriers are generated
+// by the engine only; emitting them fails with InvalidArgument.
+
+enum class ControlKind : std::uint8_t {
+  None = 0,
+  Watermark = 1,
+  EndOfStream = 2,
+  Barrier = 3,
+};
+
+std::string_view control_kind_name(ControlKind kind) noexcept;
+
+// The control kind of `packet` (None for data). A packet with several control flags is
+// reported by the first of Barrier, EndOfStream, Watermark.
+ControlKind control_kind(const Packet& packet) noexcept;
+inline bool is_control(const Packet& packet) noexcept {
+  return control_kind(packet) != ControlKind::None;
+}
+
+// Metadata key of a barrier packet's name (a string).
+inline constexpr std::string_view kBarrierNameKey = "fe.barrier.name";
+
+// Watermark packet for event time `time_ns`.
+Packet make_watermark(std::int64_t time_ns);
+// End-of-stream packet.
+Packet make_end_of_stream();
+// Barrier packet with `id` (header.sequence) and `name` (metadata kBarrierNameKey).
+Packet make_barrier(std::uint64_t id, std::string_view name);
 
 }  // namespace fe

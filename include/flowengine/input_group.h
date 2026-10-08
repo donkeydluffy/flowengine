@@ -25,10 +25,14 @@
 // payload bytes; every port keeps one of the max_packets slots, so one busy port cannot
 // take them all (bytes are not reserved per port: under OverflowPolicy::Block a buffer
 // whose bytes are held by packets that cannot match waits for a timeout or the end of
-// input). Matcher state is run-scoped: it is discarded when a run ends. Packets flagged
-// EndOfStream or other control packets are matched as data in this release; A4
-// intercepts control packets before matching (see InputGroupRuntime::close_port and
-// advance_watermark).
+// input). Matcher state is run-scoped: it is discarded when a run ends.
+//
+// Control packets (flowengine/packet.h) never enter a group buffer: the engine consumes
+// them at the head of the edge, after every data packet before them. A Watermark raises
+// the port's watermark (the minimum over the port's edges); End-of-Stream closes the port
+// once every edge of the port ended, and incomplete matches waiting for a closed port
+// resolve at once (MatchReason::EndOfInput); a Barrier blocks its edge while the node
+// aligns it (see BarrierAll).
 //
 // Roles of the ports in a group (PortRole):
 //   Required  needed for a complete match; when one is missing at a decision point the
@@ -67,18 +71,23 @@
 //                     reaches its end (or on count, see WindowTrigger), with every packet
 //                     of the window per port in time order.
 //   AnyInput          every packet fires its own activation; the oldest arrival first.
-//   BarrierAll        aligned barriers: packets flagged PacketFlags::Barrier are held per
-//                     port (and the port blocked) until every Required port has delivered
-//                     the barrier with the same id (barrier_field, header sequence by
-//                     default); then one activation carries all barrier packets. Other
-//                     packets pass through one per activation (MatchReason::Passthrough).
-//                     A barrier id at or below the last completed one is late; a higher id
-//                     arriving while aligning makes the current alignment incomplete. A
-//                     lower id that was admitted before the alignment started is dropped
-//                     and counted late whatever the late policy.
+//   BarrierAll        delivers barriers to the node. In a running graph the engine aligns
+//                     every barrier at every node (GraphInstance::inject_barrier): each
+//                     input edge that delivered it is blocked until all open edges did.
+//                     Once aligned and settled, each BarrierAll group gets one activation
+//                     (MatchReason::Complete, MatchInfo::barrier_id) carrying the barrier
+//                     packet on every Required port (every normal port if none is
+//                     Required; `partial` when a port ended before the barrier), before the
+//                     barrier moves downstream. Data packets pass through one per
+//                     activation (MatchReason::Passthrough). Since the engine aligns, the
+//                     group's timeout and missing policy do not apply to engine barriers.
+//                     (The group's own alignment of Barrier-flagged packets, by
+//                     barrier_field, applies only to packets admitted directly, which the
+//                     engine never does: barriers cannot be emitted by nodes.)
 //
 // Watermarks: with WatermarkSource::EventTime, a port's watermark is the highest time
-// observed on it minus max_out_of_order_ns (or a higher explicit watermark, see A4); the
+// observed on it minus max_out_of_order_ns, or a higher explicit Watermark packet (with
+// WatermarkSource::None only explicit watermarks count); the
 // group watermark is the minimum over its Required ports. A packet whose time is below its
 // port's watermark is late. ZipByOrder, AnyInput and BarrierAll do not use time.
 //
@@ -86,8 +95,9 @@
 // out (timeout_ns of wall-clock time since its oldest packet entered the group buffer,
 // MatchReason::Timeout), when event time shows it can no longer complete (Watermark), when
 // its packets belong to an older epoch than the rest (EpochChange), and at the end of input
-// (EndOfInput: in a SingleShot run, once no activation is in flight and no timer is
-// pending, the groups of each node are closed in topological order before it is flushed).
+// (EndOfInput: a port is closed once all its edges delivered End-of-Stream; the whole
+// group is closed when the node's input ended, or when the engine ends a node's input at
+// quiescence; see flowengine/engine.h).
 #pragma once
 
 #include <cstddef>
