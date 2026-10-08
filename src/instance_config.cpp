@@ -750,12 +750,13 @@ ParamProvenance provenance_of(const NodeRuntime& node, const ParamSpec& spec) {
       {&p.graph_value, ParamLayer::Graph},
       {&p.default_value, ParamLayer::TypeDefault},
   }};
-  const auto* const set = std::find_if(order.begin(), order.end(), [](const auto& candidate) {
-    return candidate.first->has_value();
-  });
-  if (set != order.end()) {
-    p.source = set->second;
-    p.current = *set->first;
+  // The highest layer that sets the value (std::array iterators are not pointers everywhere).
+  for (const auto& candidate : order) {
+    if (candidate.first->has_value()) {
+      p.source = candidate.second;
+      p.current = *candidate.first;
+      break;
+    }
   }
   // Plain values come from the snapshot the node runs with; secrets stay references.
   const ParamValue* applied = node.config->values.find(spec.id);

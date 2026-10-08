@@ -8,11 +8,15 @@ add_library(fe_doctest_main OBJECT doctest_main.cpp)
 # SYSTEM keeps third-party warnings out of our -Wall/-Wpedantic/-Werror builds.
 target_include_directories(fe_doctest_main SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 target_compile_features(fe_doctest_main PUBLIC cxx_std_17)
+# doctest forward-declares std stream types unless told to include the standard headers;
+# recent MSVC standard libraries reject those declarations.
+target_compile_definitions(fe_doctest_main PRIVATE DOCTEST_CONFIG_USE_STD_HEADERS)
 
 function(fe_add_test name)
   add_executable(${name} ${name}.cpp $<TARGET_OBJECTS:fe_doctest_main>)
   target_include_directories(${name} SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
   target_link_libraries(${name} PRIVATE fe_core)
+  target_compile_definitions(${name} PRIVATE DOCTEST_CONFIG_USE_STD_HEADERS)
   fe_set_warnings(${name})
   add_test(NAME ${name} COMMAND ${name})
 endfunction()
