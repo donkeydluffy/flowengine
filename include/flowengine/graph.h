@@ -22,11 +22,13 @@ namespace fe {
 // means the queue holds max_packets packets, or adding the packet would exceed max_bytes
 // (an empty queue always accepts one packet, however large).
 enum class QueueFullPolicy : std::uint8_t {
-  // Backpressure (FR-QUEUE-004): the packet is held on the producer side ("staged",
-  // at most EdgeOptions::max_staged_packets) and the producer gets no new activation until
-  // the queue has room again; the backpressure therefore propagates up the graph. Workers
-  // never block. A node that emits more packets per activation than max_staged_packets
-  // fails the run with ResourceExhausted.
+  // Backpressure (FR-QUEUE-004): the packet is held on the producer side ("staged") and
+  // the producer gets no new activation until the queue has room again; the backpressure
+  // therefore propagates up the graph. Workers never block. Admission is checked when an
+  // activation starts, so staging absorbs what already-admitted activations emit: at most
+  // (producer activations in flight) x (packets each emits). More than
+  // EdgeOptions::max_staged_packets staged packets on the edge fails the run with
+  // ResourceExhausted; size it for the producer's concurrency.
   Block = 0,
   // Discard the oldest queued packets until the new one fits.
   DropOldest = 1,
@@ -186,7 +188,8 @@ class GraphBuilder {
   // Node IDs use letters, digits, '_' and '-'.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): ID then type, as in every graph DSL.
   GraphBuilder& add_node(std::string id, std::string type_id, NodeOptions options = {});
-  // Without options the edge uses EdgeOptions::defaults_for(<output port traffic class>).
+  // Without options the edge uses EdgeOptions::defaults_for() of the output port's traffic
+  // class, or of the input port's when that is Control or State.
   GraphBuilder& connect(OutputPortRef from, InputPortRef to,
                         std::optional<EdgeOptions> options = std::nullopt);
   // Graph input `name` feeds input port `to`.

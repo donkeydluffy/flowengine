@@ -45,6 +45,8 @@ struct Harness {
   fe::EngineOptions engine;
   // Checked from inside the source after its last emit (e.g. spill files exist).
   std::function<void()> after_burst;
+  // Runs on the same instance; the outcome is the last run's.
+  int rounds = 1;
 };
 
 struct Outcome {
@@ -55,14 +57,18 @@ struct Outcome {
 
 fe::Packet make_packet(std::uint64_t sequence, std::size_t payload, const fe::BufferPool* pool) {
   fe::Packet packet = fe_test::seq_packet(sequence);
-  REQUIRE(packet.metadata().set_int("v", static_cast<std::int64_t>(sequence)).ok());
+  // CHECK, not REQUIRE: this runs inside node code on engine workers.
+  CHECK(packet.metadata().set_int("v", static_cast<std::int64_t>(sequence)).ok());
   if (payload > 0) {
     fe::Result<fe::WritableLease> lease = pool->acquire(payload);
-    REQUIRE(lease.ok());
+    CHECK(lease.ok());
+    if (!lease.ok()) {
+      return packet;
+    }
     for (std::size_t i = 0; i < payload; ++i) {
       lease->data()[i] = static_cast<std::byte>((sequence + i) % 251);
     }
-    REQUIRE(packet.add_payload(fe::BufferView(std::move(lease).value().publish())).ok());
+    CHECK(packet.add_payload(fe::BufferView(std::move(lease).value().publish())).ok());
   }
   return packet;
 }
@@ -122,7 +128,11 @@ Outcome run_burst(const fe::EdgeOptions& edge, Harness harness) {
   REQUIRE(instance.ok());
 
   Outcome outcome;
-  outcome.status = (*instance)->run_single_shot({}).status();
+  for (int round = 0; round < harness.rounds; ++round) {
+    gate->reset();
+    received->clear();
+    outcome.status = (*instance)->run_single_shot({}).status();
+  }
   outcome.received = received->values();
   outcome.edge = fe_test::edge_metrics(**instance, kEdge);
   REQUIRE(outcome.edge.id == kEdge);
@@ -185,6 +195,11 @@ TEST_CASE("queue-full policies at capacity 1") {
 
     options.sample_every = 1;
     CHECK(received_sequences(run_burst(options, harness)) == Seq{0, 4});
+
+    // The overflow count restarts with every run of an instance.
+    options.sample_every = 2;
+    harness.rounds = 2;
+    CHECK(received_sequences(run_burst(options, harness)) == Seq{0, 3});
   }
   SUBCASE("Coalesce without a function keeps the newest packet") {
     const Outcome outcome = run_burst(policy(QueueFullPolicy::Coalesce, 1), harness);
@@ -406,4 +421,25 @@ TEST_CASE("SpillToDisk spills to local files and restores in order") {
   CHECK(source_pool.stats().in_use_blocks == 0);
   CHECK(restore_pool.stats().in_use_blocks == 0);
   std::filesystem::remove_all(directory, error);
+}
+
+TEST_CASE("SpillToDisk restores multi-MiB payloads through the engine's default spill pool") {
+  const fe::BufferPool source_pool = fe_test::make_pool(std::size_t{2} << 20U, 64);
+  Harness harness;
+  harness.count = 40;
+  harness.payload = std::size_t{2} << 20U;
+  harness.pool = &source_pool;
+  {
+    const Outcome outcome = run_burst(policy(QueueFullPolicy::SpillToDisk, 16), harness);
+    INFO(outcome.status.to_string());
+    REQUIRE(outcome.status.ok());
+    REQUIRE(outcome.received.size() == harness.count);
+    for (std::uint64_t i = 0; i < harness.count; ++i) {
+      CHECK(outcome.received[i]->header().sequence == i);
+    }
+    CHECK(payload_matches(*outcome.received.back(), harness.payload));
+    CHECK(outcome.edge.spilled == 23);  // 1 in flight + 16 queued, the rest spilled
+    CHECK(outcome.edge.restored == 23);
+  }
+  CHECK(source_pool.stats().in_use_blocks == 0);
 }

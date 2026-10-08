@@ -94,8 +94,9 @@ struct PortDescriptor {
   // explicit Transfer nodes).
   MemoryDomain memory_domain = MemoryDomain::HostHeap;
   TrafficClass traffic_class = TrafficClass::Data;
-  // Inputs only: a required input must be connected, and an activation needs a packet on
-  // it. Optional inputs contribute a packet when one is queued.
+  // Inputs only: a required input must be connected. Under this release's input rule (see
+  // ProcessContext) an activation needs a packet on it, while optional inputs contribute a
+  // packet when one is queued; A3 Input Groups refine this per group.
   bool required = true;
   // Inputs only: whether several upstream edges are allowed, and how they combine.
   FanIn fan_in = FanIn::Single;
@@ -110,14 +111,15 @@ enum class ConcurrencyModel : std::uint8_t {
   // At most one activation at a time.
   InstanceSerial = 1,
   // Activations with the same key never overlap; different keys may run concurrently (up
-  // to max_inflight_per_node). The key is the stream_key header field of the first packet
-  // of the activation (lowest input port index); source activations use key 0. Inputs are
+  // to max_inflight_per_node). Under this release's input rule the key is the stream_key
+  // header field of the first packet of the activation (lowest input port index), and
+  // source activations use key 0 (so a KeySerial source runs serially). Inputs are
   // consumed in order, so a busy key at the head of a queue delays later keys.
   KeySerial = 2,
   // At most `limit` concurrent activations.
   MaxConcurrency = 3,
   // Runs on its own engine-managed thread, one activation at a time. The node's
-  // execution-domain reference is not used for placement.
+  // execution-domain reference is not used for placement (but must name a domain if set).
   DedicatedThread = 4,
   // process() may defer completion to an external runtime (ProcessContext::defer()); at
   // most `limit` activations are in flight, counting deferred ones.
@@ -197,8 +199,8 @@ struct NodeDescriptor {
 // >= 1 where they apply. Port IDs use letters, digits, '_' and '-'.
 Status validate_descriptor(const NodeDescriptor& descriptor);
 
-// Immutable configuration snapshot handed to Node::configure (FR-NODE-011). A6 replaces
-// the flat parameter set with typed, schema-checked parameters.
+// Immutable configuration snapshot handed to Node::configure (FR-NODE-011). A6 adds
+// typed, schema-checked parameters alongside this flat parameter set.
 struct NodeConfig {
   std::string instance_id;
   Metadata params;
@@ -283,7 +285,8 @@ class ProcessContext {
   // immutable packet). Returns OK when the packet was queued, spilled, staged by
   // backpressure or dropped by the edge's queue-full policy; Cancelled once the run is
   // cancelled or failed; the run-failing Status for the Fail policy; InvalidArgument for a
-  // bad port. A packet emitted on an unconnected port is discarded.
+  // bad port or an empty PacketRef; FailedPrecondition after the activation completed. A
+  // packet emitted on an unconnected port is discarded.
   Status emit(std::size_t port, Packet packet);
   Status emit(std::size_t port, const PacketRef& packet);
 
@@ -308,8 +311,8 @@ class ProcessContext {
 // Completion handle of a deferred (ExternalAsync) activation. Move-only; may be passed to
 // and used from any thread, but by one thread at a time. The activation's inputs stay
 // alive until the handle completes. Destroying a pending handle completes the activation
-// with Cancelled, which fails a run that is still active. The handle must complete for a
-// run to finish (timeouts arrive with A4).
+// with Aborted ("abandoned"), which fails a run that is still active. The handle must complete for
+// a run to finish (timeouts arrive with A4).
 class AsyncCompletion {
  public:
   AsyncCompletion() noexcept;
@@ -347,9 +350,9 @@ class AsyncCompletion {
 enum class StopMode : std::uint8_t {
   // The run completed normally.
   Graceful = 0,
-  // The run was cancelled.
+  // The run was cancelled (GraphInstance::cancel() or engine shutdown).
   Immediate = 1,
-  // The run failed.
+  // The run failed, whatever the failing status code.
   Abort = 2,
 };
 
@@ -374,7 +377,8 @@ class Node {
   // A non-OK status fails the run; the engine prefixes the message with the instance ID.
   virtual Status process(ProcessContext& ctx) = 0;
   // Emits buffered results at the end of a run; called once per node, in topological
-  // order, after all upstream work has finished.
+  // order, after all upstream work has finished. Not called when the run was cancelled or
+  // failed before the flush phase.
   virtual Status flush(ProcessContext& /*ctx*/) { return {}; }
   virtual Status snapshot(SnapshotContext& /*ctx*/) { return {}; }
   virtual Status export_artifact(ArtifactContext& /*ctx*/) { return {}; }

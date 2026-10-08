@@ -142,46 +142,65 @@ TEST_CASE("DedicatedThread runs every activation on one private thread") {
 
 TEST_CASE("ExternalAsync limits the activations in flight, deferred ones included") {
   fe::NodeRegistry registry;
+  constexpr std::size_t kLimit = 2;
+  constexpr std::uint64_t kPackets = 20;
   std::mutex mutex;
   std::vector<fe::AsyncCompletion> pending;
   std::size_t peak = 0;
-  fe_test::Recorder<std::uint64_t> forwarded;
   fe_test::NodeHooks hooks;
   hooks.process = [&](fe::ProcessContext& ctx) {
     fe::AsyncCompletion completion = ctx.defer();
-    REQUIRE(completion.valid());
-    std::vector<fe::AsyncCompletion> ready;
-    {
-      const std::scoped_lock lock(mutex);
-      pending.push_back(std::move(completion));
-      peak = std::max(peak, pending.size());
-      if (pending.size() == 2) {
-        ready.swap(pending);
-      }
-    }
-    for (fe::AsyncCompletion& done : ready) {
-      forwarded.add(done.input(0)->header().sequence);
-      CHECK(done.emit(0, done.input_ref(0)).ok());
-      done.complete();
-      CHECK_FALSE(done.valid());
-    }
+    CHECK(completion.valid());
+    const std::scoped_lock lock(mutex);
+    pending.push_back(std::move(completion));
+    peak = std::max(peak, pending.size());
     return fe::Status();
   };
-  fe_test::add_type(
-      registry, describe("t.async", {"in"}, {"out"}, fe::Concurrency::external_async(2)), hooks);
+  fe_test::add_type(registry,
+                    describe("t.async", {"in"}, {"out"}, fe::Concurrency::external_async(kLimit)),
+                    hooks);
   fe::GraphBuilder builder("async", registry);
   builder.add_node("a", "t.async").add_input("in", {"a", "in"}).add_output("out", {"a", "out"});
   fe::EngineOptions options;
   options.default_domain_workers = 4;
   const auto engine = fe_test::make_engine(std::move(options));
+
+  // The external runtime holds deferred activations until more than kLimit are pending
+  // (which a correct engine never allows) or a hold window passes, then completes them.
+  std::atomic<std::uint64_t> completed{0};
+  std::thread runtime([&] {
+    while (completed.load() < kPackets) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+      std::vector<fe::AsyncCompletion> ready;
+      while (std::chrono::steady_clock::now() < deadline) {
+        {
+          const std::scoped_lock lock(mutex);
+          if (pending.size() > kLimit) {
+            break;
+          }
+        }
+        std::this_thread::yield();
+      }
+      {
+        const std::scoped_lock lock(mutex);
+        ready.swap(pending);
+      }
+      for (fe::AsyncCompletion& done : ready) {
+        CHECK(done.emit(0, done.input_ref(0)).ok());
+        done.complete();
+        CHECK_FALSE(done.valid());
+        completed.fetch_add(1);
+      }
+    }
+  });
   fe::SingleShotRequest request;
-  request.inputs["in"] = fe_test::seq_packets(20);
+  request.inputs["in"] = fe_test::seq_packets(kPackets);
   const fe::Result<fe::SingleShotResult> result =
       engine->run_single_shot(fe_test::build(builder), std::move(request));
+  runtime.join();
   REQUIRE(result.ok());
-  CHECK(peak == 2);
-  CHECK(result->outputs.at("out").size() == 20);
-  CHECK(forwarded.size() == 20);
+  CHECK(peak == kLimit);
+  CHECK(result->outputs.at("out").size() == kPackets);
 }
 
 TEST_CASE("a shared domain serves a flooding source and a modest one fairly") {
@@ -311,7 +330,7 @@ TEST_CASE("cancellation purges queued activations; they never run and their buff
     fe::SingleShotRequest request;
     for (std::uint64_t i = 0; i < 10; ++i) {
       fe::Packet packet = fe_test::seq_packet(i);
-      REQUIRE(packet.add_payload(fe::BufferView(fe_test::make_filled(pool, 128))).ok());
+      CHECK(packet.add_payload(fe::BufferView(fe_test::make_filled(pool, 128))).ok());
       request.inputs["in"].push_back(std::move(packet));
     }
     status = (*instance)->run_single_shot(std::move(request)).status();
@@ -325,4 +344,29 @@ TEST_CASE("cancellation purges queued activations; they never run and their buff
   CHECK(status.code() == fe::StatusCode::Cancelled);
   CHECK(executed.load() == 1);
   CHECK(pool.stats().in_use_blocks == 0);
+}
+
+TEST_CASE("a KeySerial source runs one activation at a time (key 0)") {
+  fe::NodeRegistry registry;
+  fe_test::ConcurrencyProbe probe;
+  std::atomic<int> emitted{0};
+  fe_test::NodeHooks hooks;
+  hooks.process = [&](fe::ProcessContext& ctx) {
+    probe.enter();
+    hold(probe, 2, std::chrono::milliseconds(5));
+    probe.leave();
+    if (emitted.fetch_add(1) >= 9) {
+      ctx.source_done();
+    }
+    return fe::Status();
+  };
+  fe_test::add_type(registry, describe("t.key_source", {}, {}, fe::Concurrency::key_serial()),
+                    hooks);
+  fe::GraphBuilder builder("key_source", registry);
+  builder.add_node("k", "t.key_source", fe_test::on_domain("work"));
+  fe::EngineOptions options;
+  options.domains.push_back(fe_test::domain("work", 4));
+  const auto engine = fe_test::make_engine(std::move(options));
+  REQUIRE(engine->run_single_shot(fe_test::build(builder), {}).ok());
+  CHECK(probe.peak() == 1);
 }

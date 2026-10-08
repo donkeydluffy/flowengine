@@ -147,10 +147,13 @@ std::string spill_prefix(const std::string& directory, const RuntimeHooks& hooks
 Result<BufferPool> default_spill_pool(const RuntimeHooks& hooks) {
   BufferPoolOptions options;
   options.name = "spill_restore";
-  options.size_classes = {{std::size_t{64} << 10U, 256, 0},
-                          {std::size_t{1} << 20U, 64, 0},
-                          {std::size_t{16} << 20U, 16, 0},
-                          {std::size_t{64} << 20U, 4, 0}};
+  // Blocks are allocated lazily, so max_blocks only caps how many restored payloads may
+  // be alive at once (edge queues, in-flight activations and downstream holders).
+  options.size_classes = {{std::size_t{64} << 10U, 4096, 0},
+                          {std::size_t{1} << 20U, 1024, 0},
+                          {std::size_t{16} << 20U, 256, 0},
+                          {std::size_t{64} << 20U, 64, 0},
+                          {std::size_t{256} << 20U, 16, 0}};
   options.hooks = hooks;
   return BufferPool::create(std::move(options));
 }

@@ -183,6 +183,10 @@ class Gate {
     std::unique_lock lock(mutex_);
     cv_.wait(lock, [this] { return open_; });
   }
+  void reset() {
+    const std::scoped_lock lock(mutex_);
+    open_ = false;
+  }
   bool is_open() const {
     const std::scoped_lock lock(mutex_);
     return open_;
@@ -223,6 +227,10 @@ class Recorder {
   std::size_t size() const {
     const std::scoped_lock lock(mutex_);
     return values_.size();
+  }
+  void clear() {
+    const std::scoped_lock lock(mutex_);
+    values_.clear();
   }
 
  private:

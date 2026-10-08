@@ -206,7 +206,9 @@ TEST_CASE("stress: async node + fan-out + cancellation never leaks and stays bou
       ++cancelled_runs;
     } else {
       INFO(status.to_string());
-      CHECK(status.code() == fe::StatusCode::Unavailable);
+      // Fail -> Unavailable, Drop -> Aborted (abandoned completion handle).
+      CHECK((status.code() == fe::StatusCode::Unavailable ||
+             status.code() == fe::StatusCode::Aborted));
       ++failed_runs;
     }
     // Nothing is retained once the run returns: queues, staged packets and activations
@@ -242,6 +244,7 @@ struct AsyncFixture {
   std::condition_variable cv;
   std::vector<fe::AsyncCompletion> pending;
   std::atomic<int> cancels{0};
+  fe_test::Recorder<fe::StopMode> stop_modes;
   std::unique_ptr<fe::Engine> engine;
   std::unique_ptr<fe::GraphInstance> instance;
   fe::BufferPool pool = fe_test::make_pool(256, 8);
@@ -258,6 +261,10 @@ struct AsyncFixture {
       return fe::Status();
     };
     hooks.on_cancel = [this] { cancels.fetch_add(1); };
+    hooks.stop = [this](fe::LifecycleContext&, fe::StopMode mode) {
+      stop_modes.add(mode);
+      return fe::Status();
+    };
     fe_test::add_type(
         registry, describe("t.async", {"in"}, {"out"}, fe::Concurrency::external_async(1)), hooks);
     fe::GraphBuilder builder("async", registry);
@@ -280,7 +287,7 @@ struct AsyncFixture {
   fe::SingleShotRequest one_packet() {
     fe::SingleShotRequest request;
     fe::Packet packet = fe_test::seq_packet(7);
-    REQUIRE(packet.add_payload(fe::BufferView(fe_test::make_filled(pool, 64))).ok());
+    CHECK(packet.add_payload(fe::BufferView(fe_test::make_filled(pool, 64))).ok());
     request.inputs["in"].push_back(std::move(packet));
     return request;
   }
@@ -303,6 +310,7 @@ TEST_CASE("async completion races with cancellation") {
     runner.join();
     CHECK(result.status().code() == fe::StatusCode::Cancelled);
     CHECK(fixture.cancels.load() == 1);
+    CHECK(fixture.stop_modes.values() == std::vector<fe::StopMode>{fe::StopMode::Immediate});
   }
   SUBCASE("cancel after completion: the run already finished successfully") {
     fe::Result<fe::SingleShotResult> result = fe::internal_error("not run");
@@ -323,7 +331,9 @@ TEST_CASE("async completion races with cancellation") {
       fe::AsyncCompletion dropped = fixture.take_pending();
     }
     runner.join();
-    CHECK(result.status().code() == fe::StatusCode::Cancelled);
+    CHECK(result.status().code() == fe::StatusCode::Aborted);
+    // A node bug, not a user cancel: nodes are stopped with Abort.
+    CHECK(fixture.stop_modes.values() == std::vector<fe::StopMode>{fe::StopMode::Abort});
     CHECK(result.status().message().find("node 'a' (type t.async) process failed: asynchronous "
                                          "activation abandoned") != std::string::npos);
   }

@@ -61,7 +61,9 @@ struct EngineOptions {
   // Directory for SpillToDisk files; empty = the system temporary directory.
   std::string spill_directory;
   // Pool that restored spilled payloads are copied into (counted as CopyReason::Spill in
-  // its CopyStats). If invalid, the engine creates one with size classes up to 64 MiB.
+  // its CopyStats). If invalid, the engine creates one with lazily allocated size classes
+  // up to 256 MiB per payload. A restore the pool cannot serve fails the run with a
+  // status naming the edge.
   BufferPool spill_pool;
 };
 
@@ -91,6 +93,8 @@ struct DomainMetrics {
   bool low_latency = false;
   // True for the private thread of a DedicatedThread node.
   bool dedicated = false;
+  // Activations dispatched to a worker (including ones skipped because their run was
+  // cancelled after they were dequeued).
   std::uint64_t activations = 0;
   std::size_t queued = 0;
   std::uint32_t running = 0;
@@ -134,7 +138,8 @@ struct EdgeMetrics {
   std::uint64_t restored = 0;
   std::size_t spill_depth = 0;
   std::size_t spill_bytes = 0;
-  // Time packets waited in the queue (push -> consumption).
+  // Time packets waited in the in-memory queue (entry into the queue -> consumption);
+  // time spent staged or spilled before entering the queue is not included.
   std::uint64_t total_wait_ns = 0;
   std::uint64_t max_wait_ns = 0;
   // Time the edge spent applying backpressure (a producer was held back), including an
@@ -173,8 +178,10 @@ class InstanceCore;
 }  // namespace detail
 
 // A graph revision instantiated on an engine: nodes created, configured, prepared, state
-// initialized and warmed up. Runs execute one at a time. Destroying the instance destroys
-// its nodes; it must not be destroyed while one of its runs is executing.
+// initialized and warmed up. Runs execute one at a time: a run_single_shot() call made
+// while another is still executing (including stopping its nodes) fails with
+// FailedPrecondition. Destroying the instance destroys its nodes; it must not be destroyed
+// while one of its runs is executing, nor from a node callback.
 class GraphInstance {
  public:
   GraphInstance(const GraphInstance&) = delete;
@@ -209,7 +216,9 @@ class GraphInstance {
 
 // Owns execution domains and their persistent workers. Destroying the engine cancels the
 // active runs of its graph instances and waits until their activations have drained
-// before stopping the workers; graph instances that outlive it can no longer run.
+// before stopping the workers; graph instances that outlive it can no longer run. The
+// engine must not be destroyed from a node callback or another engine-owned thread (it
+// would wait for the calling activation itself).
 class Engine {
  public:
   Engine(const Engine&) = delete;

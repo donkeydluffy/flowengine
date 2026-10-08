@@ -214,7 +214,12 @@ Status EdgeQueue::refill(std::int64_t now_ns) {
   // Spilled packets are older than staged ones, so they enter the queue first.
   while (spill_ != nullptr && !spill_->empty() && fits(spill_->front_bytes())) {
     const std::size_t bytes = spill_->front_bytes();
-    FE_ASSIGN_OR_RETURN(PacketRef packet, spill_->pop());
+    Result<PacketRef> restored = spill_->pop();
+    if (!restored.ok()) {
+      return {restored.status().code(),
+              "edge '" + id_ + "': spill restore failed: " + restored.status().message()};
+    }
+    PacketRef packet = std::move(restored).value();
     ++restored_;
     enqueue(std::move(packet), bytes, now_ns);
   }
@@ -245,6 +250,7 @@ Status EdgeQueue::unstage(std::int64_t now_ns) {
 }
 
 std::size_t EdgeQueue::clear(std::int64_t now_ns) noexcept {
+  sample_counter_ = 0;  // Sample counts overflows per run
   std::size_t discarded = queue_.size() + staged_.size();
   queue_.clear();
   staged_.clear();

@@ -201,6 +201,18 @@ TEST_CASE("edge defaults follow the port traffic class (FR-QUEUE-003)") {
   CHECK(graph.edges()[1].options.max_packets == 64);
   CHECK(graph.edges()[2].options.policy == fe::QueueFullPolicy::Block);
   CHECK(graph.edges()[2].options.max_packets == 16);
+  // A Preview output feeding a Control input gets the never-dropping Control default.
+  fe::NodeDescriptor control_sink = describe("t.control_sink", {"cmd"}, {});
+  control_sink.inputs[0].traffic_class = fe::TrafficClass::Control;
+  control_sink.inputs[0].data_type = std::string(fe::kAnyDataType);
+  fe_test::add_type(registry, control_sink, {});
+  fe::GraphBuilder mixed("mixed", registry);
+  mixed.add_node("p", "t.preview_source")
+      .add_node("c", "t.control_sink")
+      .connect({"p", "frame"}, {"c", "cmd"});
+  const fe::GraphRevision mixed_graph = fe_test::build(mixed);
+  CHECK(mixed_graph.edges()[0].options.policy == fe::QueueFullPolicy::Block);
+  CHECK(mixed_graph.edges()[0].options.max_packets == 64);
 }
 
 TEST_CASE("invalid graphs are rejected with a precise status") {
@@ -342,6 +354,26 @@ TEST_CASE("invalid graphs are rejected with a precise status") {
     fe::GraphBuilder builder("g", registry);
     builder.add_node("m", "t.merge").add_input("x", {"m", "in"}).add_input("x", {"m", "in"});
     check_error(builder, fe::StatusCode::AlreadyExists, "graph input 'x': duplicate name");
+  }
+  SUBCASE("a graph input counts as an upstream for fan-in") {
+    fe::GraphBuilder builder("g", registry);
+    builder.add_node("a", "t.source")
+        .add_node("b", "t.sink")
+        .connect({"a", "out"}, {"b", "in"})
+        .add_input("x", {"b", "in"});
+    check_error(builder, fe::StatusCode::InvalidArgument,
+                "input port 'b.in' has 2 upstream edges but declares FanIn::Single");
+  }
+  SUBCASE("SpillToDisk on a non-host memory domain") {
+    fe::NodeDescriptor device_source = describe("t.device_source", {}, {"out"});
+    device_source.outputs[0].memory_domain = fe::MemoryDomain::ExternalDevice;
+    fe_test::add_type(registry, device_source, {});
+    fe::GraphBuilder builder("g", registry);
+    builder.add_node("a", "t.device_source")
+        .add_node("b", "t.device_sink")
+        .connect({"a", "out"}, {"b", "in"},
+                 fe::EdgeOptions::with_policy(fe::QueueFullPolicy::SpillToDisk, 4));
+    check_error(builder, fe::StatusCode::InvalidArgument, "SpillToDisk requires HostHeap payloads");
   }
   SUBCASE("graph input to unknown port") {
     fe::GraphBuilder builder("g", registry);

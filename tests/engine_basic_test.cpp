@@ -594,6 +594,14 @@ TEST_CASE("execution domains: validation, unknown references and blocking declar
     CHECK_FALSE(capabilities.placement_restrict);
     CHECK_FALSE(capabilities.cpu_metrics);
   }
+  SUBCASE("unknown domain on a DedicatedThread node") {
+    fe_test::add_type(registry,
+                      describe("t.dedicated", {"in"}, {}, fe::Concurrency::dedicated_thread()), {});
+    fe::GraphBuilder builder("domains", registry);
+    builder.add_node("d", "t.dedicated", fe_test::on_domain("gpu")).add_input("in", {"d", "in"});
+    const auto engine = fe_test::make_engine();
+    CHECK(engine->instantiate(fe_test::build(builder)).status().code() == fe::StatusCode::NotFound);
+  }
   SUBCASE("unknown domain") {
     fe::GraphBuilder builder("domains", registry);
     builder.add_node("s", "t.sink", fe_test::on_domain("gpu")).add_input("in", {"s", "in"});
@@ -650,4 +658,65 @@ TEST_CASE("a node whose optional inputs are unconnected only gets its flush acti
   REQUIRE(engine->run_single_shot(fe_test::build(builder), {}).ok());
   CHECK(processed.load() == 0);
   CHECK(flushed.load() == 1);
+}
+
+TEST_CASE("concurrent run_single_shot calls never overlap one run's Stop with the next Start") {
+  fe::NodeRegistry registry;
+  std::atomic<int> in_lifecycle{0};
+  std::atomic<int> overlaps{0};
+  std::atomic<int> starts{0};
+  std::atomic<int> stops{0};
+  const auto lifecycle_step = [&](std::atomic<int>& counter) {
+    if (in_lifecycle.fetch_add(1) != 0) {
+      overlaps.fetch_add(1);
+    }
+    for (int i = 0; i < 200; ++i) {
+      std::this_thread::yield();
+    }
+    counter.fetch_add(1);
+    in_lifecycle.fetch_sub(1);
+  };
+  fe_test::NodeHooks hooks;
+  hooks.start = [&](fe::LifecycleContext&) {
+    lifecycle_step(starts);
+    return fe::Status();
+  };
+  hooks.stop = [&](fe::LifecycleContext&, fe::StopMode) {
+    lifecycle_step(stops);
+    return fe::Status();
+  };
+  fe_test::add_type(registry, describe("t.sink", {"in"}, {}), hooks);
+  fe::GraphBuilder builder("reentry", registry);
+  builder.add_node("s", "t.sink").add_input("in", {"s", "in"});
+  const auto engine = fe_test::make_engine();
+  fe::Result<std::unique_ptr<fe::GraphInstance>> instance =
+      engine->instantiate(fe_test::build(builder));
+  REQUIRE(instance.ok());
+
+  std::atomic<int> completed{0};
+  std::atomic<int> refused{0};
+  std::atomic<int> other{0};
+  const auto caller = [&] {
+    for (int i = 0; i < 100; ++i) {
+      fe::SingleShotRequest request;
+      request.inputs["in"] = fe_test::seq_packets(2);
+      const fe::Status status = (*instance)->run_single_shot(std::move(request)).status();
+      if (status.ok()) {
+        completed.fetch_add(1);
+      } else if (status.code() == fe::StatusCode::FailedPrecondition) {
+        refused.fetch_add(1);
+      } else {
+        other.fetch_add(1);
+      }
+    }
+  };
+  std::thread first(caller);
+  std::thread second(caller);
+  first.join();
+  second.join();
+  CHECK(overlaps.load() == 0);
+  CHECK(other.load() == 0);
+  CHECK(completed.load() + refused.load() == 200);
+  CHECK(starts.load() == completed.load());
+  CHECK(stops.load() == completed.load());
 }

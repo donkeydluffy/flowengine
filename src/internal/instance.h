@@ -211,10 +211,15 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   std::condition_variable idle_;
   std::deque<std::size_t> worklist_;
   InputPlan plan_;
+  // Admissions are open (between start and wind-down of a run).
   bool run_active_ = false;
+  // A run_single_shot() call owns the instance, from reservation until its nodes stopped.
+  bool busy_ = false;
   bool shutdown_ = false;
   std::atomic<bool> terminated_{false};
   bool cancel_notified_ = false;
+  // The run ended because of cancel() or engine shutdown (not a failure).
+  bool cancel_requested_ = false;
   Status run_status_;
   std::uint64_t run_id_ = 0;
   std::uint64_t in_flight_ = 0;

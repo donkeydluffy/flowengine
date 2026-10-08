@@ -48,7 +48,11 @@ bool must_not_drop(TrafficClass traffic_class) noexcept {
 }
 
 Status validate_edge_options(const EdgeOptions& options, TrafficClass from_class,
-                             TrafficClass to_class) {
+                             TrafficClass to_class, MemoryDomain memory_domain) {
+  if (options.policy == QueueFullPolicy::SpillToDisk && memory_domain != MemoryDomain::HostHeap) {
+    return invalid_argument_error("SpillToDisk requires HostHeap payloads (port memory domain is " +
+                                  std::string(memory_domain_name(memory_domain)) + ")");
+  }
   if (options.max_packets == 0) {
     return invalid_argument_error(
         "max_packets must be >= 1 (zero-capacity edges are not supported)");
@@ -146,8 +150,7 @@ class Validator {
         return {StatusCode::AlreadyExists, where + "duplicate edge"};
       }
     }
-    FE_ASSIGN_OR_RETURN(EdgeOptions resolved,
-                        resolve(options, out->traffic_class, in->traffic_class, where));
+    FE_ASSIGN_OR_RETURN(EdgeOptions resolved, resolve(options, *out, *in, where));
     count_upstream(to);
     data_->edges.push_back(GraphEdge{std::move(id), std::move(from), std::move(to), resolved});
     return {};
@@ -158,8 +161,7 @@ class Validator {
     const std::string where = prefix_ + "graph input '" + name + "': ";
     FE_RETURN_IF_ERROR(check_binding_name(name, data_->inputs, where));
     FE_ASSIGN_OR_RETURN(const PortDescriptor* in, input_port(to, where));
-    FE_ASSIGN_OR_RETURN(EdgeOptions resolved,
-                        resolve(options, in->traffic_class, in->traffic_class, where));
+    FE_ASSIGN_OR_RETURN(EdgeOptions resolved, resolve(options, *in, *in, where));
     count_upstream(to);
     data_->inputs.push_back(GraphPortBinding{name, to.node, to.port, resolved});
     return {};
@@ -170,8 +172,7 @@ class Validator {
     const std::string where = prefix_ + "graph output '" + name + "': ";
     FE_RETURN_IF_ERROR(check_binding_name(name, data_->outputs, where));
     FE_ASSIGN_OR_RETURN(const PortDescriptor* out, output_port(from, where));
-    FE_ASSIGN_OR_RETURN(EdgeOptions resolved,
-                        resolve(options, out->traffic_class, out->traffic_class, where));
+    FE_ASSIGN_OR_RETURN(EdgeOptions resolved, resolve(options, *out, *out, where));
     data_->outputs.push_back(GraphPortBinding{name, from.node, from.port, resolved});
     return {};
   }
@@ -285,11 +286,18 @@ class Validator {
     ++upstreams_[n][data_->nodes[n].descriptor.input_index(ref.port)];
   }
 
+  // `from`/`to` are the producing and consuming ports (the same port for graph bindings).
   static Result<EdgeOptions> resolve(const std::optional<EdgeOptions>& options,
-                                     TrafficClass from_class, TrafficClass to_class,
+                                     const PortDescriptor& from, const PortDescriptor& to,
                                      const std::string& where) {
-    EdgeOptions resolved = options.has_value() ? *options : EdgeOptions::defaults_for(from_class);
-    const Status valid = validate_edge_options(resolved, from_class, to_class);
+    // Defaults follow the stricter end: data headed to a Control/State input is never
+    // dropped by default.
+    const TrafficClass default_class =
+        must_not_drop(to.traffic_class) ? to.traffic_class : from.traffic_class;
+    EdgeOptions resolved =
+        options.has_value() ? *options : EdgeOptions::defaults_for(default_class);
+    const Status valid =
+        validate_edge_options(resolved, from.traffic_class, to.traffic_class, from.memory_domain);
     if (!valid.ok()) {
       return prefixed(valid, where);
     }

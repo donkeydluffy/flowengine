@@ -139,6 +139,9 @@ void Domain::run_worker() noexcept {
         return;  // stopping and drained
       }
       ++running_;
+      // Counted at dispatch: a run may observe its own completion (and read these metrics)
+      // before this worker returns from execute_activation().
+      ++activations_;
       started = monotonic_ns();
       const auto waited =
           static_cast<std::uint64_t>(std::max<std::int64_t>(0, started - item.enqueued_ns));
@@ -151,7 +154,6 @@ void Domain::run_worker() noexcept {
         static_cast<std::uint64_t>(std::max<std::int64_t>(0, monotonic_ns() - started));
     const std::scoped_lock lock(mutex_);
     --running_;
-    ++activations_;
     busy_ns_ += elapsed;
     total_exec_latency_ns_ += elapsed;
     max_exec_latency_ns_ = std::max(max_exec_latency_ns_, elapsed);

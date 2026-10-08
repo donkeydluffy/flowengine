@@ -202,6 +202,11 @@ Status InstanceCore::add_user_node(const GraphNode& node, NodeFactory factory) {
   const Concurrency& concurrency = node.descriptor.concurrency;
   const std::string where = "graph '" + graph_.name() + "': node '" + node.id + "': ";
   if (concurrency.model == ConcurrencyModel::DedicatedThread) {
+    // The private thread replaces placement, but a named domain must still exist.
+    if (!node.options.domain.empty() &&
+        environment_.domains.find(node.options.domain) == environment_.domains.end()) {
+      return not_found_error(where + "unknown execution domain '" + node.options.domain + "'");
+    }
     ExecutionDomainOptions options;
     options.name = "dedicated:" + node.id;
     options.workers = 1;
@@ -443,7 +448,7 @@ Result<SingleShotResult> InstanceCore::run_single_shot(SingleShotRequest request
     if (shutdown_) {
       return failed_precondition_error("graph '" + graph_.name() + "': the engine was destroyed");
     }
-    if (run_active_) {
+    if (busy_) {
       return failed_precondition_error("graph '" + graph_.name() + "': a run is already active");
     }
     for (const auto& entry : request.inputs) {
@@ -457,11 +462,13 @@ Result<SingleShotResult> InstanceCore::run_single_shot(SingleShotRequest request
     }
     // Reserve the instance. Nothing is admitted until nodes are marked dirty below, but a
     // cancel() from now on is recorded.
+    busy_ = true;
     run_active_ = true;
     run_id_ = next_run_id();
     run_status_ = Status();
     terminated_.store(false, std::memory_order_release);
     cancel_notified_ = false;
+    cancel_requested_ = false;
     activations_ = 0;
     unconsumed_ = 0;
   }
@@ -470,6 +477,7 @@ Result<SingleShotResult> InstanceCore::run_single_shot(SingleShotRequest request
   std::unique_lock lock(mutex_);
   if (!start_status.ok()) {
     run_active_ = false;
+    busy_ = false;
     return start_status;
   }
   for (std::size_t i = 0; i < input_nodes_.size(); ++i) {
@@ -524,13 +532,23 @@ Result<SingleShotResult> InstanceCore::run_single_shot(SingleShotRequest request
   result.stats.activations = activations_;
   result.stats.unconsumed_packets = unconsumed_;
   Status status = run_status_;
+  const bool cancel_requested = cancel_requested_;
   lock.unlock();
 
+  // The stop mode follows why the run ended, not the status code: a node may fail with
+  // a Cancelled-coded status without anyone cancelling the run.
   StopMode mode = StopMode::Graceful;
-  if (!status.ok()) {
-    mode = status.code() == StatusCode::Cancelled ? StopMode::Immediate : StopMode::Abort;
+  if (cancel_requested) {
+    mode = StopMode::Immediate;
+  } else if (!status.ok()) {
+    mode = StopMode::Abort;
   }
   const Status stop_status = stop_nodes(mode);
+  {
+    // Release the reservation only now: Stop must not overlap the next run's Start.
+    const std::scoped_lock reservation(mutex_);
+    busy_ = false;
+  }
   if (status.ok()) {
     status = stop_status;
   }
@@ -543,7 +561,8 @@ Result<SingleShotResult> InstanceCore::run_single_shot(SingleShotRequest request
 
 void InstanceCore::cancel() noexcept {
   const std::scoped_lock lock(mutex_);
-  if (run_active_) {
+  if (run_active_ && !cancelled()) {
+    cancel_requested_ = true;
     fail_locked(Status(StatusCode::Cancelled, "graph '" + graph_.name() + "': run cancelled"));
   }
 }
@@ -551,7 +570,8 @@ void InstanceCore::cancel() noexcept {
 void InstanceCore::shutdown_for_engine() noexcept {
   std::unique_lock lock(mutex_);
   shutdown_ = true;
-  if (run_active_) {
+  if (run_active_ && !cancelled()) {
+    cancel_requested_ = true;
     fail_locked(Status(StatusCode::Cancelled,
                        "graph '" + graph_.name() + "': the engine is shutting down"));
   }
@@ -634,7 +654,10 @@ InstanceCore::Readiness InstanceCore::readiness_locked(std::size_t n) {
     return node.in_flight == 0 ? Readiness::Flush : Readiness::None;
   }
   if (node.is_source) {
-    return node.source_done ? Readiness::None : Readiness::Source;
+    if (node.source_done || (node.key_serial && !node.busy_keys.empty())) {
+      return Readiness::None;  // KeySerial sources all use key 0
+    }
+    return Readiness::Source;
   }
   if (std::all_of(node.input_edges.begin(), node.input_edges.end(),
                   [](const auto& edges) { return edges.empty(); })) {
@@ -678,6 +701,10 @@ bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int6
   if (readiness == Readiness::Flush) {
     state->kind = ActivationKind::Flush;
     node.flush_pending = false;
+  }
+  if (readiness == Readiness::Source) {
+    state->keyed = node.key_serial;
+    state->key = 0;
   }
   if (readiness == Readiness::Inputs) {
     state->keyed = node.key_serial;
@@ -840,7 +867,7 @@ AsyncCompletion InstanceCore::defer(ActivationState& state) {
 }
 
 void InstanceCore::abandon(ActivationState& state) {
-  complete(state, Status(StatusCode::Cancelled,
+  complete(state, Status(StatusCode::Aborted,
                          "asynchronous activation abandoned (completion handle released while "
                          "pending)"));
 }
