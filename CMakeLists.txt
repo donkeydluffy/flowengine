@@ -25,6 +25,7 @@ fe_apply_sanitizer("${FE_SANITIZE}")
 add_library(fe_core
   src/activation.cpp
   src/allocator.cpp
+  src/artifact.cpp
   src/buffer.cpp
   src/buffer_pool.cpp
   src/buffer_view.cpp
@@ -43,6 +44,9 @@ add_library(fe_core
   src/node.cpp
   src/node_registry.cpp
   src/packet.cpp
+  src/phase_context.cpp
+  src/run.cpp
+  src/run_plan.cpp
   src/spill_store.cpp
   src/status.cpp
   src/platform/aligned_alloc.cpp

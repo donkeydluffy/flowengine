@@ -42,6 +42,7 @@
 #include "flowengine/input_group.h"
 #include "flowengine/log.h"
 #include "flowengine/packet.h"
+#include "flowengine/phase_context.h"
 #include "flowengine/status.h"
 
 namespace fe {
@@ -236,6 +237,10 @@ struct NodeDescriptor {
   // Sources (no input ports): whether the source can resume from a reported position
   // (FR-MAIN-003). Ignored for other nodes.
   SourceRecovery source_recovery = SourceRecovery::NotRecoverable;
+  // Whether running the node's work again after a failed attempt is safe (idempotent).
+  // A Run Plan phase whose graph contains a non-repeatable node is never retried
+  // (FR-CLEAN-003, PhaseOptions::max_retries).
+  bool repeatable = true;
 
   // Index of the port with `id`, or kNoPort.
   std::size_t input_index(std::string_view id) const noexcept;
@@ -259,18 +264,23 @@ struct NodeConfig {
 // Context for lifecycle calls other than process/flush.
 class LifecycleContext {
  public:
-  LifecycleContext(std::string_view instance_id, const RuntimeHooks& hooks) noexcept
-      : instance_id_(instance_id), hooks_(&hooks) {}
+  // `phase` is set by the engine when the graph runs as a Run Plan phase.
+  LifecycleContext(std::string_view instance_id, const RuntimeHooks& hooks,
+                   detail::PhaseServices* phase = nullptr) noexcept
+      : instance_id_(instance_id), hooks_(&hooks), phase_(phase) {}
 
   std::string_view instance_id() const noexcept { return instance_id_; }
   // Engine services; use hooks().allocator etc. when creating pools in prepare().
   const RuntimeHooks& hooks() const noexcept { return *hooks_; }
   // Writes to the engine's log sink with the instance ID as component.
   void log(LogLevel level, std::string_view message) const noexcept;
+  // The Run Plan phase this graph instance executes (invalid outside of a Run).
+  PhaseContext phase() const noexcept;
 
  private:
   std::string_view instance_id_;
   const RuntimeHooks* hooks_;
+  detail::PhaseServices* phase_;
 };
 
 // Passed to initialize_state; A6 adds state restore sources.
@@ -317,8 +327,11 @@ class ProcessContext {
 
   std::string_view instance_id() const noexcept;
   const RuntimeHooks& hooks() const noexcept;
+  // Id of the graph run (one run of the graph instance; one phase attempt of a Run).
   std::uint64_t run_id() const noexcept;
   void log(LogLevel level, std::string_view message) const noexcept;
+  // The Run Plan phase this activation belongs to (invalid outside of a Run).
+  PhaseContext phase() const noexcept;
 
   // True for a flush() call, which carries no inputs.
   bool is_flush() const noexcept;

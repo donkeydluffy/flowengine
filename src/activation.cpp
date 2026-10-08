@@ -12,6 +12,7 @@
 #include "flowengine/status.h"
 
 #include "internal/instance.h"
+#include "internal/phase_services.h"
 
 namespace fe {
 namespace {
@@ -46,6 +47,10 @@ const RuntimeHooks& ProcessContext::hooks() const noexcept {
 
 std::uint64_t ProcessContext::run_id() const noexcept {
   return state_->run_id;
+}
+
+PhaseContext ProcessContext::phase() const noexcept {
+  return detail::PhaseAccess::make(state_->instance->phase_services(), instance_id());
 }
 
 void ProcessContext::log(LogLevel level, std::string_view message) const noexcept {

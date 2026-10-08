@@ -2,6 +2,7 @@
 #pragma once
 
 #include "flowengine/allocator.h"      // IWYU pragma: export
+#include "flowengine/artifact.h"       // IWYU pragma: export
 #include "flowengine/buffer.h"         // IWYU pragma: export
 #include "flowengine/buffer_view.h"    // IWYU pragma: export
 #include "flowengine/copy_stats.h"     // IWYU pragma: export
@@ -12,5 +13,7 @@
 #include "flowengine/node.h"           // IWYU pragma: export
 #include "flowengine/node_registry.h"  // IWYU pragma: export
 #include "flowengine/packet.h"         // IWYU pragma: export
+#include "flowengine/phase_context.h"  // IWYU pragma: export
+#include "flowengine/run_plan.h"       // IWYU pragma: export
 #include "flowengine/status.h"         // IWYU pragma: export
 #include "flowengine/version.h"        // IWYU pragma: export

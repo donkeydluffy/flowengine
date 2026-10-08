@@ -65,7 +65,11 @@
 namespace fe::detail {
 
 class InstanceCore;
+class PhaseServices;
 struct GraphData;
+
+// Process-unique id shared by graph runs and Run Plan Runs.
+std::uint64_t next_run_id() noexcept;
 
 enum class ActivationKind : std::uint8_t { Process = 0, Flush = 1 };
 
@@ -252,8 +256,10 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
  public:
   // Creates the nodes and runs Configure..Warmup. On failure every created node has been
   // destroyed (reverse creation order).
+  // `services` attaches the instance to a Run Plan phase attempt (may be null).
   static Result<std::shared_ptr<InstanceCore>> create(const GraphRevision& graph,
-                                                      EngineEnvironment environment);
+                                                      EngineEnvironment environment,
+                                                      std::shared_ptr<PhaseServices> services);
 
   InstanceCore(const InstanceCore&) = delete;
   InstanceCore& operator=(const InstanceCore&) = delete;
@@ -304,10 +310,12 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // being waited for (Abort stop, escalation to Abort, instance destruction).
   bool aborting_locked() const noexcept { return cancelled() && abort_deferred_; }
   const RuntimeHooks& hooks() const noexcept { return environment_.hooks; }
+  PhaseServices* phase_services() const noexcept { return services_.get(); }
   std::string_view instance_id(std::size_t node) const noexcept { return nodes_[node]->id; }
 
  private:
-  InstanceCore(GraphRevision graph, EngineEnvironment environment);
+  InstanceCore(GraphRevision graph, EngineEnvironment environment,
+               std::shared_ptr<PhaseServices> services);
 
   // Construction.
   Status add_user_node(const GraphNode& node, NodeFactory factory);
@@ -465,6 +473,9 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
 
   GraphRevision graph_;
   EngineEnvironment environment_;
+  // Run Plan phase attempt this instance executes (null outside of a Run). Its cancel
+  // token is checked when a run begins, so a cancel that precedes the run is not lost.
+  std::shared_ptr<PhaseServices> services_;
   std::uint64_t serial_;
 
   std::vector<std::unique_ptr<NodeRuntime>> nodes_;

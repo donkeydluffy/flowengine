@@ -96,9 +96,11 @@ void execute_activation(const std::shared_ptr<ActivationState>& state) {
 
 // ---- Construction ----
 
-InstanceCore::InstanceCore(GraphRevision graph, EngineEnvironment environment)
+InstanceCore::InstanceCore(GraphRevision graph, EngineEnvironment environment,
+                           std::shared_ptr<PhaseServices> services)
     : graph_(std::move(graph)),
       environment_(std::move(environment)),
+      services_(std::move(services)),
       serial_(next_instance_serial()),
       end_of_stream_(std::make_shared<const Packet>(make_end_of_stream())) {}
 
@@ -111,9 +113,11 @@ InstanceCore::~InstanceCore() {
   }
 }
 
-Result<std::shared_ptr<InstanceCore>> InstanceCore::create(const GraphRevision& graph,
-                                                           EngineEnvironment environment) {
-  std::shared_ptr<InstanceCore> core(new InstanceCore(graph, std::move(environment)));
+Result<std::shared_ptr<InstanceCore>> InstanceCore::create(
+    const GraphRevision& graph, EngineEnvironment environment,
+    std::shared_ptr<PhaseServices> services) {
+  std::shared_ptr<InstanceCore> core(
+      new InstanceCore(graph, std::move(environment), std::move(services)));
   const GraphData& data = GraphAccess::data(graph);
   FE_RETURN_IF_ERROR(core->reserve_matcher_budget());
   for (std::size_t i = 0; i < data.nodes.size(); ++i) {
@@ -356,20 +360,20 @@ Status InstanceCore::run_lifecycle_setup() {
   }));
   FE_RETURN_IF_ERROR(each("prepare", [this](std::size_t n, NodeRuntime& node) {
     return call_node(n, "prepare", node.options.lifecycle.prepare_ns, [this, &node] {
-      LifecycleContext ctx(node.id, environment_.hooks);
+      LifecycleContext ctx(node.id, environment_.hooks, services_.get());
       return node.node->prepare(ctx);
     });
   }));
   FE_RETURN_IF_ERROR(each("initialize_state", [this](std::size_t n, NodeRuntime& node) {
     return call_node(n, "initialize_state", node.options.lifecycle.initialize_state_ns,
                      [this, &node] {
-                       InitializeStateContext ctx(node.id, environment_.hooks);
+                       InitializeStateContext ctx(node.id, environment_.hooks, services_.get());
                        return node.node->initialize_state(ctx);
                      });
   }));
   return each("warmup", [this](std::size_t n, NodeRuntime& node) {
     return call_node(n, "warmup", node.options.lifecycle.warmup_ns, [this, &node] {
-      LifecycleContext ctx(node.id, environment_.hooks);
+      LifecycleContext ctx(node.id, environment_.hooks, services_.get());
       return node.node->warmup(ctx);
     });
   });

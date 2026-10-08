@@ -30,14 +30,16 @@
 #include "internal/graph_io_nodes.h"
 #include "internal/input_group.h"
 #include "internal/instance.h"
+#include "internal/phase_services.h"
 
 namespace fe::detail {
-namespace {
 
 std::uint64_t next_run_id() noexcept {
   static std::atomic<std::uint64_t> counter{1};
   return counter.fetch_add(1, std::memory_order_relaxed);
 }
+
+namespace {
 
 std::string milliseconds(std::int64_t ns) {
   return std::to_string(ns / 1'000'000) + " ms";
@@ -160,7 +162,7 @@ Status InstanceCore::start_nodes() {
     Status returned;
     const Status status =
         call_node(n, "start", node.options.lifecycle.start_ns, [this, &node, &returned] {
-          LifecycleContext ctx(node.id, environment_.hooks);
+          LifecycleContext ctx(node.id, environment_.hooks, services_.get());
           returned = node.node->start(ctx);
           return returned;
         });
@@ -184,7 +186,7 @@ Status InstanceCore::stop_nodes(StopMode mode) {
     }
     node.started = false;
     const Status status = call_node(n, "stop", node.options.lifecycle.stop_ns, [this, &node, mode] {
-      LifecycleContext ctx(node.id, environment_.hooks);
+      LifecycleContext ctx(node.id, environment_.hooks, services_.get());
       return node.node->stop(ctx, mode);
     });
     if (!status.ok() && first.ok()) {
@@ -606,6 +608,12 @@ Status InstanceCore::begin_run_locked(RunMode mode,
     output.callback = &on_output_;
   }
   set_state_locked(RunState::Starting);
+  if (services_ != nullptr && services_->cancel_requested()) {
+    // The Run canceled this phase attempt before its graph run began.
+    cancel_requested_ = true;
+    stop_mode_ = StopMode::Immediate;
+    fail_locked(Status(StatusCode::Cancelled, "graph '" + graph_.name() + "': run cancelled"));
+  }
   return {};
 }
 
