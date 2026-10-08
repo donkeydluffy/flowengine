@@ -5,12 +5,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "flowengine/input_group.h"
 #include "flowengine/node.h"
 #include "flowengine/node_registry.h"
 #include "flowengine/packet.h"
@@ -104,6 +106,12 @@ struct NodeOptions {
   std::int32_t priority = 0;
   // Allows a node that declares may_block to run on a low-latency domain (FR-SCHED-006).
   bool allow_blocking_on_low_latency = false;
+  // Per Input Group ID: the configuration this instance selects (FR-MATCH-001). It
+  // replaces the group's declared defaults as a whole and must stay within the type's
+  // supported matchers and limits. Groups without an entry use the declared defaults.
+  std::map<std::string, InputGroupConfig, std::less<>> input_groups;
+  // Bound on the sum of this node's group buffers (FR-MATCH-023); 0 fields = no bound.
+  MatcherBudget matcher_budget;
 };
 
 struct OutputPortRef {
@@ -121,6 +129,8 @@ struct GraphNode {
   std::string type_id;
   NodeDescriptor descriptor;
   NodeOptions options;
+  // Effective Input Groups (declared or implicit) with the selected configurations.
+  std::vector<InputGroupSpec> input_groups;
 };
 
 struct GraphEdge {
@@ -159,6 +169,10 @@ class GraphRevision {
   const std::vector<GraphPortBinding>& outputs() const noexcept;
   // Node indices (into nodes()) in a topological order.
   const std::vector<std::size_t>& topological_order() const noexcept;
+  const MatcherBudget& matcher_budget() const noexcept;
+  // Sum of the group buffer bounds of every node (bytes of groups with max_bytes = 0 are
+  // not counted).
+  MatcherBudget matcher_demand() const noexcept;
   // nullptr if absent.
   const GraphNode* find_node(std::string_view id) const noexcept;
 
@@ -171,12 +185,15 @@ class GraphRevision {
 
 // Builds a GraphRevision. Calls record the graph; build() validates it as a whole and
 // reports the first problem with a precise Status:
-//   NotFound        unknown node type, node or port
+//   NotFound        unknown node type, node, port or Input Group
 //   AlreadyExists   duplicate node ID, edge, or graph input/output name
 //   InvalidArgument bad identifier, incompatible port types/schemas/memory domains,
 //                   undeclared fan-in, unconnected required input, invalid edge options,
-//                   dropping policy on a Control/State port, or a cycle (feedback loops,
-//                   FR-GRAPH-010, are not supported in this release)
+//                   dropping policy on a Control/State port, invalid Input Group
+//                   configuration (unsupported matcher, value outside the declared
+//                   limits, inconsistent roles/fields/policies), or a cycle (feedback
+//                   loops, FR-GRAPH-010, are not supported in this release)
+//   ResourceExhausted group buffer bounds exceeding the node or graph MatcherBudget
 class GraphBuilder {
  public:
   // `registry` must outlive build() calls.
@@ -198,6 +215,8 @@ class GraphBuilder {
   // Output port `from` is collected as graph output `name`.
   GraphBuilder& add_output(std::string name, OutputPortRef from,
                            std::optional<EdgeOptions> options = std::nullopt);
+  // Graph-wide bound on the group buffers of all nodes (FR-MATCH-023, PRD §10.5).
+  GraphBuilder& set_matcher_budget(MatcherBudget budget);
 
   Result<GraphRevision> build() const;
 
@@ -231,6 +250,7 @@ class GraphBuilder {
   std::vector<PendingEdge> edges_;
   std::vector<PendingBinding> inputs_;
   std::vector<PendingBinding> outputs_;
+  MatcherBudget matcher_budget_;
 };
 
 }  // namespace fe

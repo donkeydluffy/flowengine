@@ -18,6 +18,7 @@
 
 #include "internal/graph_data.h"
 #include "internal/identifiers.h"
+#include "internal/input_group_config.h"
 
 namespace fe {
 namespace {
@@ -130,6 +131,21 @@ class Validator {
     if (find(node.id) != kMissing) {
       return {StatusCode::AlreadyExists, prefix_ + "duplicate node id '" + node.id + "'"};
     }
+    const std::string where = prefix_ + "node '" + node.id + "': ";
+    Result<std::vector<InputGroupSpec>> groups =
+        detail::resolve_input_groups(node.descriptor, node.options);
+    if (!groups.ok()) {
+      return prefixed(groups.status(), where);
+    }
+    node.input_groups = std::move(groups).value();
+    MatcherBudget demand;
+    for (const InputGroupSpec& spec : node.input_groups) {
+      demand = detail::add_demand(demand, detail::group_demand(spec));
+    }
+    const std::string excess = detail::budget_excess(demand, node.options.matcher_budget);
+    if (!excess.empty()) {
+      return resource_exhausted_error(where + "node matcher budget exceeded: " + excess);
+    }
     upstreams_.emplace_back(node.descriptor.inputs.size(), 0);
     data_->nodes.push_back(std::move(node));
     data_->factories.push_back(std::move(factory));
@@ -193,6 +209,32 @@ class Validator {
           return invalid_argument_error(prefix_ + "required " + name + " is not connected");
         }
       }
+      for (const InputGroupSpec& spec : node.input_groups) {
+        for (const std::string& port : spec.ports) {
+          const std::size_t p = node.descriptor.input_index(port);
+          if (upstreams_[n][p] == 0 && spec.config.role_of(port) == PortRole::Required) {
+            return invalid_argument_error(prefix_ + "input port '" + node.id + "." + port +
+                                          "' is Required in input group '" + spec.id +
+                                          "' but is not connected");
+          }
+        }
+      }
+    }
+    return {};
+  }
+
+  // Graph-wide matcher budget (FR-MATCH-023).
+  Status check_budget(const MatcherBudget& budget) {
+    data_->matcher_budget = budget;
+    MatcherBudget demand;
+    for (const GraphNode& node : data_->nodes) {
+      for (const InputGroupSpec& spec : node.input_groups) {
+        demand = detail::add_demand(demand, detail::group_demand(spec));
+      }
+    }
+    const std::string excess = detail::budget_excess(demand, budget);
+    if (!excess.empty()) {
+      return resource_exhausted_error(prefix_ + "graph matcher budget exceeded: " + excess);
     }
     return {};
   }
@@ -425,6 +467,18 @@ const std::vector<GraphPortBinding>& GraphRevision::outputs() const noexcept {
 const std::vector<std::size_t>& GraphRevision::topological_order() const noexcept {
   return data_->topological_order;
 }
+const MatcherBudget& GraphRevision::matcher_budget() const noexcept {
+  return data_->matcher_budget;
+}
+MatcherBudget GraphRevision::matcher_demand() const noexcept {
+  MatcherBudget demand;
+  for (const GraphNode& node : data_->nodes) {
+    for (const InputGroupSpec& spec : node.input_groups) {
+      demand = detail::add_demand(demand, detail::group_demand(spec));
+    }
+  }
+  return demand;
+}
 
 const GraphNode* GraphRevision::find_node(std::string_view id) const noexcept {
   for (const GraphNode& node : data_->nodes) {
@@ -441,7 +495,7 @@ GraphBuilder::GraphBuilder(std::string name, const NodeRegistry& registry)
     : name_(std::move(name)), registry_(&registry) {}
 
 GraphBuilder::GraphBuilder(const GraphRevision& base, const NodeRegistry& registry)
-    : name_(base.name()), registry_(&registry) {
+    : name_(base.name()), registry_(&registry), matcher_budget_(base.matcher_budget()) {
   const detail::GraphData& data = detail::GraphAccess::data(base);
   for (std::size_t i = 0; i < data.nodes.size(); ++i) {
     const GraphNode& node = data.nodes[i];
@@ -484,9 +538,14 @@ GraphBuilder& GraphBuilder::add_output(std::string name, OutputPortRef from,
   return *this;
 }
 
+GraphBuilder& GraphBuilder::set_matcher_budget(MatcherBudget budget) {
+  matcher_budget_ = budget;
+  return *this;
+}
+
 Status GraphBuilder::add_nodes(detail::Validator& validator) const {
   for (const PendingNode& pending : nodes_) {
-    GraphNode node{pending.id, pending.type_id, {}, pending.options};
+    GraphNode node{pending.id, pending.type_id, {}, pending.options, {}};
     NodeFactory factory = pending.factory;
     if (pending.descriptor.has_value()) {
       node.descriptor = *pending.descriptor;
@@ -528,6 +587,7 @@ Result<GraphRevision> GraphBuilder::build() const {
   FE_RETURN_IF_ERROR(add_nodes(validator));
   FE_RETURN_IF_ERROR(add_connections(validator));
   FE_RETURN_IF_ERROR(validator.check_inputs());
+  FE_RETURN_IF_ERROR(validator.check_budget(matcher_budget_));
   FE_RETURN_IF_ERROR(validator.order());
   return detail::GraphAccess::make(validator.finish(name_));
 }

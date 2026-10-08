@@ -23,6 +23,7 @@ struct GraphData {
   std::vector<GraphPortBinding> inputs;
   std::vector<GraphPortBinding> outputs;
   std::vector<std::size_t> topological_order;
+  MatcherBudget matcher_budget;
 };
 
 struct GraphAccess {

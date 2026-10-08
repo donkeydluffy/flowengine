@@ -27,6 +27,7 @@
 
 #include "flowengine/buffer.h"
 #include "flowengine/hooks.h"
+#include "flowengine/input_group.h"
 #include "flowengine/log.h"
 #include "flowengine/packet.h"
 #include "flowengine/status.h"
@@ -94,9 +95,11 @@ struct PortDescriptor {
   // explicit Transfer nodes).
   MemoryDomain memory_domain = MemoryDomain::HostHeap;
   TrafficClass traffic_class = TrafficClass::Data;
-  // Inputs only: a required input must be connected. Under this release's input rule (see
-  // ProcessContext) an activation needs a packet on it, while optional inputs contribute a
-  // packet when one is queued; A3 Input Groups refine this per group.
+  // Inputs only: a required input must be connected. In the implicit Input Group of a node
+  // type that declares no group (kDefaultInputGroup) it is also the port's role: Required
+  // ports are waited for, optional ones contribute a packet when one is queued. Declared
+  // groups set roles in InputGroupConfig::roles; a port whose role is Required must be
+  // connected as well.
   bool required = true;
   // Inputs only: whether several upstream edges are allowed, and how they combine.
   FanIn fan_in = FanIn::Single;
@@ -111,10 +114,10 @@ enum class ConcurrencyModel : std::uint8_t {
   // At most one activation at a time.
   InstanceSerial = 1,
   // Activations with the same key never overlap; different keys may run concurrently (up
-  // to max_inflight_per_node). Under this release's input rule the key is the stream_key
-  // header field of the first packet of the activation (lowest input port index), and
-  // source activations use key 0 (so a KeySerial source runs serially). Inputs are
-  // consumed in order, so a busy key at the head of a queue delays later keys.
+  // to max_inflight_per_node). The key is the MatchBundle key (MatchInfo::key: a hash of
+  // the key fields for ExactKey groups, otherwise the stream_key header field of the first
+  // packet in port order), and source activations use key 0 (so a KeySerial source runs
+  // serially). A bundle whose key is busy waits, and holds back the node's other bundles.
   KeySerial = 2,
   // At most `limit` concurrent activations.
   MaxConcurrency = 3,
@@ -188,6 +191,8 @@ struct NodeDescriptor {
   // Whether process() may block (I/O, waits). Blocking nodes are rejected on low-latency
   // execution domains unless the instance overrides it (FR-SCHED-006).
   bool may_block = false;
+  // Input Groups (PRD §10). Empty: one implicit group over all inputs (kDefaultInputGroup).
+  std::vector<InputGroupDescriptor> input_groups;
 
   // Index of the port with `id`, or kNoPort.
   std::size_t input_index(std::string_view id) const noexcept;
@@ -195,8 +200,10 @@ struct NodeDescriptor {
 };
 
 // Checks a descriptor for registration: well-formed type ID, well-formed port IDs unique
-// per direction, non-empty data types, FanIn::Single on outputs, and concurrency limits
-// >= 1 where they apply. Port IDs use letters, digits, '_' and '-'.
+// per direction, non-empty data types, FanIn::Single on outputs, concurrency limits >= 1
+// where they apply, and Input Groups (unique IDs, every input port in exactly one group,
+// default configurations valid and within the declared limits). Port and group IDs use
+// letters, digits, '_' and '-'.
 Status validate_descriptor(const NodeDescriptor& descriptor);
 
 // Immutable configuration snapshot handed to Node::configure (FR-NODE-011). A6 adds
@@ -252,12 +259,11 @@ class AsyncCompletion;
 // received it. Inputs are kept alive by the engine for the whole activation, including an
 // asynchronous one (FR-NODE-017).
 //
-// Input rule in this release (A3 replaces it with Input Groups and Matchers): an
-// activation is formed when every connected required input port has a queued packet; it
-// takes the oldest packet of each connected required port and of each connected optional
-// port that has one. A node whose input ports are all optional runs when any of them has
-// a packet. A node without input ports is a source: it is activated repeatedly until it
-// calls source_done() (a node whose optional inputs are all unconnected only gets flush()).
+// Inputs: every activation of a node with inputs is formed by one of its Input Groups
+// (see flowengine/input_group.h) and carries that group's MatchBundle: packets on the
+// group's ports (several per port for WindowJoin), described by match(). A node without
+// input ports is a source: it is activated repeatedly until it calls source_done() (a node
+// whose inputs are all unconnected only gets flush()).
 class ProcessContext {
  public:
   ProcessContext(const ProcessContext&) = delete;
@@ -274,7 +280,11 @@ class ProcessContext {
   // True for a flush() call, which carries no inputs.
   bool is_flush() const noexcept;
 
-  // Number of packets delivered on input port `port` (0 or 1 in this release).
+  // Group, trigger port and reason of this activation (group kNoInputGroup for sources
+  // and flush).
+  const MatchInfo& match() const noexcept;
+
+  // Number of packets delivered on input port `port`.
   std::size_t input_count(std::size_t port) const noexcept;
   // nullptr when absent.
   const Packet* input(std::size_t port, std::size_t index = 0) const noexcept;
@@ -324,6 +334,8 @@ class AsyncCompletion {
 
   bool valid() const noexcept { return state_ != nullptr; }
 
+  // As ProcessContext::match(); a default MatchInfo on an empty handle.
+  const MatchInfo& match() const noexcept;
   std::size_t input_count(std::size_t port) const noexcept;
   const Packet* input(std::size_t port, std::size_t index = 0) const noexcept;
   PacketRef input_ref(std::size_t port, std::size_t index = 0) const;

@@ -33,7 +33,9 @@ add_library(fe_core
   src/edge_queue.cpp
   src/engine.cpp
   src/graph.cpp
-  src/input_coordinator.cpp
+  src/input_group.cpp
+  src/input_group_matchers.cpp
+  src/input_group_runtime.cpp
   src/instance.cpp
   src/log.cpp
   src/node.cpp

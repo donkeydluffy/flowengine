@@ -22,6 +22,7 @@
 #include "flowengine/buffer.h"
 #include "flowengine/graph.h"
 #include "flowengine/hooks.h"
+#include "flowengine/input_group.h"
 #include "flowengine/node.h"
 #include "flowengine/packet.h"
 #include "flowengine/status.h"
@@ -65,6 +66,9 @@ struct EngineOptions {
   // up to 256 MiB per payload. A restore the pool cannot serve fails the run with a
   // status naming the edge.
   BufferPool spill_pool;
+  // Engine-wide bound on group buffers (FR-MATCH-023): instantiate() reserves each graph's
+  // GraphRevision::matcher_demand() against it until the instance is destroyed.
+  MatcherBudget matcher_budget;
 };
 
 struct EngineCapabilities {
@@ -161,7 +165,8 @@ struct RunStats {
   std::uint64_t run_id = 0;
   // Process and flush activations that ran.
   std::uint64_t activations = 0;
-  // Packets left in queues (never consumed) or discarded by cancellation/failure.
+  // Packets left in edge queues or Input Group buffers (never consumed) or discarded by
+  // cancellation/failure.
   std::uint64_t unconsumed_packets = 0;
   std::int64_t duration_ns = 0;
 };
@@ -191,11 +196,13 @@ class GraphInstance {
   ~GraphInstance();
 
   // SingleShot mode: starts the nodes, feeds the request's input set, runs until no more
-  // activations are possible, flushes nodes in topological order, stops them and returns
-  // the collected outputs. Fails with the first error of the run (node failure, Fail
-  // policy, ...), Cancelled after cancel(), Aborted when sources can no longer make
-  // progress (e.g. backpressure from a node that never gets matching inputs), and
-  // FailedPrecondition when another run is active or the engine was destroyed.
+  // activations are possible and no Input Group timer is pending, then, node by node in
+  // topological order, closes the node's Input Groups (MatchReason::EndOfInput) and
+  // flushes it; finally stops the nodes and returns the collected outputs. Fails with the
+  // first error of the run (node failure, Fail policy, matcher policy, ...), Cancelled
+  // after cancel(), Aborted when sources can no longer make progress (e.g. backpressure
+  // from a node that never gets matching inputs), and FailedPrecondition when another run
+  // is active or the engine was destroyed.
   Result<SingleShotResult> run_single_shot(SingleShotRequest request);
 
   // Cancels the active run, if any. Thread-safe.
@@ -204,6 +211,8 @@ class GraphInstance {
   const GraphRevision& revision() const noexcept;
   // Metrics of every edge, including graph input/output edges.
   std::vector<EdgeMetrics> edge_metrics() const;
+  // Metrics of every Input Group of every node (FR-MATCH-024), in node order.
+  std::vector<InputGroupMetrics> input_group_metrics() const;
   // Metrics of the private threads of DedicatedThread nodes.
   std::vector<DomainMetrics> dedicated_domain_metrics() const;
 
@@ -233,7 +242,9 @@ class Engine {
 
   // Creates the graph's nodes and runs Configure, Prepare, InitializeState and Warmup.
   // NotFound for an unknown execution domain, FailedPrecondition for a blocking node on a
-  // low-latency domain, or the first lifecycle failure (prefixed with the node ID).
+  // low-latency domain, ResourceExhausted when the graph's matcher demand does not fit the
+  // engine's remaining MatcherBudget, or the first lifecycle failure (prefixed with the
+  // node ID).
   Result<std::unique_ptr<GraphInstance>> instantiate(const GraphRevision& graph);
 
   // instantiate() + GraphInstance::run_single_shot() + destruction of the instance.
