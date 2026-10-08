@@ -519,7 +519,8 @@ class GraphInstance {
   Result<RunResult> run_finite_batch(RunOptions options);
 
   // Run control; each returns at once (FailedPrecondition when no run is active, for a
-  // SingleShot run, or when the run is stopping; a request already in effect is a no-op).
+  // SingleShot run, when the run is stopping, or for pause/resume/drain while a Warm config
+  // transaction holds the run paused; a request already in effect is a no-op).
   //   pause()   Running/Draining/Drained -> Pausing -> Paused: no new activations.
   //   resume()  Pausing/Paused/Draining/Drained -> Running.
   //   drain()   Running/Pausing/Paused -> Draining -> Drained: sources are no longer

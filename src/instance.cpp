@@ -779,6 +779,24 @@ bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int6
   return true;
 }
 
+void InstanceCore::drop_unrun_locked(ActivationState& state) {
+  state.finished = true;
+  state.inputs.clear();
+  if (state.kind == ActivationKind::Snapshot) {
+    CheckpointBuild& build = *state.checkpoint;
+    --build.outstanding;
+    {
+      const std::scoped_lock build_lock(build.mutex);
+      if (build.error.ok()) {
+        build.error = Status(StatusCode::Aborted, "the run ended before node '" +
+                                                      nodes_[state.node]->id + "' was snapshotted");
+      }
+    }
+    state_cv_.notify_all();
+  }
+  release_slot_locked(state);
+}
+
 void InstanceCore::release_slot_locked(const ActivationState& state) {
   NodeRuntime& node = *nodes_[state.node];
   --node.in_flight;
@@ -811,9 +829,7 @@ void InstanceCore::fail_locked(Status status) {
   for (const auto& domain : domains_used_) {
     std::vector<ReadyItem> purged = domain->purge(this);
     for (const ReadyItem& item : purged) {
-      item.state->finished = true;
-      item.state->inputs.clear();
-      release_slot_locked(*item.state);
+      drop_unrun_locked(*item.state);
     }
   }
   const std::int64_t now = monotonic_ns();
@@ -871,9 +887,7 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
   {
     const std::scoped_lock lock(mutex_);
     if (cancelled()) {
-      state->finished = true;  // dequeued after cancellation: never runs
-      state->inputs.clear();
-      release_slot_locked(*state);
+      drop_unrun_locked(*state);  // dequeued after cancellation: never runs
       return;
     }
     const NodeRuntime& runtime = *nodes_[state->node];

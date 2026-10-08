@@ -461,6 +461,22 @@ TEST_CASE("Hot updates apply atomically across nodes at each effect boundary") {
     REQUIRE(fe_test::wait_count(chain.probe, chain.probe.count() + 10));
     check_consistent_switch(chain.stop());
   }
+  SUBCASE("a boundary not reached before the run ends takes effect when it ends") {
+    Chain chain;
+    chain.start();
+    fe::ConfigTransaction txn = fe_test::gains(1, 2, 3, fe::EffectBoundary::NamedBarrier);
+    txn.barrier_name = "never";
+    REQUIRE(chain.instance->commit_config(txn).ok());
+    const std::vector<Seen> seen = chain.stop();
+    for (const Seen& s : seen) {
+      CHECK(s.epoch == 1);
+    }
+    CHECK(chain.instance->wait_config(2, 0).ok());
+    const auto provenance = chain.instance->config_provenance("a");
+    REQUIRE(provenance.ok());
+    CHECK((*provenance)[0].applied_epoch == 2);
+    CHECK(std::get<double>(*(*provenance)[0].current) == 2.0);
+  }
   SUBCASE("NextPacket: packets in flight keep the old values, new packets get the new ones") {
     Chain chain;
     chain.start();

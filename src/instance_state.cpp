@@ -408,7 +408,6 @@ Status InstanceCore::load_restore(const Manifest& manifest) {
       FE_RETURN_IF_ERROR(load_node_restore(node, *saved, paths[n]));
     }
   }
-  restored_ = true;
   return restore_groups();
 }
 

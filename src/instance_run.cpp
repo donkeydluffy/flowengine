@@ -843,6 +843,11 @@ Status InstanceCore::pause() {
   if (!control_api_ready_locked(error, "pause")) {
     return error;
   }
+  if (reconfiguring_) {
+    return failed_precondition_error("graph '" + graph_.name() +
+                                     "': pause: a Warm configuration "
+                                     "update is pausing the run");
+  }
   if (stopping_) {
     return failed_precondition_error("graph '" + graph_.name() + "': pause: the run is stopping");
   }
@@ -864,6 +869,11 @@ Status InstanceCore::resume() {
   if (!control_api_ready_locked(error, "resume")) {
     return error;
   }
+  if (reconfiguring_) {
+    return failed_precondition_error("graph '" + graph_.name() +
+                                     "': resume: a Warm configuration "
+                                     "update is pausing the run");
+  }
   if (stopping_) {
     return failed_precondition_error("graph '" + graph_.name() + "': resume: the run is stopping");
   }
@@ -883,6 +893,11 @@ Status InstanceCore::drain() {
   Status error;
   if (!control_api_ready_locked(error, "drain")) {
     return error;
+  }
+  if (reconfiguring_) {
+    return failed_precondition_error("graph '" + graph_.name() +
+                                     "': drain: a Warm configuration "
+                                     "update is pausing the run");
   }
   if (stopping_) {
     return failed_precondition_error("graph '" + graph_.name() + "': drain: the run is stopping");

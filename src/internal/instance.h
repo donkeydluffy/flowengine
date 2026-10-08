@@ -635,6 +635,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   void finalize_locked(ActivationState& state, const Status& status);
   void fail_locked(Status status);
   void release_slot_locked(const ActivationState& state);
+  // An activation that never ran (purged or dequeued after cancellation).
+  void drop_unrun_locked(ActivationState& state);
   Status annotate(std::size_t node, std::string_view what, const Status& status) const;
 
   GraphRevision graph_;
@@ -746,7 +748,6 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Checkpoints in progress by barrier id, and the last checkpoint id.
   std::map<std::uint64_t, std::shared_ptr<CheckpointBuild>> checkpoints_;
   std::uint64_t next_checkpoint_ = 0;
-  bool restored_ = false;
 
   // Operations (guarded by `op_mutex_`, never held with the instance lock).
   mutable std::mutex op_mutex_;
