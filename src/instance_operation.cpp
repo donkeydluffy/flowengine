@@ -1,0 +1,250 @@
+// Operations of a graph instance: invocation, permission and argument checks, audit records
+// (flowengine/operation.h, FR-OP-001..003).
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "flowengine/log.h"
+#include "flowengine/node.h"
+#include "flowengine/operation.h"
+#include "flowengine/status.h"
+
+#include "internal/clock.h"
+#include "internal/config_resolve.h"
+#include "internal/instance.h"
+
+namespace fe {
+namespace detail {
+namespace {
+
+std::int64_t wall_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+const OperationDescriptor* find_operation(const NodeDescriptor& descriptor, std::string_view id) {
+  for (const OperationDescriptor& operation : descriptor.operations) {
+    if (operation.id == id) {
+      return &operation;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+Result<OperationRecord> InstanceCore::invoke_operation(OperationRequest request) {
+  const std::string where = "graph '" + graph_.name() + "': node '" + request.node + "'";
+  std::size_t index = kNoIndex;
+  for (std::size_t n = 0; n < nodes_.size(); ++n) {
+    if (nodes_[n]->role == NodeRole::User && nodes_[n]->id == request.node) {
+      index = n;
+    }
+  }
+  if (index == kNoIndex) {
+    return not_found_error("graph '" + graph_.name() + "': no node '" + request.node + "'");
+  }
+  NodeRuntime& node = *nodes_[index];
+  const OperationDescriptor* spec = find_operation(node.descriptor, request.operation);
+  if (spec == nullptr) {
+    return not_found_error(where + " (type " + node.descriptor.type_id + ") has no operation '" +
+                           request.operation + "'");
+  }
+  if (!spec->permission.empty() && std::find(request.permissions.begin(), request.permissions.end(),
+                                             spec->permission) == request.permissions.end()) {
+    return Status(
+        StatusCode::PermissionDenied,
+        where + ": operation '" + spec->id + "' needs permission '" + spec->permission + "'");
+  }
+  const std::string what = where + ": operation '" + spec->id + "'";
+  FE_ASSIGN_OR_RETURN(ParamSet args, resolve_arguments(spec->params, request.args,
+                                                       environment_.secret_resolver, what));
+
+  auto call = std::make_shared<OperationCall>();
+  call->instance_id = node.id;
+  call->operation = spec->id;
+  call->args = std::move(args);
+  call->hooks = &environment_.hooks;
+  std::uint64_t run_id = 0;
+  {
+    const std::scoped_lock lock(mutex_);
+    call->config = node.config;
+    run_id = run_active_ ? run_id_ : 0;
+  }
+
+  OperationRecord record;
+  const std::string dedupe_key = request.idempotency_key.empty()
+                                     ? std::string()
+                                     : node.id + "\n" + spec->id + "\n" + request.idempotency_key;
+  {
+    const std::scoped_lock lock(op_mutex_);
+    if (ops_closed_) {
+      return failed_precondition_error(where + ": the graph instance is being destroyed");
+    }
+    if (!dedupe_key.empty()) {
+      const auto it = op_keys_.find(dedupe_key);
+      if (it != op_keys_.end()) {
+        return op_records_.at(it->second);
+      }
+    }
+    record.id = ++next_operation_;
+    record.caller = request.caller;
+    record.run_id = run_id;
+    record.node = node.id;
+    record.operation = spec->id;
+    record.param_digest = param_digest(spec->params, request.args);
+    record.param_summary = param_summary(spec->params, request.args);
+    record.idempotency_key = request.idempotency_key;
+    record.started_ns = wall_ns();
+    op_records_[record.id] = record;
+    if (!dedupe_key.empty()) {
+      op_keys_[dedupe_key] = record.id;
+    }
+  }
+  log(LogLevel::Info, "operation",
+      "#" + std::to_string(record.id) + " " + node.id + "." + spec->id + " invoked by '" +
+          request.caller + "' run " + std::to_string(run_id) + " args{" + record.param_summary +
+          "} digest " + record.param_digest);
+
+  const std::uint64_t id = record.id;
+  Node* target = node.node.get();
+  auto run = [this, call, id, target, what] {
+    OperationContext ctx = OperationAccess::context(call.get());
+    const Status status = target->invoke(ctx);
+    OperationRecord done;
+    {
+      const std::scoped_lock lock(op_mutex_);
+      OperationRecord& entry = op_records_[id];
+      entry.ended_ns = wall_ns();
+      entry.state = status.ok() ? OperationState::Succeeded : OperationState::Failed;
+      entry.status = status.ok() ? Status() : Status(status.code(), what + ": " + status.message());
+      entry.result = call->result;
+      done = entry;
+    }
+    op_cv_.notify_all();
+    log(status.ok() ? LogLevel::Info : LogLevel::Warn, "operation",
+        "#" + std::to_string(id) + " " + done.node + "." + done.operation + " " +
+            std::string(operation_state_name(done.state)) +
+            (status.ok() ? std::string() : ": " + done.status.message()));
+    return done;
+  };
+  if (spec->mode == OperationMode::Sync) {
+    return run();
+  }
+  const std::scoped_lock lock(op_mutex_);
+  if (ops_closed_) {
+    OperationRecord& entry = op_records_[id];
+    entry.ended_ns = wall_ns();
+    entry.state = OperationState::Failed;
+    entry.status = failed_precondition_error(where + ": the graph instance is being destroyed");
+    op_cv_.notify_all();
+    return entry;
+  }
+  op_threads_.emplace_back([run] { (void)run(); });
+  return record;
+}
+
+Result<OperationRecord> InstanceCore::watch_operation(std::uint64_t id, std::int64_t timeout_ns) {
+  std::unique_lock lock(op_mutex_);
+  if (op_records_.find(id) == op_records_.end()) {
+    return not_found_error("graph '" + graph_.name() + "': no operation invocation " +
+                           std::to_string(id));
+  }
+  const auto ended = [this, id] { return op_records_[id].state != OperationState::Running; };
+  if (timeout_ns < 0) {
+    op_cv_.wait(lock, ended);
+  } else if (!op_cv_.wait_for(lock, std::chrono::nanoseconds(timeout_ns), ended)) {
+    return Status(StatusCode::DeadlineExceeded, "graph '" + graph_.name() + "': operation " +
+                                                    std::to_string(id) + " is still running");
+  }
+  return op_records_[id];
+}
+
+std::vector<OperationRecord> InstanceCore::operation_audit() const {
+  const std::scoped_lock lock(op_mutex_);
+  std::vector<OperationRecord> records;
+  records.reserve(op_records_.size());
+  for (const auto& entry : op_records_) {
+    records.push_back(entry.second);
+  }
+  return records;
+}
+
+void InstanceCore::join_operations() noexcept {
+  std::vector<std::thread> threads;
+  {
+    const std::scoped_lock lock(op_mutex_);
+    ops_closed_ = true;
+    threads = std::move(op_threads_);
+  }
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+}
+
+}  // namespace detail
+
+std::string_view operation_mode_name(OperationMode mode) noexcept {
+  switch (mode) {
+    case OperationMode::Sync:
+      return "Sync";
+    case OperationMode::Async:
+      return "Async";
+  }
+  return "Unknown";
+}
+
+std::string_view operation_state_name(OperationState state) noexcept {
+  switch (state) {
+    case OperationState::Running:
+      return "Running";
+    case OperationState::Succeeded:
+      return "Succeeded";
+    case OperationState::Failed:
+      return "Failed";
+  }
+  return "Unknown";
+}
+
+std::string_view OperationContext::instance_id() const noexcept {
+  return call_->instance_id;
+}
+
+std::string_view OperationContext::operation() const noexcept {
+  return call_->operation;
+}
+
+const ParamSet& OperationContext::args() const noexcept {
+  return call_->args;
+}
+
+const ConfigSnapshot& OperationContext::config() const noexcept {
+  return *call_->config;
+}
+
+void OperationContext::set_result(std::string id, ParamValue value) {
+  call_->result.set(std::move(id), std::move(value));
+}
+
+void OperationContext::log(LogLevel level, std::string_view message) const noexcept {
+  LogRecord record;
+  record.level = level;
+  record.component = call_->instance_id;
+  record.message = message;
+  call_->hooks->log_sink_or_default().write(record);
+}
+
+Status Node::invoke(OperationContext& ctx) {
+  return Status(StatusCode::Unimplemented,
+                "operation '" + std::string(ctx.operation()) + "' is not implemented");
+}
+
+}  // namespace fe

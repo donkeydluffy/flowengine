@@ -134,11 +134,14 @@ class PhaseContext {
 
  private:
   friend struct detail::PhaseAccess;
-  PhaseContext(detail::PhaseServices* services, std::string_view node) noexcept
-      : services_(services), node_(node) {}
+  PhaseContext(detail::PhaseServices* services, std::string_view node,
+               std::uint64_t config_epoch) noexcept
+      : services_(services), node_(node), config_epoch_(config_epoch) {}
 
   detail::PhaseServices* services_ = nullptr;
   std::string_view node_;
+  // Recorded in published artifacts (ArtifactInfo::config_epoch).
+  std::uint64_t config_epoch_ = 0;
 };
 
 }  // namespace fe

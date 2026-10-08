@@ -54,11 +54,14 @@
 
 #include "flowengine/artifact.h"
 #include "flowengine/buffer.h"
+#include "flowengine/config.h"
 #include "flowengine/graph.h"
 #include "flowengine/hooks.h"
 #include "flowengine/input_group.h"
 #include "flowengine/node.h"
+#include "flowengine/operation.h"
 #include "flowengine/packet.h"
+#include "flowengine/state.h"
 #include "flowengine/status.h"
 
 namespace fe {
@@ -108,6 +111,31 @@ struct EngineOptions {
   // per-engine directory under the system temporary directory. Created on first use;
   // committed files outlive the engine (remove them with ArtifactCatalog::remove()).
   std::string artifact_directory;
+  // Resolves the SecretRefs of sensitive parameters (flowengine/config.h). Without it a
+  // sensitive parameter fails instantiation with FailedPrecondition. Called from the
+  // threads that instantiate graphs and commit transactions; must be thread-safe.
+  SecretResolver secret_resolver;
+  // Default state store of graph instances (checkpoints); null = one in-memory store per
+  // engine.
+  std::shared_ptr<StateStore> state_store;
+};
+
+// Per-instance options of Engine::instantiate().
+struct InstanceOptions {
+  // Deployment and Run Config layers of the override chain (flowengine/config.h). Every
+  // node ID must name a node of the graph (NotFound otherwise). A graph instance keeps
+  // the Run Config it was created with for all its runs.
+  DeploymentProfile deployment;
+  ConfigOverlay run_config;
+  // Project component of the state namespace (flowengine/state.h).
+  std::string project = "default";
+  // Store for checkpoints and restores; null = EngineOptions::state_store.
+  std::shared_ptr<StateStore> state_store;
+  // Location (CheckpointInfo::location) of a checkpoint in `state_store` to restore:
+  // nodes get its records in initialize_state(), Input Group buffers are refilled for the
+  // instance's first run, and the Config Epoch and runtime config values continue from it.
+  // Empty = fresh state.
+  std::string restore_from;
 };
 
 struct EngineCapabilities {
@@ -316,6 +344,8 @@ struct RunProgress {
   // Fraction of the dataset consumed in [0, 1], from the sources that report a total
   // (done sources count as complete); -1 when no source reports a total.
   double fraction = -1.0;
+  // The instance's Config Epoch (last committed transaction).
+  std::uint64_t config_epoch = 0;
 };
 
 // Called with every packet reaching a graph output, from an engine worker (calls for one
@@ -372,15 +402,6 @@ enum class BarrierState : std::uint8_t {
 
 std::string_view barrier_state_name(BarrierState state) noexcept;
 
-// Position of a source when a barrier was inserted after its output (the checkpointable
-// Source Offset / Frame Range, FR-MAIN-003; A6 stores it with snapshots).
-struct SourceCheckpoint {
-  std::string node;
-  SourceRecovery recovery = SourceRecovery::NotRecoverable;
-  bool has_position = false;
-  SourcePosition position;
-};
-
 struct BarrierInfo {
   std::uint64_t id = 0;
   std::string name;
@@ -397,6 +418,63 @@ struct BarrierInfo {
   // Why an Aborted barrier was aborted.
   std::string abort_reason;
 };
+
+// State of one node in a checkpoint (FR-STATE-003).
+struct NodeCheckpoint {
+  std::string node;
+  std::string type_id;
+  SemVer version;
+  std::string implementation_version;
+  StateKind state = StateKind::Stateless;
+  std::uint32_t state_schema_version = 1;
+  RecoveryCapability recovery = RecoveryCapability::None;
+  // The Config Epoch the node had switched to at the barrier.
+  std::uint64_t config_epoch = 0;
+  // State records the node wrote, and packets buffered in its Input Groups (matcher
+  // state, FR-MATCH-025).
+  std::size_t records = 0;
+  std::size_t buffered_packets = 0;
+};
+
+// Metadata of a consistent checkpoint (FR-STATE-003/010).
+struct CheckpointInfo {
+  // Instance-unique id and the requested name.
+  std::uint64_t id = 0;
+  std::string name;
+  // Key prefix in the state store; pass it as InstanceOptions::restore_from.
+  std::string location;
+  std::string graph;
+  std::uint64_t graph_revision = 0;
+  std::uint64_t run_id = 0;
+  // The instance's Config Epoch when the barrier was injected.
+  std::uint64_t config_epoch = 0;
+  // The barrier that delimits the checkpoint, and the Source Offsets / Frame Ranges
+  // recorded as it was inserted after each source.
+  std::uint64_t barrier_id = 0;
+  std::string barrier_name;
+  std::vector<SourceCheckpoint> sources;
+  // User nodes in graph order.
+  std::vector<NodeCheckpoint> nodes;
+  // Wall clock (system_clock since the epoch) when it completed, nanoseconds.
+  std::int64_t completed_ns = 0;
+  // The weakest RecoveryCapability of the nodes, and whether the whole graph is
+  // Exactly-Once (every node TransactionalIdempotent and every source able to resume,
+  // FR-STATE-012).
+  RecoveryCapability guarantee = RecoveryCapability::None;
+  bool exactly_once = false;
+};
+
+struct CheckpointRequest {
+  // Barrier name (letters, digits, '_', '-', '.'; empty = "checkpoint").
+  std::string name;
+  // Bound on the whole checkpoint, nanoseconds (kWaitForever = none). On expiry the
+  // checkpoint is abandoned (DeadlineExceeded) and its records removed.
+  std::int64_t timeout_ns = kWaitForever;
+};
+
+// Reads the metadata of the checkpoint at `location` (NotFound when absent, DataLoss when
+// corrupt).
+Result<CheckpointInfo> read_checkpoint(const StateStore& store, std::string_view location);
 
 namespace detail {
 class EngineCore;
@@ -485,6 +563,49 @@ class GraphInstance {
   // Metrics of the private threads of DedicatedThread nodes.
   std::vector<DomainMetrics> dedicated_domain_metrics() const;
 
+  // ---- Configuration (flowengine/config.h) ----
+
+  // The current Config Epoch (last committed transaction).
+  std::uint64_t config_epoch() const;
+  // Validates, prepares and commits a runtime config transaction (see flowengine/config.h).
+  // EpochConflict for a stale expected epoch, NotFound for an unknown node or parameter,
+  // InvalidArgument / OutOfRange for bad values or boundary options,
+  // RequiresNewGraphRevision when a Cold parameter changes, the refusing node's status
+  // (prefixed with its ID) when prepare_update() fails, FailedPrecondition when the run
+  // is stopping (Warm) or a secret cannot be resolved, ResourceExhausted when no barrier
+  // slot is free (NextFrameBarrier), DeadlineExceeded when a Warm drain overruns.
+  Result<ConfigCommit> commit_config(ConfigTransaction transaction);
+  // Waits until every node switched to `epoch` or later (OK), `timeout_ns` passed
+  // (DeadlineExceeded); InvalidArgument for an epoch not committed yet.
+  Status wait_config(std::uint64_t epoch, std::int64_t timeout_ns = kWaitForever);
+  // Value, layers and epochs of every declared parameter of node `node` (FR-CONFIG-024),
+  // in declaration order. NotFound for an unknown node.
+  Result<std::vector<ParamProvenance>> config_provenance(std::string_view node) const;
+
+  // ---- Operations (flowengine/operation.h) ----
+
+  // Invokes an operation: NotFound for an unknown node or operation, PermissionDenied when
+  // the caller lacks its permission, InvalidArgument / OutOfRange for bad arguments.
+  // Otherwise the invocation is recorded and its record returned: completed (Succeeded or
+  // Failed with the node's status) for Sync operations, Running for Async ones.
+  Result<OperationRecord> invoke_operation(OperationRequest request);
+  // Waits until invocation `id` ended (or `timeout_ns` passed: DeadlineExceeded) and returns
+  // its record; NotFound for an unknown id.
+  Result<OperationRecord> watch_operation(std::uint64_t id, std::int64_t timeout_ns = kWaitForever);
+  // Audit records of every invocation, by id (FR-OP-003).
+  std::vector<OperationRecord> operation_audit() const;
+
+  // ---- State (flowengine/state.h) ----
+
+  // Takes a consistent checkpoint of the active FiniteBatch or ContinuousStream run
+  // (FR-STATE-010): injects a barrier; as it is inserted after each source the source's
+  // position is recorded; where it aligns, the node's Input Group buffers are captured and
+  // snapshot() writes its state; once it reached every sink the metadata is written (the
+  // commit point) and returned. FailedPrecondition when no such run is active, the
+  // barrier's errors (inject_barrier), Aborted when the barrier was aborted, a node's
+  // snapshot() status, DeadlineExceeded on timeout; a failed checkpoint leaves no records.
+  Result<CheckpointInfo> checkpoint(CheckpointRequest request = {});
+
  private:
   friend class Engine;
   explicit GraphInstance(std::shared_ptr<detail::InstanceCore> core) noexcept;
@@ -516,14 +637,23 @@ class Engine {
   // engine's remaining MatcherBudget, or the first lifecycle failure (prefixed with the
   // node ID).
   Result<std::unique_ptr<GraphInstance>> instantiate(const GraphRevision& graph);
+  // As above, with deployment / run config overrides and state options. Also NotFound for
+  // an override naming an unknown node or parameter, InvalidArgument / OutOfRange for a
+  // value the schema rejects (or a missing value without default), the semantic
+  // validator's status, FailedPrecondition when a secret cannot be resolved, and for a
+  // restore: NotFound (no checkpoint), DataLoss (corrupt), FailedPrecondition (the
+  // checkpoint does not match the graph, or a node's state has no migration path).
+  Result<std::unique_ptr<GraphInstance>> instantiate(const GraphRevision& graph,
+                                                     InstanceOptions options);
 
   // instantiate() + GraphInstance::run_single_shot() + destruction of the instance.
   Result<SingleShotResult> run_single_shot(const GraphRevision& graph, SingleShotRequest request);
 
   // Starts a Run of `plan` (flowengine/run_plan.h) on a driver thread and returns at
   // once. InvalidArgument for request inputs naming an omitted phase, an unknown graph
-  // input or one fed by a Packets binding; FailedPrecondition once the engine is shutting
-  // down.
+  // input or one fed by a Packets binding; NotFound for a deployment / run config entry
+  // naming a node no phase graph has; FailedPrecondition once the engine is shutting
+  // down. Parameter values are checked when each phase is instantiated.
   Result<std::unique_ptr<Run>> start_run(const RunPlan& plan, RunRequest request);
   // start_run() + Run::wait().
   Result<PlanRunResult> run_plan(const RunPlan& plan, RunRequest request);

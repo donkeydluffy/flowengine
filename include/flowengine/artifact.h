@@ -69,6 +69,9 @@ struct ArtifactInfo {
   std::uint64_t size = 0;
   // 64-bit FNV-1a of the content.
   std::uint64_t checksum = 0;
+  // Config Epoch of the producing graph instance when the artifact was published
+  // (FR-CONFIG-022).
+  std::uint64_t config_epoch = 0;
 };
 
 namespace detail {

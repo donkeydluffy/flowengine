@@ -114,7 +114,7 @@ namespace fe {
 // ID of the implicit group of a node type that declares no Input Group. It contains every
 // input port in declaration order and uses ZipByOrder with PortRole::Required for ports
 // declaring `required` and PortRole::Optional for the others, MissingPolicy::Wait,
-// EpochRule::Ignore, WatermarkSource::None, max_packets = number of ports and
+// EpochRule::SameConfigEpoch, WatermarkSource::None, max_packets = number of ports and
 // max_bytes = 0 (it never holds more than one packet per port). This is the input rule of
 // earlier releases: an activation takes the oldest packet of every connected required
 // port and of each connected optional port that has one (fan-in edges merged by arrival).

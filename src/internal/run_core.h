@@ -127,6 +127,8 @@ class RunCore {
   };
 
   void drive();
+  // The request's deployment / run config entries for the nodes of phase `kind`'s graph.
+  InstanceOptions instance_options(PhaseKind kind) const;
   Entry take_entry(PhaseKind kind, std::uint32_t attempt);
   // Enters Preparing (current attempt, audit record).
   void enter(PhaseKind kind, std::uint32_t attempt, const Entry& entry);

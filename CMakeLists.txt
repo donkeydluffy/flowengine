@@ -29,6 +29,7 @@ add_library(fe_core
   src/buffer.cpp
   src/buffer_pool.cpp
   src/buffer_view.cpp
+  src/config.cpp
   src/copy_stats.cpp
   src/domain.cpp
   src/edge_queue.cpp
@@ -38,16 +39,22 @@ add_library(fe_core
   src/input_group_matchers.cpp
   src/input_group_runtime.cpp
   src/instance.cpp
+  src/instance_config.cpp
   src/instance_control.cpp
+  src/instance_operation.cpp
   src/instance_run.cpp
+  src/instance_state.cpp
   src/log.cpp
   src/node.cpp
   src/node_registry.cpp
   src/packet.cpp
+  src/packet_codec.cpp
   src/phase_context.cpp
   src/run.cpp
   src/run_plan.cpp
   src/spill_store.cpp
+  src/state.cpp
+  src/state_services.cpp
   src/status.cpp
   src/platform/aligned_alloc.cpp
 )

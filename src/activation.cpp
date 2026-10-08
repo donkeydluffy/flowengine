@@ -50,7 +50,8 @@ std::uint64_t ProcessContext::run_id() const noexcept {
 }
 
 PhaseContext ProcessContext::phase() const noexcept {
-  return detail::PhaseAccess::make(state_->instance->phase_services(), instance_id());
+  return detail::PhaseAccess::make(state_->instance->phase_services(), instance_id(),
+                                   config_epoch());
 }
 
 void ProcessContext::log(LogLevel level, std::string_view message) const noexcept {
@@ -59,6 +60,15 @@ void ProcessContext::log(LogLevel level, std::string_view message) const noexcep
   record.component = instance_id();
   record.message = message;
   hooks().log_sink_or_default().write(record);
+}
+
+const ConfigSnapshot& ProcessContext::config() const noexcept {
+  static const ConfigSnapshot kEmpty;
+  return state_->config != nullptr ? *state_->config : kEmpty;
+}
+
+std::uint64_t ProcessContext::config_epoch() const noexcept {
+  return config().epoch;
 }
 
 const MatchInfo& ProcessContext::match() const noexcept {
@@ -84,7 +94,7 @@ PacketRef ProcessContext::input_ref(std::size_t port, std::size_t index) const {
 }
 
 Status ProcessContext::emit(std::size_t port, Packet packet) {
-  return emit(port, std::make_shared<const Packet>(std::move(packet)));
+  return state_->instance->emit(*state_, port, std::move(packet));
 }
 
 Status ProcessContext::emit(std::size_t port, const PacketRef& packet) {
@@ -159,7 +169,7 @@ Status AsyncCompletion::emit(std::size_t port, Packet packet) {
   if (state_ == nullptr) {
     return no_activation();
   }
-  return emit(port, std::make_shared<const Packet>(std::move(packet)));
+  return state_->instance->emit(*state_, port, std::move(packet));
 }
 
 Status AsyncCompletion::emit(std::size_t port, const PacketRef& packet) {

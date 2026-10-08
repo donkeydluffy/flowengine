@@ -5,19 +5,29 @@
 //   Create            NodeFactory returns the object; it must not consume data yet.
 //   Configure         configure(): receives the immutable instance configuration.
 //   Prepare           prepare(): acquire private resources (pools, models).
-//   InitializeState   initialize_state(): start from empty state (A6 adds restore).
+//   InitializeState   initialize_state(): start from empty state, or restore the state
+//                     records of a checkpoint (InitializeStateContext::restoring()).
 //   Warmup            warmup(): optional work that produces no business output.
 //   Start             start(): called at the beginning of every run.
 //   Process           process(): one call per Activation; may complete asynchronously.
 //   Flush             flush(): drain internal windows/aggregates once the node's input
 //                     ended (every input edge delivered End-of-Stream, or a source called
 //                     source_done()); the engine then sends End-of-Stream downstream.
-//   Snapshot/Export   snapshot()/export_artifact(): declared here, driven from A6.
+//   Snapshot          snapshot(): write the node's state records when a checkpoint
+//                     barrier aligned at the node (GraphInstance::checkpoint()).
+//   Export            export_artifact(): declared here, driven by Finalize (milestone B).
 //   Stop              stop(): called at the end of every run that was started.
 //   Destroy           the destructor, when the graph instance is destroyed.
 //
 // Create..Warmup run once per graph instance; Start..Stop once per run. A failure in any
 // step before Start destroys every node created so far, in reverse creation order.
+//
+// Configuration (flowengine/config.h): configure() receives the resolved, schema-checked
+// parameter values (NodeConfig::values). Runtime config transactions call
+// prepare_update() (and abort_update() if the transaction aborts) and, for Warm changes,
+// apply_update() then warmup() while the graph is paused. Hot changes involve no call:
+// every activation runs with an immutable ConfigSnapshot (ProcessContext::config()), so a
+// node reads Hot parameters from there (or compares ProcessContext::config_epoch()).
 //
 // Run modes (FR-MAIN-001): SingleShot, FiniteBatch and ContinuousStream runs drive nodes
 // through exactly the same calls; a node never needs to know the mode it runs in.
@@ -35,14 +45,18 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "flowengine/buffer.h"
+#include "flowengine/config.h"
 #include "flowengine/hooks.h"
 #include "flowengine/input_group.h"
 #include "flowengine/log.h"
+#include "flowengine/operation.h"
 #include "flowengine/packet.h"
 #include "flowengine/phase_context.h"
+#include "flowengine/state.h"
 #include "flowengine/status.h"
 
 namespace fe {
@@ -203,7 +217,18 @@ struct SourcePosition {
   std::uint64_t total = 0;
 };
 
-// State classification (FR-NODE-020). Declarative in this release; A6 adds state stores.
+// Position of a source when a barrier was inserted after its output (the checkpointable
+// Source Offset / Frame Range, FR-MAIN-003), stored with checkpoints (FR-STATE-003).
+struct SourceCheckpoint {
+  std::string node;
+  SourceRecovery recovery = SourceRecovery::NotRecoverable;
+  bool has_position = false;
+  SourcePosition position;
+};
+
+// State classification (FR-NODE-020). Checkpoints call snapshot() on Checkpointable,
+// Persistent, Keyed and FinalizeCache nodes; Stateless and RunScoped nodes keep nothing
+// across a restore (RunScoped state is discarded when a run ends).
 enum class StateKind : std::uint8_t {
   Stateless = 0,
   RunScoped = 1,
@@ -241,6 +266,18 @@ struct NodeDescriptor {
   // A Run Plan phase whose graph contains a non-repeatable node is never retried
   // (FR-CLEAN-003, PhaseOptions::max_retries).
   bool repeatable = true;
+  // Parameter schema (FR-CONFIG-002) and the semantic validator run on the complete
+  // resolved values (FR-CONFIG-003, optional).
+  std::vector<ParamSpec> params;
+  ParamValidator validate_params;
+  // One-shot commands (FR-OP-001/002).
+  std::vector<OperationDescriptor> operations;
+  // Version of the state records snapshot() writes (>= 1), and the migrators from older
+  // versions (FR-STATE-013).
+  std::uint32_t state_schema_version = 1;
+  std::vector<StateMigrator> state_migrators;
+  // Delivery guarantee after a restore (FR-STATE-011).
+  RecoveryCapability recovery = RecoveryCapability::None;
 
   // Index of the port with `id`, or kNoPort.
   std::size_t input_index(std::string_view id) const noexcept;
@@ -250,24 +287,38 @@ struct NodeDescriptor {
 // Checks a descriptor for registration: well-formed type ID, well-formed port IDs unique
 // per direction, non-empty data types, FanIn::Single on outputs, concurrency limits >= 1
 // where they apply, and Input Groups (unique IDs, every input port in exactly one group,
-// default configurations valid and within the declared limits). Port and group IDs use
-// letters, digits, '_' and '-'.
+// default configurations valid and within the declared limits), the parameter schema
+// (validate_param_specs) and operation IDs, a state schema version >= 1 and migrators that
+// step forward (from < to <= state_schema_version). Port and group IDs use letters,
+// digits, '_' and '-'.
 Status validate_descriptor(const NodeDescriptor& descriptor);
 
-// Immutable configuration snapshot handed to Node::configure (FR-NODE-011). A6 adds
-// typed, schema-checked parameters alongside this flat parameter set.
+// Immutable configuration snapshot handed to Node::configure (FR-NODE-011).
 struct NodeConfig {
   std::string instance_id;
+  // Free-form parameters (NodeOptions::params), passed through unchecked.
   Metadata params;
+  // The declared parameters resolved along the override chain, schema-checked and
+  // semantically validated, secrets resolved (flowengine/config.h).
+  ParamSet values;
+  // The Config Epoch of `values`.
+  std::uint64_t config_epoch = 0;
 };
+
+namespace detail {
+class RestoreView;
+class SnapshotWriter;
+}  // namespace detail
 
 // Context for lifecycle calls other than process/flush.
 class LifecycleContext {
  public:
-  // `phase` is set by the engine when the graph runs as a Run Plan phase.
+  // `phase` is set by the engine when the graph runs as a Run Plan phase; `config` is the
+  // node's configuration in effect (an empty one when null).
   LifecycleContext(std::string_view instance_id, const RuntimeHooks& hooks,
-                   detail::PhaseServices* phase = nullptr) noexcept
-      : instance_id_(instance_id), hooks_(&hooks), phase_(phase) {}
+                   detail::PhaseServices* phase = nullptr,
+                   std::shared_ptr<const ConfigSnapshot> config = nullptr) noexcept
+      : instance_id_(instance_id), hooks_(&hooks), phase_(phase), config_(std::move(config)) {}
 
   std::string_view instance_id() const noexcept { return instance_id_; }
   // Engine services; use hooks().allocator etc. when creating pools in prepare().
@@ -276,23 +327,62 @@ class LifecycleContext {
   void log(LogLevel level, std::string_view message) const noexcept;
   // The Run Plan phase this graph instance executes (invalid outside of a Run).
   PhaseContext phase() const noexcept;
+  // The node's configuration in effect (values and Config Epoch).
+  const ConfigSnapshot& config() const noexcept;
 
  private:
   std::string_view instance_id_;
   const RuntimeHooks* hooks_;
   detail::PhaseServices* phase_;
+  std::shared_ptr<const ConfigSnapshot> config_;
 };
 
-// Passed to initialize_state; A6 adds state restore sources.
+// Passed to initialize_state: an empty start, or the restore of a checkpoint
+// (InstanceOptions::restore_from) whose records were migrated to the node type's
+// state_schema_version.
 class InitializeStateContext : public LifecycleContext {
  public:
-  using LifecycleContext::LifecycleContext;
+  InitializeStateContext(std::string_view instance_id, const RuntimeHooks& hooks,
+                         detail::PhaseServices* phase = nullptr,
+                         std::shared_ptr<const ConfigSnapshot> config = nullptr,
+                         const detail::RestoreView* restore = nullptr) noexcept
+      : LifecycleContext(instance_id, hooks, phase, std::move(config)), restore_(restore) {}
+
+  // True when the instance restores a checkpoint (even if this node saved no records).
+  bool restoring() const noexcept;
+  // The restored records (empty when not restoring).
+  const StateRecords& records() const noexcept;
+  // The record `name` of `stream_key`; nullptr when absent.
+  const StateBlob* record(std::string_view name, std::uint64_t stream_key = 0) const noexcept;
+  // Sources: the position recorded when the checkpoint barrier was inserted after the
+  // source, from which it resumes; nullptr when not restoring or not a source.
+  const SourceCheckpoint* source_position() const noexcept;
+  // Id of the restored checkpoint (0 when not restoring).
+  std::uint64_t checkpoint_id() const noexcept;
+
+ private:
+  const detail::RestoreView* restore_;
 };
 
-// Passed to snapshot (driven from A6).
+// Passed to snapshot when a checkpoint barrier aligned at the node: everything formed from
+// data before the barrier has been processed and no activation of the node is in flight.
 class SnapshotContext : public LifecycleContext {
  public:
-  using LifecycleContext::LifecycleContext;
+  SnapshotContext(std::string_view instance_id, const RuntimeHooks& hooks,
+                  detail::PhaseServices* phase = nullptr,
+                  std::shared_ptr<const ConfigSnapshot> config = nullptr,
+                  detail::SnapshotWriter* writer = nullptr) noexcept
+      : LifecycleContext(instance_id, hooks, phase, std::move(config)), writer_(writer) {}
+
+  // Writes state record `name` (letters, digits, '_', '-', '.') of `stream_key` (Keyed
+  // state) into the checkpoint, in this node's namespace; writing it again replaces it.
+  // FailedPrecondition outside of a checkpoint.
+  Status write_state(std::string_view name, StateBlob data, std::uint64_t stream_key = 0);
+  std::uint64_t checkpoint_id() const noexcept;
+  std::uint64_t barrier_id() const noexcept;
+
+ private:
+  detail::SnapshotWriter* writer_;
 };
 
 // Passed to export_artifact (driven from A6).
@@ -332,6 +422,11 @@ class ProcessContext {
   void log(LogLevel level, std::string_view message) const noexcept;
   // The Run Plan phase this activation belongs to (invalid outside of a Run).
   PhaseContext phase() const noexcept;
+  // The configuration this activation runs with, fixed when it was dispatched (see the
+  // effect boundaries in flowengine/config.h), and its Config Epoch, which the engine
+  // stamps on emitted packets whose epoch is unset.
+  const ConfigSnapshot& config() const noexcept;
+  std::uint64_t config_epoch() const noexcept;
 
   // True for a flush() call, which carries no inputs.
   bool is_flush() const noexcept;
@@ -471,8 +566,26 @@ class Node {
   // called source_done() / the run is stopping gracefully. Called once per run; not called
   // when the run was cancelled or failed first.
   virtual Status flush(ProcessContext& /*ctx*/) { return {}; }
+  // Writes the node's state into a checkpoint (Checkpointable, Persistent, Keyed and
+  // FinalizeCache nodes). A failure fails the checkpoint, not the run.
   virtual Status snapshot(SnapshotContext& /*ctx*/) { return {}; }
   virtual Status export_artifact(ArtifactContext& /*ctx*/) { return {}; }
+  // A config transaction patches this node: check the new values against resources and
+  // stage what apply needs; a non-OK status aborts the whole transaction. Called on the
+  // committing thread, possibly concurrently with process() (must be thread-safe).
+  virtual Status prepare_update(const ConfigUpdate& /*update*/) { return {}; }
+  // The transaction aborted after prepare_update() succeeded: drop what was staged. Same
+  // threading as prepare_update().
+  virtual void abort_update(const ConfigUpdate& /*update*/) noexcept {}
+  // Warm transactions: apply the update while the graph is paused (no activation of any
+  // node in flight); warmup() follows. A failure fails the active run.
+  virtual Status apply_update(LifecycleContext& /*ctx*/, const ConfigUpdate& /*update*/) {
+    return {};
+  }
+  // Runs a declared operation (flowengine/operation.h). Called on the invoking thread
+  // (Sync) or an engine thread (Async), possibly concurrently with process() and other
+  // invocations: must be thread-safe. A non-OK status fails the invocation only.
+  virtual Status invoke(OperationContext& ctx);
   // The run was cancelled or failed, or one of this node's calls or deferred activations
   // overran its timeout: abandon outstanding work quickly (still completing its handles).
   // Called without engine locks held, possibly concurrently with any other call of this

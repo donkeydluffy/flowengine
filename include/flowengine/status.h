@@ -29,6 +29,10 @@ enum class StatusCode : std::uint32_t {  // NOLINT(performance-enum-size)
   Internal = 13,
   Unavailable = 14,
   DataLoss = 15,
+  // A config transaction's expected Config Epoch is not the current one (FR-CONFIG-021).
+  EpochConflict = 16,
+  // A change that needs a new Graph Revision (a Cold parameter, FR-CONFIG-012).
+  RequiresNewGraphRevision = 17,
 };
 
 // Returns a stable, human-readable name such as "ResourceExhausted".

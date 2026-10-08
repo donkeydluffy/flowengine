@@ -148,6 +148,7 @@ void InstanceCore::destroy_nodes() noexcept {
   if (controller.joinable()) {
     controller.join();
   }
+  join_operations();
   for (const auto& node : nodes_) {
     if (node->dedicated) {
       node->domain->stop();
@@ -542,6 +543,10 @@ Status InstanceCore::begin_run_locked(RunMode mode,
   if (busy_) {
     return failed_precondition_error("graph '" + graph_.name() + "': a run is already active");
   }
+  if (reconfiguring_) {
+    return failed_precondition_error("graph '" + graph_.name() +
+                                     "': a Warm configuration update is being applied");
+  }
   for (const auto& entry : inputs) {
     const auto& bindings = graph_.inputs();
     if (std::none_of(bindings.begin(), bindings.end(), [&](const GraphPortBinding& binding) {
@@ -703,6 +708,8 @@ RunResult InstanceCore::end_run(std::unique_lock<std::mutex>& lock, std::int64_t
   open_deferred_.clear();
   abort_barriers_locked(run_status_.ok() ? std::string("the run ended")
                                          : "the run ended: " + run_status_.to_string());
+  // Nodes that have not reached their effect boundary switch now (flowengine/config.h).
+  apply_all_config_locked();
   Status status = run_status_;
   // The stop mode follows why the run ended, not the status code: a node may fail with
   // a Cancelled-coded status without anyone stopping the run.
@@ -1044,6 +1051,7 @@ RunProgress InstanceCore::progress_locked(std::int64_t now) const {
   progress.sink_packets = sink_packets_;
   progress.finished_nodes = finished_nodes_;
   progress.nodes = nodes_.size();
+  progress.config_epoch = config_epoch_;
   double done = 0.0;
   double total = 0.0;
   for (const std::size_t n : sources_) {
@@ -1084,6 +1092,12 @@ RunProgress InstanceCore::progress() const {
 
 Result<std::uint64_t> InstanceCore::inject_barrier(const std::string& name) {
   const std::scoped_lock lock(mutex_);
+  FE_ASSIGN_OR_RETURN(const std::uint64_t id, inject_barrier_locked(name));
+  drain_locked();
+  return id;
+}
+
+Result<std::uint64_t> InstanceCore::inject_barrier_locked(const std::string& name) {
   Status error;
   if (!control_api_ready_locked(error, "inject_barrier")) {
     return error;
@@ -1110,6 +1124,15 @@ Result<std::uint64_t> InstanceCore::inject_barrier(const std::string& name) {
   record.info.sinks_total = sinks_;
   record.packet = std::make_shared<const Packet>(make_barrier(id, name));
   record.reached.assign(nodes_.size(), false);
+  // Config transactions waiting for a barrier of this name switch at this one.
+  for (const auto& runtime : nodes_) {
+    for (PendingConfig& config : runtime->pending_config) {
+      if (config.boundary == EffectBoundary::NamedBarrier && config.barrier == 0 &&
+          config.barrier_name == name) {
+        config.barrier = id;
+      }
+    }
+  }
   for (const std::size_t n : sources_) {
     NodeRuntime& node = *nodes_[n];
     SourceCheckpoint checkpoint;
@@ -1133,7 +1156,7 @@ Result<std::uint64_t> InstanceCore::inject_barrier(const std::string& name) {
       barrier_reached_locked(id, n);
     }
   }
-  drain_locked();
+  // The caller drains the worklist once it registered what depends on the barrier.
   notify_controller_locked();
   return id;
 }

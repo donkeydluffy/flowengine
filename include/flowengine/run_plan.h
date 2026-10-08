@@ -330,6 +330,11 @@ struct RunRequest {
   // fed by a Packets binding cannot be given here.
   std::map<PhaseKind, std::map<std::string, std::vector<Packet>>> inputs;
   RunEventCallback on_event;
+  // Deployment and Run Config layers of the override chain (flowengine/config.h), applied
+  // to every phase graph: entries for a node ID apply to the phases whose graph has that
+  // node; a node ID no phase graph has fails start_run() with NotFound.
+  DeploymentProfile deployment;
+  ConfigOverlay run_config;
 };
 
 // Aggregate result of a Run (FR-RUN-004, FR-FINAL-006).

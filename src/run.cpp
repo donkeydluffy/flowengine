@@ -151,6 +151,23 @@ RunCore::~RunCore() {
   join();
 }
 
+InstanceOptions RunCore::instance_options(PhaseKind kind) const {
+  const GraphRevision& graph = plan_.phase(kind)->graph;
+  InstanceOptions options;
+  options.deployment.name = request_.deployment.name;
+  for (const auto& entry : request_.deployment.params) {
+    if (graph.find_node(entry.first) != nullptr) {
+      options.deployment.params.insert(entry);
+    }
+  }
+  for (const auto& entry : request_.run_config) {
+    if (graph.find_node(entry.first) != nullptr) {
+      options.run_config.insert(entry);
+    }
+  }
+  return options;
+}
+
 void RunCore::start() {
   driver_ = std::thread([this] { drive(); });
 }
@@ -678,7 +695,8 @@ RunCore::Attempt RunCore::run_attempt(PhaseKind kind, std::uint32_t attempt) {
   const std::shared_ptr<PhaseServices>& services = entry.services;
   std::shared_ptr<InstanceCore>& instance = entry.instance;
   if (instance == nullptr) {
-    Result<std::shared_ptr<InstanceCore>> created = engine_->instantiate(phase.graph, services);
+    Result<std::shared_ptr<InstanceCore>> created =
+        engine_->instantiate(phase.graph, services, instance_options(kind));
     if (!created.ok()) {
       if (engine_->shutting_down()) {
         services->request_cancel(CancelReason::Shutdown);
@@ -998,7 +1016,7 @@ Status RunCore::deploy_next(PhaseKind next, const PhaseResult& candidate,
   }
   auto services = std::make_shared<PhaseServices>(std::move(inputs->setup));
   Result<std::shared_ptr<InstanceCore>> created =
-      engine_->instantiate(plan_.phase(next)->graph, services);
+      engine_->instantiate(plan_.phase(next)->graph, services, instance_options(next));
   if (!created.ok()) {
     services->close();
     rollback(next, 1, *services);
@@ -1260,6 +1278,17 @@ Result<std::unique_ptr<Run>> Engine::start_run(const RunPlan& plan, RunRequest r
         return invalid_argument_error("run request: input '" + input.first + "' of phase " +
                                       std::string(phase_kind_name(phase_inputs.first)) +
                                       " is fed by a packet binding");
+      }
+    }
+  }
+  for (const ConfigOverlay* overlay : {&request.deployment.params, &request.run_config}) {
+    for (const auto& entry : *overlay) {
+      const std::vector<PhaseKind> kinds = plan.phases();
+      if (std::none_of(kinds.begin(), kinds.end(), [&](PhaseKind kind) {
+            return plan.phase(kind)->graph.find_node(entry.first) != nullptr;
+          })) {
+        return not_found_error("run request: no phase graph has a node '" + entry.first +
+                               "' to configure");
       }
     }
   }

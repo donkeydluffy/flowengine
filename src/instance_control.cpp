@@ -162,7 +162,10 @@ bool InstanceCore::try_settle_locked(std::size_t n, std::int64_t now) {
     return false;
   }
   if (node.is_source && !node.pending_barriers.empty()) {
-    inject_source_barrier_locked(n);
+    // A checkpoint barrier first captures the source's state (snapshot activation).
+    if (!capture_checkpoint_locked(n, node.pending_barriers.front())) {
+      inject_source_barrier_locked(n);
+    }
     return true;
   }
   if (node.phase == NodePhase::Flushing) {
@@ -176,6 +179,10 @@ bool InstanceCore::try_settle_locked(std::size_t n, std::int64_t now) {
       return true;
     }
     if (park_barrier_bundle_locked(n)) {
+      return true;
+    }
+    // Everything before the barrier was processed: a checkpoint captures the node now.
+    if (capture_checkpoint_locked(n, node.aligning_barrier)) {
       return true;
     }
     forward_barrier_locked(n, /*forward=*/true);
@@ -219,6 +226,7 @@ void InstanceCore::finish_node_locked(std::size_t n) {
   NodeRuntime& node = *nodes_[n];
   node.phase = NodePhase::Finished;
   ++finished_nodes_;
+  capture_finished_locked(n);
   forward_control_locked(n, end_of_stream_);
   if (node.is_sink) {
     sink_finished_locked(n);
@@ -295,6 +303,9 @@ bool InstanceCore::park_barrier_bundle_locked(std::size_t n) {
 void InstanceCore::forward_barrier_locked(std::size_t n, bool forward) {
   NodeRuntime& node = *nodes_[n];
   const std::uint64_t id = node.aligning_barrier;
+  if (forward) {
+    config_at_barrier_locked(n, id);
+  }
   if (!forward) {
     // Dropped (aborted barrier).
   } else if (node.is_sink) {
@@ -330,6 +341,8 @@ void InstanceCore::inject_source_barrier_locked(std::size_t n) {
       checkpoint.position = node.position;
     }
   }
+  // Packets the source emits after the barrier belong to the new configuration.
+  config_at_barrier_locked(n, id);
   if (node.is_sink) {
     barrier_reached_locked(id, n);
   } else {

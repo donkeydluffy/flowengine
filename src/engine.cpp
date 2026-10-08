@@ -45,15 +45,16 @@ void EngineCore::start() {
 }
 
 Result<std::shared_ptr<InstanceCore>> EngineCore::instantiate(
-    const GraphRevision& graph, std::shared_ptr<PhaseServices> services) {
+    const GraphRevision& graph, std::shared_ptr<PhaseServices> services, InstanceOptions options) {
   {
     const std::scoped_lock lock(mutex_);
     if (shut_down_) {
       return failed_precondition_error("the engine is shutting down");
     }
   }
-  FE_ASSIGN_OR_RETURN(std::shared_ptr<InstanceCore> instance,
-                      InstanceCore::create(graph, environment_, std::move(services)));
+  FE_ASSIGN_OR_RETURN(
+      std::shared_ptr<InstanceCore> instance,
+      InstanceCore::create(graph, environment_, std::move(services), std::move(options)));
   const std::scoped_lock lock(mutex_);
   instances_.erase(std::remove_if(instances_.begin(), instances_.end(),
                                   [](const auto& weak) { return weak.expired(); }),
@@ -282,6 +283,9 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
   environment.spill_prefix =
       detail::engine_path(options.spill_directory, "fe-spill", options.hooks);
   environment.matcher_budget = std::make_shared<detail::MatcherBudgetPool>(options.matcher_budget);
+  environment.secret_resolver = std::move(options.secret_resolver);
+  environment.state_store =
+      options.state_store != nullptr ? std::move(options.state_store) : make_memory_state_store();
   if (options.spill_pool.valid()) {
     environment.spill_pool = std::move(options.spill_pool);
   } else {
@@ -297,8 +301,13 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
 }
 
 Result<std::unique_ptr<GraphInstance>> Engine::instantiate(const GraphRevision& graph) {
+  return instantiate(graph, InstanceOptions{});
+}
+
+Result<std::unique_ptr<GraphInstance>> Engine::instantiate(const GraphRevision& graph,
+                                                           InstanceOptions options) {
   FE_ASSIGN_OR_RETURN(std::shared_ptr<detail::InstanceCore> instance,
-                      core_->instantiate(graph, nullptr));
+                      core_->instantiate(graph, nullptr, std::move(options)));
   return std::unique_ptr<GraphInstance>(new GraphInstance(std::move(instance)));
 }
 
@@ -410,6 +419,38 @@ std::vector<InputGroupMetrics> GraphInstance::input_group_metrics() const {
 
 std::vector<DomainMetrics> GraphInstance::dedicated_domain_metrics() const {
   return core_->dedicated_domain_metrics();
+}
+
+std::uint64_t GraphInstance::config_epoch() const {
+  return core_->config_epoch();
+}
+
+Result<ConfigCommit> GraphInstance::commit_config(ConfigTransaction transaction) {
+  return core_->commit_config(std::move(transaction));
+}
+
+Status GraphInstance::wait_config(std::uint64_t epoch, std::int64_t timeout_ns) {
+  return core_->wait_config(epoch, timeout_ns);
+}
+
+Result<std::vector<ParamProvenance>> GraphInstance::config_provenance(std::string_view node) const {
+  return core_->config_provenance(node);
+}
+
+Result<OperationRecord> GraphInstance::invoke_operation(OperationRequest request) {
+  return core_->invoke_operation(std::move(request));
+}
+
+Result<OperationRecord> GraphInstance::watch_operation(std::uint64_t id, std::int64_t timeout_ns) {
+  return core_->watch_operation(id, timeout_ns);
+}
+
+std::vector<OperationRecord> GraphInstance::operation_audit() const {
+  return core_->operation_audit();
+}
+
+Result<CheckpointInfo> GraphInstance::checkpoint(CheckpointRequest request) {
+  return core_->checkpoint(request);
 }
 
 }  // namespace fe

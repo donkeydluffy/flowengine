@@ -33,7 +33,8 @@ class EngineCore {
   void start();
   // `services` attaches the instance to a Run Plan phase attempt (may be null).
   Result<std::shared_ptr<InstanceCore>> instantiate(const GraphRevision& graph,
-                                                    std::shared_ptr<PhaseServices> services);
+                                                    std::shared_ptr<PhaseServices> services,
+                                                    InstanceOptions options = {});
   // Tracks a Run for shutdown; FailedPrecondition once the engine is shutting down.
   Status register_run(const std::shared_ptr<RunCore>& run);
   bool shutting_down() const;

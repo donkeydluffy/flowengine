@@ -64,6 +64,7 @@ class PhaseServices {
 
   // ---- PhaseContext ----
   std::uint64_t run_id() const noexcept { return setup_.run_id; }
+  std::uint64_t plan_revision() const noexcept { return setup_.plan_revision; }
   PhaseKind phase() const noexcept { return setup_.phase; }
   std::uint32_t attempt() const noexcept { return setup_.attempt; }
   const Status& failure() const noexcept { return setup_.failure; }
@@ -73,9 +74,11 @@ class PhaseServices {
 
   Status set_value(std::string_view key, MetadataValue value);
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node, then artifact name.
-  Status publish_artifact(std::string_view node, std::string_view name, BufferView data);
+  Status publish_artifact(std::string_view node, std::string_view name, BufferView data,
+                          std::uint64_t config_epoch = 0);
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node, then artifact name.
-  Result<std::string> create_file_artifact(std::string_view node, std::string_view name);
+  Result<std::string> create_file_artifact(std::string_view node, std::string_view name,
+                                           std::uint64_t config_epoch = 0);
   Status publish_file_artifact(std::string_view name);
   Status register_rollback(std::string description, RollbackAction action);
   Status add_device(std::string device);
@@ -113,11 +116,13 @@ class PhaseServices {
     bool published = false;
     std::uint64_t size = 0;
     std::uint64_t checksum = 0;
+    std::uint64_t config_epoch = 0;
   };
   struct MemoryCandidate {
     std::string node;
     BufferView data;
     std::uint64_t checksum = 0;
+    std::uint64_t config_epoch = 0;
   };
   struct Rollback {
     std::string description;
@@ -127,7 +132,8 @@ class PhaseServices {
   const ArtifactDecl* find_artifact_decl(std::string_view name) const noexcept;
   Status writable_locked() const;
   Status prepare_only_locked() const;
-  ArtifactInfo base_info(const ArtifactDecl& decl, const std::string& node) const;
+  ArtifactInfo base_info(const ArtifactDecl& decl, const std::string& node,
+                         std::uint64_t config_epoch) const;
 
   PhaseSetup setup_;
   std::atomic<CancelReason> cancel_{CancelReason::None};
@@ -148,8 +154,9 @@ class PhaseServices {
 };
 
 struct PhaseAccess {
-  static PhaseContext make(PhaseServices* services, std::string_view node) noexcept {
-    return {services, node};
+  static PhaseContext make(PhaseServices* services, std::string_view node,
+                           std::uint64_t config_epoch = 0) noexcept {
+    return {services, node, config_epoch};
   }
 };
 
