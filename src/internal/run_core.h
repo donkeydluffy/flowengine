@@ -118,13 +118,26 @@ class RunCore {
     const PhaseResult* result = nullptr;
   };
 
+  // What an attempt starts from: its services and inputs, and the instance Prepare's
+  // commit check deployed (first attempt only), or the binding error.
+  struct Entry {
+    std::shared_ptr<PhaseServices> services;
+    std::shared_ptr<InstanceCore> instance;
+    std::map<std::string, std::vector<Packet>> packets;
+    std::vector<std::string> versions;
+    Status error;
+  };
+
   void drive();
+  Entry take_entry(PhaseKind kind, std::uint32_t attempt);
+  // Enters Preparing (current attempt, audit record).
+  void enter(PhaseKind kind, std::uint32_t attempt, const Entry& entry);
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): phase, reason, trigger.
   void skip(PhaseKind kind, const std::string& why, const std::string& trigger);
   void execute_phase(PhaseKind kind);
   // Records a Failed or Canceled phase (the root cause for phases other than Cleanup).
-  void end_phase(PhaseKind kind, PhaseState state, const Status& status,
-                 const std::string& trigger, const std::string& detail);
+  void end_phase(PhaseKind kind, PhaseState state, const Status& status, const std::string& trigger,
+                 const std::string& detail);
   Attempt run_attempt(PhaseKind kind, std::uint32_t attempt);
   // Failure or cancel of an attempt, from its cancel token and graph run.
   Attempt classify(PhaseKind kind, const Status& status, const PhaseServices& services,
@@ -135,6 +148,12 @@ class RunCore {
                                 std::shared_ptr<const PreparedRunContext> prepared);
   GraphRun run_graph(PhaseKind kind, InstanceCore& instance, PhaseServices& services,
                      std::map<std::string, std::vector<Packet>> inputs);
+  // SingleShot blocks the driver: a watchdog thread enforces the phase timeout.
+  static GraphRun run_single_shot(const PhaseOptions& options, InstanceCore& instance,
+                                  PhaseServices& services,
+                                  std::map<std::string, std::vector<Packet>> inputs);
+  // Binds `binding` from `producer` into `inputs`; false when the source is unavailable.
+  static bool bind_input(const PhaseBinding& binding, const PhaseResult& producer, Inputs& inputs);
   bool stop_requested() const;
   // Validates, stages and commits the attempt's outputs (Prepare: also deploys the next
   // phase). `graph` holds the collected outputs.

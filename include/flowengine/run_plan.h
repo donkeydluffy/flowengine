@@ -201,11 +201,10 @@ struct PhaseBinding {
   // NOLINTBEGIN(bugprone-easily-swappable-parameters): producer pair, then consumer pair.
   static PhaseBinding value(PhaseKind from, std::string key, PhaseKind to, std::string name,
                             ValueType type, bool required = true);
-  static PhaseBinding artifact(PhaseKind from, std::string name, PhaseKind to,
-                               std::string target, const ArtifactDecl& expected,
-                               bool required = true);
-  static PhaseBinding packets(PhaseKind from, std::string output, PhaseKind to,
-                              std::string input, bool required = true);
+  static PhaseBinding artifact(PhaseKind from, std::string name, PhaseKind to, std::string target,
+                               const ArtifactDecl& expected, bool required = true);
+  static PhaseBinding packets(PhaseKind from, std::string output, PhaseKind to, std::string input,
+                              bool required = true);
   // NOLINTEND(bugprone-easily-swappable-parameters)
 };
 

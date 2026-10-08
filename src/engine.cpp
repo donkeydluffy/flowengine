@@ -20,8 +20,8 @@
 
 #include "internal/clock.h"
 #include "internal/domain.h"
-#include "internal/identifiers.h"
 #include "internal/engine_core.h"
+#include "internal/identifiers.h"
 #include "internal/instance.h"
 #include "internal/phase_services.h"
 #include "internal/run_core.h"
@@ -70,9 +70,9 @@ Status EngineCore::register_run(const std::shared_ptr<RunCore>& run) {
   if (shut_down_) {
     return failed_precondition_error("the engine is shutting down");
   }
-  runs_.erase(std::remove_if(runs_.begin(), runs_.end(),
-                             [](const auto& weak) { return weak.expired(); }),
-              runs_.end());
+  runs_.erase(
+      std::remove_if(runs_.begin(), runs_.end(), [](const auto& weak) { return weak.expired(); }),
+      runs_.end());
   runs_.push_back(run);
   return {};
 }
@@ -279,17 +279,17 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
     FE_RETURN_IF_ERROR(detail::validate_domain(domain));
     environment.domains.emplace(domain.name, std::make_shared<detail::Domain>(domain, false));
   }
-  environment.spill_prefix = detail::engine_path(options.spill_directory, "fe-spill", options.hooks);
+  environment.spill_prefix =
+      detail::engine_path(options.spill_directory, "fe-spill", options.hooks);
   environment.matcher_budget = std::make_shared<detail::MatcherBudgetPool>(options.matcher_budget);
   if (options.spill_pool.valid()) {
     environment.spill_pool = std::move(options.spill_pool);
   } else {
     FE_ASSIGN_OR_RETURN(environment.spill_pool, detail::default_spill_pool(options.hooks));
   }
-  std::string artifact_directory =
-      options.artifact_directory.empty()
-          ? detail::engine_path({}, "fe-artifacts", options.hooks)
-          : std::move(options.artifact_directory);
+  std::string artifact_directory = options.artifact_directory.empty()
+                                       ? detail::engine_path({}, "fe-artifacts", options.hooks)
+                                       : std::move(options.artifact_directory);
   auto core =
       std::make_shared<detail::EngineCore>(std::move(environment), std::move(artifact_directory));
   core->start();

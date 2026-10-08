@@ -1,4 +1,6 @@
 // RunPlan, RunPlanBuilder and plan validation (FR-RUN-001..003, FR-BIND-002).
+#include "flowengine/run_plan.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -17,7 +19,6 @@
 #include "flowengine/graph.h"
 #include "flowengine/node.h"
 #include "flowengine/phase_context.h"
-#include "flowengine/run_plan.h"
 #include "flowengine/status.h"
 
 #include "internal/identifiers.h"
@@ -226,9 +227,8 @@ std::uint64_t next_plan_revision() noexcept {
 }
 
 bool is_key(std::string_view text) noexcept {
-  return !text.empty() && std::all_of(text.begin(), text.end(), [](char c) {
-    return is_identifier_char(c) || c == '.';
-  });
+  return !text.empty() && std::all_of(text.begin(), text.end(),
+                                      [](char c) { return is_identifier_char(c) || c == '.'; });
 }
 
 std::string phase_text(PhaseKind kind) {
@@ -297,6 +297,12 @@ Status validate_options(const PhasePlan& phase) {
   return {};
 }
 
+// The plan of `kind`, or nullptr when the plan omits it.
+const PhasePlan* planned(const RunPlanData& data, PhaseKind kind) {
+  const auto& slot = data.phases[phase_index(kind)];
+  return slot.has_value() ? &*slot : nullptr;
+}
+
 // `producer` must be planned and run before `consumer`.
 Status check_order(const RunPlanData& data, PhaseKind producer, PhaseKind consumer,
                    const std::string& what) {
@@ -314,7 +320,7 @@ Status validate_conditions(const RunPlanData& data, const PhasePlan& phase) {
   for (const PhaseCondition& condition : phase.options.skip_if) {
     const std::string what = phase_text(phase.kind) + " skip condition";
     FE_RETURN_IF_ERROR(check_order(data, condition.phase, phase.kind, what));
-    const PhaseOptions& producer = data.phases[phase_index(condition.phase)]->options;
+    const PhaseOptions& producer = planned(data, condition.phase)->options;
     switch (condition.kind) {
       case ConditionKind::PhaseStateIs:
         if (!is_terminal(condition.state)) {
@@ -332,10 +338,10 @@ Status validate_conditions(const RunPlanData& data, const PhasePlan& phase) {
         }
         if (condition.kind == ConditionKind::ValueEquals &&
             value_type_of(condition.value) != decl->type) {
-          return invalid_argument_error(what + ": value '" + condition.key + "' is " +
-                                        std::string(value_type_name(decl->type)) +
-                                        ", the condition compares with " +
-                                        std::string(value_type_name(value_type_of(condition.value))));
+          return invalid_argument_error(
+              what + ": value '" + condition.key + "' is " +
+              std::string(value_type_name(decl->type)) + ", the condition compares with " +
+              std::string(value_type_name(value_type_of(condition.value))));
         }
         break;
       }
@@ -367,11 +373,12 @@ const PortDescriptor* graph_port(const GraphRevision& graph, std::string_view na
 
 Status validate_packet_binding(const RunPlanData& data, const PhaseBinding& binding,
                                const std::string& what) {
-  const PhasePlan& producer = *data.phases[phase_index(binding.from)];
-  const PhasePlan& consumer = *data.phases[phase_index(binding.to)];
+  const PhasePlan& producer = *planned(data, binding.from);
+  const PhasePlan& consumer = *planned(data, binding.to);
   if (producer.options.mode == RunMode::ContinuousStream) {
-    return invalid_argument_error(what + ": the producer runs ContinuousStream; bind its "
-                                         "results as an artifact instead of collected packets");
+    return invalid_argument_error(what +
+                                  ": the producer runs ContinuousStream; bind its "
+                                  "results as an artifact instead of collected packets");
   }
   const PortDescriptor* out = graph_port(producer.graph, binding.source, true);
   if (out == nullptr) {
@@ -387,16 +394,14 @@ Status validate_packet_binding(const RunPlanData& data, const PhaseBinding& bind
                            out->data_type == in->data_type;
   const bool schemas_match =
       out->schema_id == 0 || in->schema_id == 0 ||
-      (out->schema_id == in->schema_id &&
-       (out->schema_version == 0 || in->schema_version == 0 ||
-        out->schema_version == in->schema_version));
+      (out->schema_id == in->schema_id && (out->schema_version == 0 || in->schema_version == 0 ||
+                                           out->schema_version == in->schema_version));
   if (!types_match || !schemas_match) {
-    return invalid_argument_error(what + ": output type '" + out->data_type + "' (schema " +
-                                  std::to_string(out->schema_id) + " v" +
-                                  std::to_string(out->schema_version) +
-                                  ") is not compatible with input type '" + in->data_type +
-                                  "' (schema " + std::to_string(in->schema_id) + " v" +
-                                  std::to_string(in->schema_version) + ")");
+    return invalid_argument_error(
+        what + ": output type '" + out->data_type + "' (schema " + std::to_string(out->schema_id) +
+        " v" + std::to_string(out->schema_version) + ") is not compatible with input type '" +
+        in->data_type + "' (schema " + std::to_string(in->schema_id) + " v" +
+        std::to_string(in->schema_version) + ")");
   }
   if (out->memory_domain != in->memory_domain) {
     return invalid_argument_error(what + ": output and input use different memory domains");
@@ -404,60 +409,66 @@ Status validate_packet_binding(const RunPlanData& data, const PhaseBinding& bind
   return {};
 }
 
+Status validate_value_binding(const PhaseOptions& producer, const PhaseBinding& binding,
+                              const std::string& what) {
+  const ValueDecl* decl = find_value(producer, binding.source);
+  if (decl == nullptr) {
+    return not_found_error(what + ": " + phase_text(binding.from) + " does not declare value '" +
+                           binding.source + "'");
+  }
+  if (decl->type != binding.value_type) {
+    return invalid_argument_error(
+        what + ": expects " + std::string(value_type_name(binding.value_type)) +
+        ", the producer declares " + std::string(value_type_name(decl->type)));
+  }
+  if (binding.required && !decl->required) {
+    return invalid_argument_error(what + ": required binding to an optional value");
+  }
+  return {};
+}
+
+Status validate_artifact_binding(const PhaseOptions& producer, const PhaseBinding& binding,
+                                 const std::string& what) {
+  const ArtifactDecl* decl = find_artifact(producer, binding.source);
+  if (decl == nullptr) {
+    return not_found_error(what + ": " + phase_text(binding.from) + " does not declare artifact '" +
+                           binding.source + "'");
+  }
+  if (decl->type != binding.artifact_type || decl->schema_version != binding.schema_version ||
+      decl->storage != binding.storage) {
+    return invalid_argument_error(what + ": expects " + binding.artifact_type + " v" +
+                                  std::to_string(binding.schema_version) + " (" +
+                                  std::string(storage_domain_name(binding.storage)) +
+                                  "), the producer declares " + decl->type + " v" +
+                                  std::to_string(decl->schema_version) + " (" +
+                                  std::string(storage_domain_name(decl->storage)) + ")");
+  }
+  if (binding.required && !decl->required) {
+    return invalid_argument_error(what + ": required binding to an optional artifact");
+  }
+  return {};
+}
+
 Status validate_binding(const RunPlanData& data, const PhaseBinding& binding) {
   const std::string what = binding_text(binding);
-  if (!data.phases[phase_index(binding.to)].has_value()) {
+  if (planned(data, binding.to) == nullptr) {
     return not_found_error(what + ": the plan has no " + phase_text(binding.to));
   }
   FE_RETURN_IF_ERROR(check_order(data, binding.from, binding.to, what));
   if (binding.to == PhaseKind::Cleanup && binding.required) {
-    return invalid_argument_error(what + ": bindings into Cleanup must be optional (Cleanup "
-                                         "also runs after the producer failed)");
+    return invalid_argument_error(what +
+                                  ": bindings into Cleanup must be optional (Cleanup "
+                                  "also runs after the producer failed)");
   }
-  const PhaseOptions& producer = data.phases[phase_index(binding.from)]->options;
+  if (binding.kind != BindingKind::Packets && !is_key(binding.target)) {
+    return invalid_argument_error(what + ": invalid target name");
+  }
+  const PhaseOptions& producer = planned(data, binding.from)->options;
   switch (binding.kind) {
-    case BindingKind::Value: {
-      if (!is_key(binding.target)) {
-        return invalid_argument_error(what + ": invalid target name");
-      }
-      const ValueDecl* decl = find_value(producer, binding.source);
-      if (decl == nullptr) {
-        return not_found_error(what + ": " + phase_text(binding.from) +
-                               " does not declare value '" + binding.source + "'");
-      }
-      if (decl->type != binding.value_type) {
-        return invalid_argument_error(
-            what + ": expects " + std::string(value_type_name(binding.value_type)) +
-            ", the producer declares " + std::string(value_type_name(decl->type)));
-      }
-      if (binding.required && !decl->required) {
-        return invalid_argument_error(what + ": required binding to an optional value");
-      }
-      return {};
-    }
-    case BindingKind::Artifact: {
-      if (!is_key(binding.target)) {
-        return invalid_argument_error(what + ": invalid target name");
-      }
-      const ArtifactDecl* decl = find_artifact(producer, binding.source);
-      if (decl == nullptr) {
-        return not_found_error(what + ": " + phase_text(binding.from) +
-                               " does not declare artifact '" + binding.source + "'");
-      }
-      if (decl->type != binding.artifact_type || decl->schema_version != binding.schema_version ||
-          decl->storage != binding.storage) {
-        return invalid_argument_error(
-            what + ": expects " + binding.artifact_type + " v" +
-            std::to_string(binding.schema_version) + " (" +
-            std::string(storage_domain_name(binding.storage)) + "), the producer declares " +
-            decl->type + " v" + std::to_string(decl->schema_version) + " (" +
-            std::string(storage_domain_name(decl->storage)) + ")");
-      }
-      if (binding.required && !decl->required) {
-        return invalid_argument_error(what + ": required binding to an optional artifact");
-      }
-      return {};
-    }
+    case BindingKind::Value:
+      return validate_value_binding(producer, binding, what);
+    case BindingKind::Artifact:
+      return validate_artifact_binding(producer, binding, what);
     case BindingKind::Packets:
       return validate_packet_binding(data, binding, what);
   }

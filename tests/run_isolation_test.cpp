@@ -55,8 +55,8 @@ class CountingNode final : public fe::Node {
     fe::PhaseContext phase = ctx.phase();
     FE_RETURN_IF_ERROR(phase.set_value("count", count_));
     FE_ASSIGN_OR_RETURN(const std::string path, phase.create_file_artifact("report"));
-    fe_test::write_file(path, "run " + std::to_string(phase.run_id()) + " counted " +
-                                  std::to_string(count_));
+    fe_test::write_file(
+        path, "run " + std::to_string(phase.run_id()) + " counted " + std::to_string(count_));
     return phase.publish_file_artifact("report");
   }
 
@@ -76,7 +76,9 @@ TEST_CASE("two concurrent Runs of the same plan are isolated (FR-MAIN-002)") {
                              [&in_main] { return std::make_unique<CountingNode>(&in_main); })
               .ok());
   fe::GraphBuilder graph("count", registry);
-  graph.add_node("count", "t.count").add_input("in", {"count", "in"}).add_output("out", {"count", "out"});
+  graph.add_node("count", "t.count")
+      .add_input("in", {"count", "in"})
+      .add_output("out", {"count", "out"});
   fe::PhaseOptions main;
   main.mode = fe::RunMode::FiniteBatch;
   main.values = {{"count", fe::ValueType::Int, true}};
@@ -139,8 +141,7 @@ TEST_CASE("stress: concurrent Runs with random cancels end cleanly without leaks
   fe_test::add_type(registry, fe_test::describe("t.slow", {"in"}, {}), slow);
   fe_test::add_step_type(registry, "t.step", [](fe::ProcessContext& ctx) {
     std::this_thread::sleep_for(std::chrono::microseconds(200));
-    return ctx.phase().cancelled() ? fe::Status(fe::StatusCode::Cancelled, "stop")
-                                   : fe::Status();
+    return ctx.phase().cancelled() ? fe::Status(fe::StatusCode::Cancelled, "stop") : fe::Status();
   });
   fe::PhaseOptions prepare;
   prepare.artifacts = {{"blob", "test.blob", 1, fe::StorageDomain::Memory, true}};

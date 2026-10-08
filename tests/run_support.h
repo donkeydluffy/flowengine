@@ -110,8 +110,7 @@ inline void add_step_type(fe::NodeRegistry& registry, const std::string& type_id
 
 // Registers a source type with output "out": its first activation runs `step` (which may
 // emit on port 0), then it ends.
-inline void add_emitter_type(fe::NodeRegistry& registry, const std::string& type_id,
-                             StepFn step) {
+inline void add_emitter_type(fe::NodeRegistry& registry, const std::string& type_id, StepFn step) {
   NodeHooks hooks;
   hooks.process = [step = std::move(step)](fe::ProcessContext& ctx) {
     const fe::Status status = step(ctx);
@@ -123,8 +122,7 @@ inline void add_emitter_type(fe::NodeRegistry& registry, const std::string& type
 
 // One node "step" of `type_id`.
 inline fe::GraphRevision step_graph(const fe::NodeRegistry& registry, const std::string& name,
-                                    const std::string& type_id,
-                                    fe::NodeOptions options = {}) {
+                                    const std::string& type_id, fe::NodeOptions options = {}) {
   fe::GraphBuilder builder(name, registry);
   builder.add_node("step", type_id, std::move(options));
   return build(builder);

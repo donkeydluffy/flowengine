@@ -76,9 +76,8 @@ bool wait_until(std::condition_variable& cv, std::unique_lock<std::mutex>& lock,
     cv.wait(lock, predicate);
     return true;
   }
-  return cv.wait_until(lock,
-                       std::chrono::steady_clock::time_point{std::chrono::nanoseconds(deadline)},
-                       predicate);
+  return cv.wait_until(
+      lock, std::chrono::steady_clock::time_point{std::chrono::nanoseconds(deadline)}, predicate);
 }
 
 LogLevel level_of(const RunEvent& event) noexcept {
@@ -267,10 +266,10 @@ Result<PhaseState> RunCore::wait_for_phase_state(PhaseKind kind, PhaseState stat
     return result.state == state || is_terminal(result.state) || done_;
   });
   if (!reached) {
-    return Status(StatusCode::DeadlineExceeded,
-                  "phase " + phase_name(kind) + " is " +
-                      std::string(phase_state_name(result.state)) + " after waiting for " +
-                      std::string(phase_state_name(state)));
+    return Status(StatusCode::DeadlineExceeded, "phase " + phase_name(kind) + " is " +
+                                                    std::string(phase_state_name(result.state)) +
+                                                    " after waiting for " +
+                                                    std::string(phase_state_name(state)));
   }
   if (result.state != state) {
     return failed_precondition_error("phase " + phase_name(kind) + " ended in state " +
@@ -282,8 +281,7 @@ Result<PhaseState> RunCore::wait_for_phase_state(PhaseKind kind, PhaseState stat
 Result<PlanRunResult> RunCore::wait(std::int64_t timeout_ns) {
   std::unique_lock lock(mutex_);
   if (!wait_until(cv_, lock, deadline_after(timeout_ns), [this] { return done_; })) {
-    return Status(StatusCode::DeadlineExceeded,
-                  "run " + std::to_string(id_) + " has not finished");
+    return Status(StatusCode::DeadlineExceeded, "run " + std::to_string(id_) + " has not finished");
   }
   return result_;
 }
@@ -382,12 +380,13 @@ void RunCore::drive() {
         stopped_ = true;
         if (!failed_phase_.has_value() && root_cause_.ok()) {
           run_canceled_ = true;
-          root_cause_ = Status(StatusCode::Cancelled,
-                               "run " + std::to_string(id_) + " canceled before phase " +
-                                   phase_name(kind));
+          root_cause_ =
+              Status(StatusCode::Cancelled,
+                     "run " + std::to_string(id_) + " canceled before phase " + phase_name(kind));
         }
       } else if (stopped_) {
-        why = "phase " + phase_name(*failed_phase_) + " did not succeed";
+        why = failed_phase_.has_value() ? "phase " + phase_name(*failed_phase_) + " did not succeed"
+                                        : std::string("an earlier phase did not succeed");
         trigger = "failure";
       } else if (skip_condition_locked(kind, std::nullopt, why)) {
         trigger = "condition";
@@ -405,8 +404,8 @@ void RunCore::drive() {
     std::string trigger;
     {
       const std::scoped_lock lock(mutex_);
-      const bool always = plan_.phase(PhaseKind::Cleanup)->options.cleanup_trigger ==
-                          CleanupTrigger::Always;
+      const bool always =
+          plan_.phase(PhaseKind::Cleanup)->options.cleanup_trigger == CleanupTrigger::Always;
       if (!stopped_ && !always) {
         why = "no phase failed and the run was not canceled";
         trigger = "plan";
@@ -483,9 +482,9 @@ void RunCore::execute_phase(PhaseKind kind) {
       emit(std::move(event));
       if (sleep_unless_canceled(phase.options.retry_delay_ns)) {
         end_phase(kind, PhaseState::Canceled,
-                  Status(StatusCode::Cancelled,
-                         "phase " + phase_name(kind) + " canceled before attempt " +
-                             std::to_string(attempt + 1)),
+                  Status(StatusCode::Cancelled, "phase " + phase_name(kind) +
+                                                    " canceled before attempt " +
+                                                    std::to_string(attempt + 1)),
                   "cancel", {});
         return;
       }
@@ -567,10 +566,10 @@ RunCore::Attempt RunCore::classify(PhaseKind kind, const Status& status,
       return attempt;
     case CancelReason::Timeout:
       attempt.trigger = "timeout";
-      attempt.status = Status(StatusCode::DeadlineExceeded,
-                              "phase " + phase_name(kind) + " exceeded its timeout of " +
-                                  std::to_string(plan_.phase(kind)->options.timeout_ns / 1'000'000) +
-                                  " ms");
+      attempt.status =
+          Status(StatusCode::DeadlineExceeded,
+                 "phase " + phase_name(kind) + " exceeded its timeout of " +
+                     std::to_string(plan_.phase(kind)->options.timeout_ns / 1'000'000) + " ms");
       return attempt;
     case CancelReason::None:
       break;
@@ -586,41 +585,40 @@ RunCore::Attempt RunCore::classify(PhaseKind kind, const Status& status,
   return attempt;
 }
 
-RunCore::Attempt RunCore::run_attempt(PhaseKind kind, std::uint32_t attempt) {
-  const PhasePlan& phase = *plan_.phase(kind);
-  std::optional<Deployed> deployed;
+RunCore::Entry RunCore::take_entry(PhaseKind kind, std::uint32_t attempt) {
+  Entry entry;
   if (attempt == 1 && deployed_.has_value() && deployed_->kind == kind) {
-    deployed = std::move(deployed_);
+    Deployed deployed = std::move(*deployed_);
     deployed_.reset();
+    entry.services = std::move(deployed.services);
+    entry.instance = std::move(deployed.instance);
+    entry.packets = std::move(deployed.inputs);
+    entry.versions = std::move(deployed.versions);
+    return entry;
   }
-  std::shared_ptr<PhaseServices> services;
-  std::map<std::string, std::vector<Packet>> packets;
-  std::vector<std::string> versions;
-  Status setup_error;
-  if (deployed.has_value()) {
-    services = deployed->services;
-    packets = std::move(deployed->inputs);
-    versions = std::move(deployed->versions);
-  } else {
-    Result<Inputs> inputs = resolve_inputs(kind, attempt, std::nullopt, prepared());
-    if (inputs.ok()) {
-      services = std::make_shared<PhaseServices>(std::move(inputs->setup));
-      packets = std::move(inputs->packets);
-      versions = std::move(inputs->versions);
-    } else {
-      setup_error = inputs.status();
-    }
+  Result<Inputs> inputs = resolve_inputs(kind, attempt, std::nullopt, prepared());
+  if (!inputs.ok()) {
+    entry.error = inputs.status();
+    return entry;
   }
+  entry.services = std::make_shared<PhaseServices>(std::move(inputs->setup));
+  entry.packets = std::move(inputs->packets);
+  entry.versions = std::move(inputs->versions);
+  return entry;
+}
+
+void RunCore::enter(PhaseKind kind, std::uint32_t attempt, const Entry& entry) {
+  const PhasePlan& phase = *plan_.phase(kind);
   {
     const std::scoped_lock lock(mutex_);
     current_ = kind;
     current_mode_ = phase.options.mode;
-    current_services_ = services;
+    current_services_ = entry.services;
     current_instance_ = nullptr;
     graph_running_ = false;
     stop_requested_ = false;
-    if (services != nullptr && cancel_requested_ && kind != PhaseKind::Cleanup) {
-      services->request_cancel(cancel_reason_);
+    if (entry.services != nullptr && cancel_requested_ && kind != PhaseKind::Cleanup) {
+      entry.services->request_cancel(cancel_reason_);
     }
     PhaseResult& result = results_[phase_index(kind)];
     result.state = PhaseState::Preparing;
@@ -630,30 +628,31 @@ RunCore::Attempt RunCore::run_attempt(PhaseKind kind, std::uint32_t attempt) {
     }
     cv_.notify_all();
   }
-  {
-    RunEvent event = make_event(RunEventKind::PhaseEntered, kind);
-    event.state = PhaseState::Preparing;
-    event.attempt = attempt;
-    event.trigger = attempt == 1 ? "plan" : "retry";
-    event.inputs.push_back("plan " + plan_.name() + "@" + std::to_string(plan_.revision()));
-    event.inputs.push_back("graph " + phase.graph.name() + "@" +
-                           std::to_string(phase.graph.revision()));
-    event.inputs.insert(event.inputs.end(), versions.begin(), versions.end());
-    emit(std::move(event));
-  }
-  if (!setup_error.ok()) {
+  RunEvent event = make_event(RunEventKind::PhaseEntered, kind);
+  event.state = PhaseState::Preparing;
+  event.attempt = attempt;
+  event.trigger = attempt == 1 ? "plan" : "retry";
+  event.inputs.push_back("plan " + plan_.name() + "@" + std::to_string(plan_.revision()));
+  event.inputs.push_back("graph " + phase.graph.name() + "@" +
+                         std::to_string(phase.graph.revision()));
+  event.inputs.insert(event.inputs.end(), entry.versions.begin(), entry.versions.end());
+  emit(std::move(event));
+}
+
+RunCore::Attempt RunCore::run_attempt(PhaseKind kind, std::uint32_t attempt) {
+  const PhasePlan& phase = *plan_.phase(kind);
+  Entry entry = take_entry(kind, attempt);
+  enter(kind, attempt, entry);
+  if (!entry.error.ok()) {
     // Bindings cannot change between attempts: not retried.
     Attempt failed;
-    failed.status = setup_error;
+    failed.status = entry.error;
     failed.retryable = false;
-    failed.trigger = "failure";
     return failed;
   }
-
-  std::shared_ptr<InstanceCore> instance;
-  if (deployed.has_value()) {
-    instance = std::move(deployed->instance);
-  } else {
+  const std::shared_ptr<PhaseServices>& services = entry.services;
+  std::shared_ptr<InstanceCore>& instance = entry.instance;
+  if (instance == nullptr) {
     Result<std::shared_ptr<InstanceCore>> created = engine_->instantiate(phase.graph, services);
     if (!created.ok()) {
       if (engine_->shutting_down()) {
@@ -690,7 +689,7 @@ RunCore::Attempt RunCore::run_attempt(PhaseKind kind, std::uint32_t attempt) {
     }
   }
   set_state(kind, PhaseState::Running, "plan");
-  GraphRun graph = run_graph(kind, *instance, *services, std::move(packets));
+  GraphRun graph = run_graph(kind, *instance, *services, std::move(entry.packets));
   bool stop_requested = false;
   {
     const std::scoped_lock lock(mutex_);
@@ -720,56 +719,57 @@ RunCore::Attempt RunCore::run_attempt(PhaseKind kind, std::uint32_t attempt) {
   return classify(kind, status, *services, stop_requested, graph);
 }
 
+RunCore::GraphRun RunCore::run_single_shot(const PhaseOptions& options, InstanceCore& instance,
+                                           PhaseServices& services,
+                                           std::map<std::string, std::vector<Packet>> inputs) {
+  GraphRun out;
+  std::mutex watch_mutex;
+  std::condition_variable watch_cv;
+  bool finished = false;
+  std::thread watchdog;
+  if (options.timeout_ns > 0) {
+    const std::int64_t deadline = saturating_add(monotonic_ns(), options.timeout_ns);
+    watchdog = std::thread([&] {
+      std::unique_lock lock(watch_mutex);
+      if (!wait_until(watch_cv, lock, deadline, [&finished] { return finished; })) {
+        services.request_cancel(CancelReason::Timeout);
+        instance.cancel();
+      }
+    });
+  }
+  SingleShotRequest request;
+  request.inputs = std::move(inputs);
+  request.max_output_packets = options.max_output_packets;
+  Result<SingleShotResult> result = instance.run_single_shot(std::move(request));
+  if (watchdog.joinable()) {
+    {
+      const std::scoped_lock lock(watch_mutex);
+      finished = true;
+    }
+    watch_cv.notify_all();
+    watchdog.join();
+  }
+  if (result.ok()) {
+    out.state = RunState::Completed;
+    out.stats = result->stats;
+    out.outputs = std::move(result->outputs);
+  } else {
+    out.status = result.status();
+    const bool cancelled = out.status.code() == StatusCode::Cancelled;
+    out.state = cancelled ? RunState::Cancelled : RunState::Failed;
+    out.stop_mode = cancelled ? StopMode::Immediate : StopMode::Abort;
+  }
+  return out;
+}
+
 RunCore::GraphRun RunCore::run_graph(PhaseKind kind, InstanceCore& instance,
                                      PhaseServices& services,
                                      std::map<std::string, std::vector<Packet>> inputs) {
   const PhaseOptions& options = plan_.phase(kind)->options;
   GraphRun out;
   if (options.mode == RunMode::SingleShot) {
-    // The run blocks this thread: a watchdog enforces the phase timeout.
-    std::mutex watch_mutex;
-    std::condition_variable watch_cv;
-    bool finished = false;
-    std::thread watchdog;
-    if (options.timeout_ns > 0) {
-      const std::int64_t deadline = saturating_add(monotonic_ns(), options.timeout_ns);
-      watchdog = std::thread([&] {
-        std::unique_lock lock(watch_mutex);
-        if (!wait_until(watch_cv, lock, deadline, [&finished] { return finished; })) {
-          services.request_cancel(CancelReason::Timeout);
-          instance.cancel();
-        }
-      });
-    }
-    SingleShotRequest request;
-    request.inputs = std::move(inputs);
-    request.max_output_packets = options.max_output_packets;
-    {
-      const std::scoped_lock lock(mutex_);
-      graph_running_ = true;
-    }
-    Result<SingleShotResult> result = instance.run_single_shot(std::move(request));
-    if (watchdog.joinable()) {
-      {
-        const std::scoped_lock lock(watch_mutex);
-        finished = true;
-      }
-      watch_cv.notify_all();
-      watchdog.join();
-    }
-    if (result.ok()) {
-      out.state = RunState::Completed;
-      out.stats = result->stats;
-      out.outputs = std::move(result->outputs);
-    } else {
-      out.status = result.status();
-      const bool cancelled = out.status.code() == StatusCode::Cancelled;
-      out.state = cancelled ? RunState::Cancelled : RunState::Failed;
-      out.stop_mode = cancelled ? StopMode::Immediate : StopMode::Abort;
-    }
-    return out;
+    return run_single_shot(options, instance, services, std::move(inputs));
   }
-
   RunOptions run;
   run.mode = options.mode;
   run.inputs = std::move(inputs);
@@ -793,8 +793,8 @@ RunCore::GraphRun RunCore::run_graph(PhaseKind kind, InstanceCore& instance,
   }
   const std::int64_t deadline =
       options.timeout_ns > 0 ? saturating_add(monotonic_ns(), options.timeout_ns) : kNever;
-  Result<RunResult> result =
-      instance.wait(deadline == kNever ? kWaitForever : std::max<std::int64_t>(0, deadline - monotonic_ns()));
+  Result<RunResult> result = instance.wait(
+      deadline == kNever ? kWaitForever : std::max<std::int64_t>(0, deadline - monotonic_ns()));
   if (!result.ok() && result.status().code() == StatusCode::DeadlineExceeded) {
     services.request_cancel(CancelReason::Timeout);
     (void)instance.stop(StopRequest::abort());
@@ -817,6 +817,46 @@ RunCore::GraphRun RunCore::run_graph(PhaseKind kind, InstanceCore& instance,
 bool RunCore::stop_requested() const {
   const std::scoped_lock lock(mutex_);
   return stop_requested_;
+}
+
+bool RunCore::bind_input(const PhaseBinding& binding, const PhaseResult& producer, Inputs& inputs) {
+  if (producer.state != PhaseState::Succeeded) {
+    return false;
+  }
+  switch (binding.kind) {
+    case BindingKind::Value: {
+      const auto it = producer.values.find(binding.source);
+      if (it == producer.values.end()) {
+        return false;
+      }
+      inputs.setup.input_values.insert_or_assign(binding.target, it->second);
+      inputs.versions.push_back("value " + binding.target);
+      return true;
+    }
+    case BindingKind::Artifact: {
+      const auto it = producer.artifacts.find(binding.source);
+      if (it == producer.artifacts.end()) {
+        return false;
+      }
+      inputs.setup.input_artifacts.insert_or_assign(binding.target, it->second);
+      inputs.versions.push_back("artifact " + binding.target + "#" +
+                                std::to_string(it->second.info().id));
+      return true;
+    }
+    case BindingKind::Packets: {
+      std::vector<Packet>& packets = inputs.packets[binding.target];
+      const auto it = producer.outputs.find(binding.source);
+      if (it != producer.outputs.end()) {
+        for (const PacketRef& packet : it->second) {
+          packets.push_back(*packet);  // shares the payload buffers
+        }
+      }
+      inputs.versions.push_back("packets " + binding.target + " (" +
+                                std::to_string(packets.size()) + ")");
+      return true;
+    }
+  }
+  return false;
 }
 
 Result<RunCore::Inputs> RunCore::resolve_inputs(
@@ -848,49 +888,12 @@ Result<RunCore::Inputs> RunCore::resolve_inputs(
     const PhaseResult& producer = candidate.has_value() && candidate->phase == binding.from
                                       ? *candidate->result
                                       : results_[phase_index(binding.from)];
-    const bool available = producer.state == PhaseState::Succeeded;
-    bool bound = false;
-    switch (binding.kind) {
-      case BindingKind::Value: {
-        const auto it = producer.values.find(binding.source);
-        if (available && it != producer.values.end()) {
-          setup.input_values.insert_or_assign(binding.target, it->second);
-          inputs.versions.push_back("value " + binding.target);
-          bound = true;
-        }
-        break;
-      }
-      case BindingKind::Artifact: {
-        const auto it = producer.artifacts.find(binding.source);
-        if (available && it != producer.artifacts.end()) {
-          setup.input_artifacts.insert_or_assign(binding.target, it->second);
-          inputs.versions.push_back("artifact " + binding.target + "#" +
-                                    std::to_string(it->second.info().id));
-          bound = true;
-        }
-        break;
-      }
-      case BindingKind::Packets: {
-        if (available) {
-          std::vector<Packet>& packets = inputs.packets[binding.target];
-          const auto it = producer.outputs.find(binding.source);
-          if (it != producer.outputs.end()) {
-            for (const PacketRef& packet : it->second) {
-              packets.push_back(*packet);  // shares the payload buffers
-            }
-          }
-          inputs.versions.push_back("packets " + binding.target + " (" +
-                                    std::to_string(packets.size()) + ")");
-          bound = true;
-        }
-        break;
-      }
-    }
+    const bool bound = bind_input(binding, producer, inputs);
     if (!bound && binding.required) {
-      return failed_precondition_error(
-          "phase " + phase_name(kind) + ": required binding " + binding_label(binding) +
-          " is unavailable (phase " + phase_name(binding.from) + " is " +
-          std::string(phase_state_name(producer.state)) + ")");
+      return failed_precondition_error("phase " + phase_name(kind) + ": required binding " +
+                                       binding_label(binding) + " is unavailable (phase " +
+                                       phase_name(binding.from) + " is " +
+                                       std::string(phase_state_name(producer.state)) + ")");
     }
   }
   return inputs;
@@ -920,8 +923,7 @@ Status RunCore::commit(PhaseKind kind, PhaseServices& services, GraphRun& graph)
   }
   if (services.cancel_requested()) {
     discard_deployed();
-    return Status(StatusCode::Cancelled,
-                  "phase " + phase_name(kind) + " canceled before its commit");
+    return {StatusCode::Cancelled, "phase " + phase_name(kind) + " canceled before its commit"};
   }
   // Commit point: from here on the phase succeeds.
   engine_->catalog()->insert(staged.catalog_entries);
@@ -970,7 +972,7 @@ Status RunCore::deploy_next(PhaseKind next, const PhaseResult& candidate,
   if (!created.ok()) {
     services->close();
     rollback(next, 1, *services);
-    return Status(created.status().code(), what + created.status().message());
+    return {created.status().code(), what + created.status().message()};
   }
   Deployed deployed;
   deployed.kind = next;
@@ -997,8 +999,8 @@ void RunCore::discard_deployed() {
     event.state = phase_state(deployed.kind);
     event.attempt = 1;
     event.trigger = "plan";
-    event.detail = "discarded the instance deployed by Prepare; " +
-                   std::to_string(report.actions) + " rollback action(s)";
+    event.detail = "discarded the instance deployed by Prepare; " + std::to_string(report.actions) +
+                   " rollback action(s)";
     event.error = report.error;
     emit(std::move(event));
   }
@@ -1066,11 +1068,11 @@ std::optional<PhaseKind> RunCore::next_phase_after_prepare_locked(
 void RunCore::retain_artifacts(PhaseKind kind,
                                const std::map<std::string, Artifact, std::less<>>& artifacts) {
   for (const auto& entry : artifacts) {
-    const bool bound = std::any_of(
-        plan_.bindings().begin(), plan_.bindings().end(), [&](const PhaseBinding& binding) {
-          return binding.kind == BindingKind::Artifact && binding.from == kind &&
-                 binding.source == entry.first;
-        });
+    const bool bound = std::any_of(plan_.bindings().begin(), plan_.bindings().end(),
+                                   [&](const PhaseBinding& binding) {
+                                     return binding.kind == BindingKind::Artifact &&
+                                            binding.from == kind && binding.source == entry.first;
+                                   });
     if ((bound || kind == PhaseKind::Prepare) &&
         engine_->catalog()->retain(entry.second.info().id).ok()) {
       retained_.push_back(entry.second.info().id);

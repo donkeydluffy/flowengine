@@ -1,6 +1,8 @@
 // Run Plans (PRD §7.1, §7.6, §14.3): plan validation (FR-BIND-002), optional-phase
 // combinations (FR-RUN-002), conditional skips (FR-RUN-003), the three binding kinds
 // (FR-BIND-001) and artifact reference counting (FR-ART-004).
+#include "flowengine/run_plan.h"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -16,7 +18,6 @@
 #include "flowengine/node_registry.h"
 #include "flowengine/packet.h"
 #include "flowengine/phase_context.h"
-#include "flowengine/run_plan.h"
 #include "flowengine/status.h"
 
 #include "doctest/doctest.h"
@@ -36,8 +37,7 @@ fe::ValueDecl value_decl(std::string key, fe::ValueType type, bool required = tr
   return {std::move(key), type, required};
 }
 
-fe::ArtifactDecl artifact_decl(std::string name, fe::StorageDomain storage,
-                               bool required = true) {
+fe::ArtifactDecl artifact_decl(std::string name, fe::StorageDomain storage, bool required = true) {
   return {std::move(name), "test.blob", 1, storage, required};
 }
 
@@ -140,21 +140,21 @@ TEST_CASE("plan validation rejects malformed plans with precise statuses") {
           .set_phase(PhaseKind::Main, f.noop("main"), options);
       return build_status(builder);
     };
-    CHECK(with_condition(fe::PhaseCondition::value_equals(PhaseKind::Prepare, "count",
-                                                          std::int64_t{1}))
+    CHECK(with_condition(
+              fe::PhaseCondition::value_equals(PhaseKind::Prepare, "count", std::int64_t{1}))
               .ok());
-    CHECK(with_condition(fe::PhaseCondition::phase_state_is(PhaseKind::Finalize,
-                                                            PhaseState::Succeeded))
+    CHECK(with_condition(
+              fe::PhaseCondition::phase_state_is(PhaseKind::Finalize, PhaseState::Succeeded))
               .code() == StatusCode::NotFound);
     CHECK(with_condition(fe::PhaseCondition::phase_state_is(PhaseKind::Main, PhaseState::Skipped))
               .code() == StatusCode::InvalidArgument);
-    CHECK(with_condition(fe::PhaseCondition::phase_state_is(PhaseKind::Prepare,
-                                                            PhaseState::Running))
-              .code() == StatusCode::InvalidArgument);
+    CHECK(
+        with_condition(fe::PhaseCondition::phase_state_is(PhaseKind::Prepare, PhaseState::Running))
+            .code() == StatusCode::InvalidArgument);
     CHECK(with_condition(fe::PhaseCondition::value_missing(PhaseKind::Prepare, "nope")).code() ==
           StatusCode::NotFound);
-    CHECK(with_condition(fe::PhaseCondition::value_equals(PhaseKind::Prepare, "count",
-                                                          std::string("1")))
+    CHECK(with_condition(
+              fe::PhaseCondition::value_equals(PhaseKind::Prepare, "count", std::string("1")))
               .code() == StatusCode::InvalidArgument);
   }
 
@@ -165,52 +165,55 @@ TEST_CASE("plan validation rejects malformed plans with precise statuses") {
       return build_status(builder);
     };
     using B = fe::PhaseBinding;
-    CHECK(with_binding(B::value(PhaseKind::Prepare, "count", PhaseKind::Main, "n",
-                                fe::ValueType::Int))
+    CHECK(with_binding(
+              B::value(PhaseKind::Prepare, "count", PhaseKind::Main, "n", fe::ValueType::Int))
               .ok());
     // Producer omitted / not earlier.
-    CHECK(with_binding(B::value(PhaseKind::Finalize, "count", PhaseKind::Main, "n",
-                                fe::ValueType::Int))
+    CHECK(with_binding(
+              B::value(PhaseKind::Finalize, "count", PhaseKind::Main, "n", fe::ValueType::Int))
               .code() == StatusCode::NotFound);
-    CHECK(with_binding(B::value(PhaseKind::Main, "count", PhaseKind::Prepare, "n",
-                                fe::ValueType::Int))
+    CHECK(with_binding(
+              B::value(PhaseKind::Main, "count", PhaseKind::Prepare, "n", fe::ValueType::Int))
               .code() == StatusCode::InvalidArgument);
     // Undeclared, wrong type, required to optional.
-    CHECK(with_binding(B::value(PhaseKind::Prepare, "missing", PhaseKind::Main, "n",
-                                fe::ValueType::Int))
+    CHECK(with_binding(
+              B::value(PhaseKind::Prepare, "missing", PhaseKind::Main, "n", fe::ValueType::Int))
               .code() == StatusCode::NotFound);
-    CHECK(with_binding(B::value(PhaseKind::Prepare, "count", PhaseKind::Main, "n",
-                                fe::ValueType::Double))
+    CHECK(with_binding(
+              B::value(PhaseKind::Prepare, "count", PhaseKind::Main, "n", fe::ValueType::Double))
               .code() == StatusCode::InvalidArgument);
-    CHECK(with_binding(B::value(PhaseKind::Prepare, "note", PhaseKind::Main, "n",
-                                fe::ValueType::String))
+    CHECK(with_binding(
+              B::value(PhaseKind::Prepare, "note", PhaseKind::Main, "n", fe::ValueType::String))
               .code() == StatusCode::InvalidArgument);
     CHECK(with_binding(B::value(PhaseKind::Prepare, "note", PhaseKind::Main, "n",
                                 fe::ValueType::String, false))
               .ok());
     // Bindings into Cleanup must be optional.
-    CHECK(with_binding(B::value(PhaseKind::Prepare, "count", PhaseKind::Cleanup, "n",
-                                fe::ValueType::Int))
+    CHECK(with_binding(
+              B::value(PhaseKind::Prepare, "count", PhaseKind::Cleanup, "n", fe::ValueType::Int))
               .code() == StatusCode::InvalidArgument);
     CHECK(with_binding(B::value(PhaseKind::Prepare, "count", PhaseKind::Cleanup, "n",
                                 fe::ValueType::Int, false))
               .ok());
     // Artifact contract: type, schema version and storage domain must match.
     const fe::ArtifactDecl expected = artifact_decl("blob", fe::StorageDomain::Memory);
-    CHECK(with_binding(B::artifact(PhaseKind::Prepare, "blob", PhaseKind::Main, "b", expected))
-              .ok());
+    CHECK(
+        with_binding(B::artifact(PhaseKind::Prepare, "blob", PhaseKind::Main, "b", expected)).ok());
     fe::ArtifactDecl wrong = expected;
     wrong.schema_version = 2;
-    CHECK(with_binding(B::artifact(PhaseKind::Prepare, "blob", PhaseKind::Main, "b", wrong))
-              .code() == StatusCode::InvalidArgument);
+    CHECK(
+        with_binding(B::artifact(PhaseKind::Prepare, "blob", PhaseKind::Main, "b", wrong)).code() ==
+        StatusCode::InvalidArgument);
     wrong = expected;
     wrong.type = "other";
-    CHECK(with_binding(B::artifact(PhaseKind::Prepare, "blob", PhaseKind::Main, "b", wrong))
-              .code() == StatusCode::InvalidArgument);
+    CHECK(
+        with_binding(B::artifact(PhaseKind::Prepare, "blob", PhaseKind::Main, "b", wrong)).code() ==
+        StatusCode::InvalidArgument);
     wrong = expected;
     wrong.storage = fe::StorageDomain::File;
-    CHECK(with_binding(B::artifact(PhaseKind::Prepare, "blob", PhaseKind::Main, "b", wrong))
-              .code() == StatusCode::InvalidArgument);
+    CHECK(
+        with_binding(B::artifact(PhaseKind::Prepare, "blob", PhaseKind::Main, "b", wrong)).code() ==
+        StatusCode::InvalidArgument);
     CHECK(with_binding(B::artifact(PhaseKind::Prepare, "opt", PhaseKind::Main, "b",
                                    artifact_decl("opt", fe::StorageDomain::File)))
               .code() == StatusCode::InvalidArgument);
@@ -218,10 +221,10 @@ TEST_CASE("plan validation rejects malformed plans with precise statuses") {
               .code() == StatusCode::NotFound);
     // The same target bound twice.
     fe::RunPlanBuilder twice = base();
-    twice.add_binding(B::value(PhaseKind::Prepare, "count", PhaseKind::Main, "n",
-                               fe::ValueType::Int));
-    twice.add_binding(B::value(PhaseKind::Prepare, "note", PhaseKind::Main, "n",
-                               fe::ValueType::String, false));
+    twice.add_binding(
+        B::value(PhaseKind::Prepare, "count", PhaseKind::Main, "n", fe::ValueType::Int));
+    twice.add_binding(
+        B::value(PhaseKind::Prepare, "note", PhaseKind::Main, "n", fe::ValueType::String, false));
     CHECK(build_status(twice).code() == StatusCode::AlreadyExists);
   }
 
@@ -230,16 +233,18 @@ TEST_CASE("plan validation rejects malformed plans with precise statuses") {
     const auto plan_with = [&](fe::PhaseOptions producer, fe::GraphRevision consumer,
                                fe::PhaseBinding binding) {
       fe::RunPlanBuilder builder("plan");
-      builder.set_phase(PhaseKind::Prepare, fe_test::emitter_graph(f.registry, "e", "t.emit"),
-                        std::move(producer))
+      builder
+          .set_phase(PhaseKind::Prepare, fe_test::emitter_graph(f.registry, "e", "t.emit"),
+                     std::move(producer))
           .set_phase(PhaseKind::Main, std::move(consumer))
           .add_binding(std::move(binding));
       return build_status(builder);
     };
     const fe::GraphRevision sink = fe_test::sink_graph(f.registry, "s", "t.sink");
     CHECK(plan_with({}, sink, B::packets(PhaseKind::Prepare, "out", PhaseKind::Main, "in")).ok());
-    CHECK(plan_with({}, sink, B::packets(PhaseKind::Prepare, "nope", PhaseKind::Main, "in"))
-              .code() == StatusCode::NotFound);
+    CHECK(
+        plan_with({}, sink, B::packets(PhaseKind::Prepare, "nope", PhaseKind::Main, "in")).code() ==
+        StatusCode::NotFound);
     CHECK(plan_with({}, sink, B::packets(PhaseKind::Prepare, "out", PhaseKind::Main, "nope"))
               .code() == StatusCode::NotFound);
     fe::PhaseOptions stream;
@@ -326,8 +331,8 @@ TEST_CASE("optional phases: every combination runs (FR-RUN-002)") {
     CHECK(result.phases.size() == combination.phases.size());
     for (const fe::PhaseResult& phase : result.phases) {
       // Cleanup runs only after a failure or cancel by default.
-      CHECK(phase.state == (phase.phase == PhaseKind::Cleanup ? PhaseState::Skipped
-                                                               : PhaseState::Succeeded));
+      CHECK(phase.state ==
+            (phase.phase == PhaseKind::Cleanup ? PhaseState::Skipped : PhaseState::Succeeded));
     }
     if (std::find(combination.phases.begin(), combination.phases.end(), PhaseKind::Prepare) !=
         combination.phases.end()) {
@@ -356,8 +361,7 @@ TEST_CASE("conditional skip on an earlier phase's value and state (FR-RUN-003)")
   fe::PhaseOptions prepare;
   prepare.values = {value_decl("mode", fe::ValueType::String)};
   fe::PhaseOptions main;
-  main.skip_if = {fe::PhaseCondition::value_equals(PhaseKind::Prepare, "mode",
-                                                   std::string("dry"))};
+  main.skip_if = {fe::PhaseCondition::value_equals(PhaseKind::Prepare, "mode", std::string("dry"))};
   fe::PhaseOptions finalize;
   SUBCASE("Finalize skipped because Main was skipped") {
     finalize.skip_if = {fe::PhaseCondition::phase_state_is(PhaseKind::Main, PhaseState::Skipped)};
@@ -375,13 +379,11 @@ TEST_CASE("conditional skip on an earlier phase's value and state (FR-RUN-003)")
   CHECK(fe_test::state_of(result, PhaseKind::Main) == PhaseState::Skipped);
   CHECK(result.phase(PhaseKind::Main)->detail.find("mode") != std::string::npos);
   CHECK_FALSE(main_ran.load());
-  const bool skipped_final =
-      finalize.skip_if.front().kind == fe::ConditionKind::PhaseStateIs;
+  const bool skipped_final = finalize.skip_if.front().kind == fe::ConditionKind::PhaseStateIs;
   CHECK(fe_test::state_of(result, PhaseKind::Finalize) ==
         (skipped_final ? PhaseState::Skipped : PhaseState::Succeeded));
   CHECK(final_ran.load() == !skipped_final);
-  CHECK(fe_test::count_events(result.events, fe::RunEventKind::PhaseSkipped, PhaseKind::Main) ==
-        1);
+  CHECK(fe_test::count_events(result.events, fe::RunEventKind::PhaseSkipped, PhaseKind::Main) == 1);
 }
 
 TEST_CASE("initial-packet binding feeds Prepare's collected packets to Main's input, zero-copy") {
@@ -460,7 +462,8 @@ TEST_CASE("artifact reference counting prevents deletion (FR-ART-004)") {
   fe_test::Gate release_main;
   std::atomic<std::uint64_t> bound_id{0};
   fe_test::add_step_type(registry, "t.publish", [&pool](fe::ProcessContext& ctx) {
-    FE_RETURN_IF_ERROR(ctx.phase().publish_artifact("blob", fe::BufferView(fe_test::make_filled(pool, 64))));
+    FE_RETURN_IF_ERROR(
+        ctx.phase().publish_artifact("blob", fe::BufferView(fe_test::make_filled(pool, 64))));
     FE_ASSIGN_OR_RETURN(const std::string path, ctx.phase().create_file_artifact("file"));
     fe_test::write_file(path, "file artifact content");
     return ctx.phase().publish_file_artifact("file");
@@ -479,8 +482,8 @@ TEST_CASE("artifact reference counting prevents deletion (FR-ART-004)") {
   fe::RunPlanBuilder builder("refs");
   builder.set_phase(PhaseKind::Main, fe_test::step_graph(registry, "m", "t.publish"), main)
       .set_phase(PhaseKind::Finalize, fe_test::step_graph(registry, "f", "t.use"))
-      .add_binding(fe::PhaseBinding::artifact(PhaseKind::Main, "blob", PhaseKind::Finalize,
-                                              "blob", main.artifacts[0]));
+      .add_binding(fe::PhaseBinding::artifact(PhaseKind::Main, "blob", PhaseKind::Finalize, "blob",
+                                              main.artifacts[0]));
   const auto engine = fe_test::make_engine(fe_test::artifact_engine(dir));
   fe::ArtifactCatalog catalog = engine->artifacts();
   auto run = engine->start_run(fe_test::build_plan(builder), {});

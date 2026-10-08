@@ -149,7 +149,7 @@ class PhaseServices {
 
 struct PhaseAccess {
   static PhaseContext make(PhaseServices* services, std::string_view node) noexcept {
-    return PhaseContext(services, node);
+    return {services, node};
   }
 };
 

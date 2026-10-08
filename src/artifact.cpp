@@ -1,5 +1,6 @@
 // Artifact handles and the Artifact Catalog (FR-ART-001..004).
-#include <array>
+#include "flowengine/artifact.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -12,7 +13,6 @@
 #include <utility>
 #include <vector>
 
-#include "flowengine/artifact.h"
 #include "flowengine/buffer_view.h"
 #include "flowengine/status.h"
 
@@ -48,7 +48,7 @@ namespace detail {
 namespace {
 
 constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
-constexpr std::size_t kReadChunk = 64 * 1024;
+constexpr std::size_t kReadChunk = std::size_t{64} * 1024;
 
 std::string id_text(std::uint64_t id) {
   return "artifact #" + std::to_string(id);
@@ -191,9 +191,9 @@ Status CatalogCore::remove(std::uint64_t id) {
   }
   const Entry& entry = it->second;
   if (entry.pins + entry.retains > 0) {
-    return failed_precondition_error(
-        id_text(id) + " ('" + entry.data->info.name + "') is still referenced (" +
-        std::to_string(entry.pins + entry.retains) + " reference(s))");
+    return failed_precondition_error(id_text(id) + " ('" + entry.data->info.name +
+                                     "') is still referenced (" +
+                                     std::to_string(entry.pins + entry.retains) + " reference(s))");
   }
   if (entry.data->info.storage == StorageDomain::File) {
     FE_RETURN_IF_ERROR(remove_file(entry.data->info.uri));

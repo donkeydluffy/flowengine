@@ -38,8 +38,8 @@ using fe::RunOutcome;
 using fe::StatusCode;
 using fe_test::kMs;
 
-constexpr std::array<PhaseKind, 4> kAll = {PhaseKind::Prepare, PhaseKind::Main,
-                                           PhaseKind::Finalize, PhaseKind::Cleanup};
+constexpr std::array<PhaseKind, 4> kAll = {PhaseKind::Prepare, PhaseKind::Main, PhaseKind::Finalize,
+                                           PhaseKind::Cleanup};
 
 int index_of(PhaseKind kind) {
   return static_cast<int>(kind);
@@ -72,11 +72,9 @@ struct Lifecycle {
                                  script.blocked.open();
                                  return fe_test::block_until_cancelled(ctx);
                                }
-                               if (script.fail.load() == i ||
-                                   (i == index_of(PhaseKind::Cleanup) &&
-                                    script.cleanup_fails.load())) {
-                                 return fe::internal_error("phase " + std::to_string(i) +
-                                                           " broke");
+                               if (script.fail.load() == i || (i == index_of(PhaseKind::Cleanup) &&
+                                                               script.cleanup_fails.load())) {
+                                 return fe::internal_error("phase " + std::to_string(i) + " broke");
                                }
                                return fe::Status();
                              });
@@ -230,8 +228,7 @@ TEST_CASE("acceptance #3: failure of each phase; Cleanup runs and never masks th
     CHECK(result.status.message().find("phase 1 broke") != std::string::npos);
     CHECK(fe_test::state_of(result, PhaseKind::Cleanup) == PhaseState::Failed);
     CHECK(result.cleanup_status.message().find("phase 3 broke") != std::string::npos);
-    CHECK(fe_test::count_events(result.events, RunEventKind::PhaseFailed, PhaseKind::Cleanup) ==
-          1);
+    CHECK(fe_test::count_events(result.events, RunEventKind::PhaseFailed, PhaseKind::Cleanup) == 1);
   }
   SUBCASE("Cleanup fails after a successful run (Always): the run still succeeded") {
     l.script.cleanup_fails = true;
@@ -304,14 +301,14 @@ TEST_CASE("acceptance #4: Prepare commits a PreparedRunContext that Main consume
     fe::PhaseContext phase = ctx.phase();
     FE_RETURN_IF_ERROR(phase.add_device("cam0"));
     FE_RETURN_IF_ERROR(phase.add_device("cam1"));
-    FE_RETURN_IF_ERROR(phase.set_prepared(fe::PreparedSection::ResolvedParams, "exposure_us",
-                                          std::int64_t{1200}));
-    FE_RETURN_IF_ERROR(phase.set_prepared(fe::PreparedSection::ResourceBindings, "gpu",
-                                          std::string("gpu0")));
+    FE_RETURN_IF_ERROR(
+        phase.set_prepared(fe::PreparedSection::ResolvedParams, "exposure_us", std::int64_t{1200}));
+    FE_RETURN_IF_ERROR(
+        phase.set_prepared(fe::PreparedSection::ResourceBindings, "gpu", std::string("gpu0")));
     FE_RETURN_IF_ERROR(phase.set_prepared(fe::PreparedSection::ClockMapping, "cam1.offset_ns",
                                           std::int64_t{-250}));
-    FE_RETURN_IF_ERROR(phase.set_prepared(fe::PreparedSection::Report, "checks",
-                                          std::string("all passed")));
+    FE_RETURN_IF_ERROR(
+        phase.set_prepared(fe::PreparedSection::Report, "checks", std::string("all passed")));
     FE_RETURN_IF_ERROR(phase.set_output_location("/data/scan-42"));
     FE_RETURN_IF_ERROR(phase.set_value("calib.version", std::int64_t{7}));
     FE_RETURN_IF_ERROR(phase.register_rollback("release devices", [&compensations] {
@@ -355,8 +352,8 @@ TEST_CASE("acceptance #4: Prepare commits a PreparedRunContext that Main consume
       .set_phase(PhaseKind::Main, fe_test::step_graph(registry, "main", "t.main"))
       .add_binding(fe::PhaseBinding::value(PhaseKind::Prepare, "calib.version", PhaseKind::Main,
                                            "calib_version", fe::ValueType::Int))
-      .add_binding(fe::PhaseBinding::artifact(PhaseKind::Prepare, "calib", PhaseKind::Main,
-                                              "calib", prepare.artifacts[0]));
+      .add_binding(fe::PhaseBinding::artifact(PhaseKind::Prepare, "calib", PhaseKind::Main, "calib",
+                                              prepare.artifacts[0]));
   const auto engine = fe_test::make_engine(fe_test::artifact_engine(dir));
   auto run = engine->start_run(fe_test::build_plan(builder), {});
   REQUIRE(run.ok());
@@ -389,8 +386,8 @@ TEST_CASE("acceptance #4: Prepare commits a PreparedRunContext that Main consume
   CHECK(main_saw.values() ==
         std::vector<std::string>{"version 7", "K=[1 0 0; 0 1 0; 0 0 1]", "/data/scan-42"});
   CHECK(compensations.load() == 0);  // committed: no rollback
-  CHECK(fe_test::count_events(result.events, RunEventKind::PrepareCommitted,
-                              PhaseKind::Prepare) == 1);
+  CHECK(fe_test::count_events(result.events, RunEventKind::PrepareCommitted, PhaseKind::Prepare) ==
+        1);
   // Only the committed file is left (no staging leftovers).
   CHECK(dir.files() == std::vector<std::string>{calib.info().uri});
 }
@@ -428,8 +425,7 @@ TEST_CASE("acceptance #4: Prepare failure or cancel rolls its side effects back"
   });
   fe_test::NodeHooks main_hooks;
   main_hooks.configure = [&main_configure_fails](const fe::NodeConfig&) {
-    return main_configure_fails.load() ? fe::internal_error("no such device")
-                                       : fe::Status();
+    return main_configure_fails.load() ? fe::internal_error("no such device") : fe::Status();
   };
   fe_test::add_step_type(registry, "t.main", nullptr, main_hooks);
   fe::PhaseOptions prepare;
@@ -606,8 +602,12 @@ TEST_CASE("phase timeout fails the attempt with DeadlineExceeded and is retried"
   fe::PhaseOptions main;
   main.timeout_ns = 30 * kMs;
   main.max_retries = 1;
-  SUBCASE("SingleShot") { main.mode = fe::RunMode::SingleShot; }
-  SUBCASE("FiniteBatch") { main.mode = fe::RunMode::FiniteBatch; }
+  SUBCASE("SingleShot") {
+    main.mode = fe::RunMode::SingleShot;
+  }
+  SUBCASE("FiniteBatch") {
+    main.mode = fe::RunMode::FiniteBatch;
+  }
   fe::RunPlanBuilder builder("timeout");
   builder.set_phase(PhaseKind::Main, fe_test::step_graph(registry, "m", "t.hang"), main);
   const auto engine = fe_test::make_engine();
@@ -616,7 +616,8 @@ TEST_CASE("phase timeout fails the attempt with DeadlineExceeded and is retried"
   CHECK(result.status.code() == StatusCode::DeadlineExceeded);
   CHECK(result.phase(PhaseKind::Main)->attempts == 2);
   CHECK(runs.load() == 2);
-  const std::size_t retry = index_of_event(result.events, RunEventKind::PhaseRetry, PhaseKind::Main);
+  const std::size_t retry =
+      index_of_event(result.events, RunEventKind::PhaseRetry, PhaseKind::Main);
   REQUIRE(retry < result.events.size());
   CHECK(result.events[retry].trigger == "timeout");
 }

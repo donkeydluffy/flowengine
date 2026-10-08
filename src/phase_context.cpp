@@ -1,4 +1,6 @@
 // PhaseContext and the phase services behind it: candidate outputs, staging, rollback.
+#include "flowengine/phase_context.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
@@ -15,7 +17,6 @@
 #include "flowengine/buffer_view.h"
 #include "flowengine/node.h"
 #include "flowengine/packet.h"
-#include "flowengine/phase_context.h"
 #include "flowengine/run_plan.h"
 #include "flowengine/status.h"
 
@@ -62,8 +63,9 @@ Status closed_error() {
 
 std::string phase_dir_name(PhaseKind phase) {
   std::string name(phase_kind_name(phase));
-  std::transform(name.begin(), name.end(), name.begin(),
-                 [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; });
+  std::transform(name.begin(), name.end(), name.begin(), [](char c) {
+    return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+  });
   return name;
 }
 
@@ -101,8 +103,8 @@ Status PhaseServices::prepare_only_locked() const {
 
 Status PhaseServices::set_value(std::string_view key, MetadataValue value) {
   const auto& decls = setup_.options->values;
-  const auto decl = std::find_if(decls.begin(), decls.end(),
-                                 [key](const ValueDecl& d) { return d.key == key; });
+  const auto decl =
+      std::find_if(decls.begin(), decls.end(), [key](const ValueDecl& d) { return d.key == key; });
   if (decl == decls.end()) {
     return not_found_error("phase " + std::string(phase_kind_name(setup_.phase)) +
                            " does not declare value '" + std::string(key) + "'");
@@ -258,10 +260,10 @@ Status PhaseServices::validate() {
     }
   }
   for (const ArtifactDecl& decl : setup_.options->artifacts) {
-    const bool published = decl.storage == StorageDomain::Memory
-                               ? memory_.find(decl.name) != memory_.end()
-                               : files_.find(decl.name) != files_.end() &&
-                                     files_.find(decl.name)->second.published;
+    const bool published =
+        decl.storage == StorageDomain::Memory
+            ? memory_.find(decl.name) != memory_.end()
+            : files_.find(decl.name) != files_.end() && files_.find(decl.name)->second.published;
     if (decl.required && !published) {
       return failed_precondition_error("required artifact '" + decl.name + "' was not published");
     }
@@ -402,8 +404,8 @@ RollbackReport PhaseServices::rollback() {
     ++report.actions;
     const Status status = it->action();
     if (!status.ok() && report.error.ok()) {
-      report.error = Status(status.code(), "rollback action '" + it->description +
-                                               "' failed: " + status.message());
+      report.error = Status(
+          status.code(), "rollback action '" + it->description + "' failed: " + status.message());
     }
   }
   return report;
