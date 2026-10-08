@@ -729,7 +729,7 @@ RunCore::GraphRun RunCore::run_single_shot(const PhaseOptions& options, Instance
   std::thread watchdog;
   if (options.timeout_ns > 0) {
     const std::int64_t deadline = saturating_add(monotonic_ns(), options.timeout_ns);
-    watchdog = std::thread([&] {
+    watchdog = std::thread([&, deadline] {
       std::unique_lock lock(watch_mutex);
       if (!wait_until(watch_cv, lock, deadline, [&finished] { return finished; })) {
         services.request_cancel(CancelReason::Timeout);
