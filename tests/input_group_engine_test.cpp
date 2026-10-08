@@ -883,3 +883,36 @@ TEST_CASE("a burst of late packets is forwarded under backpressure") {
   REQUIRE(result.ok());
   CHECK(result->outputs.at("late").size() == 40);
 }
+
+TEST_CASE("a stalled Wait group is reported even when another group of the node resolves") {
+  fe::NodeRegistry registry;
+  fe_test::NodeHooks splitter;
+  splitter.process = [](fe::ProcessContext& ctx) {
+    for (std::uint64_t i = 0; i < 20; ++i) {
+      FE_RETURN_IF_ERROR(ctx.emit(0, packet(i)));
+    }
+    return fe::Status();
+  };
+  fe_test::add_type(registry, describe("t.split", {"in"}, {"out"}), splitter);
+  fe_test::Recorder<Seen> seen;
+  InputGroupConfig partial = InputGroupConfig::zip_by_order();
+  partial.missing = MissingPolicy::EmitPartial;
+  fe::NodeDescriptor descriptor = describe("t.mixed", {"a", "b", "c", "d"}, {});
+  descriptor.input_groups.push_back(group("resolving", {"a", "b"}, partial));
+  descriptor.input_groups.push_back(group("waiting", {"c", "d"}, InputGroupConfig::zip_by_order()));
+  add_recording_type(registry, descriptor, seen);
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("s", "t.split")
+      .add_node("m", "t.mixed")
+      .add_input("in", {"s", "in"})
+      .add_input("a", {"m", "a"})
+      .add_input("b", {"m", "b"})
+      .add_input("d", {"m", "d"})
+      .connect({"s", "out"}, {"m", "c"});
+  fe::SingleShotRequest request;
+  request.inputs["in"] = {packet(100)};
+  const fe::Status status =
+      fe_test::make_engine()->run_single_shot(fe_test::build(builder), std::move(request)).status();
+  CHECK(status.code() == fe::StatusCode::Aborted);
+  CHECK(status.message().find("held by backpressure on edge 's.out->m.c'") != std::string::npos);
+}

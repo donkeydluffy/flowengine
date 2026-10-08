@@ -312,7 +312,8 @@ class InputGroupRuntime {
   std::size_t total_packets_ = 0;
   std::size_t total_bytes_ = 0;
   std::deque<ReopenedWindow> reopened_;
-  // State changed since the last Idle poll (skips re-matching an unchanged buffer).
+  // State changed since the last Idle poll (skips re-matching an unchanged buffer). Every
+  // path that changes buffers, watermarks or closed ports outside poll() must set it.
   bool changed_ = true;
   // Packets removed so far (detects progress made while polling).
   std::uint64_t removals_ = 0;

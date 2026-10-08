@@ -217,7 +217,9 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // run ended), firing timers as they fall due.
   void wait_idle(std::unique_lock<std::mutex>& lock);
   void detect_stall_locked();
-  bool resolves_at_end_locked(std::size_t node) const;
+  // Whether the group owning `edge`'s consumer port resolves incomplete matches at the end
+  // of input (missing policy other than Wait), so flush_nodes drains the edge.
+  bool resolves_at_end_locked(std::size_t edge) const;
   void flush_nodes(std::unique_lock<std::mutex>& lock);
   // Discards every Input Group buffer and parked bundle; returns the packets discarded.
   std::size_t clear_groups_locked();
@@ -266,6 +268,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   std::vector<std::unique_ptr<EdgeQueue>> edges_;
   std::vector<std::size_t> edge_producer_;
   std::vector<std::size_t> edge_consumer_;
+  // Consumer input port of each edge.
+  std::vector<std::size_t> edge_consumer_port_;
   // Execution order for lifecycle calls and flush: graph inputs, graph topological
   // order, graph outputs.
   std::vector<std::size_t> order_;

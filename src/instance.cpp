@@ -332,6 +332,7 @@ void InstanceCore::add_edge(std::string id, std::size_t from, std::size_t from_p
                                                nodes_[to]->arrival_counter));
   edge_producer_.push_back(from);
   edge_consumer_.push_back(to);
+  edge_consumer_port_.push_back(to_port);
   nodes_[from]->output_edges[from_port].push_back(index);
   nodes_[to]->input_edges[to_port].push_back(index);
 }
@@ -522,11 +523,16 @@ std::size_t InstanceCore::clear_groups_locked() {
   return discarded;
 }
 
-bool InstanceCore::resolves_at_end_locked(std::size_t n) const {
-  const auto& groups = nodes_[n]->groups;
-  return std::any_of(groups.begin(), groups.end(), [](const auto& group) {
-    return group->config().missing != MissingPolicy::Wait;
-  });
+bool InstanceCore::resolves_at_end_locked(std::size_t edge) const {
+  const std::size_t port = edge_consumer_port_[edge];
+  for (const auto& group : nodes_[edge_consumer_[edge]]->groups) {
+    for (std::size_t local = 0; local < group->port_count(); ++local) {
+      if (group->node_port(local) == port) {
+        return group->config().missing != MissingPolicy::Wait;
+      }
+    }
+  }
+  return false;
 }
 
 void InstanceCore::detect_stall_locked() {
@@ -551,9 +557,9 @@ void InstanceCore::detect_stall_locked() {
     return;
   }
   for (std::size_t e = 0; e < edges_.size(); ++e) {
-    // A consumer whose groups resolve incomplete matches at the end of input (missing
-    // policy other than Wait) drains the edge when flush_nodes closes its groups.
-    if (edges_[e]->staged() > 0 && !resolves_at_end_locked(edge_consumer_[e])) {
+    // An edge into a group that resolves incomplete matches at the end of input (missing
+    // policy other than Wait) is drained when flush_nodes closes that group.
+    if (edges_[e]->staged() > 0 && !resolves_at_end_locked(e)) {
       fail_locked(Status(StatusCode::Aborted,
                          "run stalled: " + std::to_string(edges_[e]->staged()) +
                              " packet(s) held by backpressure on edge '" + edges_[e]->id() +
