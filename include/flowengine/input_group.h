@@ -22,8 +22,13 @@
 // node keeps unconsumed packets in its edges, where the edge's queue-full policy applies.
 // Timeouts, watermarks and the end of input are likewise evaluated when the node can
 // accept an activation. A group buffer holds at most max_packets packets and max_bytes
-// payload bytes; every port is guaranteed room for one packet, so one busy port cannot
-// starve the others. Matcher state is run-scoped: it is discarded when a run ends.
+// payload bytes; every port keeps one of the max_packets slots, so one busy port cannot
+// take them all (bytes are not reserved per port: under OverflowPolicy::Block a buffer
+// whose bytes are held by packets that cannot match waits for a timeout or the end of
+// input). Matcher state is run-scoped: it is discarded when a run ends. Packets flagged
+// EndOfStream or Watermark-like control packets are matched as data in this release; A4
+// intercepts control packets before matching (see InputGroupRuntime::close_port and
+// advance_watermark).
 //
 // Roles of the ports in a group (PortRole):
 //   Required  needed for a complete match; when one is missing at a decision point the
@@ -159,7 +164,8 @@ enum class LatePolicy : std::uint8_t {
   // WindowJoin only (restricted): a late packet no older than the watermark minus
   // WindowSpec::allowed_lateness_ns reopens its window, which fires again immediately
   // with only the late packet (MatchReason::Late; earlier packets of the window are not
-  // retained). Older late packets are dropped.
+  // retained). It is buffered under the group bounds like any packet (the overflow policy
+  // applies). Older late packets are dropped.
   ReopenWindow = 2,
   // Fail the run with OutOfRange.
   Fail = 3,
@@ -210,7 +216,8 @@ enum class EpochRule : std::uint8_t {
 
 enum class WatermarkSource : std::uint8_t {
   // No event-time progress: no late packets; time-based matchers decide only through
-  // timeouts and the end of input.
+  // timeouts and the end of input, and keep candidates until they are used or the buffer
+  // bound evicts them (a later primary packet may have any time).
   None = 0,
   // Derived from observed packet times and max_out_of_order_ns.
   EventTime = 1,
@@ -226,8 +233,9 @@ enum class WindowKind : std::uint8_t {
 enum class WindowTrigger : std::uint8_t {
   // When the group watermark reaches the window end (or it times out / input ends).
   OnClose = 0,
-  // Tumbling windows only: every trigger_count packets of the window fire as one bundle;
-  // the remainder fires when the window closes.
+  // Tumbling windows only: the trigger_count earliest packets of a window fire as one
+  // bundle as soon as they include every Required port (trigger_count must be >= the number
+  // of Required ports); the remainder fires when the window closes.
   OnCount = 1,
 };
 
@@ -419,6 +427,7 @@ struct MatchInfo {
   // Index into the node's groups (NodeDescriptor::input_groups, or 0 for the implicit
   // group); kNoInputGroup for source and flush activations.
   std::size_t group = kNoInputGroup;
+  // Valid while the activation runs (do not keep it beyond process() / the completion).
   std::string_view group_id;
   MatcherKind matcher = MatcherKind::ZipByOrder;
   MatchReason reason = MatchReason::Complete;

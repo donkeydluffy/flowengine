@@ -4,8 +4,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -41,6 +43,50 @@ std::uint64_t distance(std::int64_t a, std::int64_t b) noexcept {
 std::int64_t floor_div(std::int64_t a, std::int64_t b) noexcept {
   const std::int64_t q = a / b;
   return (a % b != 0 && a < 0) ? q - 1 : q;
+}
+
+constexpr std::int64_t kMaxTime = std::numeric_limits<std::int64_t>::max();
+constexpr std::int64_t kMinTime = std::numeric_limits<std::int64_t>::min();
+
+// Saturating arithmetic for window bounds (packet times may be anywhere in int64).
+std::int64_t sat_add(std::int64_t a, std::int64_t b) noexcept {
+  if (b > 0 && a > kMaxTime - b) {
+    return kMaxTime;
+  }
+  if (b < 0 && a < kMinTime - b) {
+    return kMinTime;
+  }
+  return a + b;
+}
+
+std::int64_t sat_sub(std::int64_t a, std::int64_t b) noexcept {
+  if (b < 0 && a > kMaxTime + b) {
+    return kMaxTime;
+  }
+  if (b > 0 && a < kMinTime + b) {
+    return kMinTime;
+  }
+  return a - b;
+}
+
+// q * step for step > 0.
+std::int64_t sat_mul(std::int64_t q, std::int64_t step) noexcept {
+  if (q > kMaxTime / step) {
+    return kMaxTime;
+  }
+  if (q < kMinTime / step) {
+    return kMinTime;
+  }
+  return q * step;
+}
+
+// Index k of the grid cell [origin + k * step, origin + (k + 1) * step) containing `time`.
+std::int64_t grid_index(std::int64_t time, std::int64_t origin, std::int64_t step) noexcept {
+  return floor_div(sat_sub(time, origin), step);
+}
+
+std::int64_t grid_start(std::int64_t k, std::int64_t origin, std::int64_t step) noexcept {
+  return sat_add(origin, sat_mul(k, step));
 }
 
 // The oldest (lowest admission order) packet at the head of `locals`.
@@ -169,6 +215,8 @@ class AnyInputGroup final : public InputGroupRuntime {
     return false;
   }
 
+  bool evaluates_missing(MatchReason /*reason*/) const override { return false; }
+
   Result<PollResult> match(std::int64_t now, MatchBundle& out) override {
     const std::size_t local = oldest_head(ports(), normal());
     if (local == kNoIndex) {
@@ -197,22 +245,37 @@ class ExactKeyGroup final : public InputGroupRuntime {
     return a.key == b.key;
   }
 
+  Status extract_matcher(std::size_t local, GroupPacket& packet) const override {
+    if (!is_normal(local)) {
+      return {};
+    }
+    for (const PacketField& field : config().key_fields) {
+      FE_RETURN_IF_ERROR(append_key(*packet.packet, field, packet.key));
+    }
+    packet.key_hash = hash_key(packet.key);
+    return {};
+  }
+
+  std::uint64_t bundle_key(const GroupPacket* reference, const MatchBundle& out) const override {
+    return reference != nullptr ? reference->key_hash
+                                : InputGroupRuntime::bundle_key(reference, out);
+  }
+
   Result<PollResult> match(std::int64_t now, MatchBundle& out) override {
-    const std::vector<Entry> keys = distinct_keys();
-    for (const Entry& key : keys) {
-      Picks picks = picks_for(key);
-      if (missing_required(picks).empty()) {
-        fill_bundle(picks, MatchReason::Complete, last_arrival_port(picks), min_time(picks), now,
-                    out);
+    std::vector<Key> keys = index_keys();
+    for (Key& key : keys) {
+      if (missing_required(key.picks).empty()) {
+        fill_bundle(key.picks, MatchReason::Complete, last_arrival_port(key.picks),
+                    min_time(key.picks), now, out);
         return PollResult::Bundle;
       }
     }
-    for (const Entry& key : keys) {
-      Picks picks = picks_for(key);
+    const std::vector<const GroupPacket*> newest = newest_epochs();
+    for (Key& key : keys) {
       MatchReason reason = MatchReason::Complete;
-      if (expired(picks, now, reason)) {
-        return resolve_incomplete(picks, reason, last_arrival_port(picks), min_time(picks), now,
-                                  out);
+      if (expired(key.picks, newest, now, reason)) {
+        return resolve_incomplete(key.picks, reason, last_arrival_port(key.picks),
+                                  min_time(key.picks), now, out);
       }
     }
     return PollResult::Idle;
@@ -229,51 +292,63 @@ class ExactKeyGroup final : public InputGroupRuntime {
   }
 
  private:
-  struct Entry {
-    std::size_t local;
-    std::size_t position;
+  // One distinct (key, epoch): the oldest packet with it on every normal port.
+  struct Key {
+    std::uint64_t first_seq = 0;
+    Picks picks;
   };
 
-  const GroupPacket& at(const Entry& entry) const {
-    return ports()[entry.local].packets[entry.position];
-  }
-
-  // One entry per distinct (key, epoch), ordered by the admission of its oldest packet.
-  std::vector<Entry> distinct_keys() const {
-    std::vector<Entry> all;
-    for (const std::size_t local : normal()) {
-      for (std::size_t i = 0; i < ports()[local].packets.size(); ++i) {
-        all.push_back(Entry{local, i});
-      }
-    }
-    std::sort(all.begin(), all.end(),
-              [this](const Entry& a, const Entry& b) { return at(a).seq < at(b).seq; });
-    std::vector<Entry> keys;
-    for (const Entry& entry : all) {
-      const bool seen = std::any_of(keys.begin(), keys.end(), [&](const Entry& key) {
-        return at(key).key == at(entry).key && same_epoch(at(key), at(entry));
-      });
-      if (!seen) {
-        keys.push_back(entry);
-      }
-    }
-    return keys;
-  }
-
-  // The oldest packet with the key of `key` on every normal port.
-  Picks picks_for(const Entry& key) const {
-    Picks picks = empty_picks();
-    const GroupPacket& reference = at(key);
+  // Every distinct (key, epoch), ordered by the admission of its oldest packet; one pass
+  // over the buffer plus a sort (the instance lock is held while matching).
+  std::vector<Key> index_keys() const {
+    std::map<std::tuple<const std::string*, std::uint64_t, std::uint64_t>, std::size_t, KeyLess>
+        index;
+    std::vector<Key> keys;
     for (const std::size_t local : normal()) {
       const auto& packets = ports()[local].packets;
       for (std::size_t i = 0; i < packets.size(); ++i) {
-        if (packets[i].key == reference.key && same_epoch(packets[i], reference)) {
-          picks[local].push_back(i);
-          break;
+        const GroupPacket& packet = packets[i];
+        const auto [it, inserted] = index.emplace(
+            std::make_tuple(&packet.key, packet.config_epoch, packet.membership_epoch),
+            keys.size());
+        if (inserted) {
+          keys.push_back(Key{packet.seq, empty_picks()});
+        }
+        Key& key = keys[it->second];
+        key.first_seq = std::min(key.first_seq, packet.seq);
+        if (key.picks[local].empty()) {
+          key.picks[local].push_back(i);  // packets are in admission order per port
         }
       }
     }
-    return picks;
+    std::sort(keys.begin(), keys.end(),
+              [](const Key& a, const Key& b) { return a.first_seq < b.first_seq; });
+    return keys;
+  }
+
+  struct KeyLess {
+    bool operator()(const std::tuple<const std::string*, std::uint64_t, std::uint64_t>& a,
+                    const std::tuple<const std::string*, std::uint64_t, std::uint64_t>& b) const {
+      const int order = std::get<0>(a)->compare(*std::get<0>(b));
+      if (order != 0) {
+        return order < 0;
+      }
+      return std::make_pair(std::get<1>(a), std::get<2>(a)) <
+             std::make_pair(std::get<1>(b), std::get<2>(b));
+    }
+  };
+
+  // Per port, a packet of its newest epoch (nullptr when empty).
+  std::vector<const GroupPacket*> newest_epochs() const {
+    std::vector<const GroupPacket*> newest(port_count(), nullptr);
+    for (const std::size_t local : normal()) {
+      for (const GroupPacket& packet : ports()[local].packets) {
+        if (newest[local] == nullptr || epoch_before(*newest[local], packet)) {
+          newest[local] = &packet;
+        }
+      }
+    }
+    return newest;
   }
 
   std::int64_t min_time(const Picks& picks) const {
@@ -289,7 +364,8 @@ class ExactKeyGroup final : public InputGroupRuntime {
     return time;
   }
 
-  bool expired(const Picks& picks, std::int64_t now, MatchReason& reason) const {
+  bool expired(const Picks& picks, const std::vector<const GroupPacket*>& newest, std::int64_t now,
+               MatchReason& reason) const {
     const std::vector<std::size_t> missing = missing_required(picks);
     if (all_closed(missing)) {
       reason = MatchReason::EndOfInput;
@@ -318,10 +394,7 @@ class ExactKeyGroup final : public InputGroupRuntime {
         }
       }
       const bool moved_on = std::all_of(missing.begin(), missing.end(), [&](std::size_t local) {
-        const auto& packets = ports()[local].packets;
-        return std::any_of(packets.begin(), packets.end(), [&](const GroupPacket& packet) {
-          return epoch_before(*reference, packet);
-        });
+        return newest[local] != nullptr && epoch_before(*reference, *newest[local]);
       });
       if (moved_on) {
         reason = MatchReason::EpochChange;
@@ -482,11 +555,11 @@ class NearestTimestampGroup final : public PrimaryGroup {
     if (ports()[primary()].closed && ports()[primary()].packets.empty()) {
       horizon = kForever;
     }
-    if (const GroupPacket* first = head()) {
-      horizon = horizon == kNoWatermark ? first->time : std::min(horizon, first->time);
-    }
     if (horizon == kNoWatermark) {
-      return;
+      return;  // without a watermark a later primary packet may have any time
+    }
+    if (const GroupPacket* first = head()) {
+      horizon = std::min(horizon, first->time);
     }
     const std::int64_t limit =
         horizon == kForever ? kForever : less_by(horizon, config().tolerance_ns);
@@ -610,7 +683,9 @@ class LatestBeforeGroup final : public PrimaryGroup {
         picks[local].push_back(best);
       }
       const std::int64_t watermark = port_watermark(local);
-      if (is_required(local) && (watermark == kNoWatermark || watermark <= first->time)) {
+      const bool past =
+          ports()[local].closed || (watermark != kNoWatermark && watermark > first->time);
+      if (is_required(local) && !past) {
         // A later value at or before the primary time may still arrive (Optional ports are
         // not waited for).
         decided = false;
@@ -635,12 +710,12 @@ class LatestBeforeGroup final : public PrimaryGroup {
   // Values older than the latest value at or before every present or future primary time.
   void prune() {
     std::int64_t horizon = progress(primary());
+    if (horizon == kNoWatermark) {
+      return;  // without a watermark a later primary packet may have any time
+    }
     const GroupPacket* first = head();
     if (first != nullptr) {
-      horizon = horizon == kNoWatermark ? first->time : std::min(horizon, first->time);
-    }
-    if (horizon == kNoWatermark) {
-      return;
+      horizon = std::min(horizon, first->time);
     }
     for (const std::size_t local : values()) {
       auto& packets = ports()[local].packets;
@@ -691,7 +766,7 @@ class WindowJoinGroup final : public InputGroupRuntime {
       window.end_ns = plus(packet.time, spec.gap_ns);
     } else {
       window.end_ns = last_window_end(packet.time);
-      window.start_ns = window.end_ns - spec.size_ns;
+      window.start_ns = sat_sub(window.end_ns, spec.size_ns);
     }
     return true;
   }
@@ -704,7 +779,16 @@ class WindowJoinGroup final : public InputGroupRuntime {
     Picks picks = window_picks(window);
     const WindowSpec& spec = config().window;
     if (spec.trigger == WindowTrigger::OnCount && count(picks) >= spec.trigger_count) {
-      return fire_count(picks, window, now, out);
+      // Fires early only with a complete batch; otherwise the window waits to close.
+      Picks batch = count_batch(picks);
+      if (missing_required(batch).empty()) {
+        Picks fired = batch;
+        fill_bundle(batch, MatchReason::Complete, last_arrival_port(batch), window.start, now, out);
+        out.info.window_start_ns = window.start;
+        out.info.window_end_ns = window.end;
+        remove_picks(fired, true);
+        return PollResult::Bundle;
+      }
     }
     const std::int64_t watermark = group_watermark();
     const bool closed = watermark != kNoWatermark && watermark >= window.end;
@@ -747,6 +831,10 @@ class WindowJoinGroup final : public InputGroupRuntime {
     return plus(oldest_ingest(window_picks(window)), config().timeout_ns);
   }
 
+  std::int64_t earliest_bundle_time(std::int64_t time) const override {
+    return first_window_start(time);
+  }
+
   void reset_matcher() override { fired_.clear(); }
   void snapshot_matcher(GroupSnapshot& snapshot) const override { snapshot.fired_end = fired_; }
   void restore_matcher(const GroupSnapshot& snapshot) override { fired_ = snapshot.fired_end; }
@@ -780,15 +868,33 @@ class WindowJoinGroup final : public InputGroupRuntime {
     const WindowSpec& spec = config().window;
     switch (spec.kind) {
       case WindowKind::Tumbling:
-        return spec.origin_ns +
-               ((floor_div(time - spec.origin_ns, spec.size_ns) + 1) * spec.size_ns);
+        return grid_start(sat_add(grid_index(time, spec.origin_ns, spec.size_ns), 1),
+                          spec.origin_ns, spec.size_ns);
       case WindowKind::Sliding:
-        return spec.origin_ns + (floor_div(time - spec.origin_ns, spec.slide_ns) * spec.slide_ns) +
-               spec.size_ns;
+        return sat_add(grid_start(grid_index(time, spec.origin_ns, spec.slide_ns), spec.origin_ns,
+                                  spec.slide_ns),
+                       spec.size_ns);
       case WindowKind::Session:
         break;
     }
     return plus(time, 1);
+  }
+
+  // Start of the first window (sliding: of every window) that can contain `time`.
+  std::int64_t first_window_start(std::int64_t time) const {
+    const WindowSpec& spec = config().window;
+    switch (spec.kind) {
+      case WindowKind::Tumbling:
+        return grid_start(grid_index(time, spec.origin_ns, spec.size_ns), spec.origin_ns,
+                          spec.size_ns);
+      case WindowKind::Sliding:
+        return grid_start(
+            sat_add(grid_index(sat_sub(time, spec.size_ns), spec.origin_ns, spec.slide_ns), 1),
+            spec.origin_ns, spec.slide_ns);
+      case WindowKind::Session:
+        break;
+    }
+    return time;
   }
 
   // The first unfired window containing `packet`.
@@ -796,21 +902,17 @@ class WindowJoinGroup final : public InputGroupRuntime {
     const WindowSpec& spec = config().window;
     Window window;
     window.epoch = epoch_of(packet);
-    const std::int64_t fired = fired_end(packet);
-    if (spec.kind == WindowKind::Tumbling) {
-      window.start =
-          spec.origin_ns + (floor_div(packet.time - spec.origin_ns, spec.size_ns) * spec.size_ns);
-    } else {
-      // Windows containing t start at origin + k * slide for k in [k_low, k_high].
-      const std::int64_t k_high = floor_div(packet.time - spec.origin_ns, spec.slide_ns);
-      std::int64_t k = floor_div(packet.time - spec.origin_ns - spec.size_ns, spec.slide_ns) + 1;
-      while (k < k_high && fired != kNoWatermark &&
-             spec.origin_ns + (k * spec.slide_ns) + spec.size_ns <= fired) {
-        ++k;
+    window.start = first_window_start(packet.time);
+    if (spec.kind == WindowKind::Sliding) {
+      const std::int64_t fired = fired_end(packet);
+      const std::int64_t last = grid_start(grid_index(packet.time, spec.origin_ns, spec.slide_ns),
+                                           spec.origin_ns, spec.slide_ns);
+      while (window.start < last && fired != kNoWatermark &&
+             sat_add(window.start, spec.size_ns) <= fired) {
+        window.start = sat_add(window.start, spec.slide_ns);
       }
-      window.start = spec.origin_ns + (k * spec.slide_ns);
     }
-    window.end = window.start + spec.size_ns;
+    window.end = sat_add(window.start, spec.size_ns);
     return window;
   }
 
@@ -830,7 +932,8 @@ class WindowJoinGroup final : public InputGroupRuntime {
     window.epoch = epoch_of(packet);
     std::size_t begin = 0;
     for (std::size_t i = 1; i <= times.size(); ++i) {
-      if (i == times.size() || times[i] - times[i - 1] >= gap) {
+      if (i == times.size() ||
+          distance(times[i], times[i - 1]) >= static_cast<std::uint64_t>(gap)) {
         if (times[begin] <= packet.time && packet.time <= times[i - 1]) {
           window.start = times[begin];
           window.end = plus(times[i - 1], gap);
@@ -870,8 +973,10 @@ class WindowJoinGroup final : public InputGroupRuntime {
       const auto& packets = ports()[local].packets;
       for (std::size_t i = 0; i < packets.size(); ++i) {
         const GroupPacket& packet = packets[i];
-        if (epoch_of(packet) == window.epoch && packet.time >= window.start &&
-            packet.time < window.end) {
+        // A window end saturated at the largest time includes that time.
+        const bool before_end =
+            packet.time < window.end || (window.end == kMaxTime && packet.time == kMaxTime);
+        if (epoch_of(packet) == window.epoch && packet.time >= window.start && before_end) {
           picks[local].push_back(i);
         }
       }
@@ -891,9 +996,8 @@ class WindowJoinGroup final : public InputGroupRuntime {
     return total;
   }
 
-  // OnCount: the trigger_count earliest packets of the window fire and leave the buffer.
-  Result<PollResult> fire_count(Picks& picks, const Window& window, std::int64_t now,
-                                MatchBundle& out) {
+  // OnCount: the trigger_count earliest packets of the window (by time, then arrival).
+  Picks count_batch(const Picks& picks) const {
     struct Ref {
       std::int64_t time;
       std::uint64_t seq;
@@ -914,21 +1018,7 @@ class WindowJoinGroup final : public InputGroupRuntime {
     for (std::size_t i = 0; i < config().window.trigger_count; ++i) {
       batch[refs[i].local].push_back(refs[i].position);
     }
-    Picks fired = batch;
-    PollResult result = PollResult::Bundle;
-    if (missing_required(batch).empty()) {
-      fill_bundle(batch, MatchReason::Complete, last_arrival_port(batch), window.start, now, out);
-    } else {
-      FE_ASSIGN_OR_RETURN(result,
-                          resolve_incomplete(batch, MatchReason::Complete, last_arrival_port(batch),
-                                             window.start, now, out));
-    }
-    if (result == PollResult::Bundle) {
-      out.info.window_start_ns = window.start;
-      out.info.window_end_ns = window.end;
-    }
-    remove_picks(fired, true);
-    return result;
+    return batch;
   }
 
   // Records that `window` fired and removes packets that belong to no later window.
@@ -971,6 +1061,16 @@ class BarrierAllGroup final : public InputGroupRuntime {
   bool uses_time() const override { return false; }
   bool duplicates(const GroupPacket& /*a*/, const GroupPacket& /*b*/) const override {
     return false;
+  }
+
+  Status extract_matcher(std::size_t /*local*/, GroupPacket& packet) const override {
+    if (packet.packet->has_flag(PacketFlags::Barrier)) {
+      FE_ASSIGN_OR_RETURN(const std::int64_t id,
+                          read_integer(*packet.packet, config().barrier_field));
+      packet.barrier = true;
+      packet.barrier_id = static_cast<std::uint64_t>(id);
+    }
+    return {};
   }
 
   bool matcher_late(std::size_t /*local*/, const GroupPacket& packet) const override {
@@ -1077,7 +1177,7 @@ class BarrierAllGroup final : public InputGroupRuntime {
   Picks blocked_heads() const {
     Picks picks = empty_picks();
     for (const std::size_t local : normal()) {
-      if (ports()[local].blocked) {
+      if (ports()[local].blocked && !ports()[local].packets.empty()) {
         picks[local].push_back(0);
       }
     }

@@ -16,6 +16,7 @@
 
 #include "internal/identifiers.h"
 #include "internal/input_group.h"
+#include "internal/input_group_config.h"
 
 namespace fe {
 
@@ -340,7 +341,27 @@ Status check_primary(const std::vector<std::string>& ports, const InputGroupConf
   return {};
 }
 
-Status check_window(const InputGroupConfig& config, const InputGroupLimits& limits) {
+// OnCount fires early only with every Required port, so the batch must be able to hold them.
+Status check_count_trigger(const std::vector<std::string>& ports, const InputGroupConfig& config) {
+  if (config.window.trigger != WindowTrigger::OnCount) {
+    return {};
+  }
+  if (config.window.kind != WindowKind::Tumbling || config.window.trigger_count == 0) {
+    return invalid_argument_error(
+        "WindowTrigger::OnCount needs a tumbling window and trigger_count >= 1");
+  }
+  const auto required = static_cast<std::size_t>(std::count_if(
+      ports.begin(), ports.end(),
+      [&](const std::string& port) { return config.role_of(port) == PortRole::Required; }));
+  if (config.window.trigger_count < required) {
+    return invalid_argument_error("window.trigger_count must be >= the number of Required ports (" +
+                                  std::to_string(required) + ")");
+  }
+  return {};
+}
+
+Status check_window(const std::vector<std::string>& ports, const InputGroupConfig& config,
+                    const InputGroupLimits& limits) {
   const WindowSpec& window = config.window;
   if (config.matcher != MatcherKind::WindowJoin) {
     return {};
@@ -364,11 +385,7 @@ Status check_window(const InputGroupConfig& config, const InputGroupLimits& limi
       FE_RETURN_IF_ERROR(check_range("window.gap_ns", window.gap_ns, limits.max_window_ns));
       break;
   }
-  if (window.trigger == WindowTrigger::OnCount &&
-      (window.kind != WindowKind::Tumbling || window.trigger_count == 0)) {
-    return invalid_argument_error(
-        "WindowTrigger::OnCount needs a tumbling window and trigger_count >= 1");
-  }
+  FE_RETURN_IF_ERROR(check_count_trigger(ports, config));
   return check_range("window.allowed_lateness_ns", window.allowed_lateness_ns, kUnlimitedNs);
 }
 
@@ -548,7 +565,7 @@ Status validate_group_config(const NodeDescriptor& descriptor, const InputGroupD
   FE_RETURN_IF_ERROR(check_roles(descriptor, ports, config));
   FE_RETURN_IF_ERROR(check_primary(ports, config));
   FE_RETURN_IF_ERROR(check_fields(config));
-  FE_RETURN_IF_ERROR(check_window(config, limits));
+  FE_RETURN_IF_ERROR(check_window(ports, config, limits));
   FE_RETURN_IF_ERROR(check_policies(descriptor, config));
   FE_RETURN_IF_ERROR(check_defaults(ports, config));
   return check_bounds(ports, config, limits);

@@ -52,7 +52,8 @@ Result<std::uint64_t> read_header(const Packet& packet, PacketField::Source sour
   return internal_error("not a header field");
 }
 
-// Integer value of `field` (times and barrier ids).
+}  // namespace
+
 Result<std::int64_t> read_integer(const Packet& packet, const PacketField& field) {
   if (field.source != PacketField::Source::Metadata) {
     FE_ASSIGN_OR_RETURN(const auto value, read_header(packet, field.source));
@@ -65,7 +66,6 @@ Result<std::int64_t> read_integer(const Packet& packet, const PacketField& field
   return *value;
 }
 
-// Appends a type-tagged encoding of `field`, so equal encodings mean equal typed values.
 Status append_key(const Packet& packet, const PacketField& field, std::string& out) {
   if (field.source != PacketField::Source::Metadata) {
     FE_ASSIGN_OR_RETURN(const auto value, read_header(packet, field.source));
@@ -91,7 +91,7 @@ Status append_key(const Packet& packet, const PacketField& field, std::string& o
   return {};
 }
 
-std::uint64_t fnv1a(const std::string& text) noexcept {
+std::uint64_t hash_key(const std::string& text) noexcept {
   std::uint64_t hash = 1469598103934665603ULL;
   for (const char c : text) {
     hash ^= static_cast<unsigned char>(c);
@@ -99,8 +99,6 @@ std::uint64_t fnv1a(const std::string& text) noexcept {
   }
   return hash;
 }
-
-}  // namespace
 
 // ---- Construction ----
 
@@ -152,6 +150,26 @@ bool InputGroupRuntime::duplicates(const GroupPacket& a, const GroupPacket& b) c
 
 bool InputGroupRuntime::matcher_late(std::size_t /*local*/, const GroupPacket& /*packet*/) const {
   return false;
+}
+
+Status InputGroupRuntime::extract_matcher(std::size_t /*local*/, GroupPacket& /*packet*/) const {
+  return {};
+}
+
+std::uint64_t InputGroupRuntime::bundle_key(const GroupPacket* /*reference*/,
+                                            const MatchBundle& out) const {
+  const auto first = std::find_if(out.inputs.begin(), out.inputs.end(),
+                                  [](const auto& port) { return !port.empty(); });
+  return first != out.inputs.end() ? first->front()->header().stream_key : 0;
+}
+
+bool InputGroupRuntime::evaluates_missing(MatchReason reason) const {
+  return reason != MatchReason::Event && reason != MatchReason::Passthrough &&
+         reason != MatchReason::Late;
+}
+
+std::int64_t InputGroupRuntime::earliest_bundle_time(std::int64_t time) const {
+  return time;
 }
 
 bool InputGroupRuntime::consumes(std::size_t local) const {
@@ -286,24 +304,8 @@ Status InputGroupRuntime::extract(std::size_t local, GroupPacket& packet) const 
     }
     packet.time = *time;
   }
-  if (config_.matcher == MatcherKind::ExactKey && is_normal(local)) {
-    for (const PacketField& field : config_.key_fields) {
-      const Status status = append_key(data, field, packet.key);
-      if (!status.ok()) {
-        return error(status);
-      }
-    }
-    packet.key_hash = fnv1a(packet.key);
-  }
-  if (config_.matcher == MatcherKind::BarrierAll && data.has_flag(PacketFlags::Barrier)) {
-    Result<std::int64_t> id = read_integer(data, config_.barrier_field);
-    if (!id.ok()) {
-      return error(id.status());
-    }
-    packet.barrier = true;
-    packet.barrier_id = static_cast<std::uint64_t>(*id);
-  }
-  return {};
+  const Status status = extract_matcher(local, packet);
+  return status.ok() ? status : error(status);
 }
 
 bool InputGroupRuntime::wants(std::size_t local) const {
@@ -352,7 +354,8 @@ bool InputGroupRuntime::fits(std::size_t local, std::size_t bytes, std::int64_t 
         high = std::max(high, packet.time);
       }
     }
-    if (high - low > config_.max_time_span_ns) {
+    if (static_cast<std::uint64_t>(high) - static_cast<std::uint64_t>(low) >
+        static_cast<std::uint64_t>(config_.max_time_span_ns)) {
       return false;
     }
   }
@@ -387,6 +390,7 @@ Status InputGroupRuntime::admit(std::size_t local, PacketRef packet, std::size_t
   entry.bytes = bytes;
   entry.ingest_ns = now;
   entry.seq = next_seq_++;
+  changed_ = true;
   FE_RETURN_IF_ERROR(extract(local, entry));
   ++candidates_;
   Port& port = ports_[local];
@@ -430,6 +434,11 @@ Status InputGroupRuntime::handle_late(std::size_t local, GroupPacket packet,
       window.local = local;
       if (!reopen(local, packet, window)) {
         ++dropped_;
+        return {};
+      }
+      // A reopened window is buffered like any packet: the overflow policy applies.
+      FE_ASSIGN_OR_RETURN(const bool room, make_room(local, packet));
+      if (!room) {
         return {};
       }
       total_packets_ += 1;
@@ -490,9 +499,7 @@ Result<bool> InputGroupRuntime::make_room(std::size_t local, const GroupPacket& 
   const bool never_fits = config_.max_bytes != 0 && packet.bytes > config_.max_bytes;
   switch (config_.overflow) {
     case OverflowPolicy::DropOldest:
-      while (!never_fits && total_packets_ > reopened_.size() &&
-             !fits(local, packet.bytes, packet.time, timed)) {
-        evict_oldest();
+      while (!never_fits && !fits(local, packet.bytes, packet.time, timed) && evict_oldest()) {
       }
       if (!never_fits && fits(local, packet.bytes, packet.time, timed)) {
         return true;
@@ -518,19 +525,23 @@ Result<bool> InputGroupRuntime::make_room(std::size_t local, const GroupPacket& 
                                   std::string(overflow_policy_name(config_.overflow)));
 }
 
-void InputGroupRuntime::evict_oldest() {
+bool InputGroupRuntime::evict_oldest() {
   std::size_t best_port = kNoIndex;
   std::uint64_t best_seq = 0;
   for (std::size_t local = 0; local < ports_.size(); ++local) {
     const Port& port = ports_[local];
-    if (!port.packets.empty() && (best_port == kNoIndex || port.packets.front().seq < best_seq)) {
+    // A blocked port's barrier is held by the alignment and never evicted.
+    if (!port.blocked && !port.packets.empty() &&
+        (best_port == kNoIndex || port.packets.front().seq < best_seq)) {
       best_port = local;
       best_seq = port.packets.front().seq;
     }
   }
-  if (best_port != kNoIndex) {
-    discard(best_port, 0);
+  if (best_port == kNoIndex) {
+    return false;
   }
+  discard(best_port, 0);
+  return true;
 }
 
 void InputGroupRuntime::push(std::size_t local, GroupPacket packet) {
@@ -666,22 +677,17 @@ void InputGroupRuntime::fill_bundle(Picks& picks, MatchReason reason, std::size_
   }
   fill_missing(picks, reason, out);
   attach_side_inputs(reference, ref_time, out);
-  if (config_.matcher == MatcherKind::ExactKey && reference != nullptr) {
-    out.info.key = reference->key_hash;
-  } else {
-    const auto first = std::find_if(out.inputs.begin(), out.inputs.end(),
-                                    [](const auto& port) { return !port.empty(); });
-    out.info.key = first != out.inputs.end() ? first->front()->header().stream_key : 0;
-  }
+  out.info.key = bundle_key(reference, out);
   record_bundle(out, oldest_ingest(picks), now);
+  out.consumed = 0;
+  for (std::size_t local = 0; local < picks.size(); ++local) {
+    out.consumed += consumes(local) ? picks[local].size() : 0;
+  }
   discard_picks(picks);
 }
 
 void InputGroupRuntime::fill_missing(const Picks& picks, MatchReason reason, MatchBundle& out) {
-  const bool evaluates_missing =
-      reason != MatchReason::Event && reason != MatchReason::Passthrough &&
-      reason != MatchReason::Late && config_.matcher != MatcherKind::AnyInput;
-  if (!evaluates_missing) {
+  if (!evaluates_missing(reason)) {
     return;
   }
   for (const std::size_t local : missing_required(picks)) {
@@ -756,7 +762,7 @@ bool InputGroupRuntime::poll_reopened(std::int64_t now, MatchBundle& out) {
     return false;
   }
   ReopenedWindow window = std::move(reopened_.front());
-  reopened_.erase(reopened_.begin());
+  reopened_.pop_front();
   total_packets_ -= 1;
   total_bytes_ -= window.packet.bytes;
   out.inputs.assign(node_inputs_, {});
@@ -791,6 +797,7 @@ void InputGroupRuntime::prune_side_history() {
   if (low == kNoWatermark) {
     return;
   }
+  low = earliest_bundle_time(low);
   for (const std::size_t local : side_) {
     Port& port = ports_[local];
     std::int64_t keep_from = kNoWatermark;
@@ -808,6 +815,9 @@ void InputGroupRuntime::prune_side_history() {
 }
 
 Result<PollResult> InputGroupRuntime::poll(std::int64_t now, MatchBundle& out) {
+  if (!changed_ && reopened_.empty() && now < next_deadline()) {
+    return PollResult::Idle;  // nothing admitted, closed or timed out since the last Idle
+  }
   const std::uint64_t removals = removals_;
   if (poll_reopened(now, out) || poll_event(now, out)) {
     return PollResult::Bundle;
@@ -817,6 +827,7 @@ Result<PollResult> InputGroupRuntime::poll(std::int64_t now, MatchBundle& out) {
   if (result == PollResult::Idle && removals_ != removals) {
     result = PollResult::Progress;  // room was freed: ingest again
   }
+  changed_ = result != PollResult::Idle;
   return result;
 }
 
@@ -825,12 +836,14 @@ std::int64_t InputGroupRuntime::next_deadline() const {
 }
 
 void InputGroupRuntime::close() {
+  changed_ = true;
   for (Port& port : ports_) {
     port.closed = true;
   }
 }
 
 void InputGroupRuntime::close_port(std::size_t local) {
+  changed_ = true;
   ports_[local].closed = true;
 }
 
@@ -838,13 +851,17 @@ void InputGroupRuntime::close_port(std::size_t local) {
 void InputGroupRuntime::advance_watermark(std::size_t local, std::int64_t watermark) {
   Port& port = ports_[local];
   port.explicit_watermark = std::max(port.explicit_watermark, watermark);
+  changed_ = true;
 }
 
 std::size_t InputGroupRuntime::clear() {
   std::size_t discarded = reopened_.size();
   reopened_.clear();
   for (Port& port : ports_) {
-    discarded += port.packets.size();
+    // Packets already delivered (reused values, side inputs) were consumed.
+    discarded += static_cast<std::size_t>(
+        std::count_if(port.packets.begin(), port.packets.end(),
+                      [](const GroupPacket& packet) { return !packet.used; }));
     port.packets.clear();
     port.observed_max = kNoWatermark;
     port.explicit_watermark = kNoWatermark;
@@ -853,6 +870,7 @@ std::size_t InputGroupRuntime::clear() {
   }
   total_packets_ = 0;
   total_bytes_ = 0;
+  changed_ = true;
   reset_matcher();
   return discarded;
 }
@@ -888,7 +906,7 @@ InputGroupMetrics InputGroupRuntime::metrics() const {
   return m;
 }
 
-GroupSnapshot InputGroupRuntime::snapshot() const {
+GroupSnapshot InputGroupRuntime::snapshot(std::int64_t now) const {
   GroupSnapshot snapshot;
   snapshot.group = id_;
   snapshot.matcher = config_.matcher;
@@ -897,6 +915,8 @@ GroupSnapshot InputGroupRuntime::snapshot() const {
     for (const GroupPacket& packet : port.packets) {
       state.packets.push_back(packet.packet);
       state.used.push_back(packet.used);
+      state.seq.push_back(packet.seq);
+      state.age_ns.push_back(std::max<std::int64_t>(0, now - packet.ingest_ns));
     }
     state.observed_max = port.observed_max;
     state.explicit_watermark = port.explicit_watermark;
@@ -924,7 +944,8 @@ Status InputGroupRuntime::restore(const GroupSnapshot& snapshot, std::int64_t no
       entry.packet = state.packets[i];
       entry.bytes = payload_bytes(*entry.packet);
       entry.used = i < state.used.size() && state.used[i];
-      entry.ingest_ns = now;
+      entry.seq = i < state.seq.size() ? state.seq[i] : i;
+      entry.ingest_ns = i < state.age_ns.size() ? now - state.age_ns[i] : now;
       FE_RETURN_IF_ERROR(extract(local, entry));
       restored[local].push_back(std::move(entry));
     }
@@ -934,7 +955,7 @@ Status InputGroupRuntime::restore(const GroupSnapshot& snapshot, std::int64_t no
     const GroupSnapshot::Port& state = snapshot.ports[local];
     Port& port = ports_[local];
     for (GroupPacket& entry : restored[local]) {
-      entry.seq = next_seq_++;
+      next_seq_ = std::max(next_seq_, entry.seq + 1);  // keeps the cross-port arrival order
       push(local, std::move(entry));
     }
     port.observed_max = state.observed_max;

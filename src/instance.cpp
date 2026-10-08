@@ -24,6 +24,7 @@
 #include "internal/edge_queue.h"
 #include "internal/graph_data.h"
 #include "internal/input_group.h"
+#include "internal/input_group_config.h"
 
 namespace fe::detail {
 
@@ -513,14 +514,19 @@ std::size_t InstanceCore::clear_groups_locked() {
       discarded += group->clear();
     }
     if (node->parked != nullptr) {
-      for (const auto& port : node->parked->inputs) {
-        discarded += port.size();
-      }
+      discarded += node->parked->consumed;
       node->parked.reset();
     }
     node->deadline = kNever;
   }
   return discarded;
+}
+
+bool InstanceCore::resolves_at_end_locked(std::size_t n) const {
+  const auto& groups = nodes_[n]->groups;
+  return std::any_of(groups.begin(), groups.end(), [](const auto& group) {
+    return group->config().missing != MissingPolicy::Wait;
+  });
 }
 
 void InstanceCore::detect_stall_locked() {
@@ -545,7 +551,9 @@ void InstanceCore::detect_stall_locked() {
     return;
   }
   for (std::size_t e = 0; e < edges_.size(); ++e) {
-    if (edges_[e]->staged() > 0) {
+    // A consumer whose groups resolve incomplete matches at the end of input (missing
+    // policy other than Wait) drains the edge when flush_nodes closes its groups.
+    if (edges_[e]->staged() > 0 && !resolves_at_end_locked(edge_consumer_[e])) {
       fail_locked(Status(StatusCode::Aborted,
                          "run stalled: " + std::to_string(edges_[e]->staged()) +
                              " packet(s) held by backpressure on edge '" + edges_[e]->id() +
@@ -787,6 +795,17 @@ bool InstanceCore::outputs_accept_locked(std::size_t node, std::int64_t now) {
   return true;
 }
 
+bool InstanceCore::outputs_accept_quiet_locked(std::size_t n) const {
+  for (const auto& port : nodes_[n]->output_edges) {
+    for (const std::size_t e : port) {
+      if (!edges_[e]->accepts_activation()) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool InstanceCore::has_pending_input_locked(std::size_t n) const {
   const NodeRuntime& node = *nodes_[n];
   if (node.parked != nullptr) {
@@ -851,10 +870,17 @@ Status InstanceCore::ingest_locked(std::size_t n, InputGroupRuntime& group, std:
       FE_ASSIGN_OR_RETURN(const bool taken, ingest_one_locked(node, group, local, now));
       progressed = progressed || taken;
     }
-    for (const SideOutput& late : side_outputs_) {
-      FE_RETURN_IF_ERROR(emit_locked(n, late.port, late.packet, now));
+    if (!side_outputs_.empty()) {
+      for (const SideOutput& late : side_outputs_) {
+        FE_RETURN_IF_ERROR(emit_locked(n, late.port, late.packet, now));
+      }
+      side_outputs_.clear();
+      // Late packets are emitted on the node's behalf: stop taking input once an output
+      // edge applies backpressure, as for any producer (bounded by max_staged_packets).
+      if (!outputs_accept_quiet_locked(n)) {
+        return {};
+      }
     }
-    side_outputs_.clear();
   }
   return {};
 }

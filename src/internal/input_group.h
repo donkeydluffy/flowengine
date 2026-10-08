@@ -20,8 +20,6 @@
 #include <utility>
 #include <vector>
 
-#include "flowengine/engine.h"
-#include "flowengine/graph.h"
 #include "flowengine/input_group.h"
 #include "flowengine/node.h"
 #include "flowengine/status.h"
@@ -31,31 +29,6 @@ namespace fe::detail {
 inline constexpr std::size_t kNoIndex = static_cast<std::size_t>(-1);
 inline constexpr std::int64_t kNever = std::numeric_limits<std::int64_t>::max();
 inline constexpr std::int64_t kForever = std::numeric_limits<std::int64_t>::max();
-
-// ---- Configuration (shared by descriptor validation, GraphBuilder and the runtime) ----
-
-// The implicit group of a node type without declared groups (kDefaultInputGroup).
-InputGroupSpec implicit_input_group(const NodeDescriptor& descriptor);
-
-// Checks group declarations of a descriptor (IDs, port membership, default configs).
-Status validate_input_group_declarations(const NodeDescriptor& descriptor);
-
-// Checks `config` for a group with `ports` of `descriptor`; `declared` is null for the
-// implicit group. Messages carry no location prefix.
-Status validate_group_config(const NodeDescriptor& descriptor, const InputGroupDescriptor* declared,
-                             const std::vector<std::string>& ports, const InputGroupConfig& config);
-
-// Effective groups of a node instance: declared defaults overridden by `options`.
-// NotFound for an option naming an unknown group; InvalidArgument for invalid configs.
-Result<std::vector<InputGroupSpec>> resolve_input_groups(const NodeDescriptor& descriptor,
-                                                         const NodeOptions& options);
-
-// Contribution of `spec` to node/graph/engine budgets.
-MatcherBudget group_demand(const InputGroupSpec& spec) noexcept;
-// Sum of two budgets (saturating).
-MatcherBudget add_demand(const MatcherBudget& a, const MatcherBudget& b) noexcept;
-// Empty when `demand` fits `budget`, otherwise a description of the excess.
-std::string budget_excess(const MatcherBudget& demand, const MatcherBudget& budget);
 
 // ---- Runtime ----
 
@@ -85,7 +58,16 @@ struct MatchBundle {
   // Per node input port.
   std::vector<std::vector<PacketRef>> inputs;
   MatchInfo info;
+  // Packets the bundle took out of the group buffer (reused values, side inputs and
+  // defaults are not counted).
+  std::size_t consumed = 0;
 };
+
+// Packet field readers shared by the matchers.
+Result<std::int64_t> read_integer(const Packet& packet, const PacketField& field);
+// Appends a type-tagged encoding of `field`, so equal encodings mean equal typed values.
+Status append_key(const Packet& packet, const PacketField& field, std::string& out);
+std::uint64_t hash_key(const std::string& text) noexcept;
 
 // A late packet forwarded to a node output port (LatePolicy::SideOutput).
 struct SideOutput {
@@ -103,11 +85,15 @@ enum class PollResult : std::uint8_t {
 };
 
 // Run state of a group for checkpointing (FR-MATCH-025). Buffered packets are kept by
-// reference (no payload copy); counters are not part of the state.
+// reference (no payload copy) with their admission order and age; counters and reopened
+// late windows are not part of the state. Provisional: A6 defines the serialized form
+// (and an opaque per-matcher section for CustomMatcher).
 struct GroupSnapshot {
   struct Port {
     std::vector<PacketRef> packets;
     std::vector<bool> used;
+    std::vector<std::uint64_t> seq;
+    std::vector<std::int64_t> age_ns;
     std::int64_t observed_max = kNoWatermark;
     std::int64_t explicit_watermark = kNoWatermark;
     bool closed = false;
@@ -174,7 +160,7 @@ class InputGroupRuntime {
   std::size_t buffered_packets() const noexcept { return total_packets_; }
 
   InputGroupMetrics metrics() const;
-  GroupSnapshot snapshot() const;
+  GroupSnapshot snapshot(std::int64_t now) const;
   // Replaces the run state; InvalidArgument when the snapshot belongs to another group
   // layout. Packets are re-admitted at `now` without late/duplicate/overflow checks.
   Status restore(const GroupSnapshot& snapshot, std::int64_t now);
@@ -211,6 +197,15 @@ class InputGroupRuntime {
   virtual bool uses_time() const = 0;
   // Duplicate detection: true when `a` and `b` (same port, same epoch) are duplicates.
   virtual bool duplicates(const GroupPacket& a, const GroupPacket& b) const;
+  // Matcher-specific fields of an admitted packet (keys, barrier ids).
+  virtual Status extract_matcher(std::size_t local, GroupPacket& packet) const;
+  // KeySerial key of a bundle (default: stream_key of the first packet in port order).
+  virtual std::uint64_t bundle_key(const GroupPacket* reference, const MatchBundle& out) const;
+  // Whether bundles formed for `reason` report missing Required ports.
+  virtual bool evaluates_missing(MatchReason reason) const;
+  // Earliest reference time of a bundle that may contain a packet at `time` (side input
+  // history is kept back to it).
+  virtual std::int64_t earliest_bundle_time(std::int64_t time) const;
   // Matcher-specific lateness (windows already fired, stale barriers).
   virtual bool matcher_late(std::size_t local, const GroupPacket& packet) const;
   virtual Result<PollResult> match(std::int64_t now, MatchBundle& out) = 0;
@@ -300,7 +295,8 @@ class InputGroupRuntime {
   bool fits(std::size_t local, std::size_t bytes, std::int64_t time, bool timed) const;
   // Applies the overflow policy; false when the arriving packet is dropped.
   Result<bool> make_room(std::size_t local, const GroupPacket& packet);
-  void evict_oldest();
+  // Drops the oldest evictable packet; false when there is none.
+  bool evict_oldest();
   void push(std::size_t local, GroupPacket packet);
   bool side_eligible(const GroupPacket& candidate, const GroupPacket* reference,
                      std::int64_t ref_time) const;
@@ -315,7 +311,9 @@ class InputGroupRuntime {
   std::uint64_t next_seq_ = 0;
   std::size_t total_packets_ = 0;
   std::size_t total_bytes_ = 0;
-  std::vector<ReopenedWindow> reopened_;
+  std::deque<ReopenedWindow> reopened_;
+  // State changed since the last Idle poll (skips re-matching an unchanged buffer).
+  bool changed_ = true;
   // Packets removed so far (detects progress made while polling).
   std::uint64_t removals_ = 0;
 

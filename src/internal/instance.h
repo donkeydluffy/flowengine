@@ -217,6 +217,7 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // run ended), firing timers as they fall due.
   void wait_idle(std::unique_lock<std::mutex>& lock);
   void detect_stall_locked();
+  bool resolves_at_end_locked(std::size_t node) const;
   void flush_nodes(std::unique_lock<std::mutex>& lock);
   // Discards every Input Group buffer and parked bundle; returns the packets discarded.
   std::size_t clear_groups_locked();
@@ -231,6 +232,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   bool dispatch_locked(std::size_t node, Readiness readiness, std::int64_t now);
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
   bool outputs_accept_locked(std::size_t node, std::int64_t now);
+  // Whether every output edge accepts data, without recording backpressure.
+  bool outputs_accept_quiet_locked(std::size_t node) const;
   bool has_pending_input_locked(std::size_t node) const;
   bool node_key_busy_locked(std::size_t node) const;
   // Makes sure the node has a parked bundle (ingesting and polling its groups); false when

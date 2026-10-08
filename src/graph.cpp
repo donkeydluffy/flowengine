@@ -18,7 +18,7 @@
 
 #include "internal/graph_data.h"
 #include "internal/identifiers.h"
-#include "internal/input_group.h"
+#include "internal/input_group_config.h"
 
 namespace fe {
 namespace {
