@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -467,4 +468,118 @@ TEST_CASE("backpressure reaches the sources of a stream") {
     CHECK(edge.peak_depth <= 4);
     CHECK(edge.backpressure_events > 0);
   }
+}
+
+// ---- Regressions found in review ----
+
+TEST_CASE("a refused run_single_shot leaves the active stream's callbacks alone") {
+  fe::NodeRegistry registry;
+  Observed observed;
+  fe_test::SourceSpec spec;
+  spec.count = 5000;
+  fe_test::add_source_type(registry, "t.source", spec, observed);
+  fe_test::add_forward_type(registry, "t.forward", observed);
+  fe::GraphBuilder builder("cb", registry);
+  builder.add_node("src", "t.source")
+      .add_node("fwd", "t.forward")
+      .connect({"src", "out"}, {"fwd", "in"})
+      .add_output("out", {"fwd", "out"});
+  const auto engine = fe_test::make_engine();
+  auto instance = fe_test::instantiate(*engine, fe_test::build(builder));
+  std::atomic<std::uint64_t> received{0};
+  fe::RunOptions options = fe_test::stream_options(RunMode::FiniteBatch);
+  options.max_output_packets = 10;  // collecting instead of calling back would fail the run
+  options.on_output = [&received](std::string_view, const fe::PacketRef&) {
+    received.fetch_add(1);
+  };
+  REQUIRE(instance->start(std::move(options)).ok());
+  CHECK(instance->run_single_shot({}).status().code() == fe::StatusCode::FailedPrecondition);
+  const fe::RunResult result = fe_test::wait_result(*instance);
+  INFO(result.status.to_string());
+  CHECK(result.status.ok());
+  CHECK(received.load() == 5000);
+  CHECK(result.outputs.empty());
+}
+
+TEST_CASE("concurrent wait() calls: one gets the result, the other does not hang") {
+  fe::NodeRegistry registry;
+  Observed observed;
+  fe_test::SourceSpec spec;
+  spec.count = 200;
+  spec.pause = std::chrono::microseconds(100);
+  fe_test::add_source_type(registry, "t.source", spec, observed);
+  fe_test::add_forward_type(registry, "t.forward", observed);
+  fe_test::add_sink_type(registry, "t.sink", observed);
+  const auto engine = fe_test::make_engine();
+  auto instance = fe_test::instantiate(*engine, pipeline(registry));
+  for (int round = 0; round < 5; ++round) {
+    REQUIRE(instance->start(fe_test::stream_options(RunMode::FiniteBatch)).ok());
+    std::atomic<int> collected{0};
+    std::atomic<int> refused{0};
+    const auto waiter = [&] {
+      const fe::Result<fe::RunResult> result = instance->wait(30'000 * kMs);
+      if (result.ok()) {
+        collected.fetch_add(1);
+      } else if (result.status().code() == fe::StatusCode::FailedPrecondition) {
+        refused.fetch_add(1);
+      }
+    };
+    std::thread first(waiter);
+    std::thread second(waiter);
+    first.join();
+    second.join();
+    CHECK(collected.load() == 1);
+    CHECK(refused.load() == 1);
+  }
+}
+
+TEST_CASE("a graceful stop reports the consumed fraction, not completion") {
+  fe::NodeRegistry registry;
+  Observed observed;
+  fe_test::SourceSpec spec;
+  spec.count = 100000;
+  spec.pause = std::chrono::microseconds(50);
+  fe_test::add_source_type(registry, "t.source", spec, observed);
+  fe_test::add_forward_type(registry, "t.forward", observed);
+  fe_test::add_sink_type(registry, "t.sink", observed);
+  const auto engine = fe_test::make_engine();
+  auto instance = fe_test::instantiate(*engine, pipeline(registry));
+  REQUIRE(instance->start(fe_test::stream_options(RunMode::FiniteBatch)).ok());
+  REQUIRE(fe_test::eventually([&] { return observed.sunk.load() >= 20; }));
+  REQUIRE(instance->stop(fe::StopRequest::graceful()).ok());
+  const fe::RunResult result = fe_test::wait_result(*instance);
+  CHECK(result.status.ok());
+  REQUIRE(result.progress.sources.size() == 1);
+  CHECK(result.progress.sources[0].done);
+  CHECK(result.progress.sources[0].position.offset < 100000);
+  CHECK(result.progress.fraction < 1.0);
+  CHECK(result.progress.fraction ==
+        doctest::Approx(static_cast<double>(result.progress.sources[0].position.offset) / 100000));
+}
+
+TEST_CASE("concurrent start() calls never start two runs or lose a control thread") {
+  fe::NodeRegistry registry;
+  Observed observed;
+  fe_test::SourceSpec spec;
+  spec.count = 3;
+  fe_test::add_source_type(registry, "t.source", spec, observed);
+  fe_test::add_forward_type(registry, "t.forward", observed);
+  fe_test::add_sink_type(registry, "t.sink", observed);
+  const auto engine = fe_test::make_engine();
+  auto instance = fe_test::instantiate(*engine, pipeline(registry));
+  std::atomic<int> started{0};
+  const auto starter = [&] {
+    for (int i = 0; i < 100; ++i) {
+      if (instance->start(fe_test::stream_options(RunMode::FiniteBatch)).ok()) {
+        started.fetch_add(1);
+      }
+    }
+  };
+  std::thread a(starter);
+  std::thread b(starter);
+  a.join();
+  b.join();
+  CHECK(started.load() > 0);
+  fe_test::require_state(*instance, RunState::Completed);
+  instance.reset();  // joins whichever control thread is left
 }

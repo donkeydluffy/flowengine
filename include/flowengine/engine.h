@@ -36,7 +36,11 @@
 // input edge stops reading that edge until every other connected input edge delivered it
 // (or ended); it then processes everything it can form from the data before the barrier,
 // lets in-flight activations finish, and forwards the barrier on all outputs. A barrier
-// completes when it reached every sink (a node without connected outputs).
+// completes when it reached every sink (a node without connected outputs). Data a node
+// cannot match yet (incomplete matches in its Input Group buffers) is not forced through:
+// it is matcher state and may produce outputs after the barrier. Alignment holds back the
+// edges that delivered the barrier, so a join whose group buffer cannot absorb the skew
+// between its inputs may stall the run (reported as Aborted) while a barrier aligns.
 #pragma once
 
 #include <cstddef>
@@ -355,7 +359,8 @@ enum class BarrierState : std::uint8_t {
   Pending = 0,
   // Reached every sink.
   Completed = 1,
-  // The run ended (cancelled, aborted or failed) before the barrier completed.
+  // The run ended before the barrier completed, or the engine ended a node's input at
+  // quiescence (its remaining input, possibly ahead of the barrier, was dropped).
   Aborted = 2,
 };
 
@@ -383,6 +388,8 @@ struct BarrierInfo {
   std::size_t sinks_total = 0;
   // Sources in graph order, recorded as the barrier was inserted after each of them.
   std::vector<SourceCheckpoint> sources;
+  // Why an Aborted barrier was aborted.
+  std::string abort_reason;
 };
 
 namespace detail {
@@ -393,9 +400,9 @@ class InstanceCore;
 // A graph revision instantiated on an engine: nodes created, configured, prepared, state
 // initialized and warmed up. Runs execute one at a time: starting a run while another is
 // still executing (including stopping its nodes) fails with FailedPrecondition. All
-// methods are thread-safe. Destroying the instance stops an active run (Immediate), waits
-// for it to end and destroys the nodes; it must not be destroyed from a node callback or
-// an output/progress callback.
+// methods are thread-safe. Destroying the instance stops an active start() run (Abort),
+// waits for it to end and destroys the nodes. It must not be destroyed while a
+// run_single_shot() call is executing, nor from a node, output or progress callback.
 class GraphInstance {
  public:
   GraphInstance(const GraphInstance&) = delete;
@@ -421,8 +428,8 @@ class GraphInstance {
   // start() + wait() for a FiniteBatch run (options.mode is forced to FiniteBatch).
   Result<RunResult> run_finite_batch(RunOptions options);
 
-  // Run control; each returns at once (FailedPrecondition when no run is active or the
-  // request does not apply to the current state).
+  // Run control; each returns at once (FailedPrecondition when no run is active, for a
+  // SingleShot run, or when the run is stopping; a request already in effect is a no-op).
   //   pause()   Running/Draining/Drained -> Pausing -> Paused: no new activations.
   //   resume()  Pausing/Paused/Draining/Drained -> Running.
   //   drain()   Running/Pausing/Paused -> Draining -> Drained: sources are no longer
@@ -443,7 +450,8 @@ class GraphInstance {
   // passes (DeadlineExceeded). Returns at once if the state already is `target`.
   Result<RunState> wait_for_state(RunState target, std::int64_t timeout_ns = kWaitForever);
   // Waits for the run started by start() to end and hands over its result (once):
-  // FailedPrecondition when there is none to collect, DeadlineExceeded on timeout.
+  // FailedPrecondition when there is none to collect (also when another wait() collected
+  // it, or a new run discarded it uncollected), DeadlineExceeded on timeout.
   Result<RunResult> wait(std::int64_t timeout_ns = kWaitForever);
   // Snapshot of the current (or last) run's progress.
   RunProgress progress() const;

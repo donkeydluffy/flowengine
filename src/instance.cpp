@@ -651,6 +651,9 @@ bool InstanceCore::schedule_inputs_locked(std::size_t n, std::int64_t now) {
     }
     if (next_bundle_locked(n, now)) {
       if (!accept || node_key_busy_locked(n)) {
+        if (node.forced_end && node.in_flight == 0) {
+          return settle_or_idle_locked(n, now);  // nothing drains it: drop it and flush
+        }
         set_deadline_locked(n, kNever);
         return false;  // the parked bundle waits for room or for its key
       }
@@ -809,7 +812,7 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
       timeout = runtime.options.lifecycle.flush_ns;
     }
     if (timeout > 0) {
-      state->deadline = monotonic_ns() + timeout;
+      state->deadline = saturating_add(monotonic_ns(), timeout);
       timed_.insert({state->deadline, state.get()});
       if (state->deadline < wake_at_) {
         notify_controller_locked();
@@ -826,7 +829,7 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
     if (!status.ok()) {
       fail_locked(annotate(state->node, "process failed", status));
     }
-    if (!state->completed && cancel_requested_ && stop_mode_ == StopMode::Abort) {
+    if (!state->completed && aborting_locked()) {
       // Aborting: the engine completes deferred activations instead of waiting.
       state->completed = true;
       state->engine_finished.store(true, std::memory_order_release);
@@ -836,7 +839,7 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
       state->completed = true;
       state->engine_finished.store(true, std::memory_order_release);
       state->completion_status = Status();
-      ++activation_timeouts_;
+      activation_timeouts_ += state->overdue_counts ? 1 : 0;
     }
     if (!state->completed) {
       open_deferred_.insert(state.get());

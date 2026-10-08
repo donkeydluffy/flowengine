@@ -114,8 +114,9 @@ enum class TimeoutAction : std::uint8_t {
 
 // Lifecycle call timeouts of a node instance in nanoseconds; 0 = no timeout. Configure,
 // Prepare, InitializeState and Warmup run in Engine::instantiate; Start and Stop at the
-// beginning and end of every run; Flush is the flush activation (which also gets
-// activation_timeout_ns when flush_ns is 0).
+// beginning and end of every run. Flush is the flush activation and is timed like one
+// (activation_timeout_ns applies when flush_ns is 0): with TimeoutAction::Fail the run
+// fails at the deadline (as ActivationTimeoutPolicy::FailRun), with Warn it is logged.
 struct LifecycleTimeouts {
   std::int64_t configure_ns = 0;
   std::int64_t prepare_ns = 0;

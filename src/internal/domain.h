@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -70,8 +71,8 @@ class Domain {
 
   mutable std::mutex mutex_;
   std::condition_variable ready_;
-  std::vector<NodeQueue> queues_;
-  std::size_t cursor_ = 0;
+  // Rotating FIFO of node queues (round-robin, see pop_locked()).
+  std::list<NodeQueue> queues_;
   std::size_t queued_ = 0;
   bool stopping_ = false;
   std::vector<std::thread> workers_;

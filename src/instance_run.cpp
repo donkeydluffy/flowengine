@@ -96,7 +96,7 @@ Status InstanceCore::call_node(std::size_t n, std::string_view step, std::int64_
   const std::int64_t started = monotonic_ns();
   // Cooperative timeout: node code is never preempted; at the deadline the node is asked
   // to give up (on_cancel) and the call is still waited for.
-  std::thread watchdog([&watch, node, deadline = started + timeout_ns] {
+  std::thread watchdog([&watch, node, deadline = saturating_add(started, timeout_ns)] {
     std::unique_lock lock(watch.mutex);
     if (!watch.cv.wait_until(lock, time_point(deadline), [&watch] { return watch.done; })) {
       lock.unlock();
@@ -130,11 +130,16 @@ void InstanceCore::destroy_nodes() noexcept {
   std::thread controller;
   {
     const std::scoped_lock lock(mutex_);
-    if (busy_ && mode_ != RunMode::SingleShot && run_active_ && !cancelled()) {
-      cancel_requested_ = true;
-      stop_mode_ = StopMode::Immediate;
-      fail_locked(Status(StatusCode::Cancelled,
-                         "graph '" + graph_.name() + "': the graph instance was destroyed"));
+    if (busy_ && mode_ != RunMode::SingleShot && run_active_) {
+      // Abort: destruction does not wait for asynchronous handles held elsewhere.
+      if (!cancelled()) {
+        cancel_requested_ = true;
+        fail_locked(Status(StatusCode::Aborted,
+                           "graph '" + graph_.name() + "': the graph instance was destroyed"));
+      }
+      stop_mode_ = cancel_requested_ ? StopMode::Abort : stop_mode_;
+      abort_deferred_ = true;
+      notify_controller_locked();
     }
     controller = std::move(controller_);
   }
@@ -152,16 +157,20 @@ void InstanceCore::destroy_nodes() noexcept {
 Status InstanceCore::start_nodes() {
   for (const std::size_t n : order_) {
     NodeRuntime& node = *nodes_[n];
-    const Status status = call_node(n, "start", node.options.lifecycle.start_ns, [this, &node] {
-      LifecycleContext ctx(node.id, environment_.hooks);
-      return node.node->start(ctx);
-    });
+    Status returned;
+    const Status status =
+        call_node(n, "start", node.options.lifecycle.start_ns, [this, &node, &returned] {
+          LifecycleContext ctx(node.id, environment_.hooks);
+          returned = node.node->start(ctx);
+          return returned;
+        });
+    // A start() that succeeded but overran its timeout started the node: it is stopped.
+    node.started = returned.ok();
     if (!status.ok()) {
       Status error = lifecycle_error(n, "start", status);
       (void)stop_nodes(StopMode::Abort);
       return error;
     }
-    node.started = true;
   }
   return {};
 }
@@ -264,12 +273,16 @@ void InstanceCore::fire_activation_timeouts_locked(std::int64_t now,
         finalize_locked(state, {});
       }
     } else if (fail_run) {
+      // process() still runs: the run fails now; a deferred part is completed by the
+      // engine once process() returns.
+      state.overdue = true;
       fail_locked(annotate(state.node, "timed out", Status(StatusCode::DeadlineExceeded, what)));
     } else {
       // process()/flush() is still running and cannot be dropped; a deferred part is
       // dropped as soon as process() returns (see execute()).
       --activation_timeouts_;
       state.overdue = true;
+      state.overdue_counts = true;
       warnings.push_back(node.id + ": " + what + "; still running");
     }
   }
@@ -290,6 +303,7 @@ void InstanceCore::escalate_stop_locked() {
   stop_deadline_ = kNever;
   cancel_requested_ = true;
   stop_mode_ = escalate_to_;
+  abort_deferred_ = escalate_to_ == StopMode::Abort;
   const std::string message = "graph '" + graph_.name() +
                               "': graceful stop did not finish within " +
                               milliseconds(stop_timeout_ns_) + "; escalated to " +
@@ -391,10 +405,13 @@ void InstanceCore::force_next_locked() {
       continue;
     }
     if (node.forced_end) {
-      // Forced already and quiescent, yet unfinished (nothing left to wait for).
+      // Forced already and quiescent, yet unfinished: should not happen (a forced node
+      // flushes even under backpressure); finish it rather than hang.
       finish_node_locked(n);
     } else {
-      // End of input for this node: every node before it in lifecycle order finished.
+      // End of input for this node: every node before it in lifecycle order finished. Its
+      // remaining input is dropped, so no pending barrier can complete consistently.
+      abort_barriers_locked("the input of node '" + node.id + "' was ended at quiescence");
       node.forced_end = true;
       for (const auto& group : node.groups) {
         group->close();
@@ -434,7 +451,7 @@ InstanceCore::LoopStep InstanceCore::step_ending(std::unique_lock<std::mutex>& l
     lock.lock();
     return LoopStep::Again;
   }
-  if (cancel_requested_ && stop_mode_ == StopMode::Abort) {
+  if (aborting_locked()) {
     abort_deferred_locked();
   }
   return in_flight_ == 0 ? LoopStep::Exit : LoopStep::Wait;
@@ -448,7 +465,7 @@ InstanceCore::LoopStep InstanceCore::step_running(std::unique_lock<std::mutex>& 
     return LoopStep::Again;
   }
   if (on_progress_ && now >= next_progress_ns_) {
-    next_progress_ns_ = now + progress_interval_ns_;
+    next_progress_ns_ = saturating_add(now, progress_interval_ns_);
     const RunProgress progress = progress_locked(now);
     lock.unlock();
     on_progress_(progress);
@@ -545,6 +562,7 @@ Status InstanceCore::begin_run_locked(RunMode mode,
   cancel_notified_ = false;
   cancel_requested_ = false;
   stop_mode_ = StopMode::Immediate;
+  abort_deferred_ = false;
   paused_ = false;
   draining_ = false;
   stopping_ = false;
@@ -609,7 +627,7 @@ RunResult InstanceCore::run_body() {
     result.stop_mode = StopMode::Abort;
     result.stats.run_id = run_id_;
     pending_inputs_.clear();
-    abort_barriers_locked();
+    abort_barriers_locked("the run failed to start");
     set_state_locked(RunState::Failed);
     result.progress = progress_locked(monotonic_ns());
     return release_run_locked(std::move(result));
@@ -639,7 +657,7 @@ RunResult InstanceCore::run_body() {
     }
   }
   if (on_progress_) {
-    next_progress_ns_ = monotonic_ns() + progress_interval_ns_;
+    next_progress_ns_ = saturating_add(monotonic_ns(), progress_interval_ns_);
   }
   mark_all_dirty_locked();
   drain_locked();
@@ -675,7 +693,8 @@ RunResult InstanceCore::end_run(std::unique_lock<std::mutex>& lock, std::int64_t
   }
   timed_.clear();
   open_deferred_.clear();
-  abort_barriers_locked();
+  abort_barriers_locked(run_status_.ok() ? std::string("the run ended")
+                                         : "the run ended: " + run_status_.to_string());
   Status status = run_status_;
   // The stop mode follows why the run ended, not the status code: a node may fail with
   // a Cancelled-coded status without anyone stopping the run.
@@ -728,11 +747,11 @@ RunResult InstanceCore::release_run_locked(RunResult result) {
 Result<SingleShotResult> InstanceCore::run_single_shot(SingleShotRequest request) {
   {
     const std::scoped_lock lock(mutex_);
-    on_output_ = nullptr;
-    on_progress_ = nullptr;
-    max_pending_barriers_ = 1;
+    // Only once reserved: a refused call must not touch an active run's callbacks.
     FE_RETURN_IF_ERROR(
         begin_run_locked(RunMode::SingleShot, request.inputs, request.max_output_packets));
+    on_output_ = nullptr;
+    on_progress_ = nullptr;
   }
   RunResult run = run_body();
   if (!run.status.ok()) {
@@ -762,18 +781,15 @@ Status InstanceCore::start(RunOptions options) {
     return invalid_argument_error("graph '" + graph_.name() +
                                   "': max_pending_barriers must be at least 1");
   }
-  std::thread previous;
-  {
-    const std::scoped_lock lock(mutex_);
-    if (busy_) {
-      return failed_precondition_error("graph '" + graph_.name() + "': a run is already active");
-    }
-    previous = std::move(controller_);
+  std::unique_lock lock(mutex_);
+  // Join the previous run's control thread (its run is over). Another start() may win the
+  // race meanwhile, so re-check after every join.
+  while (!busy_ && controller_.joinable()) {
+    std::thread previous = std::move(controller_);
+    lock.unlock();
+    previous.join();
+    lock.lock();
   }
-  if (previous.joinable()) {
-    previous.join();  // the previous run's control thread finished its run already
-  }
-  const std::scoped_lock lock(mutex_);
   OutputCallback on_output = std::move(options.on_output);
   ProgressCallback on_progress = std::move(options.on_progress);
   FE_RETURN_IF_ERROR(begin_run_locked(options.mode, options.inputs, options.max_output_packets));
@@ -883,9 +899,14 @@ Status InstanceCore::stop(const StopRequest& request) {
                                   "stop escalates to Immediate or Abort");
   }
   if (cancelled()) {
-    // Already ending; an Abort may still replace an Immediate stop.
-    if (cancel_requested_ && request.mode == StopMode::Abort) {
-      stop_mode_ = StopMode::Abort;
+    // Already ending; an Abort may still replace an Immediate stop (a failed run already
+    // ends with Abort).
+    if (request.mode == StopMode::Abort && !abort_deferred_) {
+      abort_deferred_ = true;
+      if (cancel_requested_) {
+        stop_mode_ = StopMode::Abort;
+        run_status_ = Status(StatusCode::Aborted, "graph '" + graph_.name() + "': run aborted");
+      }
       notify_controller_locked();
     }
     return {};
@@ -901,8 +922,8 @@ Status InstanceCore::stop(const StopRequest& request) {
         set_state_locked(RunState::Stopping);
       }
     }
-    if (request.timeout_ns > 0 && now + request.timeout_ns < stop_deadline_) {
-      stop_deadline_ = now + request.timeout_ns;
+    if (request.timeout_ns > 0 && saturating_add(now, request.timeout_ns) < stop_deadline_) {
+      stop_deadline_ = saturating_add(now, request.timeout_ns);
       stop_timeout_ns_ = request.timeout_ns;
       escalate_to_ = request.escalate_to;
     }
@@ -913,6 +934,7 @@ Status InstanceCore::stop(const StopRequest& request) {
   }
   cancel_requested_ = true;
   stop_mode_ = request.mode;
+  abort_deferred_ = request.mode == StopMode::Abort;
   fail_locked(request.mode == StopMode::Abort
                   ? Status(StatusCode::Aborted, "graph '" + graph_.name() + "': run aborted")
                   : Status(StatusCode::Cancelled, "graph '" + graph_.name() + "': run stopped"));
@@ -971,14 +993,24 @@ Result<RunResult> InstanceCore::wait(std::int64_t timeout_ns) {
   RunResult result;
   {
     std::unique_lock lock(mutex_);
-    if (!result_ready_ && (!busy_ || mode_ == RunMode::SingleShot)) {
+    const bool running = busy_ && mode_ != RunMode::SingleShot;
+    if (!result_ready_ && !running) {
       return failed_precondition_error("graph '" + graph_.name() + "': no run result to wait for");
     }
+    // The run this call waits for: another waiter may collect its result first, or a new
+    // run may replace it; neither may leave this call waiting forever.
+    const std::uint64_t target = run_id_;
     const std::int64_t deadline = wait_deadline(timeout_ns);
-    if (!wait_until(state_cv_, lock, deadline, [this] { return result_ready_; })) {
+    const auto settled = [this, target] { return run_id_ != target || result_ready_ || !busy_; };
+    if (!wait_until(state_cv_, lock, deadline, settled)) {
       return Status(
           StatusCode::DeadlineExceeded,
           "graph '" + graph_.name() + "': the run is still " + std::string(run_state_name(state_)));
+    }
+    if (!result_ready_ || result_.stats.run_id != target) {
+      return failed_precondition_error("graph '" + graph_.name() +
+                                       "': the run's result was collected by another wait() or "
+                                       "discarded by a new run");
     }
     result_ready_ = false;
     result = std::move(result_);
@@ -1023,7 +1055,9 @@ RunProgress InstanceCore::progress_locked(std::int64_t now) const {
               : node.position.offset;
       const auto size = static_cast<double>(node.position.total);
       total += size;
-      done += source.done ? size : std::min(size, static_cast<double>(consumed));
+      // Only a source that ended by itself consumed its whole dataset; one ended by a
+      // stop counts what it reported.
+      done += node.source_done ? size : std::min(size, static_cast<double>(consumed));
     }
     progress.sources.push_back(std::move(source));
   }

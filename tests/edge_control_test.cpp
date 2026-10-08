@@ -211,3 +211,28 @@ TEST_CASE("control packet helpers") {
   CHECK_FALSE(fe::is_control(fe::Packet{}));
   CHECK(fe::control_kind_name(ControlKind::Barrier) == "Barrier");
 }
+
+TEST_CASE("watermarks around dropped data never pile up") {
+  for (const QueueFullPolicy policy : {QueueFullPolicy::LatestOnly, QueueFullPolicy::DropOldest,
+                                       QueueFullPolicy::Sample, QueueFullPolicy::Coalesce}) {
+    CAPTURE(fe::queue_full_policy_name(policy));
+    std::uint64_t arrivals = 0;
+    fe::detail::EdgeQueue edge("e", fe::EdgeOptions::with_policy(policy, 1),
+                               fe::detail::SpillEnvironment{"unused", restore_pool()}, arrivals);
+    // A producer emitting data then a watermark, with a consumer that never takes.
+    for (std::int64_t i = 0; i < 1000; ++i) {
+      REQUIRE(edge.push(data(static_cast<std::uint64_t>(i)), 0).ok());
+      REQUIRE(edge.push(watermark(i + 1), 0).ok());
+    }
+    CHECK(edge.size() <= 3);  // bounded: at most data, watermark, data/watermark
+    std::int64_t last = 0;
+    while (!edge.empty()) {
+      fe::Result<fe::PacketRef> packet = edge.take(0, 0);
+      REQUIRE(packet.ok());
+      if (fe::control_kind(**packet) == ControlKind::Watermark) {
+        last = (*packet)->header().event_time_ns;
+      }
+    }
+    CHECK(last == 1000);  // the latest watermark survives
+  }
+}

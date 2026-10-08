@@ -366,7 +366,9 @@ TEST_CASE("barriers align at a 3-input node and are observed at every sink") {
       .connect({"x", "out"}, {"k2", "in"})
       .connect({"s0", "out"}, {"r", "in"})
       .connect({"r", "out"}, {"k3", "in"});
-  const auto engine = fe_test::make_engine();
+  fe::EngineOptions eo;
+  eo.default_domain_workers = 2;
+  const auto engine = fe_test::make_engine(eo);
   auto instance = fe_test::instantiate(*engine, fe_test::build(builder));
   REQUIRE(instance->start(fe_test::stream_options()).ok());
 

@@ -987,3 +987,52 @@ TEST_CASE("an edge still staged after its group was closed is reported as a stal
   CHECK(status.code() == fe::StatusCode::Aborted);
   CHECK(status.message().find("held by backpressure on edge 's.out->m.a'") != std::string::npos);
 }
+
+TEST_CASE("a node whose input is ended at quiescence is flushed even with a bundle held back") {
+  // m buffers six "left" packets (ExactKey) until "right" ends, then resolves them all at
+  // once (EmitPartial); its output edge (Block 1) fills because c holds a packet it can
+  // never match. The graph quiesces with m holding a formed bundle; m's input is then ended
+  // and m must still be flushed.
+  fe::NodeRegistry registry;
+  InputGroupConfig config = exact_key();
+  config.missing = MissingPolicy::EmitPartial;
+  std::atomic<int> flushes{0};
+  fe_test::NodeHooks forward;
+  forward.process = [](fe::ProcessContext& ctx) {
+    return ctx.emit(0, ctx.input_count(0) > 0 ? ctx.input_ref(0) : ctx.input_ref(1));
+  };
+  forward.flush = [&flushes](fe::ProcessContext&) {
+    flushes.fetch_add(1);
+    return fe::Status();
+  };
+  fe_test::add_type(registry, join_type(config, {"out"}), forward);
+  fe_test::NodeHooks hold;  // keeps "right" open while "left" is buffered
+  hold.process = [](fe::ProcessContext& ctx) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ctx.source_done();
+    return fe::Status();
+  };
+  fe_test::add_type(registry, describe("t.hold", {}, {"out"}), hold);
+  fe_test::Recorder<Seen> seen;
+  add_recording_type(registry, describe("t.stuck", {"x", "y"}, {}), seen);  // waits for y
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("j", "t.join")
+      .add_node("h", "t.hold")
+      .add_node("c", "t.stuck")
+      .add_input("left", {"j", "left"})
+      .connect({"h", "out"}, {"j", "right"})
+      .add_input("y", {"c", "y"})
+      .connect({"j", "out"}, {"c", "x"},
+               fe::EdgeOptions::with_policy(fe::QueueFullPolicy::Block, 1));
+  fe::SingleShotRequest request;
+  for (std::uint64_t i = 0; i < 6; ++i) {
+    request.inputs["left"].push_back(keyed(i, static_cast<std::int64_t>(i)));
+  }
+  const fe::Result<fe::SingleShotResult> result =
+      fe_test::make_engine()->run_single_shot(fe_test::build(builder), std::move(request));
+  INFO(result.status().to_string());
+  REQUIRE(result.ok());
+  CHECK(flushes.load() == 1);
+  CHECK(seen.size() == 0);
+  CHECK(result->stats.unconsumed_packets > 0);
+}

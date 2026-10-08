@@ -13,7 +13,8 @@
 // stops the nodes, sleeps until the earliest timer (Input Group timeouts per node,
 // activation timeouts, the graceful-stop deadline, the next progress report) or until a
 // scheduling event wakes it, fires due timers, detects quiescence and stalls, and ends the
-// run. No polling and no other timer thread. A node's group deadline is only armed while
+// run, without polling. (A lifecycle call with a timeout gets a short-lived watchdog
+// thread, since it runs on the calling thread itself.) A node's group deadline is only armed while
 // it can accept an activation: a busy or backpressured node re-evaluates its groups when
 // it becomes schedulable again.
 //
@@ -21,7 +22,9 @@
 // before any data behind it. Watermarks advance the consuming port's group watermark; when
 // the node's input watermark (minimum over its open input edges) rises, the node is
 // fenced: it ingests nothing more until it settled (no bundle can be formed from what it
-// buffers, nothing parked, no activation in flight) and then forwards the watermark.
+// buffers now, nothing parked, no activation in flight) and then forwards the watermark.
+// Incomplete matches still buffered (waiting for a timeout or more input) are matcher
+// state: they survive the fence and may produce outputs after it.
 // End-of-Stream closes the edge, the port once all its edges ended, and ends the node's
 // input once every edge ended; the node then settles, is flushed and sends End-of-Stream.
 // A barrier blocks its edge until every open input edge delivered it; the node then
@@ -91,9 +94,10 @@ class ActivationState : public std::enable_shared_from_this<ActivationState> {
   std::int64_t deadline = kNever;
   // The engine finished a deferred activation (timeout, Abort) before its handle did.
   std::atomic<bool> engine_finished{false};
-  // Its Drop timeout expired while process() was running: a deferred part is dropped as
-  // soon as process() returns.
+  // Its timeout expired while process() was running: a deferred part is completed by the
+  // engine as soon as process() returns (counted then when `overdue_counts`).
   bool overdue = false;
+  bool overdue_counts = false;
 };
 
 // Runs a dequeued activation on the calling worker.
@@ -255,7 +259,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   InstanceCore& operator=(const InstanceCore&) = delete;
   InstanceCore(InstanceCore&&) = delete;
   InstanceCore& operator=(InstanceCore&&) = delete;
-  // May run on any thread (including a domain worker); joins nothing.
+  // May run on any thread (including a domain worker). The control thread has been joined
+  // by destroy_nodes() (GraphInstance's destructor) before.
   ~InstanceCore();
 
   Result<SingleShotResult> run_single_shot(SingleShotRequest request);
@@ -295,6 +300,9 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   void source_done(const ActivationState& state) noexcept;
   Status report_position(const ActivationState& state, const SourcePosition& position);
   bool cancelled() const noexcept { return terminated_.load(std::memory_order_acquire); }
+  // The run is ending and deferred activations are completed by the engine instead of
+  // being waited for (Abort stop, escalation to Abort, instance destruction).
+  bool aborting_locked() const noexcept { return cancelled() && abort_deferred_; }
   const RuntimeHooks& hooks() const noexcept { return environment_.hooks; }
   std::string_view instance_id(std::size_t node) const noexcept { return nodes_[node]->id; }
 
@@ -401,13 +409,16 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   void finish_node_locked(std::size_t node);
   // Pushes a control packet to every output edge of the node.
   void forward_control_locked(std::size_t node, const PacketRef& packet);
-  void forward_barrier_locked(std::size_t node);
+  // Unblocks the node's input edges after its barrier; `forward` sends it downstream (or
+  // records a sink's arrival), otherwise it is dropped (aborted barrier).
+  void forward_barrier_locked(std::size_t node, bool forward);
   bool park_barrier_bundle_locked(std::size_t node);
   void inject_source_barrier_locked(std::size_t node);
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): barrier id, then node index.
   void barrier_reached_locked(std::uint64_t id, std::size_t node);
   void sink_finished_locked(std::size_t node);
-  void abort_barriers_locked();
+  // Marks every pending barrier Aborted with `reason`.
+  void abort_barriers_locked(const std::string& reason);
 
   // Scheduling (instance lock held).
   void mark_dirty_locked(std::size_t node);
@@ -525,6 +536,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   StopMode escalate_to_ = StopMode::Immediate;
   // How the nodes stop when cancel_requested_.
   StopMode stop_mode_ = StopMode::Immediate;
+  // Complete pending deferred activations instead of waiting for their handles.
+  bool abort_deferred_ = false;
   // The quiescence fallback started (stall check done; ending inputs in order).
   bool forcing_ = false;
   std::size_t finished_nodes_ = 0;

@@ -423,9 +423,10 @@ enum class StopMode : std::uint8_t {
   // cancel(), engine shutdown, or a graceful stop that timed out); in-flight activations
   // were waited for.
   Immediate = 1,
-  // As Immediate, but outstanding deferred activations were completed by the engine
-  // without waiting for their handles; also used when the run failed, whatever the
-  // failing status code.
+  // The run was stopped with StopMode::Abort (as Immediate, but outstanding deferred
+  // activations were completed by the engine without waiting for their handles), or it
+  // failed, whatever the failing status code (deferred activations of a failed run are
+  // waited for unless they time out or an Abort stop follows).
   Abort = 2,
 };
 

@@ -32,6 +32,21 @@ EdgeQueue::EdgeQueue(std::string id, EdgeOptions options, SpillEnvironment spill
       spill_env_(std::move(spill)),
       arrival_counter_(&arrival_counter) {}
 
+namespace {
+
+bool is_watermark(const PacketRef& packet) noexcept {
+  return control_kind(*packet) == ControlKind::Watermark;
+}
+
+// Replaces watermark `held` with `incoming` when it is later.
+void merge_watermark(PacketRef& held, PacketRef incoming) noexcept {
+  if (incoming->header().event_time_ns > held->header().event_time_ns) {
+    held = std::move(incoming);
+  }
+}
+
+}  // namespace
+
 bool EdgeQueue::fits(std::size_t bytes) const noexcept {
   return data_count_ < options_.max_packets &&
          (data_count_ == 0 || bytes_ + bytes <= options_.max_bytes);
@@ -52,6 +67,14 @@ void EdgeQueue::drop_data_at(std::size_t position) noexcept {
   --data_count_;
   queue_.erase(it);
   ++dropped_;
+  // Watermarks that become adjacent merge into the later one, so dropping data never lets
+  // watermarks pile up (their number stays bounded by the data packets between them).
+  if (position > 0 && position < queue_.size() && queue_[position - 1].control &&
+      queue_[position].control && is_watermark(queue_[position - 1].packet) &&
+      is_watermark(queue_[position].packet)) {
+    merge_watermark(queue_[position - 1].packet, std::move(queue_[position].packet));
+    queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(position));
+  }
 }
 
 void EdgeQueue::drop_until_fits(std::size_t bytes) noexcept {
@@ -64,21 +87,6 @@ void EdgeQueue::drop_until_fits(std::size_t bytes) noexcept {
     }
   }
 }
-
-namespace {
-
-bool is_watermark(const PacketRef& packet) noexcept {
-  return control_kind(*packet) == ControlKind::Watermark;
-}
-
-// Replaces watermark `held` with `incoming` when it is later.
-void merge_watermark(PacketRef& held, PacketRef incoming) noexcept {
-  if (incoming->header().event_time_ns > held->header().event_time_ns) {
-    held = std::move(incoming);
-  }
-}
-
-}  // namespace
 
 Result<PushOutcome> EdgeQueue::push_control(PacketRef packet, std::size_t bytes,
                                             std::int64_t now_ns) {

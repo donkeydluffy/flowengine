@@ -155,7 +155,10 @@ void InstanceCore::maybe_fence_watermark_locked(std::size_t n) {
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
 bool InstanceCore::try_settle_locked(std::size_t n, std::int64_t now) {
   NodeRuntime& node = *nodes_[n];
-  if (node.in_flight != 0 || node.parked != nullptr || node.phase == NodePhase::Finished) {
+  // A forced node settles even with a bundle parked behind backpressure: its remaining input
+  // is dropped (counted unconsumed) and it is flushed.
+  if (node.in_flight != 0 || (node.parked != nullptr && !node.forced_end) ||
+      node.phase == NodePhase::Finished) {
     return false;
   }
   if (node.is_source && !node.pending_barriers.empty()) {
@@ -167,10 +170,15 @@ bool InstanceCore::try_settle_locked(std::size_t n, std::int64_t now) {
     return true;
   }
   if (barrier_aligned(node)) {
+    if (node.forced_end) {
+      // Its input was ended at quiescence: the barrier was aborted; just unblock.
+      forward_barrier_locked(n, /*forward=*/false);
+      return true;
+    }
     if (park_barrier_bundle_locked(n)) {
       return true;
     }
-    forward_barrier_locked(n);
+    forward_barrier_locked(n, /*forward=*/true);
     return true;
   }
   if (node.pending_watermark != kNoWatermark) {
@@ -284,10 +292,12 @@ bool InstanceCore::park_barrier_bundle_locked(std::size_t n) {
   return false;
 }
 
-void InstanceCore::forward_barrier_locked(std::size_t n) {
+void InstanceCore::forward_barrier_locked(std::size_t n, bool forward) {
   NodeRuntime& node = *nodes_[n];
   const std::uint64_t id = node.aligning_barrier;
-  if (node.is_sink) {
+  if (!forward) {
+    // Dropped (aborted barrier).
+  } else if (node.is_sink) {
     barrier_reached_locked(id, n);
   } else {
     forward_control_locked(n, node.barrier_packet);
@@ -361,10 +371,11 @@ void InstanceCore::sink_finished_locked(std::size_t n) {
   }
 }
 
-void InstanceCore::abort_barriers_locked() {
+void InstanceCore::abort_barriers_locked(const std::string& reason) {
   for (auto& entry : barriers_) {
     if (entry.second.info.state == BarrierState::Pending) {
       entry.second.info.state = BarrierState::Aborted;
+      entry.second.info.abort_reason = reason;
       entry.second.info.completed_ns = monotonic_ns();
       entry.second.packet.reset();
     }
