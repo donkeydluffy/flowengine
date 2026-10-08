@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "kind": "flowengine.deployment",
+  "name": "pinned",
+  "executionDomains": [
+    {"name": "pinned", "workers": 1, "placement": "Restrict"}
+  ]
+}

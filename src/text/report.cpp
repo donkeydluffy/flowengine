@@ -1,0 +1,453 @@
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <locale>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "flowengine/config.h"
+#include "flowengine/engine.h"
+#include "flowengine/graph.h"
+#include "flowengine/node.h"
+#include "flowengine/run_plan.h"
+#include "flowengine/text/documents.h"
+#include "flowengine/text/json.h"
+#include "flowengine/text/validation.h"
+
+#include "text/tables.h"
+#include "text/validate_internal.h"
+
+namespace fe::text {
+namespace {
+
+constexpr std::uint32_t kMinDefaultWorkers = 2;
+constexpr std::uint32_t kMaxDefaultWorkers = 8;
+
+std::size_t saturating_add(std::size_t a, std::size_t b) noexcept {
+  return b > SIZE_MAX - a ? SIZE_MAX : a + b;
+}
+
+std::uint32_t max_concurrency(const Concurrency& concurrency) noexcept {
+  switch (concurrency.model) {
+    case ConcurrencyModel::Reentrant:
+    case ConcurrencyModel::KeySerial:
+      return 0;
+    case ConcurrencyModel::MaxConcurrency:
+    case ConcurrencyModel::ExternalAsync:
+      return concurrency.limit;
+    case ConcurrencyModel::InstanceSerial:
+    case ConcurrencyModel::DedicatedThread:
+    case ConcurrencyModel::GpuQueueBound:
+      return 1;
+  }
+  return 1;
+}
+
+bool is_data(TrafficClass traffic) noexcept {
+  return traffic == TrafficClass::Data || traffic == TrafficClass::Preview;
+}
+
+class GraphReporter {
+ public:
+  GraphReporter(const GraphRevision& graph, const ValidationOptions& options)
+      : graph_(&graph), options_(&options) {}
+
+  GraphReport build(std::vector<PhaseKind> phases) {
+    GraphReport report;
+    report.graph = graph_->name();
+    report.phases = std::move(phases);
+    report.nodes = graph_->nodes().size();
+    report.edges = graph_->edges().size();
+    for (const GraphNode& node : graph_->nodes()) {
+      place(node, report);
+    }
+    copies(report);
+    budgets(report);
+    for (const GraphNode& node : graph_->nodes()) {
+      bottleneck(node, report);
+      conflicts(node, report);
+      for (const ParamSpec& spec : node.descriptor.params) {
+        if (spec.update_mode != UpdateMode::Hot) {
+          report.non_hot_params.push_back({node.id, spec.id, spec.update_mode, spec.category});
+        }
+      }
+    }
+    return report;
+  }
+
+ private:
+  static std::string domain_of(const GraphNode& node) {
+    if (node.descriptor.concurrency.model == ConcurrencyModel::DedicatedThread) {
+      return "dedicated:" + node.id;
+    }
+    return node.options.domain.empty() ? std::string(kDefaultDomain) : node.options.domain;
+  }
+
+  const ExecutionDomainOptions* find_domain(std::string_view name) const {
+    if (options_->deployment == nullptr) {
+      return nullptr;
+    }
+    for (const ExecutionDomainOptions& domain : options_->deployment->domains) {
+      if (domain.name == name) {
+        return &domain;
+      }
+    }
+    return nullptr;
+  }
+
+  // Worker count of a domain, 0 when unknown.
+  std::uint32_t workers_of(std::string_view name) const {
+    if (const ExecutionDomainOptions* domain = find_domain(name)) {
+      return domain->workers;
+    }
+    if (name != kDefaultDomain) {
+      return 0;
+    }
+    std::uint32_t workers =
+        options_->deployment != nullptr ? options_->deployment->default_domain_workers : 0;
+    if (workers == 0) {
+      workers =
+          std::clamp(std::thread::hardware_concurrency(), kMinDefaultWorkers, kMaxDefaultWorkers);
+    }
+    return workers;
+  }
+
+  static void place(const GraphNode& node, GraphReport& report) {
+    report.placements.push_back({node.id, node.type_id, domain_of(node),
+                                 node.descriptor.concurrency.model,
+                                 max_concurrency(node.descriptor.concurrency)});
+  }
+
+  void copies(GraphReport& report) const {
+    std::map<std::string, std::size_t> consumers;
+    for (const GraphEdge& edge : graph_->edges()) {
+      ++consumers[edge.from.node + "." + edge.from.port];
+    }
+    for (const GraphPortBinding& output : graph_->outputs()) {
+      ++consumers[output.node + "." + output.port];
+    }
+    for (const auto& [port, count] : consumers) {
+      if (count > 1) {
+        report.copies.push_back({"fan-out", port,
+                                 std::to_string(count) +
+                                     " consumers share each packet (zero copy); a consumer "
+                                     "that writes a payload copies it (copy-on-write)"});
+      }
+    }
+    const auto queue = [&report](const std::string& where, const EdgeOptions& options) {
+      if (options.policy == QueueFullPolicy::SpillToDisk) {
+        report.copies.push_back({"spill", where,
+                                 "overflowing packets are written to disk and copied back "
+                                 "into the spill pool (CopyReason::Spill)"});
+      } else if (options.policy == QueueFullPolicy::Coalesce) {
+        report.copies.push_back(
+            {"coalesce", where, "overflowing packets are merged; the merge may copy payloads"});
+      }
+    };
+    for (const GraphEdge& edge : graph_->edges()) {
+      queue(edge.id, edge.options);
+    }
+    for (const GraphPortBinding& input : graph_->inputs()) {
+      queue("input:" + input.name, input.options);
+    }
+    for (const GraphPortBinding& output : graph_->outputs()) {
+      queue("output:" + output.name, output.options);
+    }
+  }
+
+  void budgets(GraphReport& report) const {
+    const auto add = [&report](const EdgeOptions& options) {
+      report.queue_packets = saturating_add(report.queue_packets, options.max_packets);
+      report.queue_bytes = saturating_add(report.queue_bytes, options.max_bytes);
+      report.staged_packets = saturating_add(report.staged_packets, options.max_staged_packets);
+      if (options.policy == QueueFullPolicy::SpillToDisk) {
+        report.spill_packets = saturating_add(report.spill_packets, options.spill.max_packets);
+        report.spill_bytes = saturating_add(report.spill_bytes, options.spill.max_bytes);
+      }
+    };
+    for (const GraphEdge& edge : graph_->edges()) {
+      add(edge.options);
+    }
+    for (const GraphPortBinding& input : graph_->inputs()) {
+      add(input.options);
+    }
+    for (const GraphPortBinding& output : graph_->outputs()) {
+      add(output.options);
+    }
+    report.matcher_demand = graph_->matcher_demand();
+    report.matcher_budget = graph_->matcher_budget();
+  }
+
+  // A node with data inputs that runs one activation at a time.
+  void bottleneck(const GraphNode& node, GraphReport& report) const {
+    if (max_concurrency(node.descriptor.concurrency) != 1) {
+      return;
+    }
+    bool data_input = false;
+    for (const GraphEdge& edge : graph_->edges()) {
+      if (edge.to.node == node.id) {
+        const std::size_t p = node.descriptor.input_index(edge.to.port);
+        data_input = data_input || is_data(node.descriptor.inputs[p].traffic_class);
+      }
+    }
+    for (const GraphPortBinding& input : graph_->inputs()) {
+      data_input = data_input || input.node == node.id;
+    }
+    if (!data_input) {
+      return;
+    }
+    const std::string domain = domain_of(node);
+    std::string reason = std::string(concurrency_model_name(node.descriptor.concurrency.model)) +
+                         ": one activation at a time limits the rate of its data path";
+    const std::uint32_t workers = workers_of(domain);
+    if (workers > 1) {
+      reason += " (domain '" + domain + "' has " + std::to_string(workers) + " workers)";
+    }
+    report.bottlenecks.push_back({node.id, node.descriptor.concurrency.model, domain, reason});
+  }
+
+  void conflicts(const GraphNode& node, GraphReport& report) const {
+    const std::string& domain = node.options.domain;
+    if (node.descriptor.concurrency.model == ConcurrencyModel::DedicatedThread && !domain.empty()) {
+      report.domain_conflicts.push_back("node '" + node.id + "' is DedicatedThread: domain '" +
+                                        domain + "' is not used for its placement");
+    }
+    const std::string name = domain.empty() ? std::string(kDefaultDomain) : domain;
+    const ExecutionDomainOptions* defined = find_domain(name);
+    if (defined == nullptr && name != kDefaultDomain) {
+      report.domain_conflicts.push_back("node '" + node.id + "' needs domain '" + name +
+                                        "', which the engine must define (no deployment "
+                                        "defines it)");
+    }
+    if (defined != nullptr && defined->low_latency && node.descriptor.may_block &&
+        node.options.allow_blocking_on_low_latency) {
+      report.domain_conflicts.push_back("node '" + node.id + "' may block on low-latency domain '" +
+                                        name + "' (allowed by allowBlockingOnLowLatency)");
+    }
+  }
+
+  const GraphRevision* graph_;
+  const ValidationOptions* options_;
+};
+
+// "1610612736 B (1.5 GiB)".
+std::string bytes_text(std::size_t bytes) {
+  if (bytes == SIZE_MAX) {
+    return "unbounded";
+  }
+  constexpr double kKiB = 1024.0;
+  std::string exact = std::to_string(bytes) + " B";
+  constexpr std::array<std::string_view, 4> kUnits = {"KiB", "MiB", "GiB", "TiB"};
+  auto scaled = static_cast<double>(bytes);
+  int unit = -1;
+  while (scaled >= kKiB && unit < 3) {
+    scaled /= kKiB;
+    ++unit;
+  }
+  if (unit < 0) {
+    return exact;
+  }
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out.setf(std::ios::fixed);
+  out.precision(scaled < 10.0 ? 1 : 0);
+  out << scaled;
+  return exact + " (" + out.str() + " " + std::string(kUnits[static_cast<std::size_t>(unit)]) + ")";
+}
+
+std::string bound_text(std::size_t value) {
+  return value == 0 ? "unbounded" : std::to_string(value);
+}
+
+std::string phases_text(const std::vector<PhaseKind>& phases) {
+  std::string out;
+  for (const PhaseKind phase : phases) {
+    out += (out.empty() ? "" : ", ") + std::string(phase_kind_name(phase));
+  }
+  return out;
+}
+
+void format_graph(const GraphReport& g, std::string& out) {
+  out += "graph '" + g.graph + "'";
+  if (!g.phases.empty()) {
+    out += " (phases: " + phases_text(g.phases) + ")";
+  }
+  out += ": " + std::to_string(g.nodes) + " nodes, " + std::to_string(g.edges) + " edges\n";
+  out += "  execution boundaries: none (every node runs in-process)\n";
+  out += "  placement:\n";
+  for (const ReportPlacement& p : g.placements) {
+    out += "    " + p.node + " (" + p.type + ") on " + p.domain + ", " +
+           std::string(concurrency_model_name(p.concurrency)) + " (" +
+           (p.max_concurrency == 0 ? std::string("domain-bounded")
+                                   : "max " + std::to_string(p.max_concurrency)) +
+           ")\n";
+  }
+  out += "  potential copies:" + std::string(g.copies.empty() ? " none\n" : "\n");
+  for (const ReportCopy& c : g.copies) {
+    out += "    " + c.kind + " " + c.where + ": " + c.detail + "\n";
+  }
+  out +=
+      "  memory-domain transitions: none (ports of an edge share one memory domain; "
+      "conversions are explicit nodes)\n";
+  out += "  queue budget: " + std::to_string(g.queue_packets) + " packets, " +
+         bytes_text(g.queue_bytes) + ", " + std::to_string(g.staged_packets) +
+         " staged packets; spill " + std::to_string(g.spill_packets) + " packets, " +
+         bytes_text(g.spill_bytes) + "\n";
+  const bool budgeted = g.matcher_budget.max_packets != 0 || g.matcher_budget.max_bytes != 0;
+  out += "  matcher buffers: " + std::to_string(g.matcher_demand.max_packets) + " packets, " +
+         bytes_text(g.matcher_demand.max_bytes) + "; graph budget " +
+         (budgeted ? bound_text(g.matcher_budget.max_packets) + " packets, " +
+                         (g.matcher_budget.max_bytes == 0 ? std::string("unbounded bytes")
+                                                          : bytes_text(g.matcher_budget.max_bytes))
+                   : std::string("none")) +
+         "\n";
+  out += "  single-threaded bottlenecks:" + std::string(g.bottlenecks.empty() ? " none\n" : "\n");
+  for (const ReportBottleneck& b : g.bottlenecks) {
+    out += "    " + b.node + " on " + b.domain + ": " + b.reason + "\n";
+  }
+  out += "  domain / CPU conflicts:" +
+         std::string(g.domain_conflicts.empty() ? " none (Automatic CPU placement)\n" : "\n");
+  for (const std::string& c : g.domain_conflicts) {
+    out += "    " + c + "\n";
+  }
+  out += "  remote bandwidth: none (no remote nodes in this release)\n";
+  out +=
+      "  non-hot-updatable parameters:" + std::string(g.non_hot_params.empty() ? " none\n" : "\n");
+  for (const ReportParam& p : g.non_hot_params) {
+    out += "    " + p.node + "." + p.param + " (" + std::string(update_mode_name(p.mode)) + ", " +
+           std::string(param_category_name(p.category)) + ")\n";
+  }
+}
+
+JsonValue str(std::string text) {
+  return JsonValue::string(std::move(text));
+}
+JsonValue str(std::string_view text) {
+  return JsonValue::string(std::string(text));
+}
+JsonValue num(std::size_t value) {
+  return JsonValue::unsigned_integer(value);
+}
+
+JsonValue graph_json(const GraphReport& g) {
+  JsonValue out = JsonValue::object();
+  out.set("graph", str(g.graph));
+  JsonValue phases = JsonValue::array();
+  for (const PhaseKind phase : g.phases) {
+    phases.push_back(str(phase_kind_name(phase)));
+  }
+  out.set("phases", std::move(phases));
+  out.set("nodes", num(g.nodes));
+  out.set("edges", num(g.edges));
+  out.set("processBoundaries", JsonValue::array());
+  JsonValue placements = JsonValue::array();
+  for (const ReportPlacement& p : g.placements) {
+    JsonValue item = JsonValue::object();
+    item.set("node", str(p.node));
+    item.set("type", str(p.type));
+    item.set("domain", str(p.domain));
+    item.set("concurrency", str(concurrency_model_name(p.concurrency)));
+    item.set("maxConcurrency", num(p.max_concurrency));
+    placements.push_back(std::move(item));
+  }
+  out.set("placements", std::move(placements));
+  JsonValue copies = JsonValue::array();
+  for (const ReportCopy& c : g.copies) {
+    JsonValue item = JsonValue::object();
+    item.set("kind", str(c.kind));
+    item.set("where", str(c.where));
+    item.set("detail", str(c.detail));
+    copies.push_back(std::move(item));
+  }
+  out.set("copies", std::move(copies));
+  out.set("memoryDomainTransitions", JsonValue::array());
+  JsonValue queues = JsonValue::object();
+  queues.set("packets", num(g.queue_packets));
+  queues.set("bytes", num(g.queue_bytes));
+  queues.set("stagedPackets", num(g.staged_packets));
+  queues.set("spillPackets", num(g.spill_packets));
+  queues.set("spillBytes", num(g.spill_bytes));
+  JsonValue matchers = JsonValue::object();
+  matchers.set("packets", num(g.matcher_demand.max_packets));
+  matchers.set("bytes", num(g.matcher_demand.max_bytes));
+  matchers.set("budgetPackets", num(g.matcher_budget.max_packets));
+  matchers.set("budgetBytes", num(g.matcher_budget.max_bytes));
+  queues.set("matcher", std::move(matchers));
+  out.set("queueBudget", std::move(queues));
+  JsonValue bottlenecks = JsonValue::array();
+  for (const ReportBottleneck& b : g.bottlenecks) {
+    JsonValue item = JsonValue::object();
+    item.set("node", str(b.node));
+    item.set("concurrency", str(concurrency_model_name(b.concurrency)));
+    item.set("domain", str(b.domain));
+    item.set("reason", str(b.reason));
+    bottlenecks.push_back(std::move(item));
+  }
+  out.set("bottlenecks", std::move(bottlenecks));
+  JsonValue conflicts = JsonValue::array();
+  for (const std::string& c : g.domain_conflicts) {
+    conflicts.push_back(str(c));
+  }
+  out.set("domainConflicts", std::move(conflicts));
+  out.set("remoteBandwidth", JsonValue::array());
+  JsonValue params = JsonValue::array();
+  for (const ReportParam& p : g.non_hot_params) {
+    JsonValue item = JsonValue::object();
+    item.set("node", str(p.node));
+    item.set("param", str(p.param));
+    item.set("updateMode", str(update_mode_name(p.mode)));
+    item.set("category", str(param_category_name(p.category)));
+    params.push_back(std::move(item));
+  }
+  out.set("nonHotParams", std::move(params));
+  return out;
+}
+
+}  // namespace
+
+CompileReport compile_report(std::string_view json, const ValidationOptions& options) {
+  CompileReport report;
+  Result<JsonValue> document = parse_json(json, options.json);
+  if (!document.ok()) {
+    report.validation = validate_document(json, options);
+    return report;
+  }
+  detail::Validated validated = detail::validate(*document, options);
+  report.kind = validated.report.kind;
+  report.validation = std::move(validated.report);
+  for (detail::ValidatedGraph& graph : validated.graphs) {
+    report.graphs.push_back(GraphReporter(graph.graph, options).build(std::move(graph.phases)));
+  }
+  return report;
+}
+
+std::string format_report(const CompileReport& report) {
+  std::string out;
+  for (const GraphReport& graph : report.graphs) {
+    format_graph(graph, out);
+  }
+  return out;
+}
+
+JsonValue report_to_json(const CompileReport& report) {
+  JsonValue out = JsonValue::object();
+  if (report.kind.has_value()) {
+    out.set("kind", str(document_kind_name(*report.kind)));
+  }
+  JsonValue graphs = JsonValue::array();
+  for (const GraphReport& graph : report.graphs) {
+    graphs.push_back(graph_json(graph));
+  }
+  out.set("graphs", std::move(graphs));
+  out.set("validation", diagnostics_to_json(report.validation));
+  return out;
+}
+
+}  // namespace fe::text

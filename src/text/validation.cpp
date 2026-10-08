@@ -1,0 +1,707 @@
+#include "flowengine/text/validation.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "flowengine/config.h"
+#include "flowengine/engine.h"
+#include "flowengine/graph.h"
+#include "flowengine/node.h"
+#include "flowengine/node_registry.h"
+#include "flowengine/run_plan.h"
+#include "flowengine/status.h"
+#include "flowengine/text/documents.h"
+#include "flowengine/text/json.h"
+
+#include "text/codec.h"
+#include "text/model.h"
+#include "text/tables.h"
+#include "text/validate_internal.h"
+
+namespace fe::text {
+namespace {
+
+using detail::Decoder;
+using detail::GraphSpec;
+using detail::member_path;
+using detail::NodeSpec;
+using detail::PlanSpec;
+
+constexpr std::string_view kDeploymentDocument = "deployment";
+constexpr std::string_view kRunConfigDocument = "run-config";
+constexpr std::uint32_t kMaxDomainWorkers = 256;
+
+std::string check_code(GraphCheck check) {
+  switch (check) {
+    case GraphCheck::GraphName:
+      return "graph.name";
+    case GraphCheck::NodeId:
+      return "graph.node-id";
+    case GraphCheck::NodeType:
+      return "graph.node-type";
+    case GraphCheck::Params:
+      return "graph.params";
+    case GraphCheck::NodeOptions:
+      return "graph.node-options";
+    case GraphCheck::InputGroup:
+      return "graph.input-group";
+    case GraphCheck::MatcherBudget:
+      return "graph.matcher-budget";
+    case GraphCheck::PortRef:
+      return "graph.port-ref";
+    case GraphCheck::PortType:
+      return "graph.port-type";
+    case GraphCheck::Duplicate:
+      return "graph.duplicate";
+    case GraphCheck::EdgeOptions:
+      return "graph.edge-options";
+    case GraphCheck::FanIn:
+      return "graph.fan-in";
+    case GraphCheck::RequiredInput:
+      return "graph.required-input";
+    case GraphCheck::Cycle:
+      return "graph.cycle";
+  }
+  return "graph.invalid";
+}
+
+bool ends_with(std::string_view text, std::string_view suffix) {
+  return text.size() >= suffix.size() && text.substr(text.size() - suffix.size()) == suffix;
+}
+
+bool is_identifier(std::string_view text) noexcept {
+  return !text.empty() && std::all_of(text.begin(), text.end(), [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+           c == '-';
+  });
+}
+
+class Checker {
+ public:
+  Checker(const ValidationOptions& options, ValidationReport& report)
+      : options_(&options),
+        registry_(options.registry != nullptr ? options.registry : &NodeRegistry::global()),
+        report_(&report) {}
+
+  const NodeRegistry& registry() const noexcept { return *registry_; }
+  const ValidationOptions& options() const noexcept { return *options_; }
+
+  void add(Severity severity, std::string code, std::string path, std::string message,
+           std::string_view document = {}) {
+    report_->diagnostics.push_back(Diagnostic{severity, std::move(code), std::string(document),
+                                              std::move(path), std::move(message)});
+  }
+  void error(std::string code, std::string path, std::string message,
+             std::string_view document = {}) {
+    add(Severity::Error, std::move(code), std::move(path), std::move(message), document);
+  }
+
+  // A document that does not decode: one diagnostic for its first problem.
+  void decode_failure(const Decoder& decoder, std::string_view document = {}) {
+    const std::string& path = decoder.error_path();
+    std::string code = "document.schema";
+    if (ends_with(path, ".schemaVersion")) {
+      code = "document.version";
+    } else if (ends_with(path, ".kind")) {
+      code = "document.kind";
+    } else if (decoder.status().code() == StatusCode::NotFound) {
+      code = "document.file";
+    }
+    error(std::move(code), path, decoder.error_message(), document);
+  }
+
+  // Structure, ports, types, groups, budgets and cycles (GraphBuilder::check()), then the
+  // checks of every accepted node. Returns the built graph when it has no problem.
+  std::optional<GraphRevision> check_graph(const GraphSpec& graph) {
+    const GraphBuilder builder = detail::make_builder(graph, *registry_);
+    const std::vector<GraphIssue> issues = builder.check();
+    std::set<std::size_t> rejected;
+    for (const GraphIssue& issue : issues) {
+      error(check_code(issue.check), detail::issue_path(graph, issue), issue.status.message());
+      if (issue.element == GraphElement::Node &&
+          (issue.check == GraphCheck::NodeType || issue.check == GraphCheck::NodeId)) {
+        rejected.insert(issue.index);
+      }
+    }
+    for (std::size_t i = 0; i < graph.nodes.size(); ++i) {
+      if (rejected.count(i) == 0) {
+        check_node(graph.nodes[i]);
+      }
+    }
+    if (!issues.empty()) {
+      return std::nullopt;
+    }
+    Result<GraphRevision> built = builder.build();
+    if (!built.ok()) {
+      error("graph.invalid", graph.path, built.status().message());
+      return std::nullopt;
+    }
+    check_queue_budget(graph, *built);
+    return std::move(built).value();
+  }
+
+  // Deployment and Run Config layers against the nodes of `graphs`.
+  void check_overlays(const std::vector<const GraphSpec*>& graphs) {
+    if (options_->deployment != nullptr) {
+      check_overlay(options_->deployment->profile.params, graphs, kDeploymentDocument);
+    }
+    if (options_->run_config != nullptr) {
+      check_overlay(options_->run_config->params, graphs, kRunConfigDocument);
+    }
+  }
+
+  void check_domains(const DeploymentDocument& deployment, std::string_view document) {
+    std::set<std::string, std::less<>> names;
+    for (std::size_t i = 0; i < deployment.domains.size(); ++i) {
+      const ExecutionDomainOptions& domain = deployment.domains[i];
+      const std::string path = detail::index_path("$.executionDomains", i);
+      if (!is_identifier(domain.name)) {
+        error("domain.invalid", member_path(path, "name"),
+              "invalid execution domain name '" + domain.name + "'", document);
+      } else if (!names.insert(domain.name).second) {
+        error("domain.invalid", member_path(path, "name"),
+              "duplicate execution domain '" + domain.name + "'", document);
+      }
+      if (domain.workers < 1 || domain.workers > kMaxDomainWorkers) {
+        error("domain.invalid", member_path(path, "workers"),
+              "execution domain '" + domain.name + "' needs 1.." +
+                  std::to_string(kMaxDomainWorkers) + " workers",
+              document);
+      }
+      const bool supported =
+          domain.placement == PlacementMode::Automatic ||
+          (domain.placement == PlacementMode::Prefer && options_->capabilities.placement_prefer) ||
+          (domain.placement == PlacementMode::Restrict &&
+           options_->capabilities.placement_restrict);
+      if (!supported) {
+        error("platform.placement-unsupported", member_path(path, "placement"),
+              "execution domain '" + domain.name + "' requests " +
+                  std::string(detail::enum_name(detail::kPlacementModes, domain.placement)) +
+                  " CPU placement, which this platform does not support (Automatic only); "
+                  "Engine::create() rejects it",
+              document);
+      }
+    }
+  }
+
+  void check_plan(const PlanSpec& plan,
+                  const std::map<std::string, GraphRevision, std::less<>>& graphs) {
+    for (const auto& [path, status] : detail::plan_issues(plan, graphs)) {
+      std::string code = "plan.binding";
+      if (ends_with(path, ".graph")) {
+        code = "plan.graph-ref";
+      } else if (path == "$.phases") {
+        code = "plan.phase";
+      }
+      error(std::move(code), path, status.message());
+    }
+    check_phase_inputs(plan, graphs);
+  }
+
+ private:
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node, then parameter.
+  static const ParamValue* layer(const ConfigOverlay* overlay, const std::string& node,
+                                 const std::string& param) {
+    if (overlay == nullptr) {
+      return nullptr;
+    }
+    const auto it = overlay->find(node);
+    return it != overlay->end() ? it->second.find(param) : nullptr;
+  }
+  const ConfigOverlay* deployment_params() const {
+    return options_->deployment != nullptr ? &options_->deployment->profile.params : nullptr;
+  }
+  const ConfigOverlay* run_params() const {
+    return options_->run_config != nullptr ? &options_->run_config->params : nullptr;
+  }
+
+  void check_node(const NodeSpec& node) {
+    Result<NodeDescriptor> found = registry_->descriptor(node.type);
+    if (!found.ok()) {
+      return;
+    }
+    const NodeDescriptor& descriptor = *found;
+    check_params(node, descriptor);
+    check_node_domain(node, descriptor);
+    if (descriptor.concurrency.model == ConcurrencyModel::GpuQueueBound) {
+      add(Severity::Info, "platform.gpu-queue", member_path(node.path, "type"),
+          "node '" + node.id +
+              "' is GpuQueueBound; this release has no GPU queues and runs it as InstanceSerial");
+    }
+  }
+
+  void check_params(const NodeSpec& node, const NodeDescriptor& descriptor) {
+    ParamSet effective;
+    bool complete = true;
+    bool has_secret = false;
+    for (const ParamSpec& spec : descriptor.params) {
+      const ParamValue* graph = node.options.config.find(spec.id);
+      const ParamValue* deployment = layer(deployment_params(), node.id, spec.id);
+      const ParamValue* run = layer(run_params(), node.id, spec.id);
+      std::string where = member_path(member_path(node.path, "config"), spec.id);
+      std::string_view document;
+      const ParamValue* value = graph;
+      if (run != nullptr) {
+        value = run;
+        where = member_path(member_path("$.params", node.id), spec.id);
+        document = kRunConfigDocument;
+      } else if (deployment != nullptr) {
+        value = deployment;
+        where = member_path(member_path("$.params", node.id), spec.id);
+        document = kDeploymentDocument;
+      } else if (value == nullptr && spec.default_value.has_value()) {
+        value = &*spec.default_value;
+        document = {};
+      }
+      if (value == nullptr) {
+        complete = false;
+        error("params.missing-required", member_path(node.path, "config"),
+              "node '" + node.id + "': parameter '" + spec.id +
+                  "' has no default and no layer sets it (graph config, deployment or run "
+                  "config)");
+        continue;
+      }
+      if (!check_param(spec, *value).ok()) {
+        complete = false;  // reported by graph.params / params.invalid
+        continue;
+      }
+      if (const auto* secret = std::get_if<SecretRef>(value)) {
+        has_secret = true;
+        check_secret(*secret, node, spec, where, document);
+      }
+      effective.set(spec.id, as_declared(spec, *value));
+    }
+    if (complete && !has_secret && descriptor.validate_params) {
+      const Status status = descriptor.validate_params(effective);
+      if (!status.ok()) {
+        error("params.validator", member_path(node.path, "config"),
+              "node '" + node.id + "': " + status.message());
+      }
+    }
+  }
+
+  // Integers of Double parameters are converted, as the engine does when resolving.
+  static ParamValue as_declared(const ParamSpec& spec, const ParamValue& value) {
+    if (spec.type == ParamType::Double) {
+      if (const auto* i = std::get_if<std::int64_t>(&value)) {
+        return ParamValue{static_cast<double>(*i)};
+      }
+    }
+    return value;
+  }
+
+  void check_secret(const SecretRef& secret, const NodeSpec& node, const ParamSpec& spec,
+                    const std::string& where, std::string_view document) {
+    if (!options_->known_secrets.has_value()) {
+      return;
+    }
+    const std::vector<std::string>& known = *options_->known_secrets;
+    if (std::find(known.begin(), known.end(), secret.name) == known.end()) {
+      error("params.secret-unknown", where,
+            "node '" + node.id + "': parameter '" + spec.id + "' refers to secret '" + secret.name +
+                "', which the target's secret resolver does not provide",
+            document);
+    }
+  }
+
+  const ExecutionDomainOptions* find_domain(std::string_view name) const {
+    if (options_->deployment == nullptr) {
+      return nullptr;
+    }
+    for (const ExecutionDomainOptions& domain : options_->deployment->domains) {
+      if (domain.name == name) {
+        return &domain;
+      }
+    }
+    return nullptr;
+  }
+
+  void check_node_domain(const NodeSpec& node, const NodeDescriptor& descriptor) {
+    const std::string path = member_path(node.path, "domain");
+    const std::string name =
+        node.options.domain.empty() ? std::string(kDefaultDomain) : node.options.domain;
+    if (descriptor.concurrency.model == ConcurrencyModel::DedicatedThread &&
+        !node.options.domain.empty()) {
+      add(Severity::Info, "domain.dedicated-thread", path,
+          "node '" + node.id + "' runs on its own DedicatedThread; domain '" + name +
+              "' is not used for its placement");
+    }
+    const ExecutionDomainOptions* domain = find_domain(name);
+    if (domain == nullptr && name != kDefaultDomain) {
+      const bool deployed = options_->deployment != nullptr;
+      add(deployed ? Severity::Error : Severity::Warning, "domain.unknown", path,
+          "node '" + node.id + "' names execution domain '" + name + "', which " +
+              (deployed ? "the deployment does not define" : "no deployment was given to define") +
+              " (Engine::instantiate() fails with NotFound unless the engine defines it)");
+      return;
+    }
+    if (domain != nullptr && domain->low_latency && descriptor.may_block &&
+        !node.options.allow_blocking_on_low_latency) {
+      error("domain.blocking-on-low-latency", path,
+            "node '" + node.id + "' (type " + descriptor.type_id + ") may block but domain '" +
+                name + "' is low-latency; set allowBlockingOnLowLatency or move it");
+    }
+  }
+
+  void check_queue_budget(const GraphSpec& spec, const GraphRevision& graph) {
+    if (options_->queue_memory_budget == 0) {
+      return;
+    }
+    std::size_t bytes = 0;
+    const auto add_bytes = [&bytes](std::size_t more) {
+      bytes = more > SIZE_MAX - bytes ? SIZE_MAX : bytes + more;
+    };
+    for (const GraphEdge& edge : graph.edges()) {
+      add_bytes(edge.options.max_bytes);
+    }
+    for (const GraphPortBinding& binding : graph.inputs()) {
+      add_bytes(binding.options.max_bytes);
+    }
+    for (const GraphPortBinding& binding : graph.outputs()) {
+      add_bytes(binding.options.max_bytes);
+    }
+    if (bytes > options_->queue_memory_budget) {
+      error("budget.queue-memory", member_path(spec.path, "edges"),
+            "graph '" + graph.name() + "': edge queues may hold " + std::to_string(bytes) +
+                " bytes, more than the budget of " + std::to_string(options_->queue_memory_budget));
+    }
+  }
+
+  void check_overlay(const ConfigOverlay& overlay, const std::vector<const GraphSpec*>& graphs,
+                     std::string_view document) {
+    for (const auto& [node_id, params] : overlay) {
+      const std::string node_path = member_path("$.params", node_id);
+      bool found = false;
+      for (const GraphSpec* graph : graphs) {
+        for (const NodeSpec& node : graph->nodes) {
+          if (node.id == node_id) {
+            found = true;
+            check_layer_values(node, params, node_path, document);
+          }
+        }
+      }
+      if (!found) {
+        error("params.unknown-node", node_path, "no graph has a node '" + node_id + "'", document);
+      }
+    }
+  }
+
+  void check_layer_values(const NodeSpec& node, const ParamSet& params,
+                          const std::string& node_path, std::string_view document) {
+    Result<NodeDescriptor> descriptor = registry_->descriptor(node.type);
+    if (!descriptor.ok()) {
+      return;  // reported as graph.node-type
+    }
+    for (const auto& entry : params.entries()) {
+      const std::string& id = entry.first;
+      const ParamValue& value = entry.second;
+      const std::string path = member_path(node_path, id);
+      const auto spec = std::find_if(descriptor->params.begin(), descriptor->params.end(),
+                                     [&id](const ParamSpec& s) { return s.id == id; });
+      if (spec == descriptor->params.end()) {
+        error("params.unknown-param", path,
+              "node '" + node.id + "' (type " + node.type + ") declares no parameter '" + id + "'",
+              document);
+        continue;
+      }
+      const Status valid = check_param(*spec, value);
+      if (!valid.ok()) {
+        error("params.invalid", path, "node '" + node.id + "': " + valid.message(), document);
+      }
+    }
+  }
+
+  static bool bound(const PlanSpec& plan, PhaseKind phase, const std::string& input) {
+    return std::any_of(plan.bindings.begin(), plan.bindings.end(),
+                       [&](const detail::BindingSpec& b) {
+                         return b.binding.kind == BindingKind::Packets && b.binding.to == phase &&
+                                b.binding.target == input;
+                       });
+  }
+
+  static const GraphRevision* graph_of(
+      const PlanSpec& plan, const std::map<std::string, GraphRevision, std::less<>>& graphs,
+      PhaseKind kind) {
+    for (const detail::PhaseSpec& phase : plan.phases) {
+      const auto it = graphs.find(phase.graph);
+      if (phase.kind == kind && it != graphs.end()) {
+        return &it->second;
+      }
+    }
+    return nullptr;
+  }
+
+  // Run config inputs must name a planned phase, an input of its graph, and no input a
+  // Packets binding feeds (Engine::start_run() rejects them).
+  void check_run_inputs(const PlanSpec& plan,
+                        const std::map<std::string, GraphRevision, std::less<>>& graphs) {
+    for (const auto& [kind, inputs] : options_->run_config->inputs) {
+      const std::string phase_path =
+          member_path("$.inputs", detail::enum_name(detail::kPhaseKinds, kind));
+      const GraphRevision* graph = graph_of(plan, graphs, kind);
+      if (graph == nullptr) {
+        error("runconfig.unknown-phase", phase_path, "the plan has no such phase",
+              kRunConfigDocument);
+        continue;
+      }
+      for (const auto& input : inputs) {
+        const std::string& name = input.first;
+        const std::string path = member_path(phase_path, name);
+        const auto& declared = graph->inputs();
+        if (std::none_of(declared.begin(), declared.end(),
+                         [&name](const GraphPortBinding& b) { return b.name == name; })) {
+          error("runconfig.unknown-input", path,
+                "graph '" + graph->name() + "' has no input '" + name + "'", kRunConfigDocument);
+        } else if (bound(plan, kind, name)) {
+          error("runconfig.bound-input", path,
+                "input '" + name + "' is fed by a Packets binding and cannot be given here",
+                kRunConfigDocument);
+        }
+      }
+    }
+  }
+
+  void check_phase_inputs(const PlanSpec& plan,
+                          const std::map<std::string, GraphRevision, std::less<>>& graphs) {
+    const RunConfigDocument* run = options_->run_config;
+    if (run != nullptr) {
+      check_run_inputs(plan, graphs);
+    }
+    for (const detail::PhaseSpec& phase : plan.phases) {
+      const GraphRevision* graph = graph_of(plan, graphs, phase.kind);
+      if (graph == nullptr) {
+        continue;
+      }
+      for (const GraphPortBinding& input : graph->inputs()) {
+        const bool given = run != nullptr && run->inputs.count(phase.kind) != 0 &&
+                           run->inputs.at(phase.kind).count(input.name) != 0;
+        if (!bound(plan, phase.kind, input.name) && !given) {
+          add(Severity::Warning, "plan.unfed-input", phase.path,
+              "graph input '" + input.name + "' of the " +
+                  std::string(detail::enum_name(detail::kPhaseKinds, phase.kind)) +
+                  " phase is fed by no Packets binding or run config input; it ends without "
+                  "packets unless RunRequest::inputs supplies them");
+        }
+      }
+    }
+  }
+
+  const ValidationOptions* options_;
+  const NodeRegistry* registry_;
+  ValidationReport* report_;
+};
+
+void validate_graph_document(Checker& checker, const JsonValue& document, detail::Validated& out) {
+  Decoder decoder;
+  GraphSpec spec;
+  detail::decode_graph(decoder, document, "$", &checker.registry(), spec);
+  if (!decoder.ok()) {
+    checker.decode_failure(decoder);
+    return;
+  }
+  std::optional<GraphRevision> graph = checker.check_graph(spec);
+  checker.check_overlays({&spec});
+  if (graph.has_value()) {
+    out.graphs.push_back({std::move(*graph), {}});
+  }
+}
+
+void validate_plan_document(Checker& checker, const JsonValue& document, detail::Validated& out) {
+  Decoder decoder;
+  PlanSpec plan;
+  detail::decode_plan(decoder, document, &checker.registry(), checker.options().read_file,
+                      checker.options().json, plan);
+  if (!decoder.ok()) {
+    checker.decode_failure(decoder);
+    return;
+  }
+  std::map<std::string, GraphRevision, std::less<>> graphs;
+  std::vector<const GraphSpec*> specs;
+  bool all_built = true;
+  for (const detail::GraphEntry& entry : plan.graphs) {
+    specs.push_back(&entry.spec);
+    std::optional<GraphRevision> graph = checker.check_graph(entry.spec);
+    if (!graph.has_value()) {
+      all_built = false;
+      continue;
+    }
+    if (!graphs.emplace(entry.spec.name, *graph).second) {
+      all_built = false;
+      checker.error("plan.graph-ref", member_path(entry.spec.path, "name"),
+                    "duplicate graph name '" + entry.spec.name + "'");
+    }
+  }
+  checker.check_overlays(specs);
+  if (!all_built) {
+    return;
+  }
+  checker.check_plan(plan, graphs);
+  for (auto& [name, graph] : graphs) {
+    std::vector<PhaseKind> phases;
+    for (const detail::PhaseSpec& phase : plan.phases) {
+      if (phase.graph == name) {
+        phases.push_back(phase.kind);
+      }
+    }
+    out.graphs.push_back({graph, std::move(phases)});
+  }
+}
+
+}  // namespace
+
+namespace detail {
+
+Validated validate(const JsonValue& document, const ValidationOptions& options) {
+  Validated out;
+  Checker checker(options, out.report);
+  Decoder decoder;
+  ObjectReader header(decoder, &document, "$");
+  const std::optional<DocumentKind> kind = decode_header(decoder, header);
+  if (!decoder.ok() || !kind.has_value()) {
+    checker.decode_failure(decoder);
+    return out;
+  }
+  out.report.kind = kind;
+  if (options.deployment != nullptr) {
+    checker.check_domains(*options.deployment, kDeploymentDocument);
+  }
+  switch (*kind) {
+    case DocumentKind::Graph:
+      validate_graph_document(checker, document, out);
+      break;
+    case DocumentKind::RunPlan:
+      validate_plan_document(checker, document, out);
+      break;
+    case DocumentKind::Deployment: {
+      DeploymentDocument deployment;
+      decode_deployment(decoder, document, deployment);
+      if (!decoder.ok()) {
+        checker.decode_failure(decoder);
+      } else {
+        checker.check_domains(deployment, {});
+      }
+      break;
+    }
+    case DocumentKind::RunConfig: {
+      RunConfigDocument run_config;
+      decode_run_config(decoder, document, run_config);
+      if (!decoder.ok()) {
+        checker.decode_failure(decoder);
+      }
+      break;
+    }
+  }
+  if (!out.report.ok()) {
+    out.graphs.clear();
+  }
+  return out;
+}
+
+}  // namespace detail
+
+std::string_view severity_name(Severity severity) noexcept {
+  switch (severity) {
+    case Severity::Error:
+      return "error";
+    case Severity::Warning:
+      return "warning";
+    case Severity::Info:
+      return "info";
+  }
+  return "unknown";
+}
+
+std::size_t ValidationReport::count(Severity severity) const noexcept {
+  return static_cast<std::size_t>(
+      std::count_if(diagnostics.begin(), diagnostics.end(),
+                    [severity](const Diagnostic& d) { return d.severity == severity; }));
+}
+
+ValidationReport validate_document(std::string_view json, const ValidationOptions& options) {
+  JsonError error;
+  Result<JsonValue> document = parse_json(json, options.json, &error);
+  if (!document.ok()) {
+    ValidationReport report;
+    report.diagnostics.push_back(Diagnostic{
+        Severity::Error,
+        "json.syntax",
+        {},
+        "line " + std::to_string(error.line) + ", column " + std::to_string(error.column),
+        error.message});
+    return report;
+  }
+  return validate_document(*document, options);
+}
+
+ValidationReport validate_document(const JsonValue& document, const ValidationOptions& options) {
+  return detail::validate(document, options).report;
+}
+
+ValidationReport validate_graph(const GraphRevision& graph, const ValidationOptions& options) {
+  Result<JsonValue> document = graph_to_json(graph);
+  if (!document.ok()) {
+    ValidationReport report;
+    report.kind = DocumentKind::Graph;
+    report.diagnostics.push_back(
+        Diagnostic{Severity::Error, "document.schema", {}, "$", document.status().message()});
+    return report;
+  }
+  return validate_document(*document, options);
+}
+
+ValidationReport validate_run_plan(const RunPlan& plan, const ValidationOptions& options) {
+  Result<JsonValue> document = run_plan_to_json(plan);
+  if (!document.ok()) {
+    ValidationReport report;
+    report.kind = DocumentKind::RunPlan;
+    report.diagnostics.push_back(
+        Diagnostic{Severity::Error, "document.schema", {}, "$", document.status().message()});
+    return report;
+  }
+  return validate_document(*document, options);
+}
+
+std::string format_diagnostics(const ValidationReport& report) {
+  std::string out;
+  for (const Diagnostic& d : report.diagnostics) {
+    out += std::string(severity_name(d.severity)) + " " + d.code + " " +
+           (d.document.empty() ? "" : d.document + ":") + d.path + ": " + d.message + "\n";
+  }
+  return out;
+}
+
+JsonValue diagnostics_to_json(const ValidationReport& report) {
+  JsonValue out = JsonValue::object();
+  out.set("ok", JsonValue::boolean(report.ok()));
+  if (report.kind.has_value()) {
+    out.set("kind", JsonValue::string(std::string(document_kind_name(*report.kind))));
+  }
+  out.set("errors", JsonValue::unsigned_integer(report.count(Severity::Error)));
+  out.set("warnings", JsonValue::unsigned_integer(report.count(Severity::Warning)));
+  JsonValue list = JsonValue::array();
+  for (const Diagnostic& d : report.diagnostics) {
+    JsonValue item = JsonValue::object();
+    item.set("severity", JsonValue::string(std::string(severity_name(d.severity))));
+    item.set("code", JsonValue::string(d.code));
+    if (!d.document.empty()) {
+      item.set("document", JsonValue::string(d.document));
+    }
+    item.set("path", JsonValue::string(d.path));
+    item.set("message", JsonValue::string(d.message));
+    list.push_back(std::move(item));
+  }
+  out.set("diagnostics", std::move(list));
+  return out;
+}
+
+}  // namespace fe::text

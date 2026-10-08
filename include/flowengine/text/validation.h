@@ -1,0 +1,197 @@
+// Static validation and compile reports of graph and Run Plan documents (FR-GRAPH-004,
+// FR-GRAPH-012; optional module fe_text).
+//
+// validate_document() checks a document without running anything and returns every problem
+// it finds as a Diagnostic with a severity, a stable code and the JSON path of the element
+// concerned. The structural checks are those of GraphBuilder::check() and RunPlanBuilder,
+// so a document validates exactly when it loads; on top of them it checks what only a
+// deployment can show. Codes by FR-GRAPH-004 category:
+//   syntax / structure   json.syntax, document.schema, document.version, document.kind
+//   ports and types      graph.port-ref, graph.port-type, graph.fan-in, graph.required-input,
+//                        graph.edge-options, graph.duplicate, graph.node-id, graph.name
+//   parameters, secrets  graph.params, params.missing-required, params.unknown-node,
+//                        params.unknown-param, params.invalid, params.validator,
+//                        params.secret-unknown
+//   input groups         graph.input-group
+//   platform/capability  graph.node-type (type not available in this build),
+//                        platform.placement-unsupported (Prefer/Restrict requested where the
+//                        target supports Automatic only: reported, never silently ignored,
+//                        PRD §21.1), platform.gpu-queue (info: GpuQueueBound runs as
+//                        InstanceSerial in this release)
+//   cycles               graph.cycle
+//   state and artifacts  plan.binding (artifact type / schema version / storage contracts
+//                        between phases); state schema versions and migrators of node types
+//                        are checked when a type is registered (validate_descriptor), and a
+//                        checkpoint's against the graph when it is restored
+//   budgets              graph.matcher-budget, budget.queue-memory
+//   execution domains    domain.unknown, domain.invalid, domain.blocking-on-low-latency,
+//                        domain.dedicated-thread (info)
+//   phase bindings       plan.graph-ref, plan.phase, plan.binding, plan.unfed-input (warning),
+//                        runconfig.unknown-phase, runconfig.unknown-input,
+//                        runconfig.bound-input
+// Cross-process / remote bandwidth and serialization boundaries do not exist in this
+// release (every node runs in-process); the compile report states so.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "flowengine/config.h"
+#include "flowengine/engine.h"
+#include "flowengine/graph.h"
+#include "flowengine/input_group.h"
+#include "flowengine/node.h"
+#include "flowengine/node_registry.h"
+#include "flowengine/run_plan.h"
+#include "flowengine/text/documents.h"
+#include "flowengine/text/json.h"
+
+namespace fe::text {
+
+enum class Severity : std::uint8_t {
+  Error = 0,
+  Warning = 1,
+  Info = 2,
+};
+
+std::string_view severity_name(Severity severity) noexcept;
+
+struct Diagnostic {
+  Severity severity = Severity::Error;
+  // Stable code "<area>.<check>" (see the header comment).
+  std::string code;
+  // The document concerned: empty for the validated document, "deployment" or
+  // "run-config" for ValidationOptions::deployment / run_config.
+  std::string document;
+  // JSON path in that document ("$.nodes[1].type"); "line L, column C" for json.syntax.
+  std::string path;
+  std::string message;
+};
+
+struct ValidationOptions {
+  // Node types; nullptr = NodeRegistry::global().
+  const NodeRegistry* registry = nullptr;
+  // Resolves {"file": ...} graph references of Run Plans.
+  FileReader read_file;
+  JsonParseOptions json;
+  // The deployment and run config the document will run with (optional): their parameter
+  // layers and execution domains are checked against the graphs.
+  const DeploymentDocument* deployment = nullptr;
+  const RunConfigDocument* run_config = nullptr;
+  // What the target platform supports (PRD §21.1). The default is this release's engine:
+  // Automatic placement only (Engine::capabilities()).
+  EngineCapabilities capabilities;
+  // Secrets the target's resolver knows; when set, a SecretRef naming another fails.
+  std::optional<std::vector<std::string>> known_secrets;
+  // Bound on the bytes the edge queues of one graph may hold together (0 = none).
+  std::size_t queue_memory_budget = 0;
+};
+
+struct ValidationReport {
+  // Kind of the validated document (unset when its header is unreadable).
+  std::optional<DocumentKind> kind;
+  std::vector<Diagnostic> diagnostics;
+
+  std::size_t count(Severity severity) const noexcept;
+  bool ok() const noexcept { return count(Severity::Error) == 0; }
+};
+
+ValidationReport validate_document(std::string_view json, const ValidationOptions& options = {});
+ValidationReport validate_document(const JsonValue& document,
+                                   const ValidationOptions& options = {});
+// Graphs and plans built in C++, validated through their canonical documents.
+ValidationReport validate_graph(const GraphRevision& graph, const ValidationOptions& options = {});
+ValidationReport validate_run_plan(const RunPlan& plan, const ValidationOptions& options = {});
+
+// One line per diagnostic: "error graph.port-type $.edges[3]: <message>" (the document
+// name, when not the validated one, prefixes the path: "deployment:$.params.a.b").
+std::string format_diagnostics(const ValidationReport& report);
+// {"ok": bool, "errors": n, "warnings": n, "kind": "...", "diagnostics": [...]}.
+JsonValue diagnostics_to_json(const ValidationReport& report);
+
+// ---- Compile report (FR-GRAPH-012) ----
+
+// A node of a graph and where it runs.
+struct ReportPlacement {
+  std::string node;
+  std::string type;
+  // The execution domain ("default" when unset), or "dedicated:<node>" for a
+  // DedicatedThread node, which gets its own thread.
+  std::string domain;
+  ConcurrencyModel concurrency = ConcurrencyModel::InstanceSerial;
+  // Concurrent activations allowed (0 = bounded by the domain only).
+  std::uint32_t max_concurrency = 1;
+};
+
+// A place where payload bytes may be copied or moved.
+struct ReportCopy {
+  // "fan-out" (shared, zero copy; a writing consumer copies on write), "spill" (serialized
+  // to disk and copied back), "coalesce" (the merge function may copy), "memory-domain"
+  // (a transition between memory domains).
+  std::string kind;
+  // Edge ID or "<node>.<port>".
+  std::string where;
+  std::string detail;
+};
+
+struct ReportBottleneck {
+  std::string node;
+  ConcurrencyModel concurrency = ConcurrencyModel::InstanceSerial;
+  std::string domain;
+  std::string reason;
+};
+
+struct ReportParam {
+  std::string node;
+  std::string param;
+  UpdateMode mode = UpdateMode::Cold;
+  ParamCategory category = ParamCategory::Runtime;
+};
+
+struct GraphReport {
+  std::string graph;
+  // The Run Plan phases running this graph (empty for a graph document).
+  std::vector<PhaseKind> phases;
+  std::size_t nodes = 0;
+  std::size_t edges = 0;
+  // Execution boundaries: process / remote boundaries (none in this release: every node
+  // runs in the engine's process) and the placement of every node.
+  std::vector<std::string> process_boundaries;
+  std::vector<ReportPlacement> placements;
+  std::vector<ReportCopy> copies;
+  // Queue budget: sums over every edge (graph input/output edges included) of
+  // max_packets / max_bytes / max_staged_packets and of the SpillToDisk store bounds, and
+  // the Input Group buffers (GraphRevision::matcher_demand()) against the graph budget.
+  std::size_t queue_packets = 0;
+  std::size_t queue_bytes = 0;
+  std::size_t staged_packets = 0;
+  std::size_t spill_packets = 0;
+  std::size_t spill_bytes = 0;
+  MatcherBudget matcher_demand;
+  MatcherBudget matcher_budget;
+  // Nodes that run one activation at a time on a data path.
+  std::vector<ReportBottleneck> bottlenecks;
+  // Domain and CPU placement conflicts (e.g. a blocking node allowed on a low-latency
+  // domain, a domain the deployment does not define, a placement the target lacks).
+  std::vector<std::string> domain_conflicts;
+  // Parameters that cannot change without pausing (Warm) or a new revision (Cold).
+  std::vector<ReportParam> non_hot_params;
+};
+
+struct CompileReport {
+  std::optional<DocumentKind> kind;
+  std::vector<GraphReport> graphs;
+  // The validation of the document (the report is empty when it has errors).
+  ValidationReport validation;
+};
+
+// Validates the document and, when it has no errors, reports on every graph in it.
+CompileReport compile_report(std::string_view json, const ValidationOptions& options = {});
+std::string format_report(const CompileReport& report);
+JsonValue report_to_json(const CompileReport& report);
+
+}  // namespace fe::text

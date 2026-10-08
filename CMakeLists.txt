@@ -16,6 +16,10 @@ endif()
 option(FE_BUILD_TESTS "Build FlowEngine unit tests" ${FE_IS_TOP_LEVEL})
 option(FE_DEBUG_BUFFER_TRACKING "Track buffer allocation/reference/release and report leaks" OFF)
 option(FE_NO_EXCEPTIONS "Compile fe_core with C++ exceptions disabled" OFF)
+option(FE_WITH_TEXT "Build the optional fe_text module (JSON documents, validation, report, diff)" ON)
+include(CMakeDependentOption)
+cmake_dependent_option(FE_BUILD_CLI "Build the flowengine CLI (tools/cli, needs FE_WITH_TEXT)" ON
+                       "FE_WITH_TEXT" OFF)
 option(FE_BUILD_EXAMPLES "Build the examples (examples/), linked against fe_reference_nodes" ${FE_IS_TOP_LEVEL})
 set(FE_SANITIZE "" CACHE STRING "Sanitizer for all targets: address, undefined, thread (empty = none)")
 set_property(CACHE FE_SANITIZE PROPERTY STRINGS "" address undefined thread)
@@ -83,12 +87,42 @@ if(FE_NO_EXCEPTIONS)
   fe_disable_exceptions(fe_core)
 endif()
 
-# Reference nodes (optional, not part of fe_core): built for the examples and the CLI.
-if(FE_BUILD_EXAMPLES)
+# Optional modules. Each depends on fe_core; fe_core never depends on them.
+
+# fe_text: self-written JSON reader/writer, versioned documents, static validation, compile
+# report and semantic diff (FR-GRAPH-004/006/011/012, FR-PROTO-002).
+if(FE_WITH_TEXT)
+  add_library(fe_text
+    src/text/codec.cpp
+    src/text/diff.cpp
+    src/text/documents.cpp
+    src/text/json.cpp
+    src/text/report.cpp
+    src/text/validation.cpp
+    src/text/values.cpp
+  )
+  add_library(flowengine::text ALIAS fe_text)
+  target_link_libraries(fe_text PUBLIC fe_core)
+  target_include_directories(fe_text PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  fe_set_warnings(fe_text)
+  if(FE_NO_EXCEPTIONS)
+    fe_disable_exceptions(fe_text)
+  endif()
+endif()
+
+# Reference nodes (not part of fe_core): built for the examples and the CLI.
+if(FE_BUILD_EXAMPLES OR FE_BUILD_CLI)
   add_library(fe_reference_nodes src/reference/reference_nodes.cpp)
   add_library(flowengine::reference_nodes ALIAS fe_reference_nodes)
   target_link_libraries(fe_reference_nodes PUBLIC fe_core)
   fe_set_warnings(fe_reference_nodes)
+  if(FE_NO_EXCEPTIONS)
+    fe_disable_exceptions(fe_reference_nodes)
+  endif()
+endif()
+
+if(FE_BUILD_CLI)
+  add_subdirectory(tools/cli)
 endif()
 
 if(FE_BUILD_TESTS)
