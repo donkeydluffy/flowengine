@@ -49,7 +49,10 @@
 //                     the earlier time. A port is decided once its watermark reaches
 //                     t_primary + min(best distance, tolerance).
 //   LatestValue       each packet of primary_port is matched with the latest packet of
-//                     every other normal port (values are kept and reused).
+//                     every other normal port (values are kept and reused; time is not
+//                     read). A missing value is waited for under MissingPolicy::Wait;
+//                     other policies resolve it once timeout_ns expires, at once when
+//                     timeout_ns is 0 (reported as MatchReason::Timeout).
 //   LatestBefore      as LatestValue, but the value is the latest one whose time is <= the
 //                     primary packet's time (inclusive); decided once the value port's
 //                     watermark is past the primary time.
@@ -65,7 +68,9 @@
 //                     default); then one activation carries all barrier packets. Other
 //                     packets pass through one per activation (MatchReason::Passthrough).
 //                     A barrier id at or below the last completed one is late; a higher id
-//                     arriving while aligning makes the current alignment incomplete.
+//                     arriving while aligning makes the current alignment incomplete. A
+//                     lower id that was admitted before the alignment started is dropped
+//                     and counted late whatever the late policy.
 //
 // Watermarks: with WatermarkSource::EventTime, a port's watermark is the highest time
 // observed on it minus max_out_of_order_ns (or a higher explicit watermark, see A4); the
@@ -163,8 +168,8 @@ enum class LatePolicy : std::uint8_t {
 std::string_view late_policy_name(LatePolicy policy) noexcept;
 
 // What happens when a port receives a packet equal to one it still buffers: same key
-// (ExactKey) or same time (NearestTimestamp, LatestValue, LatestBefore, WindowJoin) in
-// the same epoch. Other matchers do not detect duplicates.
+// (ExactKey) or same time (NearestTimestamp, LatestBefore, WindowJoin) in the same epoch.
+// Other matchers do not detect duplicates.
 enum class DuplicatePolicy : std::uint8_t {
   // Buffer both; they match in arrival order.
   KeepAll = 0,
@@ -318,6 +323,9 @@ struct InputGroupConfig {
   EpochRule epoch_rule = EpochRule::SameConfigEpoch;
   // Side inputs may come from an older epoch than the bundle (LatestBefore across epochs).
   bool side_inputs_cross_epoch = true;
+  // Note: with EventTime, a packet more than max_out_of_order_ns behind the newest one on
+  // its port is late. ExactKey, LatestValue, ZipByOrder, AnyInput and BarrierAll factories
+  // default to None.
   WatermarkSource watermark = WatermarkSource::EventTime;
   WindowSpec window;
   std::vector<DefaultInput> defaults;
@@ -450,8 +458,8 @@ struct InputGroupMetrics {
   std::uint64_t complete = 0;
   std::uint64_t partial = 0;
   std::uint64_t defaulted = 0;
-  // Incomplete matches resolved by the missing policy (any reason), and how many of
-  // those were timeouts.
+  // Incomplete matches resolved by the missing policy (any reason), and decisions forced
+  // by timeout_ns (incomplete or not).
   std::uint64_t incomplete = 0;
   std::uint64_t timeouts = 0;
   std::uint64_t late = 0;

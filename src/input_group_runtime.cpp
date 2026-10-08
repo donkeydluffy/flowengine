@@ -83,9 +83,8 @@ Status append_key(const Packet& packet, const PacketField& field, std::string& o
       std::uint64_t bits = 0;
       std::memcpy(&bits, real, sizeof bits);
       out += 'd' + std::to_string(bits);
-    } else {
-      const auto& text = std::get<std::string>(*value);
-      out += 's' + std::to_string(text.size()) + ':' + text;
+    } else if (const auto* text = std::get_if<std::string>(value)) {
+      out += 's' + std::to_string(text->size()) + ':' + *text;
     }
   }
   out += '\x1f';
@@ -622,6 +621,9 @@ void InputGroupRuntime::attach_side_inputs(const GroupPacket* reference, std::in
 void InputGroupRuntime::record_bundle(const MatchBundle& out, std::int64_t oldest_ingest,
                                       std::int64_t now) {
   ++bundles_;
+  if (out.info.reason == MatchReason::Timeout) {
+    ++timeouts_;
+  }
   if (out.info.partial) {
     ++partial_;
   } else if (out.info.defaulted) {
@@ -712,8 +714,9 @@ Result<PollResult> InputGroupRuntime::resolve_incomplete(Picks& picks, MatchReas
                                                          std::int64_t ref_time, std::int64_t now,
                                                          MatchBundle& out) {
   ++incomplete_;
-  if (reason == MatchReason::Timeout) {
-    ++timeouts_;
+  if (reason == MatchReason::Timeout && config_.missing != MissingPolicy::EmitPartial &&
+      config_.missing != MissingPolicy::UseDefault) {
+    ++timeouts_;  // bundles count their timeout in record_bundle
   }
   switch (config_.missing) {
     case MissingPolicy::Wait:
