@@ -12,6 +12,8 @@ enum class CopyReason : std::uint8_t {
   CopyOnWrite = 0,
   // The caller asked for a copy explicitly (fe::copy_payload).
   Explicit = 1,
+  // A payload spilled to disk by a SpillToDisk edge was restored into a new buffer.
+  Spill = 2,
 };
 
 struct CopyStatsSnapshot {
@@ -19,6 +21,7 @@ struct CopyStatsSnapshot {
   std::uint64_t bytes_copied = 0;
   std::uint64_t cow_copies = 0;
   std::uint64_t explicit_copies = 0;
+  std::uint64_t spill_copies = 0;
 };
 
 // Thread-safe counter of payload copies. Every engine code path that copies payload bytes
@@ -42,6 +45,7 @@ class CopyStats {
   std::atomic<std::uint64_t> bytes_copied_{0};
   std::atomic<std::uint64_t> cow_copies_{0};
   std::atomic<std::uint64_t> explicit_copies_{0};
+  std::atomic<std::uint64_t> spill_copies_{0};
 };
 
 // Process-wide default counter.

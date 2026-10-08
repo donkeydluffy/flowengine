@@ -1,0 +1,125 @@
+// Bounded queue of one edge with its queue-full policy (FR-QUEUE-001..004, 006).
+// Not thread-safe: the owning graph instance serializes access with its scheduling lock.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <string>
+#include <utility>
+
+#include "flowengine/buffer.h"
+#include "flowengine/engine.h"
+#include "flowengine/graph.h"
+#include "flowengine/node.h"
+#include "flowengine/status.h"
+
+#include "internal/spill_store.h"
+
+namespace fe::detail {
+
+struct QueuedPacket {
+  PacketRef packet;
+  std::size_t bytes = 0;
+  std::int64_t enqueued_ns = 0;
+  // Order of entry into the consumer's input queues (used to merge fan-in edges).
+  std::uint64_t arrival = 0;
+};
+
+enum class PushOutcome : std::uint8_t {
+  Queued = 0,
+  Spilled = 1,
+  // Held on the producer side by Block backpressure.
+  Staged = 2,
+  // The arriving packet was discarded by the policy.
+  Dropped = 3,
+};
+
+struct SpillEnvironment {
+  // Path prefix of this edge's spill files.
+  std::string file_prefix;
+  BufferPool restore_pool;
+};
+
+// Sum of the payload view lengths of `packet`.
+std::size_t payload_bytes(const Packet& packet) noexcept;
+
+class EdgeQueue {
+ public:
+  // `arrival_counter` is the consumer node's counter; it must outlive the queue.
+  EdgeQueue(std::string id, EdgeOptions options, SpillEnvironment spill,
+            std::uint64_t& arrival_counter);
+
+  const std::string& id() const noexcept { return id_; }
+  const EdgeOptions& options() const noexcept { return options_; }
+
+  // Producer side. An error (Fail policy, staged overflow, spill I/O, coalesce failure)
+  // must fail the run.
+  Result<PushOutcome> push(PacketRef packet, std::int64_t now_ns);
+  // False while the producer must be held back (Block / full spill store, or packets are
+  // staged). Admission control calls this before creating a producer activation.
+  bool accepts_activation() const noexcept;
+  // Records that a producer was held back by this edge (starts a backpressure period).
+  void note_blocked(std::int64_t now_ns) noexcept;
+
+  // Consumer side.
+  bool empty() const noexcept { return queue_.empty(); }
+  std::size_t size() const noexcept { return queue_.size(); }
+  const QueuedPacket& at(std::size_t position) const noexcept { return queue_[position]; }
+  // Removes the packet at `position`, then refills the queue from the spill store and the
+  // staged packets. An error (spill restore) must fail the run.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): position then time, as everywhere.
+  Result<PacketRef> take(std::size_t position, std::int64_t now_ns);
+
+  std::size_t staged() const noexcept { return staged_.size(); }
+  // Discards everything (queue, staged, spilled); returns the number of packets dropped.
+  std::size_t clear(std::int64_t now_ns) noexcept;
+
+  EdgeMetrics metrics(std::int64_t now_ns) const;
+
+ private:
+  bool fits(std::size_t bytes) const noexcept;
+  void enqueue(PacketRef packet, std::size_t bytes, std::int64_t now_ns);
+  void drop_until_fits(std::size_t bytes) noexcept;
+  Result<PushOutcome> stage(std::int64_t now_ns, PacketRef packet, std::size_t bytes);
+  Result<PushOutcome> spill_or_stage(std::int64_t now_ns, PacketRef packet, std::size_t bytes);
+  Result<PushOutcome> coalesce(PacketRef packet, std::size_t bytes);
+  bool spill_full() const noexcept;
+  Status refill(std::int64_t now_ns);
+  // Moves staged packets into the queue/spill store while there is room.
+  Status unstage(std::int64_t now_ns);
+  void end_backpressure(std::int64_t now_ns) noexcept;
+
+  std::string id_;
+  EdgeOptions options_;
+  SpillEnvironment spill_env_;
+  std::uint64_t* arrival_counter_;
+
+  std::deque<QueuedPacket> queue_;
+  std::size_t bytes_ = 0;
+  std::deque<std::pair<PacketRef, std::size_t>> staged_;
+  std::unique_ptr<SpillStore> spill_;
+  std::uint64_t sample_counter_ = 0;
+
+  bool backpressure_active_ = false;
+  std::int64_t backpressure_since_ns_ = 0;
+
+  // Metrics.
+  std::size_t peak_depth_ = 0;
+  std::size_t peak_bytes_ = 0;
+  std::size_t peak_staged_ = 0;
+  std::uint64_t pushed_ = 0;
+  std::uint64_t popped_ = 0;
+  std::uint64_t overflows_ = 0;
+  std::uint64_t dropped_ = 0;
+  std::uint64_t coalesced_ = 0;
+  std::uint64_t spilled_ = 0;
+  std::uint64_t restored_ = 0;
+  std::uint64_t total_wait_ns_ = 0;
+  std::uint64_t max_wait_ns_ = 0;
+  std::uint64_t backpressure_ns_ = 0;
+  std::uint64_t backpressure_events_ = 0;
+};
+
+}  // namespace fe::detail

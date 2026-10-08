@@ -92,6 +92,10 @@ class Metadata {
 
   bool erase(std::string_view key) noexcept;
   std::size_t size() const noexcept { return entries_.size(); }
+  // All entries in insertion order (e.g. for serialization).
+  const std::vector<std::pair<std::string, MetadataValue>>& entries() const noexcept {
+    return entries_;
+  }
   bool empty() const noexcept { return entries_.empty(); }
 
  private:

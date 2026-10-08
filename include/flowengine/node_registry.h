@@ -1,0 +1,88 @@
+// Static registration of node types by type ID (Embedded Core profile: local classes).
+#pragma once
+
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "flowengine/node.h"
+#include "flowengine/status.h"
+
+namespace fe {
+
+// Creates a node instance (lifecycle step Create). Must not consume data.
+using NodeFactory = std::function<std::unique_ptr<Node>()>;
+
+// Registry of node types. Thread-safe. GraphBuilder resolves type IDs against a registry
+// and copies the descriptor and factory into the GraphRevision it builds, so later
+// registry changes never affect a built revision.
+class NodeRegistry {
+ public:
+  NodeRegistry() = default;
+  ~NodeRegistry() = default;
+  NodeRegistry(const NodeRegistry&) = delete;
+  NodeRegistry& operator=(const NodeRegistry&) = delete;
+  NodeRegistry(NodeRegistry&&) = delete;
+  NodeRegistry& operator=(NodeRegistry&&) = delete;
+
+  // Process-wide registry used by FE_REGISTER_NODE and by default in GraphBuilder.
+  static NodeRegistry& global() noexcept;
+
+  // Fails with InvalidArgument for an invalid descriptor or empty factory and
+  // AlreadyExists for a duplicate type ID.
+  Status register_node(NodeDescriptor descriptor, NodeFactory factory);
+
+  // Registers a default-constructible Node subclass T that provides
+  // `static NodeDescriptor descriptor()`.
+  template <typename T>
+  Status register_node() {
+    return register_node(T::descriptor(), [] { return std::unique_ptr<Node>(new T()); });
+  }
+
+  bool contains(std::string_view type_id) const;
+  // NotFound when the type is not registered.
+  Result<NodeDescriptor> descriptor(std::string_view type_id) const;
+  Result<NodeFactory> factory(std::string_view type_id) const;
+  // Registered type IDs in lexicographic order.
+  std::vector<std::string> type_ids() const;
+
+  // First failure reported by FE_REGISTER_NODE (static initializers cannot return a
+  // Status; the failure is also logged to the default log sink). OK if none.
+  Status static_registration_status() const;
+  // Used by FE_REGISTER_NODE.
+  void register_static(NodeDescriptor descriptor, NodeFactory factory);
+
+ private:
+  struct Entry {
+    NodeDescriptor descriptor;
+    NodeFactory factory;
+  };
+
+  mutable std::mutex mutex_;
+  std::map<std::string, Entry, std::less<>> entries_;
+  Status static_status_;
+};
+
+namespace detail {
+template <typename T>
+struct NodeRegistrar {
+  NodeRegistrar() {
+    NodeRegistry::global().register_static(T::descriptor(),
+                                           [] { return std::unique_ptr<Node>(new T()); });
+  }
+};
+}  // namespace detail
+
+}  // namespace fe
+
+// Registers node class `NodeType` in NodeRegistry::global() during static initialization.
+// Use at namespace scope in a .cpp file: `FE_REGISTER_NODE(MyNode);`. Note: when the file is part
+// of a static library, the linker keeps it only if something else references that object file.
+#define FE_REGISTER_NODE(NodeType)                                                        \
+  static const ::fe::detail::NodeRegistrar<NodeType> FE_DETAIL_CONCAT(fe_node_registrar_, \
+                                                                      __LINE__) {}
