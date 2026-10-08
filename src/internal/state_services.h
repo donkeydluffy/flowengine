@@ -34,8 +34,12 @@ struct RecordKey {
 struct CheckpointBuild {
   std::uint64_t id = 0;
   std::string name;
+  std::uint64_t run_id = 0;
   std::uint64_t barrier = 0;
   std::uint64_t config_epoch = 0;
+  // Per node: the runtime config layer and its epochs when the barrier was injected.
+  std::vector<ParamSet> runtime;
+  std::vector<std::vector<std::pair<std::string, std::uint64_t>>> runtime_epochs;
   // Store key prefix of the manifest ("<...>/checkpoints/<id>").
   std::string location;
   // Per node (instance node index): captured at the barrier, the node's epoch then, and
@@ -63,7 +67,7 @@ class SnapshotWriter {
       : build_(std::move(build)), node_(node), store_(std::move(store)), ns_(std::move(ns)) {}
 
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): name, data, then stream key.
-  Status write(std::string_view name, StateBlob data, std::uint64_t stream_key);
+  Status write(std::string_view name, const StateBlob& data, std::uint64_t stream_key);
   std::uint64_t checkpoint_id() const noexcept { return build_->id; }
   std::uint64_t barrier_id() const noexcept { return build_->barrier; }
 

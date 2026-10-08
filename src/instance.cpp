@@ -124,49 +124,60 @@ Result<std::shared_ptr<InstanceCore>> InstanceCore::create(const GraphRevision& 
   const GraphData& data = GraphAccess::data(graph);
   // A restore is validated before anything is reserved or created.
   std::unique_ptr<Manifest> manifest;
-  if (!core->options_.restore_from.empty()) {
-    if (core->store_ == nullptr) {
-      return failed_precondition_error("graph '" + graph.name() + "': restore needs a state store");
-    }
-    Result<Manifest> read = read_manifest(*core->store_, core->options_.restore_from);
-    if (!read.ok()) {
-      return Status(read.status().code(),
-                    "graph '" + graph.name() + "': restore: " + read.status().message());
-    }
-    manifest = std::make_unique<Manifest>(std::move(read).value());
-  }
+  FE_RETURN_IF_ERROR(core->read_restore_manifest(manifest));
   FE_RETURN_IF_ERROR(core->reserve_matcher_budget());
-  for (std::size_t i = 0; i < data.nodes.size(); ++i) {
-    FE_RETURN_IF_ERROR(core->add_user_node(data.nodes[i], data.factories[i]));
-  }
-  for (const GraphPortBinding& binding : data.inputs) {
-    core->input_nodes_.push_back(core->nodes_.size());
-    core->add_internal_node(NodeRole::GraphInput, binding.name);
-  }
-  for (const GraphPortBinding& binding : data.outputs) {
-    core->output_nodes_.push_back(core->nodes_.size());
-    core->add_internal_node(NodeRole::GraphOutput, binding.name);
-  }
-
-  core->wire_edges(data);
-  FE_RETURN_IF_ERROR(core->finish_nodes(data));
-  core->order_ = core->input_nodes_;
-  core->order_.insert(core->order_.end(), data.topological_order.begin(),
-                      data.topological_order.end());
-  core->order_.insert(core->order_.end(), core->output_nodes_.begin(), core->output_nodes_.end());
-
+  FE_RETURN_IF_ERROR(core->build_nodes(data));
   FE_RETURN_IF_ERROR(core->setup_config(manifest.get()));
   if (manifest != nullptr) {
     FE_RETURN_IF_ERROR(core->load_restore(*manifest));
-    FE_RETURN_IF_ERROR(core->restore_groups());
   }
   FE_RETURN_IF_ERROR(core->run_lifecycle_setup());
-  for (const auto& node : core->nodes_) {
+  core->start_dedicated_domains();
+  return core;
+}
+
+void InstanceCore::start_dedicated_domains() {
+  for (const auto& node : nodes_) {
     if (node->dedicated) {
       node->domain->start();
     }
   }
-  return core;
+}
+
+Status InstanceCore::build_nodes(const GraphData& data) {
+  for (std::size_t i = 0; i < data.nodes.size(); ++i) {
+    FE_RETURN_IF_ERROR(add_user_node(data.nodes[i], data.factories[i]));
+  }
+  for (const GraphPortBinding& binding : data.inputs) {
+    input_nodes_.push_back(nodes_.size());
+    add_internal_node(NodeRole::GraphInput, binding.name);
+  }
+  for (const GraphPortBinding& binding : data.outputs) {
+    output_nodes_.push_back(nodes_.size());
+    add_internal_node(NodeRole::GraphOutput, binding.name);
+  }
+  wire_edges(data);
+  FE_RETURN_IF_ERROR(finish_nodes(data));
+  order_ = input_nodes_;
+  order_.insert(order_.end(), data.topological_order.begin(), data.topological_order.end());
+  order_.insert(order_.end(), output_nodes_.begin(), output_nodes_.end());
+  return {};
+}
+
+Status InstanceCore::read_restore_manifest(std::unique_ptr<Manifest>& manifest) const {
+  if (options_.restore_from.empty()) {
+    return {};
+  }
+  if (store_ == nullptr) {
+    return failed_precondition_error("graph '" + graph_.name() + "': restore needs a state store");
+  }
+  Result<Manifest> read = read_manifest(*store_, options_.restore_from);
+  if (!read.ok()) {
+    return {read.status().code(),
+            "graph '" + graph_.name() + "': restore: " + read.status().message()};
+  }
+  manifest = std::make_unique<Manifest>(std::move(read).value());
+  return {};
 }
 
 void InstanceCore::wire_edges(const GraphData& data) {

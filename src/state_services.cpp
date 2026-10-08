@@ -171,6 +171,113 @@ bool get_count(ByteReader& in, std::uint64_t& count) {
   return in.get(count) && count <= (std::uint64_t{1} << 32U);
 }
 
+Status get_manifest_node(ByteReader& in, ManifestNode& node) {
+  NodeCheckpoint& n = node.info;
+  std::uint64_t buffered = 0;
+  std::uint64_t records = 0;
+  if (!in.get_text(n.node) || !in.get_text(n.type_id) || !in.get(n.version.major) ||
+      !in.get(n.version.minor) || !in.get(n.version.patch) ||
+      !in.get_text(n.implementation_version) || !in.get(n.state) ||
+      !in.get(n.state_schema_version) || !in.get(n.recovery) || !in.get(n.config_epoch) ||
+      !in.get(buffered) || !get_count(in, records)) {
+    return corrupt("node entry");
+  }
+  n.buffered_packets = static_cast<std::size_t>(buffered);
+  n.records = static_cast<std::size_t>(records);
+  for (std::uint64_t r = 0; r < records; ++r) {
+    RecordKey record;
+    if (!in.get(record.stream_key) || !in.get_text(record.name) || !in.get_text(record.key)) {
+      return corrupt("record entry");
+    }
+    node.records.push_back(std::move(record));
+  }
+  std::uint64_t values = 0;
+  if (!in.get_text(node.groups_key) || !get_count(in, values)) {
+    return corrupt("node entry");
+  }
+  for (std::uint64_t v = 0; v < values; ++v) {
+    std::string id;
+    ParamValue value;
+    if (!in.get_text(id) || !get_param(in, value)) {
+      return corrupt("runtime value");
+    }
+    node.runtime.set(std::move(id), std::move(value));
+  }
+  if (!get_count(in, values)) {
+    return corrupt("runtime epochs");
+  }
+  for (std::uint64_t v = 0; v < values; ++v) {
+    std::pair<std::string, std::uint64_t> entry;
+    if (!in.get_text(entry.first) || !in.get(entry.second)) {
+      return corrupt("runtime epoch");
+    }
+    node.runtime_epochs.push_back(std::move(entry));
+  }
+  return {};
+}
+
+Result<GroupSnapshot::Port> get_port(ByteReader& in, const BufferPool& pool) {
+  GroupSnapshot::Port port;
+  std::uint64_t packets = 0;
+  if (!get_count(in, packets)) {
+    return corrupt("port");
+  }
+  for (std::uint64_t i = 0; i < packets; ++i) {
+    FE_ASSIGN_OR_RETURN(PacketRef packet, read_packet(in, pool));
+    std::uint8_t used = 0;
+    std::uint64_t seq = 0;
+    std::int64_t age = 0;
+    if (!in.get(used) || !in.get(seq) || !in.get(age)) {
+      return corrupt("buffered packet");
+    }
+    port.packets.push_back(std::move(packet));
+    port.used.push_back(used != 0);
+    port.seq.push_back(seq);
+    port.age_ns.push_back(age);
+  }
+  std::uint8_t closed = 0;
+  std::uint8_t blocked = 0;
+  if (!in.get(port.observed_max) || !in.get(port.explicit_watermark) || !in.get(closed) ||
+      !in.get(blocked)) {
+    return corrupt("port state");
+  }
+  port.closed = closed != 0;
+  port.blocked = blocked != 0;
+  return port;
+}
+
+Result<GroupSnapshot> get_group(ByteReader& in, const BufferPool& pool) {
+  GroupSnapshot group;
+  std::uint64_t ports = 0;
+  if (!in.get_text(group.group) || !in.get(group.matcher) || !get_count(in, ports)) {
+    return corrupt("group header");
+  }
+  for (std::uint64_t p = 0; p < ports; ++p) {
+    FE_ASSIGN_OR_RETURN(GroupSnapshot::Port port, get_port(in, pool));
+    group.ports.push_back(std::move(port));
+  }
+  std::uint64_t fired = 0;
+  if (!get_count(in, fired)) {
+    return corrupt("windows");
+  }
+  for (std::uint64_t i = 0; i < fired; ++i) {
+    std::pair<std::pair<std::uint64_t, std::uint64_t>, std::int64_t> entry;
+    if (!in.get(entry.first.first) || !in.get(entry.first.second) || !in.get(entry.second)) {
+      return corrupt("window");
+    }
+    group.fired_end.push_back(entry);
+  }
+  std::uint8_t aligning = 0;
+  std::uint8_t completed = 0;
+  if (!in.get(aligning) || !in.get(group.aligning_id) || !in.get(group.aligning_since_ns) ||
+      !in.get(completed) || !in.get(group.last_completed_id) || !in.get_blob(group.matcher_state)) {
+    return corrupt("alignment");
+  }
+  group.aligning = aligning != 0;
+  group.has_completed = completed != 0;
+  return group;
+}
+
 }  // namespace
 
 bool snapshots_state(StateKind kind) noexcept {
@@ -179,7 +286,8 @@ bool snapshots_state(StateKind kind) noexcept {
 }
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): name, data, then stream key.
-Status SnapshotWriter::write(std::string_view name, StateBlob data, std::uint64_t stream_key) {
+Status SnapshotWriter::write(std::string_view name, const StateBlob& data,
+                             std::uint64_t stream_key) {
   if (!is_record_name(name)) {
     return invalid_argument_error("invalid state record name '" + std::string(name) + "'");
   }
@@ -193,7 +301,7 @@ Status SnapshotWriter::write(std::string_view name, StateBlob data, std::uint64_
   }
   FE_RETURN_IF_ERROR(store_->write(key, data));
   std::vector<RecordKey>& records = build_->records[node_];
-  for (RecordKey& record : records) {
+  for (const RecordKey& record : records) {
     if (record.key == key) {
       return {};
     }
@@ -294,48 +402,8 @@ Result<Manifest> decode_manifest(const StateBlob& data) {
   }
   for (std::uint64_t i = 0; i < count; ++i) {
     ManifestNode node;
-    NodeCheckpoint& n = node.info;
-    std::uint64_t buffered = 0;
-    std::uint64_t records = 0;
-    if (!in.get_text(n.node) || !in.get_text(n.type_id) || !in.get(n.version.major) ||
-        !in.get(n.version.minor) || !in.get(n.version.patch) ||
-        !in.get_text(n.implementation_version) || !in.get(n.state) ||
-        !in.get(n.state_schema_version) || !in.get(n.recovery) || !in.get(n.config_epoch) ||
-        !in.get(buffered) || !get_count(in, records)) {
-      return corrupt("node entry");
-    }
-    n.buffered_packets = static_cast<std::size_t>(buffered);
-    n.records = static_cast<std::size_t>(records);
-    for (std::uint64_t r = 0; r < records; ++r) {
-      RecordKey record;
-      if (!in.get(record.stream_key) || !in.get_text(record.name) || !in.get_text(record.key)) {
-        return corrupt("record entry");
-      }
-      node.records.push_back(std::move(record));
-    }
-    std::uint64_t values = 0;
-    if (!in.get_text(node.groups_key) || !get_count(in, values)) {
-      return corrupt("node entry");
-    }
-    for (std::uint64_t v = 0; v < values; ++v) {
-      std::string id;
-      ParamValue value;
-      if (!in.get_text(id) || !get_param(in, value)) {
-        return corrupt("runtime value");
-      }
-      node.runtime.set(std::move(id), std::move(value));
-    }
-    if (!get_count(in, values)) {
-      return corrupt("runtime epochs");
-    }
-    for (std::uint64_t v = 0; v < values; ++v) {
-      std::pair<std::string, std::uint64_t> entry;
-      if (!in.get_text(entry.first) || !in.get(entry.second)) {
-        return corrupt("runtime epoch");
-      }
-      node.runtime_epochs.push_back(std::move(entry));
-    }
-    info.nodes.push_back(n);
+    FE_RETURN_IF_ERROR(get_manifest_node(in, node));
+    info.nodes.push_back(node.info);
     manifest.nodes.push_back(std::move(node));
   }
   if (!in.at_end()) {
@@ -406,60 +474,7 @@ Result<std::vector<GroupSnapshot>> decode_groups(const StateBlob& data, const Bu
   }
   std::vector<GroupSnapshot> groups;
   for (std::uint64_t g = 0; g < count; ++g) {
-    GroupSnapshot group;
-    std::uint64_t ports = 0;
-    if (!in.get_text(group.group) || !in.get(group.matcher) || !get_count(in, ports)) {
-      return corrupt("group header");
-    }
-    for (std::uint64_t p = 0; p < ports; ++p) {
-      GroupSnapshot::Port port;
-      std::uint64_t packets = 0;
-      if (!get_count(in, packets)) {
-        return corrupt("port");
-      }
-      for (std::uint64_t i = 0; i < packets; ++i) {
-        FE_ASSIGN_OR_RETURN(PacketRef packet, read_packet(in, pool));
-        std::uint8_t used = 0;
-        std::uint64_t seq = 0;
-        std::int64_t age = 0;
-        if (!in.get(used) || !in.get(seq) || !in.get(age)) {
-          return corrupt("buffered packet");
-        }
-        port.packets.push_back(std::move(packet));
-        port.used.push_back(used != 0);
-        port.seq.push_back(seq);
-        port.age_ns.push_back(age);
-      }
-      std::uint8_t closed = 0;
-      std::uint8_t blocked = 0;
-      if (!in.get(port.observed_max) || !in.get(port.explicit_watermark) || !in.get(closed) ||
-          !in.get(blocked)) {
-        return corrupt("port state");
-      }
-      port.closed = closed != 0;
-      port.blocked = blocked != 0;
-      group.ports.push_back(std::move(port));
-    }
-    std::uint64_t fired = 0;
-    if (!get_count(in, fired)) {
-      return corrupt("windows");
-    }
-    for (std::uint64_t i = 0; i < fired; ++i) {
-      std::pair<std::pair<std::uint64_t, std::uint64_t>, std::int64_t> entry;
-      if (!in.get(entry.first.first) || !in.get(entry.first.second) || !in.get(entry.second)) {
-        return corrupt("window");
-      }
-      group.fired_end.push_back(entry);
-    }
-    std::uint8_t aligning = 0;
-    std::uint8_t completed = 0;
-    if (!in.get(aligning) || !in.get(group.aligning_id) || !in.get(group.aligning_since_ns) ||
-        !in.get(completed) || !in.get(group.last_completed_id) ||
-        !in.get_blob(group.matcher_state)) {
-      return corrupt("alignment");
-    }
-    group.aligning = aligning != 0;
-    group.has_completed = completed != 0;
+    FE_ASSIGN_OR_RETURN(GroupSnapshot group, get_group(in, pool));
     groups.push_back(std::move(group));
   }
   if (!in.at_end()) {
@@ -539,12 +554,12 @@ std::uint64_t InitializeStateContext::checkpoint_id() const noexcept {
   return restore_ != nullptr ? restore_->checkpoint : 0;
 }
 
-Status SnapshotContext::write_state(std::string_view name, StateBlob data,
+Status SnapshotContext::write_state(std::string_view name, const StateBlob& data,
                                     std::uint64_t stream_key) {
   if (writer_ == nullptr) {
     return failed_precondition_error("write_state: no checkpoint is being taken");
   }
-  return writer_->write(name, std::move(data), stream_key);
+  return writer_->write(name, data, stream_key);
 }
 
 std::uint64_t SnapshotContext::checkpoint_id() const noexcept {

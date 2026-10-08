@@ -37,6 +37,58 @@ Status validate_ports(const NodeDescriptor& descriptor, const std::vector<PortDe
   return {};
 }
 
+Status validate_operations(const NodeDescriptor& descriptor, const std::string& where) {
+  for (std::size_t i = 0; i < descriptor.operations.size(); ++i) {
+    const OperationDescriptor& operation = descriptor.operations[i];
+    const bool valid_id =
+        !operation.id.empty() && std::all_of(operation.id.begin(), operation.id.end(), [](char c) {
+          return detail::is_identifier_char(c) || c == '.';
+        });
+    if (!valid_id) {
+      return invalid_argument_error(where + "invalid operation id '" + operation.id + "'");
+    }
+    for (std::size_t j = 0; j < i; ++j) {
+      if (descriptor.operations[j].id == operation.id) {
+        return invalid_argument_error(where + "duplicate operation id '" + operation.id + "'");
+      }
+    }
+    const Status args = validate_param_specs(operation.params);
+    if (!args.ok()) {
+      return {args.code(), where + "operation '" + operation.id + "': " + args.message()};
+    }
+  }
+  return {};
+}
+
+Status validate_state_versions(const NodeDescriptor& descriptor, const std::string& where) {
+  if (descriptor.state_schema_version == 0) {
+    return invalid_argument_error(where + "state_schema_version must be >= 1");
+  }
+  for (const StateMigrator& migrator : descriptor.state_migrators) {
+    if (!migrator.migrate || migrator.from_version == 0 ||
+        migrator.from_version >= migrator.to_version ||
+        migrator.to_version > descriptor.state_schema_version) {
+      return invalid_argument_error(
+          where + "state migrator " + std::to_string(migrator.from_version) + " -> " +
+          std::to_string(migrator.to_version) +
+          " must step forward to at most state_schema_version " +
+          std::to_string(descriptor.state_schema_version) + " and have a function");
+    }
+  }
+  return {};
+}
+
+// Parameter schema, operations and state versions (validate_descriptor).
+Status validate_configuration(const NodeDescriptor& descriptor) {
+  const std::string where = "node type '" + descriptor.type_id + "': ";
+  const Status params = validate_param_specs(descriptor.params);
+  if (!params.ok()) {
+    return {params.code(), where + params.message()};
+  }
+  FE_RETURN_IF_ERROR(validate_operations(descriptor, where));
+  return validate_state_versions(descriptor, where);
+}
+
 }  // namespace
 
 std::string SemVer::to_string() const {
@@ -132,45 +184,7 @@ Status validate_descriptor(const NodeDescriptor& descriptor) {
                                   " needs a limit >= 1");
   }
   FE_RETURN_IF_ERROR(detail::validate_input_group_declarations(descriptor));
-  const std::string where = "node type '" + descriptor.type_id + "': ";
-  Status params = validate_param_specs(descriptor.params);
-  if (!params.ok()) {
-    return {params.code(), where + params.message()};
-  }
-  for (std::size_t i = 0; i < descriptor.operations.size(); ++i) {
-    const OperationDescriptor& operation = descriptor.operations[i];
-    const bool valid_id =
-        !operation.id.empty() && std::all_of(operation.id.begin(), operation.id.end(), [](char c) {
-          return detail::is_identifier_char(c) || c == '.';
-        });
-    if (!valid_id) {
-      return invalid_argument_error(where + "invalid operation id '" + operation.id + "'");
-    }
-    for (std::size_t j = 0; j < i; ++j) {
-      if (descriptor.operations[j].id == operation.id) {
-        return invalid_argument_error(where + "duplicate operation id '" + operation.id + "'");
-      }
-    }
-    Status args = validate_param_specs(operation.params);
-    if (!args.ok()) {
-      return {args.code(), where + "operation '" + operation.id + "': " + args.message()};
-    }
-  }
-  if (descriptor.state_schema_version == 0) {
-    return invalid_argument_error(where + "state_schema_version must be >= 1");
-  }
-  for (const StateMigrator& migrator : descriptor.state_migrators) {
-    if (!migrator.migrate || migrator.from_version == 0 ||
-        migrator.from_version >= migrator.to_version ||
-        migrator.to_version > descriptor.state_schema_version) {
-      return invalid_argument_error(
-          where + "state migrator " + std::to_string(migrator.from_version) + " -> " +
-          std::to_string(migrator.to_version) +
-          " must step forward to at most state_schema_version " +
-          std::to_string(descriptor.state_schema_version) + " and have a function");
-    }
-  }
-  return {};
+  return validate_configuration(descriptor);
 }
 
 void LifecycleContext::log(LogLevel level, std::string_view message) const noexcept {

@@ -41,19 +41,17 @@ const OperationDescriptor* find_operation(const NodeDescriptor& descriptor, std:
 
 }  // namespace
 
-Result<OperationRecord> InstanceCore::invoke_operation(OperationRequest request) {
+Result<std::size_t> InstanceCore::find_invocable(const OperationRequest& request,
+                                                 const OperationDescriptor*& spec) const {
   const std::string where = "graph '" + graph_.name() + "': node '" + request.node + "'";
-  std::size_t index = kNoIndex;
-  for (std::size_t n = 0; n < nodes_.size(); ++n) {
-    if (nodes_[n]->role == NodeRole::User && nodes_[n]->id == request.node) {
-      index = n;
-    }
-  }
-  if (index == kNoIndex) {
+  const auto it = std::find_if(nodes_.begin(), nodes_.end(), [&request](const auto& node) {
+    return node->role == NodeRole::User && node->id == request.node;
+  });
+  if (it == nodes_.end()) {
     return not_found_error("graph '" + graph_.name() + "': no node '" + request.node + "'");
   }
-  NodeRuntime& node = *nodes_[index];
-  const OperationDescriptor* spec = find_operation(node.descriptor, request.operation);
+  const NodeRuntime& node = **it;
+  spec = find_operation(node.descriptor, request.operation);
   if (spec == nullptr) {
     return not_found_error(where + " (type " + node.descriptor.type_id + ") has no operation '" +
                            request.operation + "'");
@@ -64,6 +62,14 @@ Result<OperationRecord> InstanceCore::invoke_operation(OperationRequest request)
         StatusCode::PermissionDenied,
         where + ": operation '" + spec->id + "' needs permission '" + spec->permission + "'");
   }
+  return static_cast<std::size_t>(it - nodes_.begin());
+}
+
+Result<OperationRecord> InstanceCore::invoke_operation(const OperationRequest& request) {
+  const OperationDescriptor* spec = nullptr;
+  FE_ASSIGN_OR_RETURN(const std::size_t index, find_invocable(request, spec));
+  const NodeRuntime& node = *nodes_[index];
+  const std::string where = "graph '" + graph_.name() + "': node '" + request.node + "'";
   const std::string what = where + ": operation '" + spec->id + "'";
   FE_ASSIGN_OR_RETURN(ParamSet args, resolve_arguments(spec->params, request.args,
                                                        environment_.secret_resolver, what));
@@ -92,7 +98,7 @@ Result<OperationRecord> InstanceCore::invoke_operation(OperationRequest request)
     if (!dedupe_key.empty()) {
       const auto it = op_keys_.find(dedupe_key);
       if (it != op_keys_.end()) {
-        return op_records_.at(it->second);
+        return op_records_[it->second];
       }
     }
     record.id = ++next_operation_;
@@ -116,6 +122,7 @@ Result<OperationRecord> InstanceCore::invoke_operation(OperationRequest request)
 
   const std::uint64_t id = record.id;
   Node* target = node.node.get();
+  // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
   auto run = [this, call, id, target, what] {
     OperationContext ctx = OperationAccess::context(call.get());
     const Status status = target->invoke(ctx);
@@ -148,10 +155,12 @@ Result<OperationRecord> InstanceCore::invoke_operation(OperationRequest request)
     op_cv_.notify_all();
     return entry;
   }
+  // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
   op_threads_.emplace_back([run] { (void)run(); });
   return record;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): id, then timeout.
 Result<OperationRecord> InstanceCore::watch_operation(std::uint64_t id, std::int64_t timeout_ns) {
   std::unique_lock lock(op_mutex_);
   if (op_records_.find(id) == op_records_.end()) {
@@ -243,8 +252,8 @@ void OperationContext::log(LogLevel level, std::string_view message) const noexc
 }
 
 Status Node::invoke(OperationContext& ctx) {
-  return Status(StatusCode::Unimplemented,
-                "operation '" + std::string(ctx.operation()) + "' is not implemented");
+  return {StatusCode::Unimplemented,
+          "operation '" + std::string(ctx.operation()) + "' is not implemented"};
 }
 
 }  // namespace fe

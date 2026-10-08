@@ -377,7 +377,7 @@ class SnapshotContext : public LifecycleContext {
   // Writes state record `name` (letters, digits, '_', '-', '.') of `stream_key` (Keyed
   // state) into the checkpoint, in this node's namespace; writing it again replaces it.
   // FailedPrecondition outside of a checkpoint.
-  Status write_state(std::string_view name, StateBlob data, std::uint64_t stream_key = 0);
+  Status write_state(std::string_view name, const StateBlob& data, std::uint64_t stream_key = 0);
   std::uint64_t checkpoint_id() const noexcept;
   std::uint64_t barrier_id() const noexcept;
 

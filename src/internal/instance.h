@@ -166,6 +166,23 @@ struct PendingConfig {
   std::int64_t timestamp_ns = 0;
 };
 
+// A validated config transaction (instance_config.cpp): per patched node its new runtime
+// layer, the IDs set / reset and the update handed to the node.
+struct ConfigPlanEntry {
+  std::size_t node = 0;
+  ParamSet runtime;
+  std::vector<std::string> set;
+  std::vector<std::string> reset;
+  ConfigUpdate update;
+};
+
+struct ConfigPlan {
+  // In graph order.
+  std::vector<ConfigPlanEntry> entries;
+  UpdateMode mode = UpdateMode::Hot;
+  std::uint64_t epoch = 0;
+};
+
 // An operation invocation in progress (behind OperationContext).
 class OperationCall {
  public:
@@ -341,11 +358,13 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
 
   // Configuration (instance_config.cpp).
   std::uint64_t config_epoch() const;
-  Result<ConfigCommit> commit_config(ConfigTransaction transaction);
+  Result<ConfigCommit> commit_config(const ConfigTransaction& transaction);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): epoch, then timeout.
   Status wait_config(std::uint64_t epoch, std::int64_t timeout_ns);
   Result<std::vector<ParamProvenance>> config_provenance(std::string_view node) const;
   // Operations (instance_operation.cpp).
-  Result<OperationRecord> invoke_operation(OperationRequest request);
+  Result<OperationRecord> invoke_operation(const OperationRequest& request);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): id, then timeout.
   Result<OperationRecord> watch_operation(std::uint64_t id, std::int64_t timeout_ns);
   std::vector<OperationRecord> operation_audit() const;
   // Checkpoints (instance_state.cpp).
@@ -382,7 +401,12 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
 
   // Configuration setup: checks the overlays and builds every user node's configuration
   // (before Configure); `manifest` restores the runtime layer and epoch.
+  Status read_restore_manifest(std::unique_ptr<Manifest>& manifest) const;
+  // Creates the runtime of every node and edge (no node object yet) and the lifecycle order.
+  Status build_nodes(const GraphData& data);
+  void start_dedicated_domains();
   Status setup_config(const Manifest* manifest);
+  Status setup_node_config(NodeRuntime& node, const Manifest* manifest);
   // Restore: validates the checkpoint against the graph, loads and migrates the records
   // and the Input Group snapshots.
   Status load_restore(const Manifest& manifest);
@@ -390,6 +414,7 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // The node's applied configuration (takes the lock).
   std::shared_ptr<const ConfigSnapshot> config_of(std::size_t node) const;
   // Switches node `n` to every pending configuration up to `epoch`.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then epoch.
   void apply_config_locked(std::size_t node, std::uint64_t epoch);
   void apply_all_config_locked();
   // Effect boundaries (see flowengine/config.h).
@@ -408,8 +433,19 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   PacketRef stamp_locked(const ActivationState& state, const PacketRef& packet);
   std::uint64_t emit_epoch_locked(const ActivationState& state) const;
   // Commit steps of a transaction (instance_config.cpp).
-  struct ConfigPlan;
   Result<ConfigPlan> plan_config(const ConfigTransaction& transaction);
+  // Plan steps: the patched nodes and their layers (lock held), one node's new values, and
+  // the Immediate restriction.
+  Status collect_plan_locked(const ConfigTransaction& transaction, ConfigPlan& plan,
+                             std::vector<ParamLayers>& layers) const;
+  Status plan_entry(const ConfigTransaction& transaction, ConfigPlan& plan, ConfigPlanEntry& entry,
+                    ParamLayers& layers) const;
+  Status check_immediate(const ConfigPlan& plan) const;
+  // Warm steps: drain then pause the run (false on timeout), apply + warm up the patched
+  // nodes, resume.
+  bool quiesce_locked(std::unique_lock<std::mutex>& lock, std::int64_t deadline);
+  Status apply_warm(const ConfigPlan& plan);
+  void resume_after_warm_locked(bool drained);
   Result<ConfigCommit> commit_hot(const ConfigTransaction& transaction, ConfigPlan& plan);
   Result<ConfigCommit> commit_warm(const ConfigTransaction& transaction, ConfigPlan& plan);
   void abort_prepared(const ConfigPlan& plan, std::size_t prepared);
@@ -423,9 +459,26 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   StateNamespace state_namespace(std::size_t node, std::uint64_t run_id) const;
   // At a checkpoint barrier (or a node finishing before it): captures the node's Input
   // Groups and dispatches its snapshot activation; returns whether one was dispatched.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then barrier id.
   bool capture_checkpoint_locked(std::size_t node, std::uint64_t barrier);
   void capture_finished_locked(std::size_t node);
+  // checkpoint() steps: register the build and inject its barrier; wait until the barrier
+  // and the snapshot activations settled; write the Input Group records and the manifest.
+  Result<std::shared_ptr<CheckpointBuild>> begin_checkpoint_locked(const std::string& name);
+  Status await_checkpoint(std::unique_lock<std::mutex>& lock, CheckpointBuild& build,
+                          std::int64_t timeout_ns, BarrierInfo& barrier);
+  Status write_checkpoint(CheckpointBuild& build, const BarrierInfo& barrier, CheckpointInfo& info,
+                          std::vector<std::string>& written);
+  NodeCheckpoint node_checkpoint(std::size_t node, const CheckpointBuild& build) const;
+  // Restore steps.
+  Status validate_restore(const Manifest& manifest,
+                          std::vector<std::vector<const StateMigrator*>>& paths) const;
+  Status load_node_restore(NodeRuntime& node, const ManifestNode& saved,
+                           const std::vector<const StateMigrator*>& path);
   void join_operations() noexcept;
+  // The node index of an invocable operation: NotFound, PermissionDenied otherwise.
+  Result<std::size_t> find_invocable(const OperationRequest& request,
+                                     const OperationDescriptor*& spec) const;
   // Construction.
   Status add_user_node(const GraphNode& node, NodeFactory factory);
   void add_internal_node(NodeRole role, const std::string& name);

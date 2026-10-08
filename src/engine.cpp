@@ -425,8 +425,8 @@ std::uint64_t GraphInstance::config_epoch() const {
   return core_->config_epoch();
 }
 
-Result<ConfigCommit> GraphInstance::commit_config(ConfigTransaction transaction) {
-  return core_->commit_config(std::move(transaction));
+Result<ConfigCommit> GraphInstance::commit_config(const ConfigTransaction& transaction) {
+  return core_->commit_config(transaction);
 }
 
 Status GraphInstance::wait_config(std::uint64_t epoch, std::int64_t timeout_ns) {
@@ -437,8 +437,8 @@ Result<std::vector<ParamProvenance>> GraphInstance::config_provenance(std::strin
   return core_->config_provenance(node);
 }
 
-Result<OperationRecord> GraphInstance::invoke_operation(OperationRequest request) {
-  return core_->invoke_operation(std::move(request));
+Result<OperationRecord> GraphInstance::invoke_operation(const OperationRequest& request) {
+  return core_->invoke_operation(request);
 }
 
 Result<OperationRecord> GraphInstance::watch_operation(std::uint64_t id, std::int64_t timeout_ns) {
@@ -449,7 +449,7 @@ std::vector<OperationRecord> GraphInstance::operation_audit() const {
   return core_->operation_audit();
 }
 
-Result<CheckpointInfo> GraphInstance::checkpoint(CheckpointRequest request) {
+Result<CheckpointInfo> GraphInstance::checkpoint(const CheckpointRequest& request) {
   return core_->checkpoint(request);
 }
 

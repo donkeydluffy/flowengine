@@ -2,7 +2,9 @@
 #include "flowengine/state.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -51,7 +53,7 @@ bool under(std::string_view key, std::string_view prefix) noexcept {
   if (prefix.empty()) {
     return true;
   }
-  return key.size() >= prefix.size() && key.compare(0, prefix.size(), prefix) == 0 &&
+  return key.size() >= prefix.size() && std::equal(prefix.begin(), prefix.end(), key.begin()) &&
          (key.size() == prefix.size() || key[prefix.size()] == '/');
 }
 
@@ -143,12 +145,12 @@ class FileStateStore final : public StateStore {
       return not_found_error("no state record '" + std::string(key) + "'");
     }
     StateBlob data;
-    std::uint8_t chunk[8192];
+    std::array<std::uint8_t, 8192> chunk{};
     bool failed = false;
     for (;;) {
-      const std::size_t got = std::fread(chunk, 1, sizeof(chunk), file);
-      data.insert(data.end(), chunk, chunk + got);
-      if (got < sizeof(chunk)) {
+      const std::size_t got = std::fread(chunk.data(), 1, chunk.size(), file);
+      data.insert(data.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(got));
+      if (got < chunk.size()) {
         failed = std::ferror(file) != 0;
         break;
       }

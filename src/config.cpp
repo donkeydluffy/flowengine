@@ -4,8 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -28,9 +28,10 @@ bool is_param_identifier(std::string_view id) noexcept {
 }
 
 std::string format_double(double value) {
-  char text[32];
-  const int written = std::snprintf(text, sizeof(text), "%.17g", value);
-  return written > 0 ? std::string(text, static_cast<std::size_t>(written)) : std::string("?");
+  std::ostringstream out;
+  out.precision(17);
+  out << value;
+  return out.str();
 }
 
 template <typename T>
@@ -100,6 +101,51 @@ Status check_items(const ParamSpec& spec, const std::vector<T>& items) {
     }
   }
   return {};
+}
+
+Status check_int(const ParamSpec& spec, const ParamValue& value) {
+  const auto* v = std::get_if<std::int64_t>(&value);
+  return v != nullptr ? check_range(spec, static_cast<double>(*v)) : type_error(spec, value);
+}
+
+Status check_double(const ParamSpec& spec, const ParamValue& value) {
+  if (const auto* v = std::get_if<std::int64_t>(&value)) {
+    return check_range(spec, static_cast<double>(*v));
+  }
+  const auto* v = std::get_if<double>(&value);
+  if (v == nullptr) {
+    return type_error(spec, value);
+  }
+  if (!std::isfinite(*v)) {
+    return out_of_range_error("parameter '" + spec.id + "' is not a finite number");
+  }
+  return check_range(spec, *v);
+}
+
+Status check_enum(const ParamSpec& spec, const ParamValue& value) {
+  const auto* v = std::get_if<std::string>(&value);
+  if (v == nullptr) {
+    return type_error(spec, value);
+  }
+  if (std::find(spec.enum_values.begin(), spec.enum_values.end(), *v) == spec.enum_values.end()) {
+    return out_of_range_error("parameter '" + spec.id + "': \"" + *v + "\" is not one of " +
+                              join(spec.enum_values));
+  }
+  return {};
+}
+
+template <typename T>
+Status check_array(const ParamSpec& spec, const ParamValue& value) {
+  const auto* v = std::get_if<std::vector<T>>(&value);
+  if (v == nullptr) {
+    return type_error(spec, value);
+  }
+  if constexpr (std::is_same_v<T, double>) {
+    if (!std::all_of(v->begin(), v->end(), [](double item) { return std::isfinite(item); })) {
+      return out_of_range_error("parameter '" + spec.id + "' has a non-finite element");
+    }
+  }
+  return check_items(spec, *v);
 }
 
 }  // namespace
@@ -231,72 +277,37 @@ bool ParamSet::erase(std::string_view id) noexcept {
 }
 
 Status check_param(const ParamSpec& spec, const ParamValue& value) {
-  const bool secret = std::holds_alternative<SecretRef>(value);
-  if (spec.sensitive && !secret) {
-    return invalid_argument_error("parameter '" + spec.id +
-                                  "' is sensitive: set it with a SecretRef, never a plain value");
-  }
-  if (secret) {
+  if (const auto* secret = std::get_if<SecretRef>(&value)) {
     if (!spec.sensitive) {
       return invalid_argument_error("parameter '" + spec.id +
                                     "' is not sensitive and does not take a SecretRef");
     }
-    if (std::get<SecretRef>(value).name.empty()) {
+    if (secret->name.empty()) {
       return invalid_argument_error("parameter '" + spec.id + "': empty SecretRef name");
     }
     return {};
+  }
+  if (spec.sensitive) {
+    return invalid_argument_error("parameter '" + spec.id +
+                                  "' is sensitive: set it with a SecretRef, never a plain value");
   }
   switch (spec.type) {
     case ParamType::Bool:
       return std::holds_alternative<bool>(value) ? Status() : type_error(spec, value);
     case ParamType::Int:
-      if (const auto* v = std::get_if<std::int64_t>(&value)) {
-        return check_range(spec, static_cast<double>(*v));
-      }
-      return type_error(spec, value);
+      return check_int(spec, value);
     case ParamType::Double:
-      if (const auto* v = std::get_if<double>(&value)) {
-        if (!std::isfinite(*v)) {
-          return out_of_range_error("parameter '" + spec.id + "' is not a finite number");
-        }
-        return check_range(spec, *v);
-      }
-      if (const auto* v = std::get_if<std::int64_t>(&value)) {
-        return check_range(spec, static_cast<double>(*v));
-      }
-      return type_error(spec, value);
+      return check_double(spec, value);
     case ParamType::String:
       return std::holds_alternative<std::string>(value) ? Status() : type_error(spec, value);
     case ParamType::Enum:
-      if (const auto* v = std::get_if<std::string>(&value)) {
-        if (std::find(spec.enum_values.begin(), spec.enum_values.end(), *v) ==
-            spec.enum_values.end()) {
-          return out_of_range_error("parameter '" + spec.id + "': \"" + *v + "\" is not one of " +
-                                    join(spec.enum_values));
-        }
-        return {};
-      }
-      return type_error(spec, value);
+      return check_enum(spec, value);
     case ParamType::IntArray:
-      if (const auto* v = std::get_if<std::vector<std::int64_t>>(&value)) {
-        return check_items(spec, *v);
-      }
-      return type_error(spec, value);
+      return check_array<std::int64_t>(spec, value);
     case ParamType::DoubleArray:
-      if (const auto* v = std::get_if<std::vector<double>>(&value)) {
-        for (const double item : *v) {
-          if (!std::isfinite(item)) {
-            return out_of_range_error("parameter '" + spec.id + "' has a non-finite element");
-          }
-        }
-        return check_items(spec, *v);
-      }
-      return type_error(spec, value);
+      return check_array<double>(spec, value);
     case ParamType::StringArray:
-      if (const auto* v = std::get_if<std::vector<std::string>>(&value)) {
-        return check_items(spec, *v);
-      }
-      return type_error(spec, value);
+      return check_array<std::string>(spec, value);
   }
   return type_error(spec, value);
 }
@@ -388,14 +399,16 @@ Result<ParamSet> effective_values(const std::vector<ParamSpec>& specs, const Par
         value = layer->find(spec.id);
       }
     }
-    if (value == nullptr && spec.default_value.has_value()) {
-      value = &*spec.default_value;
+    if (value != nullptr) {
+      out.set(spec.id, *value);
+      continue;
     }
-    if (value == nullptr) {
-      return invalid_argument_error(where + ": parameter '" + spec.id +
-                                    "' has no default and no layer sets it");
+    if (spec.default_value.has_value()) {
+      out.set(spec.id, spec.default_value.value_or(ParamValue()));
+      continue;
     }
-    out.set(spec.id, *value);
+    return invalid_argument_error(where + ": parameter '" + spec.id +
+                                  "' has no default and no layer sets it");
   }
   return out;
 }
@@ -454,10 +467,12 @@ std::string param_summary(const std::vector<ParamSpec>& specs, const ParamSet& v
 }
 
 std::string param_digest(const std::vector<ParamSpec>& specs, const ParamSet& values) {
-  const std::uint64_t hash = fnv1a(param_summary(specs, values));
-  char text[17];
-  std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
-  return {text, 16};
+  std::uint64_t hash = fnv1a(param_summary(specs, values));
+  std::string text(16, '0');
+  for (std::size_t i = text.size(); i-- > 0; hash >>= 4U) {
+    text[i] = "0123456789abcdef"[hash & 0xFU];
+  }
+  return text;
 }
 
 }  // namespace detail

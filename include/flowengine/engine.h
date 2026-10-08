@@ -574,7 +574,7 @@ class GraphInstance {
   // (prefixed with its ID) when prepare_update() fails, FailedPrecondition when the run
   // is stopping (Warm) or a secret cannot be resolved, ResourceExhausted when no barrier
   // slot is free (NextFrameBarrier), DeadlineExceeded when a Warm drain overruns.
-  Result<ConfigCommit> commit_config(ConfigTransaction transaction);
+  Result<ConfigCommit> commit_config(const ConfigTransaction& transaction);
   // Waits until every node switched to `epoch` or later (OK), `timeout_ns` passed
   // (DeadlineExceeded); InvalidArgument for an epoch not committed yet.
   Status wait_config(std::uint64_t epoch, std::int64_t timeout_ns = kWaitForever);
@@ -588,7 +588,7 @@ class GraphInstance {
   // the caller lacks its permission, InvalidArgument / OutOfRange for bad arguments.
   // Otherwise the invocation is recorded and its record returned: completed (Succeeded or
   // Failed with the node's status) for Sync operations, Running for Async ones.
-  Result<OperationRecord> invoke_operation(OperationRequest request);
+  Result<OperationRecord> invoke_operation(const OperationRequest& request);
   // Waits until invocation `id` ended (or `timeout_ns` passed: DeadlineExceeded) and returns
   // its record; NotFound for an unknown id.
   Result<OperationRecord> watch_operation(std::uint64_t id, std::int64_t timeout_ns = kWaitForever);
@@ -604,7 +604,7 @@ class GraphInstance {
   // commit point) and returned. FailedPrecondition when no such run is active, the
   // barrier's errors (inject_barrier), Aborted when the barrier was aborted, a node's
   // snapshot() status, DeadlineExceeded on timeout; a failed checkpoint leaves no records.
-  Result<CheckpointInfo> checkpoint(CheckpointRequest request = {});
+  Result<CheckpointInfo> checkpoint(const CheckpointRequest& request = {});
 
  private:
   friend class Engine;
