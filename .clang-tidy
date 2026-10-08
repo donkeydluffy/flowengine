@@ -1,0 +1,96 @@
+# Static analysis configuration. CI runs clang-tidy (LLVM 22) over src/ (headers under
+# include/flowengine/ and src/ are checked through HeaderFilterRegex) and treats every
+# finding as an error.
+Checks:
+  - -*
+  - bugprone-*
+  - cppcoreguidelines-*
+  - modernize-*
+  - performance-*
+  - readability-*
+  - misc-*
+  # Magic-number checks fire on unit conversions and bit masks; named constants are used
+  # where a value has domain meaning.
+  - -cppcoreguidelines-avoid-magic-numbers
+  - -readability-magic-numbers
+  # Buffer and pool code must do pointer arithmetic over raw storage; the bounds are
+  # validated by the view/pool layer instead.
+  - -cppcoreguidelines-pro-bounds-pointer-arithmetic
+  # Requires the GSL (gsl::owner), which the core does not depend on.
+  - -cppcoreguidelines-owning-memory
+  # Style preference only; the codebase uses leading return types.
+  - -modernize-use-trailing-return-type
+  # Short names such as `i`, `n`, `id` are clear in small scopes.
+  - -readability-identifier-length
+  # Indexing with validated indices is used on hot paths; the suggested .at() alternative
+  # throws, and the core must build with -fno-exceptions.
+  - -cppcoreguidelines-pro-bounds-constant-array-index
+  - -cppcoreguidelines-pro-bounds-avoid-unchecked-container-access
+  # Plain-data descriptor structs (ViewLayout, RuntimeHooks, PacketHeader) expose public
+  # fields alongside small helper methods by design.
+  - -misc-non-private-member-variables-in-classes
+  # Header-to-symbol mapping differs between libc++ (macOS) and libstdc++ (Linux CI), so
+  # results are not portable; it is a hygiene check, not a correctness check.
+  - -misc-include-cleaner
+  # Status and Result are [[nodiscard]] types, which covers error handling; marking every
+  # const getter [[nodiscard]] adds noise without catching real bugs.
+  - -modernize-use-nodiscard
+WarningsAsErrors: '*'
+HeaderFilterRegex: '.*/(include/flowengine|src)/.*'
+FormatStyle: file
+CheckOptions:
+  - key: readability-identifier-naming.NamespaceCase
+    value: lower_case
+  - key: readability-identifier-naming.ClassCase
+    value: CamelCase
+  - key: readability-identifier-naming.StructCase
+    value: CamelCase
+  - key: readability-identifier-naming.EnumCase
+    value: CamelCase
+  - key: readability-identifier-naming.EnumConstantCase
+    value: CamelCase
+  - key: readability-identifier-naming.FunctionCase
+    value: lower_case
+  - key: readability-identifier-naming.MethodCase
+    value: lower_case
+  - key: readability-identifier-naming.VariableCase
+    value: lower_case
+  - key: readability-identifier-naming.ParameterCase
+    value: lower_case
+  - key: readability-identifier-naming.PrivateMemberCase
+    value: lower_case
+  - key: readability-identifier-naming.PrivateMemberSuffix
+    value: _
+  - key: readability-identifier-naming.ProtectedMemberCase
+    value: lower_case
+  - key: readability-identifier-naming.ProtectedMemberSuffix
+    value: _
+  - key: readability-identifier-naming.ConstexprVariableCase
+    value: CamelCase
+  - key: readability-identifier-naming.ConstexprVariablePrefix
+    value: k
+  - key: readability-identifier-naming.GlobalConstantCase
+    value: CamelCase
+  - key: readability-identifier-naming.GlobalConstantPrefix
+    value: k
+  - key: readability-identifier-naming.StaticConstantCase
+    value: CamelCase
+  - key: readability-identifier-naming.StaticConstantPrefix
+    value: k
+  - key: readability-identifier-naming.MacroDefinitionCase
+    value: UPPER_CASE
+  - key: readability-identifier-naming.TemplateParameterCase
+    value: CamelCase
+  - key: readability-implicit-bool-conversion.AllowPointerConditions
+    value: true
+  - key: cppcoreguidelines-special-member-functions.AllowSoleDefaultDtor
+    value: true
+  - key: misc-const-correctness.AnalyzeValues
+    value: false
+  # FE_RETURN_IF_ERROR / FE_ASSIGN_OR_RETURN need statement macros (early return); other
+  # function-like macros are still reported.
+  - key: cppcoreguidelines-macro-usage.AllowedRegexp
+    value: '^FE_'
+  # do { ... } while (false) is the standard statement-macro idiom (FE_RETURN_IF_ERROR).
+  - key: cppcoreguidelines-avoid-do-while.IgnoreMacros
+    value: true

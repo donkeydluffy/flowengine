@@ -1,0 +1,7 @@
+# clangd consumes the compilation database; CMake generates it
+# (CMAKE_EXPORT_COMPILE_COMMANDS is ON) at build/compile_commands.json.
+CompileFlags:
+  CompilationDatabase: build
+Diagnostics:
+  ClangTidy:
+    FastCheckFilter: Loose
