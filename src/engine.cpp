@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/artifact.h"
 #include "flowengine/buffer.h"
 #include "flowengine/graph.h"
 #include "flowengine/log.h"
@@ -20,76 +21,100 @@
 #include "internal/clock.h"
 #include "internal/domain.h"
 #include "internal/identifiers.h"
+#include "internal/engine_core.h"
 #include "internal/instance.h"
+#include "internal/phase_services.h"
+#include "internal/run_core.h"
 
 namespace fe {
 namespace detail {
 
-class EngineCore {
- public:
-  explicit EngineCore(EngineEnvironment environment) noexcept
-      : environment_(std::move(environment)) {}
-  EngineCore(const EngineCore&) = delete;
-  EngineCore& operator=(const EngineCore&) = delete;
-  EngineCore(EngineCore&&) = delete;
-  EngineCore& operator=(EngineCore&&) = delete;
-  ~EngineCore() { shutdown(); }
+EngineCore::EngineCore(EngineEnvironment environment, std::string artifact_directory)
+    : environment_(std::move(environment)),
+      artifact_directory_(std::move(artifact_directory)),
+      catalog_(std::make_shared<CatalogCore>()) {}
 
-  const EngineEnvironment& environment() const noexcept { return environment_; }
+EngineCore::~EngineCore() {
+  shutdown();
+}
 
-  void start() {
-    for (const auto& entry : environment_.domains) {
-      entry.second->start();
+void EngineCore::start() {
+  for (const auto& entry : environment_.domains) {
+    entry.second->start();
+  }
+}
+
+Result<std::shared_ptr<InstanceCore>> EngineCore::instantiate(
+    const GraphRevision& graph, std::shared_ptr<PhaseServices> services) {
+  {
+    const std::scoped_lock lock(mutex_);
+    if (shut_down_) {
+      return failed_precondition_error("the engine is shutting down");
     }
   }
+  FE_ASSIGN_OR_RETURN(std::shared_ptr<InstanceCore> instance,
+                      InstanceCore::create(graph, environment_, std::move(services)));
+  const std::scoped_lock lock(mutex_);
+  instances_.erase(std::remove_if(instances_.begin(), instances_.end(),
+                                  [](const auto& weak) { return weak.expired(); }),
+                   instances_.end());
+  instances_.push_back(instance);
+  if (shut_down_) {
+    instance->shutdown_for_engine();
+  }
+  return instance;
+}
 
-  Result<std::shared_ptr<InstanceCore>> instantiate(const GraphRevision& graph) {
-    {
-      const std::scoped_lock lock(mutex_);
-      if (shut_down_) {
-        return failed_precondition_error("the engine is shutting down");
-      }
-    }
-    FE_ASSIGN_OR_RETURN(std::shared_ptr<InstanceCore> instance,
-                        InstanceCore::create(graph, environment_));
+Status EngineCore::register_run(const std::shared_ptr<RunCore>& run) {
+  const std::scoped_lock lock(mutex_);
+  if (shut_down_) {
+    return failed_precondition_error("the engine is shutting down");
+  }
+  runs_.erase(std::remove_if(runs_.begin(), runs_.end(),
+                             [](const auto& weak) { return weak.expired(); }),
+              runs_.end());
+  runs_.push_back(run);
+  return {};
+}
+
+bool EngineCore::shutting_down() const {
+  const std::scoped_lock lock(mutex_);
+  return shut_down_;
+}
+
+void EngineCore::shutdown() noexcept {
+  std::vector<std::weak_ptr<InstanceCore>> instances;
+  std::vector<std::weak_ptr<RunCore>> runs;
+  {
     const std::scoped_lock lock(mutex_);
-    instances_.erase(std::remove_if(instances_.begin(), instances_.end(),
-                                    [](const auto& weak) { return weak.expired(); }),
-                     instances_.end());
-    instances_.push_back(instance);
     if (shut_down_) {
+      return;
+    }
+    shut_down_ = true;
+    instances.swap(instances_);
+    runs.swap(runs_);
+  }
+  // Runs first, so their drivers stop entering phases; their graph instances are among
+  // `instances` (or are refused from now on).
+  for (const auto& weak : runs) {
+    if (const std::shared_ptr<RunCore> run = weak.lock()) {
+      run->cancel(CancelReason::Shutdown);
+    }
+  }
+  for (const auto& weak : instances) {
+    if (const std::shared_ptr<InstanceCore> instance = weak.lock()) {
       instance->shutdown_for_engine();
     }
-    return instance;
   }
-
-  // Cancels active runs, waits for their activations to drain, then stops the workers.
-  void shutdown() noexcept {
-    std::vector<std::weak_ptr<InstanceCore>> instances;
-    {
-      const std::scoped_lock lock(mutex_);
-      if (shut_down_) {
-        return;
-      }
-      shut_down_ = true;
-      instances.swap(instances_);
-    }
-    for (const auto& weak : instances) {
-      if (const std::shared_ptr<InstanceCore> instance = weak.lock()) {
-        instance->shutdown_for_engine();
-      }
-    }
-    for (const auto& entry : environment_.domains) {
-      entry.second->stop();
+  for (const auto& weak : runs) {
+    if (const std::shared_ptr<RunCore> run = weak.lock()) {
+      run->wait_finished();
     }
   }
-
- private:
-  EngineEnvironment environment_;
-  std::mutex mutex_;
-  std::vector<std::weak_ptr<InstanceCore>> instances_;
-  bool shut_down_ = false;
-};
+  for (const auto& entry : environment_.domains) {
+    entry.second->stop();
+  }
+}
 
 namespace {
 
@@ -124,24 +149,29 @@ std::uint32_t default_workers(std::uint32_t requested) {
   return std::clamp<std::uint32_t>(hardware, 2, 8);
 }
 
-std::string spill_prefix(const std::string& directory, const RuntimeHooks& hooks) {
+// "<directory or system temp>/<stem>-<stamp>-<serial>": unique per engine within the
+// process, and very likely across processes.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): directory, stem, then hooks.
+std::string engine_path(const std::string& directory, const std::string& stem,
+                        const RuntimeHooks& hooks) {
   std::filesystem::path base(directory);
   if (directory.empty()) {
     std::error_code error;
     base = std::filesystem::temp_directory_path(error);
     if (error) {
+      const std::string message =
+          "no system temporary directory; " + stem + " files go to the working directory";
       LogRecord record;
       record.level = LogLevel::Warn;
       record.component = "engine";
-      record.message = "no system temporary directory; spill files go to the working directory";
+      record.message = message;
       hooks.log_sink_or_default().write(record);
       base = ".";
     }
   }
-  // Unique per engine within the process, and very likely across processes.
   const auto stamp = static_cast<std::uint64_t>(monotonic_ns());
   const std::uint64_t serial = next_engine_serial();
-  return (base / ("fe-spill-" + std::to_string(stamp) + "-" + std::to_string(serial))).string();
+  return (base / (stem + "-" + std::to_string(stamp) + "-" + std::to_string(serial))).string();
 }
 
 Result<BufferPool> default_spill_pool(const RuntimeHooks& hooks) {
@@ -249,20 +279,26 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
     FE_RETURN_IF_ERROR(detail::validate_domain(domain));
     environment.domains.emplace(domain.name, std::make_shared<detail::Domain>(domain, false));
   }
-  environment.spill_prefix = detail::spill_prefix(options.spill_directory, options.hooks);
+  environment.spill_prefix = detail::engine_path(options.spill_directory, "fe-spill", options.hooks);
   environment.matcher_budget = std::make_shared<detail::MatcherBudgetPool>(options.matcher_budget);
   if (options.spill_pool.valid()) {
     environment.spill_pool = std::move(options.spill_pool);
   } else {
     FE_ASSIGN_OR_RETURN(environment.spill_pool, detail::default_spill_pool(options.hooks));
   }
-  auto core = std::make_shared<detail::EngineCore>(std::move(environment));
+  std::string artifact_directory =
+      options.artifact_directory.empty()
+          ? detail::engine_path({}, "fe-artifacts", options.hooks)
+          : std::move(options.artifact_directory);
+  auto core =
+      std::make_shared<detail::EngineCore>(std::move(environment), std::move(artifact_directory));
   core->start();
   return std::unique_ptr<Engine>(new Engine(std::move(core)));
 }
 
 Result<std::unique_ptr<GraphInstance>> Engine::instantiate(const GraphRevision& graph) {
-  FE_ASSIGN_OR_RETURN(std::shared_ptr<detail::InstanceCore> instance, core_->instantiate(graph));
+  FE_ASSIGN_OR_RETURN(std::shared_ptr<detail::InstanceCore> instance,
+                      core_->instantiate(graph, nullptr));
   return std::unique_ptr<GraphInstance>(new GraphInstance(std::move(instance)));
 }
 
@@ -270,6 +306,10 @@ Result<SingleShotResult> Engine::run_single_shot(const GraphRevision& graph,
                                                  SingleShotRequest request) {
   FE_ASSIGN_OR_RETURN(std::unique_ptr<GraphInstance> instance, instantiate(graph));
   return instance->run_single_shot(std::move(request));
+}
+
+ArtifactCatalog Engine::artifacts() const {
+  return detail::ArtifactAccess::catalog(core_->catalog());
 }
 
 std::vector<DomainMetrics> Engine::domain_metrics() const {

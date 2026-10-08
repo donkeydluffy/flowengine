@@ -1,0 +1,203 @@
+// Run Plan storage and the Run driver (PRD §7).
+//
+// A RunCore executes one Run on its driver thread: phases in order, each attempt with a
+// fresh graph instance attached to fresh PhaseServices. Concurrency: `mutex_` guards the
+// Run's observable state (phase results, events, current attempt); the driver never holds
+// it while calling into a graph instance, node code or user callbacks. Run::cancel() and
+// stop_phase() call into the current graph instance with `mutex_` held (thread-safe
+// instance calls that never call back into the Run); the driver clears the instance
+// pointer under `mutex_` before destroying the instance.
+#pragma once
+
+#include <array>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "flowengine/engine.h"
+#include "flowengine/run_plan.h"
+#include "flowengine/status.h"
+
+#include "internal/instance.h"
+#include "internal/phase_services.h"
+
+namespace fe::detail {
+
+class EngineCore;
+
+struct RunPlanData {
+  std::string name;
+  std::uint64_t revision = 0;
+  std::array<std::optional<PhasePlan>, kPhaseCount> phases;
+  std::vector<PhaseBinding> bindings;
+};
+
+struct RunPlanAccess {
+  static RunPlan make(std::shared_ptr<const RunPlanData> data) noexcept {
+    return RunPlan(std::move(data));
+  }
+  static const RunPlanData& data(const RunPlan& plan) noexcept { return *plan.data_; }
+};
+
+inline std::size_t phase_index(PhaseKind kind) noexcept {
+  return static_cast<std::size_t>(kind);
+}
+
+class RunCore {
+ public:
+  RunCore(std::shared_ptr<EngineCore> engine, RunPlan plan, RunRequest request);
+  RunCore(const RunCore&) = delete;
+  RunCore& operator=(const RunCore&) = delete;
+  RunCore(RunCore&&) = delete;
+  RunCore& operator=(RunCore&&) = delete;
+  ~RunCore();
+
+  // Launches the driver thread.
+  void start();
+
+  std::uint64_t id() const noexcept { return id_; }
+  const RunPlan& plan() const noexcept { return plan_; }
+  void cancel(CancelReason reason) noexcept;
+  Status stop_phase(std::int64_t timeout_ns);
+  PhaseState phase_state(PhaseKind kind) const;
+  std::optional<PhaseKind> current_phase() const;
+  RunOutcome outcome() const;
+  bool done() const;
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): phase, target state, timeout.
+  Result<PhaseState> wait_for_phase_state(PhaseKind kind, PhaseState state,
+                                          std::int64_t timeout_ns);
+  Result<PlanRunResult> wait(std::int64_t timeout_ns);
+  std::vector<RunEvent> events() const;
+  std::shared_ptr<const PreparedRunContext> prepared() const;
+  // Waits until the driver finished (engine shutdown).
+  void wait_finished() noexcept;
+  // Joins the driver thread (Run destruction).
+  void join() noexcept;
+
+ private:
+  // Outcome of one attempt.
+  struct Attempt {
+    Status status;
+    bool canceled = false;
+    bool retryable = true;
+    std::string trigger = "failure";
+  };
+  // Graph run outcome of an attempt.
+  struct GraphRun {
+    Status status;
+    RunState state = RunState::Idle;
+    StopMode stop_mode = StopMode::Graceful;
+    RunStats stats;
+    std::map<std::string, std::vector<PacketRef>> outputs;
+  };
+  // Instance deployed by Prepare's commit check, used by the next phase's first attempt.
+  struct Deployed {
+    PhaseKind kind = PhaseKind::Main;
+    std::shared_ptr<PhaseServices> services;
+    std::shared_ptr<InstanceCore> instance;
+    std::map<std::string, std::vector<Packet>> inputs;
+    std::vector<std::string> versions;
+  };
+  // Resolved inputs of an attempt.
+  struct Inputs {
+    PhaseSetup setup;
+    std::map<std::string, std::vector<Packet>> packets;
+    // Input versions for the audit trail.
+    std::vector<std::string> versions;
+  };
+  // Results of a phase that has not committed yet (Prepare's, during its commit check).
+  struct Candidate {
+    PhaseKind phase = PhaseKind::Prepare;
+    const PhaseResult* result = nullptr;
+  };
+
+  void drive();
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): phase, reason, trigger.
+  void skip(PhaseKind kind, const std::string& why, const std::string& trigger);
+  void execute_phase(PhaseKind kind);
+  // Records a Failed or Canceled phase (the root cause for phases other than Cleanup).
+  void end_phase(PhaseKind kind, PhaseState state, const Status& status,
+                 const std::string& trigger, const std::string& detail);
+  Attempt run_attempt(PhaseKind kind, std::uint32_t attempt);
+  // Failure or cancel of an attempt, from its cancel token and graph run.
+  Attempt classify(PhaseKind kind, const Status& status, const PhaseServices& services,
+                   bool stop_requested, const GraphRun& graph) const;
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): phase, attempt, candidate.
+  Result<Inputs> resolve_inputs(PhaseKind kind, std::uint32_t attempt,
+                                const std::optional<Candidate>& candidate,
+                                std::shared_ptr<const PreparedRunContext> prepared);
+  GraphRun run_graph(PhaseKind kind, InstanceCore& instance, PhaseServices& services,
+                     std::map<std::string, std::vector<Packet>> inputs);
+  bool stop_requested() const;
+  // Validates, stages and commits the attempt's outputs (Prepare: also deploys the next
+  // phase). `graph` holds the collected outputs.
+  Status commit(PhaseKind kind, PhaseServices& services, GraphRun& graph);
+  Status deploy_next(PhaseKind next, const PhaseResult& candidate,
+                     const std::shared_ptr<const PreparedRunContext>& prepared);
+  void rollback(PhaseKind kind, std::uint32_t attempt, PhaseServices& services);
+  void discard_deployed();
+  // Whether a skip condition of `kind` holds; `why` describes it.
+  bool skip_condition_locked(PhaseKind kind, const std::optional<Candidate>& candidate,
+                             std::string& why) const;
+  std::optional<PhaseKind> next_phase_after_prepare_locked(const PhaseResult& candidate) const;
+  // Retains the committed artifacts consumed by bindings (and Prepare's) until the Run ends.
+  void retain_artifacts(PhaseKind kind,
+                        const std::map<std::string, Artifact, std::less<>>& artifacts);
+  void finish();
+  RunOutcome compute_outcome_locked() const;
+
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): phase, then state.
+  void set_state(PhaseKind kind, PhaseState state, const std::string& trigger);
+  RunEvent make_event(RunEventKind kind, std::optional<PhaseKind> phase) const;
+  // Records `event` and delivers every pending event (log sink, callback); no lock held.
+  void emit(RunEvent event);
+  void flush_deferred();
+  // Waits up to `delay_ns` unless the current attempt is canceled; returns whether it was.
+  bool sleep_unless_canceled(std::int64_t delay_ns);
+
+  std::shared_ptr<EngineCore> engine_;
+  RunPlan plan_;
+  RunRequest request_;
+  std::uint64_t id_;
+
+  mutable std::mutex mutex_;
+  std::condition_variable cv_;
+  std::array<PhaseResult, kPhaseCount> results_;
+  std::optional<PhaseKind> current_;
+  bool cancel_requested_ = false;
+  CancelReason cancel_reason_ = CancelReason::None;
+  // cancel() calls so far.
+  std::uint64_t cancel_count_ = 0;
+  std::shared_ptr<PhaseServices> current_services_;
+  InstanceCore* current_instance_ = nullptr;
+  RunMode current_mode_ = RunMode::SingleShot;
+  bool graph_running_ = false;
+  bool stop_requested_ = false;
+  std::int64_t stop_timeout_ns_ = 0;
+  // A phase other than Cleanup failed, was canceled or skipped by a cancel: the plan stops.
+  bool stopped_ = false;
+  // A phase other than Cleanup was skipped because the Run was canceled.
+  bool run_canceled_ = false;
+  std::optional<PhaseKind> failed_phase_;
+  Status root_cause_;
+  std::shared_ptr<const PreparedRunContext> prepared_;
+  std::vector<RunEvent> events_;
+  // Events recorded but not delivered yet (delivered by the driver, in order).
+  std::vector<RunEvent> deferred_;
+  bool done_ = false;
+  PlanRunResult result_;
+
+  // Driver-only state.
+  std::optional<Deployed> deployed_;
+  std::vector<std::uint64_t> retained_;
+  std::thread driver_;
+};
+
+}  // namespace fe::detail

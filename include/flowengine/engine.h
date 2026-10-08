@@ -52,6 +52,7 @@
 #include <string_view>
 #include <vector>
 
+#include "flowengine/artifact.h"
 #include "flowengine/buffer.h"
 #include "flowengine/graph.h"
 #include "flowengine/hooks.h"
@@ -102,6 +103,11 @@ struct EngineOptions {
   // Engine-wide bound on group buffers (FR-MATCH-023): instantiate() reserves each graph's
   // GraphRevision::matcher_demand() against it until the instance is destroyed.
   MatcherBudget matcher_budget;
+  // Directory of file artifacts (flowengine/artifact.h): temporary files go to
+  // "<dir>/.staging/", committed ones to "<dir>/run-<run id>/<phase>/<name>". Empty = a
+  // per-engine directory under the system temporary directory. Created on first use;
+  // committed files outlive the engine (remove them with ArtifactCatalog::remove()).
+  std::string artifact_directory;
 };
 
 struct EngineCapabilities {
@@ -397,6 +403,12 @@ class EngineCore;
 class InstanceCore;
 }  // namespace detail
 
+// Run Plans (flowengine/run_plan.h).
+class RunPlan;
+class Run;
+struct RunRequest;
+struct PlanRunResult;
+
 // A graph revision instantiated on an engine: nodes created, configured, prepared, state
 // initialized and warmed up. Runs execute one at a time: starting a run while another is
 // still executing (including stopping its nodes) fails with FailedPrecondition. All
@@ -480,9 +492,10 @@ class GraphInstance {
   std::shared_ptr<detail::InstanceCore> core_;
 };
 
-// Owns execution domains and their persistent workers. Destroying the engine cancels the
-// active runs of its graph instances and waits until their activations have drained
-// before stopping the workers; graph instances that outlive it can no longer run. The
+// Owns execution domains and their persistent workers, and the Artifact Catalog.
+// Destroying the engine cancels its active Runs (their Cleanup phases are skipped) and the
+// active runs of its graph instances, waits until the Runs ended and the activations have
+// drained, then stops the workers; graph instances that outlive it can no longer run. The
 // engine must not be destroyed from a node callback or another engine-owned thread (it
 // would wait for the calling activation itself).
 class Engine {
@@ -506,6 +519,16 @@ class Engine {
 
   // instantiate() + GraphInstance::run_single_shot() + destruction of the instance.
   Result<SingleShotResult> run_single_shot(const GraphRevision& graph, SingleShotRequest request);
+
+  // Starts a Run of `plan` (flowengine/run_plan.h) on a driver thread and returns at
+  // once. InvalidArgument for request inputs naming an omitted phase, an unknown graph
+  // input or one fed by a Packets binding; FailedPrecondition once the engine is shutting
+  // down.
+  Result<std::unique_ptr<Run>> start_run(const RunPlan& plan, RunRequest request);
+  // start_run() + Run::wait().
+  Result<PlanRunResult> run_plan(const RunPlan& plan, RunRequest request);
+  // The engine's Artifact Catalog (FR-ART-004).
+  ArtifactCatalog artifacts() const;
 
   std::vector<DomainMetrics> domain_metrics() const;
   EngineCapabilities capabilities() const noexcept;

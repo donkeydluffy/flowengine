@@ -1,0 +1,55 @@
+// Engine internals shared by the engine, graph instances and Runs.
+#pragma once
+
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "flowengine/graph.h"
+#include "flowengine/status.h"
+
+#include "internal/artifact_catalog.h"
+#include "internal/instance.h"
+#include "internal/phase_services.h"
+
+namespace fe::detail {
+
+class RunCore;
+
+class EngineCore {
+ public:
+  EngineCore(EngineEnvironment environment, std::string artifact_directory);
+  EngineCore(const EngineCore&) = delete;
+  EngineCore& operator=(const EngineCore&) = delete;
+  EngineCore(EngineCore&&) = delete;
+  EngineCore& operator=(EngineCore&&) = delete;
+  ~EngineCore();
+
+  const EngineEnvironment& environment() const noexcept { return environment_; }
+  const std::shared_ptr<CatalogCore>& catalog() const noexcept { return catalog_; }
+  const std::string& artifact_directory() const noexcept { return artifact_directory_; }
+
+  void start();
+  // `services` attaches the instance to a Run Plan phase attempt (may be null).
+  Result<std::shared_ptr<InstanceCore>> instantiate(const GraphRevision& graph,
+                                                    std::shared_ptr<PhaseServices> services);
+  // Tracks a Run for shutdown; FailedPrecondition once the engine is shutting down.
+  Status register_run(const std::shared_ptr<RunCore>& run);
+  bool shutting_down() const;
+
+  // Cancels the Runs and the active runs of the graph instances, waits for the Runs to end
+  // and the activations to drain, then stops the workers.
+  void shutdown() noexcept;
+
+ private:
+  EngineEnvironment environment_;
+  std::string artifact_directory_;
+  std::shared_ptr<CatalogCore> catalog_;
+  mutable std::mutex mutex_;
+  std::vector<std::weak_ptr<InstanceCore>> instances_;
+  std::vector<std::weak_ptr<RunCore>> runs_;
+  bool shut_down_ = false;
+};
+
+}  // namespace fe::detail
