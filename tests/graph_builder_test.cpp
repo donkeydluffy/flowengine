@@ -385,3 +385,109 @@ TEST_CASE("invalid graphs are rejected with a precise status") {
     CHECK(build_status(builder).code() == fe::StatusCode::InvalidArgument);
   }
 }
+
+TEST_CASE("check() reports every problem and build() the first one") {
+  fe::NodeRegistry registry;
+  populate(registry);
+
+  SUBCASE("a valid graph has no issues") {
+    fe::GraphBuilder builder("g", registry);
+    builder.add_node("a", "t.source").add_node("b", "t.sink").connect({"a", "out"}, {"b", "in"});
+    CHECK(builder.check().empty());
+    CHECK(builder.build().ok());
+  }
+
+  SUBCASE("independent problems are all reported, consequences are not") {
+    fe::GraphBuilder builder("g", registry);
+    builder
+        .add_node("a", "t.source")            // node 0
+        .add_node("b", "t.nope")              // node 1: unknown type
+        .add_node("c", "t.pass")              // node 2
+        .add_node("x.y", "t.source")          // node 3: invalid id
+        .add_node("t", "t.text_sink")         // node 4
+        .add_node("s", "t.sink")              // node 5: required input never connected
+        .connect({"a", "out"}, {"c", "in"})   // edge 0
+        .connect({"a", "out"}, {"b", "in"})   // edge 1: skipped (b was not accepted)
+        .connect({"c", "nope"}, {"t", "in"})  // edge 2: unknown port
+        .connect({"c", "out"}, {"t", "in"})   // edge 3: incompatible types
+        .add_output("o", {"b", "out"});       // skipped (b was not accepted)
+    const std::vector<fe::GraphIssue> issues = builder.check();
+    REQUIRE(issues.size() == 5);
+    CHECK(issues[0].element == fe::GraphElement::Node);
+    CHECK(issues[0].index == 1);
+    CHECK(issues[0].check == fe::GraphCheck::NodeType);
+    CHECK(issues[0].status.code() == fe::StatusCode::NotFound);
+    CHECK(issues[1].index == 3);
+    CHECK(issues[1].check == fe::GraphCheck::NodeId);
+    CHECK(issues[2].element == fe::GraphElement::Edge);
+    CHECK(issues[2].index == 2);
+    CHECK(issues[2].check == fe::GraphCheck::PortRef);
+    CHECK(issues[3].index == 3);
+    CHECK(issues[3].check == fe::GraphCheck::PortType);
+    // t has failed incoming edges, so only s is checked for missing inputs.
+    CHECK(issues[4].element == fe::GraphElement::Node);
+    CHECK(issues[4].index == 5);
+    CHECK(issues[4].check == fe::GraphCheck::RequiredInput);
+    CHECK(issues[0].status == build_status(builder));
+  }
+
+  SUBCASE("a config problem keeps the node, so its edges are still checked") {
+    fe::NodeDescriptor gain = describe("t.gain", {"in"}, {"out"});
+    fe::ParamSpec spec;
+    spec.id = "gain";
+    spec.type = fe::ParamType::Double;
+    spec.default_value = 1.0;
+    gain.params.push_back(spec);
+    fe_test::add_type(registry, gain, {});
+    fe::NodeOptions bad;
+    bad.config.set("gain", fe::ParamValue{std::string("loud")}).set("other", fe::ParamValue{true});
+    fe::GraphBuilder builder("g", registry);
+    builder.add_node("a", "t.source")
+        .add_node("g", "t.gain", bad)
+        .add_node("b", "t.sink")
+        .connect({"a", "out"}, {"g", "in"})
+        .connect({"g", "out"}, {"b", "in"});
+    const std::vector<fe::GraphIssue> issues = builder.check();
+    REQUIRE(issues.size() == 1);
+    CHECK(issues[0].check == fe::GraphCheck::Params);
+    CHECK(issues[0].index == 1);
+  }
+
+  SUBCASE("cycles are reported only for a complete graph") {
+    fe::GraphBuilder builder("g", registry);
+    builder.add_node("p", "t.pass")
+        .add_node("q", "t.pass")
+        .connect({"p", "out"}, {"q", "in"})
+        .connect({"q", "out"}, {"p", "in"});
+    std::vector<fe::GraphIssue> issues = builder.check();
+    REQUIRE(issues.size() == 1);
+    CHECK(issues[0].element == fe::GraphElement::Graph);
+    CHECK(issues[0].check == fe::GraphCheck::Cycle);
+
+    builder.add_node("z", "t.nope");
+    issues = builder.check();
+    REQUIRE(issues.size() == 1);
+    CHECK(issues[0].check == fe::GraphCheck::NodeType);
+  }
+
+  SUBCASE("fan-in and budget problems name their node or the graph") {
+    fe::GraphBuilder builder("g", registry);
+    builder.add_node("a", "t.source")
+        .add_node("b", "t.source")
+        .add_node("s", "t.sink")
+        .add_node("j", "t.join")
+        .connect({"a", "out"}, {"s", "in"})
+        .connect({"b", "out"}, {"s", "in"})
+        .connect({"a", "out"}, {"j", "left"})
+        .connect({"b", "out"}, {"j", "right"})
+        .set_matcher_budget({2, 0});
+    const std::vector<fe::GraphIssue> issues = builder.check();
+    REQUIRE(issues.size() == 2);
+    CHECK(issues[0].check == fe::GraphCheck::FanIn);
+    CHECK(issues[0].index == 2);
+    CHECK(issues[1].check == fe::GraphCheck::MatcherBudget);
+    CHECK(issues[1].element == fe::GraphElement::Graph);
+    CHECK(fe::graph_check_name(fe::GraphCheck::FanIn) == "FanIn");
+    CHECK(fe::graph_element_name(fe::GraphElement::Edge) == "Edge");
+  }
+}

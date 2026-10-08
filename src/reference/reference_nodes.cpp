@@ -49,7 +49,7 @@ ParamSpec int_param(std::string id, std::int64_t default_value, IntRange range,
   ParamSpec spec;
   spec.id = std::move(id);
   spec.type = ParamType::Int;
-  spec.default_value = ParamValue{default_value};
+  spec.default_value = default_value;
   spec.min = range.min;
   spec.max = range.max;
   spec.update_mode = UpdateMode::Cold;

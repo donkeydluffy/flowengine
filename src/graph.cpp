@@ -118,31 +118,51 @@ Status prefixed(const Status& status, const std::string& prefix) {
 
 namespace detail {
 
-// Validation state for one GraphBuilder::build() call.
+// Validation state for one GraphBuilder::build() or check() call. Problems are recorded as
+// GraphIssues; record() returns whether checking goes on (check() collects every problem,
+// build() stops at the first).
 class Validator {
  public:
-  explicit Validator(std::string graph_name) : prefix_("graph '" + std::move(graph_name) + "': ") {}
+  Validator(std::string graph_name, bool collect)
+      : prefix_("graph '" + std::move(graph_name) + "': "), collect_(collect) {}
 
   const std::string& prefix() const noexcept { return prefix_; }
+  std::vector<GraphIssue>& issues() noexcept { return issues_; }
 
-  Status add_node(GraphNode node, NodeFactory factory) {
+  bool record(GraphElement element, std::size_t index, GraphCheck check, Status status) {
+    issues_.push_back(GraphIssue{element, index, check, std::move(status)});
+    return collect_;
+  }
+
+  // A node that is not added: edges and bindings touching it are skipped.
+  bool reject_node(std::string_view id, std::size_t index, GraphCheck check, Status status) {
+    failed_nodes_.emplace(id);
+    return record(GraphElement::Node, index, check, std::move(status));
+  }
+
+  // `index` is the node's add_node() call.
+  bool add_node(GraphNode node, NodeFactory factory, std::size_t index) {
     if (!detail::is_identifier(node.id)) {
-      return invalid_argument_error(prefix_ + "invalid node id '" + node.id + "'");
+      return reject_node(node.id, index, GraphCheck::NodeId,
+                         invalid_argument_error(prefix_ + "invalid node id '" + node.id + "'"));
     }
     if (find(node.id) != kMissing) {
-      return {StatusCode::AlreadyExists, prefix_ + "duplicate node id '" + node.id + "'"};
+      // Edges naming the ID resolve to the node added first.
+      return record(GraphElement::Node, index, GraphCheck::NodeId,
+                    {StatusCode::AlreadyExists, prefix_ + "duplicate node id '" + node.id + "'"});
     }
     const std::string where = prefix_ + "node '" + node.id + "': ";
     const LifecycleTimeouts& timeouts = node.options.lifecycle;
     if (node.options.activation_timeout_ns < 0 || timeouts.configure_ns < 0 ||
         timeouts.prepare_ns < 0 || timeouts.initialize_state_ns < 0 || timeouts.warmup_ns < 0 ||
         timeouts.start_ns < 0 || timeouts.flush_ns < 0 || timeouts.stop_ns < 0) {
-      return invalid_argument_error(where + "timeouts must not be negative");
+      return reject_node(node.id, index, GraphCheck::NodeOptions,
+                         invalid_argument_error(where + "timeouts must not be negative"));
     }
     Result<std::vector<InputGroupSpec>> groups =
         detail::resolve_input_groups(node.descriptor, node.options);
     if (!groups.ok()) {
-      return prefixed(groups.status(), where);
+      return reject_node(node.id, index, GraphCheck::InputGroup, prefixed(groups.status(), where));
     }
     node.input_groups = std::move(groups).value();
     MatcherBudget demand;
@@ -151,87 +171,152 @@ class Validator {
     }
     const std::string excess = detail::budget_excess(demand, node.options.matcher_budget);
     if (!excess.empty()) {
-      return resource_exhausted_error(where + "node matcher budget exceeded: " + excess);
+      return reject_node(
+          node.id, index, GraphCheck::MatcherBudget,
+          resource_exhausted_error(where + "node matcher budget exceeded: " + excess));
     }
     upstreams_.emplace_back(node.descriptor.inputs.size(), 0);
+    node_calls_.push_back(index);
     data_->nodes.push_back(std::move(node));
     data_->factories.push_back(std::move(factory));
-    return {};
+    return true;
   }
 
-  Status add_edge(OutputPortRef from, InputPortRef to, const std::optional<EdgeOptions>& options) {
+  bool add_edge(OutputPortRef from, InputPortRef to, const std::optional<EdgeOptions>& options,
+                std::size_t index) {
+    if (skipped(from.node) || skipped(to.node)) {
+      return skip(to.node);
+    }
     std::string id = from.node + "." + from.port + "->" + to.node + "." + to.port;
     const std::string where = prefix_ + "edge '" + id + "': ";
-    FE_ASSIGN_OR_RETURN(const PortDescriptor* out, output_port(from, where));
-    FE_ASSIGN_OR_RETURN(const PortDescriptor* in, input_port(to, where));
-    const Status compatible = check_compatible(*out, *in);
+    const auto fail = [&](GraphCheck check, Status status) {
+      skip(to.node);
+      return record(GraphElement::Edge, index, check, std::move(status));
+    };
+    Result<const PortDescriptor*> out = output_port(from, where);
+    if (!out.ok()) {
+      return fail(GraphCheck::PortRef, out.status());
+    }
+    Result<const PortDescriptor*> in = input_port(to, where);
+    if (!in.ok()) {
+      return fail(GraphCheck::PortRef, in.status());
+    }
+    const Status compatible = check_compatible(**out, **in);
     if (!compatible.ok()) {
-      return prefixed(compatible, where);
+      return fail(GraphCheck::PortType, prefixed(compatible, where));
     }
     for (const GraphEdge& edge : data_->edges) {
       if (edge.id == id) {
-        return {StatusCode::AlreadyExists, where + "duplicate edge"};
+        return fail(GraphCheck::Duplicate, {StatusCode::AlreadyExists, where + "duplicate edge"});
       }
     }
-    FE_ASSIGN_OR_RETURN(EdgeOptions resolved, resolve(options, *out, *in, where));
+    Result<EdgeOptions> resolved = resolve(options, **out, **in, where);
+    if (!resolved.ok()) {
+      return fail(GraphCheck::EdgeOptions, resolved.status());
+    }
     count_upstream(to);
-    data_->edges.push_back(GraphEdge{std::move(id), std::move(from), std::move(to), resolved});
-    return {};
+    data_->edges.push_back(
+        GraphEdge{std::move(id), std::move(from), std::move(to), std::move(resolved).value()});
+    return true;
   }
 
-  Status add_input(const std::string& name, const InputPortRef& to,
-                   const std::optional<EdgeOptions>& options) {
+  bool add_input(const std::string& name, const InputPortRef& to,
+                 const std::optional<EdgeOptions>& options, std::size_t index) {
+    if (skipped(to.node)) {
+      return skip(to.node);
+    }
     const std::string where = prefix_ + "graph input '" + name + "': ";
-    FE_RETURN_IF_ERROR(check_binding_name(name, data_->inputs, where));
-    FE_ASSIGN_OR_RETURN(const PortDescriptor* in, input_port(to, where));
-    FE_ASSIGN_OR_RETURN(EdgeOptions resolved, resolve(options, *in, *in, where));
+    const auto fail = [&](GraphCheck check, Status status) {
+      skip(to.node);
+      return record(GraphElement::Input, index, check, std::move(status));
+    };
+    const Status named = check_binding_name(name, data_->inputs, where);
+    if (!named.ok()) {
+      return fail(GraphCheck::Duplicate, named);
+    }
+    Result<const PortDescriptor*> in = input_port(to, where);
+    if (!in.ok()) {
+      return fail(GraphCheck::PortRef, in.status());
+    }
+    Result<EdgeOptions> resolved = resolve(options, **in, **in, where);
+    if (!resolved.ok()) {
+      return fail(GraphCheck::EdgeOptions, resolved.status());
+    }
     count_upstream(to);
-    data_->inputs.push_back(GraphPortBinding{name, to.node, to.port, resolved});
-    return {};
+    data_->inputs.push_back(GraphPortBinding{name, to.node, to.port, std::move(resolved).value()});
+    return true;
   }
 
-  Status add_output(const std::string& name, const OutputPortRef& from,
-                    const std::optional<EdgeOptions>& options) {
+  bool add_output(const std::string& name, const OutputPortRef& from,
+                  const std::optional<EdgeOptions>& options, std::size_t index) {
+    if (skipped(from.node)) {
+      return true;
+    }
     const std::string where = prefix_ + "graph output '" + name + "': ";
-    FE_RETURN_IF_ERROR(check_binding_name(name, data_->outputs, where));
-    FE_ASSIGN_OR_RETURN(const PortDescriptor* out, output_port(from, where));
-    FE_ASSIGN_OR_RETURN(EdgeOptions resolved, resolve(options, *out, *out, where));
-    data_->outputs.push_back(GraphPortBinding{name, from.node, from.port, resolved});
-    return {};
+    const Status named = check_binding_name(name, data_->outputs, where);
+    if (!named.ok()) {
+      return record(GraphElement::Output, index, GraphCheck::Duplicate, named);
+    }
+    Result<const PortDescriptor*> out = output_port(from, where);
+    if (!out.ok()) {
+      return record(GraphElement::Output, index, GraphCheck::PortRef, out.status());
+    }
+    Result<EdgeOptions> resolved = resolve(options, **out, **out, where);
+    if (!resolved.ok()) {
+      return record(GraphElement::Output, index, GraphCheck::EdgeOptions, resolved.status());
+    }
+    data_->outputs.push_back(
+        GraphPortBinding{name, from.node, from.port, std::move(resolved).value()});
+    return true;
   }
 
-  // Fan-in declarations and required inputs.
-  Status check_inputs() const {
+  // Fan-in declarations and required inputs (not checked for nodes with a failed or skipped
+  // incoming edge or binding, whose upstream counts are incomplete).
+  bool check_inputs() {
     for (std::size_t n = 0; n < data_->nodes.size(); ++n) {
       const GraphNode& node = data_->nodes[n];
+      if (incomplete_.count(node.id) != 0) {
+        continue;
+      }
+      const auto fail = [&](GraphCheck check, const std::string& message) {
+        return record(GraphElement::Node, node_calls_[n], check, invalid_argument_error(message));
+      };
       for (std::size_t p = 0; p < node.descriptor.inputs.size(); ++p) {
         const PortDescriptor& port = node.descriptor.inputs[p];
         const std::size_t count = upstreams_[n][p];
         const std::string name = "input port '" + node.id + "." + port.id + "'";
-        if (count > 1 && port.fan_in == FanIn::Single) {
-          return invalid_argument_error(prefix_ + name + " has " + std::to_string(count) +
-                                        " upstream edges but declares FanIn::Single");
+        if (count > 1 && port.fan_in == FanIn::Single &&
+            !fail(GraphCheck::FanIn, prefix_ + name + " has " + std::to_string(count) +
+                                         " upstream edges but declares FanIn::Single")) {
+          return false;
         }
-        if (count == 0 && port.required) {
-          return invalid_argument_error(prefix_ + "required " + name + " is not connected");
+        if (count == 0 && port.required &&
+            !fail(GraphCheck::RequiredInput, prefix_ + "required " + name + " is not connected")) {
+          return false;
         }
       }
       for (const InputGroupSpec& spec : node.input_groups) {
         for (const std::string& port : spec.ports) {
           const std::size_t p = node.descriptor.input_index(port);
-          if (upstreams_[n][p] == 0 && spec.config.role_of(port) == PortRole::Required) {
-            return invalid_argument_error(prefix_ + "input port '" + node.id + "." + port +
-                                          "' is Required in input group '" + spec.id +
-                                          "' but is not connected");
+          if (upstreams_[n][p] == 0 && spec.config.role_of(port) == PortRole::Required &&
+              node.descriptor.inputs[p].required) {
+            // A required port was reported above already.
+            continue;
+          }
+          if (upstreams_[n][p] == 0 && spec.config.role_of(port) == PortRole::Required &&
+              !fail(GraphCheck::RequiredInput, prefix_ + "input port '" + node.id + "." + port +
+                                                   "' is Required in input group '" + spec.id +
+                                                   "' but is not connected")) {
+            return false;
           }
         }
       }
     }
-    return {};
+    return true;
   }
 
   // Graph-wide matcher budget (FR-MATCH-023).
-  Status check_budget(const MatcherBudget& budget) {
+  bool check_budget(const MatcherBudget& budget) {
     data_->matcher_budget = budget;
     MatcherBudget demand;
     for (const GraphNode& node : data_->nodes) {
@@ -241,13 +326,17 @@ class Validator {
     }
     const std::string excess = detail::budget_excess(demand, budget);
     if (!excess.empty()) {
-      return resource_exhausted_error(prefix_ + "graph matcher budget exceeded: " + excess);
+      return record(GraphElement::Graph, 0, GraphCheck::MatcherBudget,
+                    resource_exhausted_error(prefix_ + "graph matcher budget exceeded: " + excess));
     }
-    return {};
+    return true;
   }
 
+  // Whether every node and edge was accepted (the cycle check needs the whole graph).
+  bool complete() const noexcept { return failed_nodes_.empty() && !edges_incomplete_; }
+
   // Kahn's algorithm (lowest index first, so the order is deterministic); reports a cycle.
-  Status order() {
+  bool order() {
     const std::size_t count = data_->nodes.size();
     std::vector<std::vector<std::size_t>> successors(count);
     std::vector<std::vector<std::size_t>> predecessors(count);
@@ -277,11 +366,12 @@ class Validator {
       }
     }
     if (topo.size() == count) {
-      return {};
+      return true;
     }
-    return invalid_argument_error(
-        prefix_ + "graph contains a cycle: " + describe_cycle(predecessors, indegree) +
-        " (feedback loops are not supported in this release)");
+    return record(GraphElement::Graph, 0, GraphCheck::Cycle,
+                  invalid_argument_error(prefix_ + "graph contains a cycle: " +
+                                         describe_cycle(predecessors, indegree) +
+                                         " (feedback loops are not supported in this release)"));
   }
 
   std::shared_ptr<detail::GraphData> finish(std::string name) {
@@ -292,6 +382,15 @@ class Validator {
 
  private:
   static constexpr std::size_t kMissing = static_cast<std::size_t>(-1);
+
+  bool skipped(const std::string& node) const { return failed_nodes_.count(node) != 0; }
+
+  // An edge or binding into `node` was not added: its input counts are incomplete.
+  bool skip(const std::string& node) {
+    incomplete_.insert(node);
+    edges_incomplete_ = true;
+    return true;
+  }
 
   std::size_t find(std::string_view id) const noexcept {
     for (std::size_t i = 0; i < data_->nodes.size(); ++i) {
@@ -399,12 +498,70 @@ class Validator {
   }
 
   std::string prefix_;
+  bool collect_;
+  std::vector<GraphIssue> issues_;
   std::shared_ptr<detail::GraphData> data_ = std::make_shared<detail::GraphData>();
   // Upstream edge count per node input port.
   std::vector<std::vector<std::size_t>> upstreams_;
+  // add_node() call index of every accepted node (parallel to data_->nodes).
+  std::vector<std::size_t> node_calls_;
+  // Nodes that were not accepted, and nodes with an incoming edge/binding not added.
+  std::set<std::string, std::less<>> failed_nodes_;
+  std::set<std::string, std::less<>> incomplete_;
+  bool edges_incomplete_ = false;
 };
 
 }  // namespace detail
+
+std::string_view graph_element_name(GraphElement element) noexcept {
+  switch (element) {
+    case GraphElement::Graph:
+      return "Graph";
+    case GraphElement::Node:
+      return "Node";
+    case GraphElement::Edge:
+      return "Edge";
+    case GraphElement::Input:
+      return "Input";
+    case GraphElement::Output:
+      return "Output";
+  }
+  return "Unknown";
+}
+
+std::string_view graph_check_name(GraphCheck check) noexcept {
+  switch (check) {
+    case GraphCheck::GraphName:
+      return "GraphName";
+    case GraphCheck::NodeId:
+      return "NodeId";
+    case GraphCheck::NodeType:
+      return "NodeType";
+    case GraphCheck::Params:
+      return "Params";
+    case GraphCheck::NodeOptions:
+      return "NodeOptions";
+    case GraphCheck::InputGroup:
+      return "InputGroup";
+    case GraphCheck::MatcherBudget:
+      return "MatcherBudget";
+    case GraphCheck::PortRef:
+      return "PortRef";
+    case GraphCheck::PortType:
+      return "PortType";
+    case GraphCheck::Duplicate:
+      return "Duplicate";
+    case GraphCheck::EdgeOptions:
+      return "EdgeOptions";
+    case GraphCheck::FanIn:
+      return "FanIn";
+    case GraphCheck::RequiredInput:
+      return "RequiredInput";
+    case GraphCheck::Cycle:
+      return "Cycle";
+  }
+  return "Unknown";
+}
 
 std::string_view queue_full_policy_name(QueueFullPolicy policy) noexcept {
   switch (policy) {
@@ -550,8 +707,9 @@ GraphBuilder& GraphBuilder::set_matcher_budget(MatcherBudget budget) {
   return *this;
 }
 
-Status GraphBuilder::add_nodes(detail::Validator& validator) const {
-  for (const PendingNode& pending : nodes_) {
+bool GraphBuilder::add_nodes(detail::Validator& validator) const {
+  for (std::size_t i = 0; i < nodes_.size(); ++i) {
+    const PendingNode& pending = nodes_[i];
     GraphNode node{pending.id, pending.type_id, {}, pending.options, {}};
     NodeFactory factory = pending.factory;
     if (pending.descriptor.has_value()) {
@@ -560,46 +718,82 @@ Status GraphBuilder::add_nodes(detail::Validator& validator) const {
       Result<NodeDescriptor> descriptor = registry_->descriptor(pending.type_id);
       Result<NodeFactory> registered = registry_->factory(pending.type_id);
       if (!descriptor.ok() || !registered.ok()) {
-        return prefixed(descriptor.ok() ? registered.status() : descriptor.status(),
-                        validator.prefix() + "node '" + pending.id + "': ");
+        if (!validator.reject_node(
+                pending.id, i, GraphCheck::NodeType,
+                prefixed(descriptor.ok() ? registered.status() : descriptor.status(),
+                         validator.prefix() + "node '" + pending.id + "': "))) {
+          return false;
+        }
+        continue;
       }
       node.descriptor = std::move(descriptor).value();
       factory = std::move(registered).value();
     }
-    // Graph-layer parameter values must be declared and pass the schema.
-    FE_RETURN_IF_ERROR(detail::check_layer(node.descriptor.params, node.options.config,
-                                           validator.prefix() + "node '" + pending.id + "'"));
-    FE_RETURN_IF_ERROR(validator.add_node(std::move(node), std::move(factory)));
+    // Graph-layer parameter values must be declared and pass the schema. The node is still
+    // added when checking everything: its edges do not depend on its values.
+    const Status values = detail::check_layer(node.descriptor.params, node.options.config,
+                                              validator.prefix() + "node '" + pending.id + "'");
+    if (!values.ok() && !validator.record(GraphElement::Node, i, GraphCheck::Params, values)) {
+      return false;
+    }
+    if (!validator.add_node(std::move(node), std::move(factory), i)) {
+      return false;
+    }
   }
-  return {};
+  return true;
 }
 
-Status GraphBuilder::add_connections(detail::Validator& validator) const {
-  for (const PendingEdge& edge : edges_) {
-    FE_RETURN_IF_ERROR(validator.add_edge(edge.from, edge.to, edge.options));
+bool GraphBuilder::add_connections(detail::Validator& validator) const {
+  for (std::size_t i = 0; i < edges_.size(); ++i) {
+    const PendingEdge& edge = edges_[i];
+    if (!validator.add_edge(edge.from, edge.to, edge.options, i)) {
+      return false;
+    }
   }
-  for (const PendingBinding& binding : inputs_) {
-    FE_RETURN_IF_ERROR(validator.add_input(binding.name, InputPortRef{binding.node, binding.port},
-                                           binding.options));
+  for (std::size_t i = 0; i < inputs_.size(); ++i) {
+    const PendingBinding& binding = inputs_[i];
+    if (!validator.add_input(binding.name, InputPortRef{binding.node, binding.port},
+                             binding.options, i)) {
+      return false;
+    }
   }
-  for (const PendingBinding& binding : outputs_) {
-    FE_RETURN_IF_ERROR(validator.add_output(binding.name, OutputPortRef{binding.node, binding.port},
-                                            binding.options));
+  for (std::size_t i = 0; i < outputs_.size(); ++i) {
+    const PendingBinding& binding = outputs_[i];
+    if (!validator.add_output(binding.name, OutputPortRef{binding.node, binding.port},
+                              binding.options, i)) {
+      return false;
+    }
   }
-  return {};
+  return true;
+}
+
+bool GraphBuilder::run_checks(detail::Validator& validator) const {
+  if (name_.empty() && !validator.record(GraphElement::Graph, 0, GraphCheck::GraphName,
+                                         invalid_argument_error("graph name must not be empty"))) {
+    return false;
+  }
+  if (!add_nodes(validator) || !add_connections(validator) || !validator.check_inputs() ||
+      !validator.check_budget(matcher_budget_)) {
+    return false;
+  }
+  if (validator.complete() && !validator.order()) {
+    return false;
+  }
+  return validator.issues().empty();
 }
 
 Result<GraphRevision> GraphBuilder::build() const {
-  if (name_.empty()) {
-    return invalid_argument_error("graph name must not be empty");
+  detail::Validator validator(name_, /*collect=*/false);
+  if (!run_checks(validator)) {
+    return validator.issues().front().status;
   }
-  detail::Validator validator(name_);
-  FE_RETURN_IF_ERROR(add_nodes(validator));
-  FE_RETURN_IF_ERROR(add_connections(validator));
-  FE_RETURN_IF_ERROR(validator.check_inputs());
-  FE_RETURN_IF_ERROR(validator.check_budget(matcher_budget_));
-  FE_RETURN_IF_ERROR(validator.order());
   return detail::GraphAccess::make(validator.finish(name_));
+}
+
+std::vector<GraphIssue> GraphBuilder::check() const {
+  detail::Validator validator(name_, /*collect=*/true);
+  run_checks(validator);
+  return std::move(validator.issues());
 }
 
 }  // namespace fe

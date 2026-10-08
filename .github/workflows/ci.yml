@@ -167,7 +167,8 @@ jobs:
           cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON
           -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
       - name: Build
-        run: cmake --build build
+        # -k 0: report every failing translation unit in one run.
+        run: cmake --build build -- -k 0
       - name: Test
         run: ctest --test-dir build --output-on-failure
       - name: Basic graph example (capability query)
@@ -241,14 +242,14 @@ jobs:
           cmake -S . -B build-device -G Ninja -DFE_BUILD_TESTS=ON \
             -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+            -DCMAKE_MACOSX_BUNDLE=OFF -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
           cmake --build build-device
       - name: Build for the iOS simulator (arm64)
         run: |
           cmake -S . -B build-sim -G Ninja -DFE_BUILD_TESTS=ON \
             -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator \
             -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_MACOSX_BUNDLE=OFF -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
           cmake --build build-sim
       - name: Run smoke tests in the simulator
         run: bash tools/ci/ios_smoke.sh build-sim

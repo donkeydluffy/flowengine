@@ -3,6 +3,9 @@
 function(fe_set_warnings target)
   if(MSVC)
     target_compile_options(${target} PRIVATE /W4 /permissive-)
+    # The portable C/C++ library calls (fopen, getenv, ...) are used on purpose; MSVC's
+    # *_s replacements are not portable.
+    target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
   else()
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
   endif()
