@@ -404,7 +404,8 @@ Result<ParamSet> effective_values(const std::vector<ParamSpec>& specs, const Par
       continue;
     }
     if (spec.default_value.has_value()) {
-      out.set(spec.id, spec.default_value.value_or(ParamValue()));
+      // The analyzer loses the has_value() check across the loop above.
+      out.set(spec.id, *spec.default_value);  // NOLINT(bugprone-unchecked-optional-access)
       continue;
     }
     return invalid_argument_error(where + ": parameter '" + spec.id +
