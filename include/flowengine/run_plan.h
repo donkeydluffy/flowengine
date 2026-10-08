@@ -150,7 +150,8 @@ struct PhaseOptions {
   // Bound on packets collected per graph output (>= 1).
   std::size_t max_output_packets = 4096;
   // Per attempt: time allowed for the graph run, in nanoseconds (0 = no limit). When it
-  // expires the graph run is stopped (Abort) and the attempt fails with DeadlineExceeded.
+  // expires the graph run is stopped (SingleShot: cancelled; other modes: Abort stop) and
+  // the attempt fails with DeadlineExceeded.
   std::int64_t timeout_ns = 0;
   // Attempts after the first one that failed (not after a cancel). Ignored (no retry) when
   // the phase is not repeatable.
@@ -303,8 +304,8 @@ struct RunEvent {
   // Monotonic clock and wall clock (system_clock since the epoch), nanoseconds.
   std::int64_t time_ns = 0;
   std::int64_t wall_time_ns = 0;
-  // What caused the event: "plan", "cancel", "stop", "timeout", "failure", "condition",
-  // "retry-policy", "shutdown".
+  // What caused the event: "plan", "retry", "cancel", "stop", "timeout", "failure",
+  // "condition", "retry-policy", "shutdown".
   std::string trigger;
   // Input versions: "plan <name>@<revision>", "graph <name>@<revision>",
   // "artifact <name>#<id>", "value <name>", "packets <input>".
