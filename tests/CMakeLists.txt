@@ -62,6 +62,10 @@ fe_add_test(config_stress_test)
 fe_add_test(operation_test)
 fe_add_test(state_test)
 
+if(TARGET fe_reference_nodes)
+  fe_add_test(reference_nodes_test fe_reference_nodes)
+endif()
+
 # fe_text tests (optional module).
 if(TARGET fe_text)
   function(fe_add_text_test name)
@@ -136,6 +140,11 @@ if(TARGET fe_cli)
   fe_add_cli_test(report_json 0 "report|${fe_examples}/basic_plan.json|--format|json"
                   EXPECT "\"nonHotParams\"|\"phases\": \\[\"Main\"\\]")
   fe_add_cli_test(report_errors 1 "report|bad_graph.json" EXPECT "4 errors")
+  fe_add_cli_test(report_wrong_kind 2 "report|${fe_examples}/basic_profile.json"
+                  EXPECT "takes a graph or run plan document")
+  fe_add_cli_test(usage_queue_budget_overflow 2
+                  "validate|bad_graph.json|--queue-budget|99999999999999999999999999"
+                  EXPECT "--queue-budget must be a number")
   fe_add_cli_test(capabilities 0 "capabilities" EXPECT "automatic=supported|restrict=unsupported")
   fe_add_cli_test(types 0 "types" EXPECT "fe\\.ref\\.counter_source|fe\\.ref\\.file_sink")
 endif()

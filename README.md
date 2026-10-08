@@ -43,7 +43,7 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 | `FE_BUILD_TESTS` | ON when top level | unit tests (doctest, vendored in `tests/third_party/`) |
 | `FE_BUILD_EXAMPLES` | ON when top level | `examples/` and the `fe_reference_nodes` library |
 | `FE_WITH_TEXT` | ON | optional `fe_text` module; `fe_core` never depends on it |
-| `FE_BUILD_CLI` | ON when `FE_WITH_TEXT` | the `flowengine` CLI (needs `fe_text`, links the reference nodes) |
+| `FE_BUILD_CLI` | ON when top level and `FE_WITH_TEXT` | the `flowengine` CLI (needs `fe_text`, links the reference nodes) |
 | `FE_SANITIZE` | empty | `address`, `undefined` or `thread` for all targets |
 | `FE_DEBUG_BUFFER_TRACKING` | OFF | buffer allocation/reference tracking and leak reports |
 | `FE_NO_EXCEPTIONS` | OFF | build the libraries with exceptions disabled |

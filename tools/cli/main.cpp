@@ -2,8 +2,10 @@
 // the engine (run), with the reference nodes statically linked in.
 //
 // Exit codes: 0 success (validate/report: no errors; diff: identical; run: the Run
-// succeeded), 1 failure (errors found; documents differ; the Run did not succeed), 2 usage
-// or input errors (bad arguments, unreadable files, invalid --profile / --run-config).
+// succeeded), 1 failure (errors found; documents differ; run: the plan does not load, the
+// engine refuses the deployment, or the Run did not succeed), 2 usage or input errors (bad
+// arguments, unreadable files, --profile / --run-config documents that do not load, a
+// document of the wrong kind for the command).
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -209,12 +211,16 @@ std::optional<Inputs> load_inputs(const Args& args, std::string& error) {
   }
   const std::string budget = args.option("--queue-budget");
   if (!budget.empty()) {
-    if (!std::all_of(budget.begin(), budget.end(),
-                     [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; })) {
-      error = "--queue-budget must be a number of bytes";
-      return std::nullopt;
+    std::size_t value = 0;
+    for (const char c : budget) {
+      const auto digit = static_cast<std::size_t>(c - '0');
+      if (c < '0' || c > '9' || value > (SIZE_MAX - digit) / 10) {
+        error = "--queue-budget must be a number of bytes up to " + std::to_string(SIZE_MAX);
+        return std::nullopt;
+      }
+      value = (value * 10) + digit;
     }
-    inputs.queue_budget = static_cast<std::size_t>(std::strtoull(budget.c_str(), nullptr, 10));
+    inputs.queue_budget = value;
   }
   return inputs;
 }
@@ -306,6 +312,11 @@ int cmd_report(const Args& args, const fe::NodeRegistry& registry) {
   }
   const text::CompileReport report =
       text::compile_report(document->content, inputs->validation(registry, document->path));
+  if (report.kind.has_value() && *report.kind != text::DocumentKind::Graph &&
+      *report.kind != text::DocumentKind::RunPlan) {
+    return input_error("'report' takes a graph or run plan document, not a " +
+                       std::string(text::document_kind_name(*report.kind)) + " document");
+  }
   if (args.json()) {
     print_json(text::report_to_json(report));
   } else {
@@ -452,21 +463,21 @@ void print_event(const fe::RunEvent& event, std::int64_t start_ns) {
   if (!event.detail.empty()) {
     line << " (" << event.detail << ")";
   }
-  std::cout << line.str() << "\n";
+  std::cout << text::printable(line.str()) << "\n";
 }
 
 void print_run_text(const fe::RunPlan& plan, const fe::PlanRunResult& result) {
-  std::cout << "run plan '" << plan.name() << "', run " << result.run_id << "\n";
+  std::cout << "run plan '" << text::printable(plan.name()) << "', run " << result.run_id << "\n";
   const std::int64_t start = result.events.empty() ? 0 : result.events.front().time_ns;
   for (const fe::RunEvent& event : result.events) {
     print_event(event, start);
   }
   std::cout << "outcome: " << fe::run_outcome_name(result.outcome) << "\n";
   if (!result.status.ok()) {
-    std::cout << "status: " << result.status.to_string() << "\n";
+    std::cout << "status: " << text::printable(result.status.to_string()) << "\n";
   }
   if (!result.cleanup_status.ok()) {
-    std::cout << "cleanup status: " << result.cleanup_status.to_string() << "\n";
+    std::cout << "cleanup status: " << text::printable(result.cleanup_status.to_string()) << "\n";
   }
   for (const fe::PhaseResult& phase : result.phases) {
     std::cout << "phase " << fe::phase_kind_name(phase.phase) << ": "
@@ -474,7 +485,7 @@ void print_run_text(const fe::RunPlan& plan, const fe::PlanRunResult& result) {
               << (phase.attempts == 1 ? " attempt, " : " attempts, ") << phase.stats.activations
               << " activations)\n";
     for (const auto& [name, packets] : phase.outputs) {
-      std::cout << "  output " << name << ": " << packets.size() << " packets\n";
+      std::cout << "  output " << text::printable(name) << ": " << packets.size() << " packets\n";
       for (std::size_t i = 0; i < packets.size() && i < kMaxPacketsShown; ++i) {
         std::cout << "    " << text::write_json(packet_json(*packets[i]), {0}) << "\n";
       }
@@ -633,14 +644,7 @@ const char* support(bool supported) {
 }
 
 int cmd_capabilities(const Args& args) {
-  fe::EngineOptions options;
-  options.default_domain_workers = 1;
-  fe::Result<std::unique_ptr<fe::Engine>> engine = fe::Engine::create(std::move(options));
-  if (!engine.ok()) {
-    std::cerr << "engine: " << engine.status().to_string() << "\n";
-    return kFailed;
-  }
-  const fe::EngineCapabilities caps = (*engine)->capabilities();
+  const fe::EngineCapabilities caps = fe::engine_capabilities();
   if (args.json()) {
     text::JsonValue out = text::JsonValue::object();
     out.set("platform", text::JsonValue::string(platform_name()));

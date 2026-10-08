@@ -18,8 +18,8 @@ option(FE_DEBUG_BUFFER_TRACKING "Track buffer allocation/reference/release and r
 option(FE_NO_EXCEPTIONS "Compile fe_core with C++ exceptions disabled" OFF)
 option(FE_WITH_TEXT "Build the optional fe_text module (JSON documents, validation, report, diff)" ON)
 include(CMakeDependentOption)
-cmake_dependent_option(FE_BUILD_CLI "Build the flowengine CLI (tools/cli, needs FE_WITH_TEXT)" ON
-                       "FE_WITH_TEXT" OFF)
+cmake_dependent_option(FE_BUILD_CLI "Build the flowengine CLI (tools/cli, needs FE_WITH_TEXT)"
+                       ${FE_IS_TOP_LEVEL} "FE_WITH_TEXT" OFF)
 option(FE_BUILD_EXAMPLES "Build the examples (examples/), linked against fe_reference_nodes" ${FE_IS_TOP_LEVEL})
 set(FE_SANITIZE "" CACHE STRING "Sanitizer for all targets: address, undefined, thread (empty = none)")
 set_property(CACHE FE_SANITIZE PROPERTY STRINGS "" address undefined thread)

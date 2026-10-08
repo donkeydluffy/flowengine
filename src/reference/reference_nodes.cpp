@@ -1,5 +1,6 @@
 #include "flowengine/reference_nodes.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +29,9 @@ namespace {
 constexpr std::string_view kCounterType = "fe.ref.counter";
 constexpr std::int64_t kNsPerMs = 1'000'000;
 constexpr std::int64_t kMaxPayloadBytes = std::int64_t{1} << 20;
+// Payload buffers alive at once: every packet of a run may be held downstream (queued or
+// collected as a graph output, up to SingleShotRequest/RunOptions max_output_packets 4096).
+constexpr std::uint64_t kMaxPayloadBlocks = 4096;
 
 NodeDescriptor base_descriptor(std::string_view type_id, std::string display_name) {
   NodeDescriptor descriptor;
@@ -93,7 +97,9 @@ class CounterSource final : public Node {
     }
     BufferPoolOptions options;
     options.name = std::string(ctx.instance_id()) + ".payloads";
-    options.size_classes.push_back(SizeClassOptions{payload_bytes_, 64, 0});
+    const auto blocks =
+        static_cast<std::uint32_t>(std::clamp<std::uint64_t>(count_, 1, kMaxPayloadBlocks));
+    options.size_classes.push_back(SizeClassOptions{payload_bytes_, blocks, 0});
     options.hooks = ctx.hooks();
     FE_ASSIGN_OR_RETURN(pool_, BufferPool::create(std::move(options)));
     return {};
