@@ -2,8 +2,10 @@
 // group is driven directly with explicit times, so every boundary is deterministic.
 #include "flowengine/input_group.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -16,6 +18,7 @@
 
 #include "doctest/doctest.h"
 #include "internal/input_group.h"
+#include "internal/input_group_config.h"
 
 namespace {
 
@@ -1036,7 +1039,7 @@ TEST_CASE("group state snapshot and restore") {
   Harness h({"a", "b"}, config);
   h.push("a", keyed(1, 5));
   h.push("a", keyed(2, 6));
-  const fe::detail::GroupSnapshot snapshot = h.group().snapshot();
+  const fe::detail::GroupSnapshot snapshot = h.group().snapshot(0);
   CHECK(snapshot.ports[0].packets.size() == 2);
 
   Harness restored({"a", "b"}, config);
@@ -1053,7 +1056,7 @@ TEST_CASE("group state snapshot and restore") {
     Harness barriers({"a", "b"}, InputGroupConfig::barrier_all());
     barriers.push("a", barrier(1, 4));
     CHECK_FALSE(barriers.poll().has_value());
-    const fe::detail::GroupSnapshot aligned = barriers.group().snapshot();
+    const fe::detail::GroupSnapshot aligned = barriers.group().snapshot(0);
     CHECK(aligned.aligning);
     Harness copy({"a", "b"}, InputGroupConfig::barrier_all());
     REQUIRE(copy.group().restore(aligned, 0).ok());
@@ -1150,4 +1153,195 @@ TEST_CASE("group configuration validation") {
   status = fe::detail::validate_group_config(descriptor, &declared, ports,
                                              InputGroupConfig::any_input());
   CHECK(status.message() == "matcher AnyInput is not supported by the node type for this group");
+}
+
+// ---- Regressions found in review ----
+
+TEST_CASE("DropOldest never evicts the barrier a blocked port holds") {
+  const fe::BufferPool pool = make_pool();
+  InputGroupConfig config = InputGroupConfig::barrier_all();
+  config.max_bytes = 10;
+  config.overflow = fe::OverflowPolicy::DropOldest;
+  Harness h({"a", "b"}, config);
+  fe::Packet held = sized(1, pool, 6);
+  held.header().flags = fe::PacketFlags::Barrier;
+  held.header().sequence = 5;
+  h.push("a", std::move(held));
+  CHECK_FALSE(h.poll().has_value());
+  CHECK_FALSE(h.wants("a"));
+  h.push("b", sized(2, pool, 6));  // does not fit; only a's held barrier could be evicted
+  CHECK(h.metrics().dropped == 1);
+  h.push("b", barrier(3, 5));
+  const std::optional<MatchBundle> bundle = h.poll();
+  REQUIRE(bundle.has_value());
+  CHECK(bundle->info.barrier_id == 5);
+  CHECK(ids(*bundle, 0) == Ids{1});
+  CHECK(ids(*bundle, 1) == Ids{3});
+}
+
+TEST_CASE("without a watermark, candidates are not pruned by the primary's time") {
+  InputGroupConfig config = InputGroupConfig::nearest_timestamp("cam", 0);
+  config.watermark = fe::WatermarkSource::None;
+  config.missing = MissingPolicy::EmitPartial;
+  config.timeout_ns = kMs;
+  Harness h({"cam", "imu"}, config);
+  h.push("cam", packet(1, 100));
+  h.push("imu", packet(50, 50));
+  h.push("imu", packet(51, 100));
+  h.now = kMs;
+  std::optional<MatchBundle> bundle = h.poll();
+  REQUIRE(bundle.has_value());
+  CHECK(ids(*bundle, 1) == Ids{51});
+  h.push("cam", packet(2, 50));  // an earlier primary time is legal without a watermark
+  h.now = 2 * kMs;
+  bundle = h.poll();
+  REQUIRE(bundle.has_value());
+  CHECK(ids(*bundle, 1) == Ids{50});
+}
+
+TEST_CASE("WindowJoin keeps the side value at or before a window's start") {
+  fe::WindowSpec window;
+  window.size_ns = 10;
+  InputGroupConfig config = InputGroupConfig::window_join(window);
+  config.roles.push_back(fe::PortRoleBinding{"s", PortRole::Side});
+  Harness h({"a", "s"}, config);
+  h.push("s", packet(8, 8));
+  h.push("s", packet(12, 12));
+  h.push("a", packet(17, 17));
+  CHECK_FALSE(h.poll().has_value());
+  h.push("a", packet(25, 25));
+  const std::optional<MatchBundle> bundle = h.poll();
+  REQUIRE(bundle.has_value());
+  CHECK(bundle->info.window_start_ns == 10);
+  CHECK(ids(*bundle, 1) == Ids{8});
+}
+
+TEST_CASE("extreme timestamps do not overflow") {
+  constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+  constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
+  SUBCASE("tumbling window at the end of time") {
+    fe::WindowSpec window;
+    window.size_ns = 10;
+    Harness h({"a"}, InputGroupConfig::window_join(window));
+    h.push("a", packet(1, kMax - 3));
+    h.group().close();
+    CHECK(h.poll().has_value());
+  }
+  SUBCASE("sliding window and origin at the limits") {
+    fe::WindowSpec window;
+    window.kind = fe::WindowKind::Sliding;
+    window.size_ns = 10;
+    window.slide_ns = 5;
+    window.origin_ns = kMin;
+    Harness h({"a"}, InputGroupConfig::window_join(window));
+    h.push("a", packet(1, 5));
+    h.group().close();
+    CHECK(h.poll().has_value());
+  }
+  SUBCASE("session gap across the whole range") {
+    fe::WindowSpec window;
+    window.kind = fe::WindowKind::Session;
+    window.gap_ns = 10;
+    Harness h({"a"}, InputGroupConfig::window_join(window));
+    h.push("a", packet(1, kMax));
+    h.group().close();
+    const std::optional<MatchBundle> bundle = h.poll();
+    REQUIRE(bundle.has_value());
+    CHECK(ids(*bundle, 0) == Ids{1});
+  }
+  SUBCASE("time span across the whole range") {
+    InputGroupConfig config = InputGroupConfig::nearest_timestamp("cam", 0);
+    config.watermark = fe::WatermarkSource::None;
+    config.max_time_span_ns = 10;
+    Harness h({"cam", "imu"}, config);
+    h.push("cam", packet(1, kMax));
+    CHECK(h.must_wait("imu", packet(2, kMin)));
+  }
+  SUBCASE("LatestBefore decides a primary at the largest time at the end of input") {
+    InputGroupConfig config = InputGroupConfig::latest_before("cam");
+    config.missing = MissingPolicy::EmitPartial;
+    Harness h({"cam", "imu"}, config);
+    h.push("cam", packet(1, kMax));
+    h.push("imu", packet(2, 5));
+    h.group().close();
+    const std::optional<MatchBundle> bundle = h.poll();
+    REQUIRE(bundle.has_value());
+    CHECK(ids(*bundle, 1) == Ids{2});
+  }
+}
+
+TEST_CASE("reopened windows stay within the group bounds") {
+  fe::WindowSpec window;
+  window.size_ns = 10;
+  window.allowed_lateness_ns = 1'000'000;
+  InputGroupConfig config = InputGroupConfig::window_join(window);
+  config.late = fe::LatePolicy::ReopenWindow;
+  config.overflow = fe::OverflowPolicy::DropNewest;
+  config.max_packets = 4;
+  Harness h({"a", "b"}, config);
+  h.push("a", packet(1, 100));
+  h.push("b", packet(2, 100));
+  for (std::uint64_t i = 0; i < 50; ++i) {
+    h.push("a", packet(10 + i, 5));
+  }
+  CHECK(h.group().buffered_packets() <= 4);
+  CHECK(h.metrics().peak_packets <= 4);
+  CHECK(h.metrics().late == 50);
+  CHECK(h.metrics().dropped >= 48);
+}
+
+TEST_CASE("OnCount fires only complete batches and honours Wait") {
+  fe::WindowSpec window;
+  window.size_ns = 100;
+  window.trigger = fe::WindowTrigger::OnCount;
+  window.trigger_count = 2;
+  InputGroupConfig config = InputGroupConfig::window_join(window);
+  config.missing = MissingPolicy::Wait;
+  Harness h({"a", "b"}, config);
+  h.push("a", packet(1, 1));
+  h.push("a", packet(2, 2));
+  CHECK_FALSE(h.poll().has_value());
+  CHECK(h.group().buffered_packets() == 2);
+  CHECK(h.metrics().dropped == 0);
+  h.push("b", packet(3, 3));
+  CHECK_FALSE(h.poll().has_value());  // the 2 earliest (a@1, a@2) still lack b
+  h.group().close();
+  const std::optional<MatchBundle> bundle = h.poll();  // the window closes complete
+  REQUIRE(bundle.has_value());
+  CHECK(ids(*bundle, 0) == Ids{1, 2});
+  CHECK(ids(*bundle, 1) == Ids{3});
+
+  window.trigger_count = 1;
+  const fe::Status status = fe::detail::validate_group_config(
+      node_with({"a", "b"}), nullptr, {"a", "b"}, InputGroupConfig::window_join(window));
+  CHECK(status.message() == "window.trigger_count must be >= the number of Required ports (2)");
+}
+
+TEST_CASE("restore keeps the arrival order across ports") {
+  Harness h({"a", "b"}, InputGroupConfig::any_input());
+  h.push("b", packet(1));
+  h.push("a", packet(2));
+  const fe::detail::GroupSnapshot snapshot = h.group().snapshot(0);
+  Harness restored({"a", "b"}, InputGroupConfig::any_input());
+  REQUIRE(restored.group().restore(snapshot, 0).ok());
+  const std::vector<MatchBundle> bundles = restored.drain();
+  REQUIRE(bundles.size() == 2);
+  CHECK(ids(bundles[0], 1) == Ids{1});
+  CHECK(ids(bundles[1], 0) == Ids{2});
+}
+
+TEST_CASE("an unchanged ExactKey buffer is not rematched, and large buffers stay fast") {
+  InputGroupConfig config = InputGroupConfig::exact_key({PacketField::metadata("frame_id")});
+  config.max_packets = 8192;
+  Harness h({"a", "b"}, config);
+  for (std::int64_t key = 0; key < 4000; ++key) {
+    h.push("a", keyed(static_cast<std::uint64_t>(key), key));
+  }
+  const auto started = std::chrono::steady_clock::now();
+  for (int i = 0; i < 100; ++i) {
+    CHECK_FALSE(h.poll().has_value());
+  }
+  h.push("b", keyed(9999, 3999));
+  REQUIRE(h.poll().has_value());
+  CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(5));
 }

@@ -1,6 +1,7 @@
 // Input Groups through the public API (PRD §10, §24.1 #6): declaration and validation,
 // budgets, multi-group nodes under concurrent producers, timers, policies and metrics.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -217,18 +218,23 @@ TEST_CASE(
     by_group[entry.group_id].push_back(entry);
   }
   // Every bundle carries only its own group's ports, and reports its group index.
-  const std::map<std::string, std::pair<std::size_t, std::vector<std::size_t>>> layout = {
-      {"stereo", {0, {0, 1}}},
-      {"pose", {1, {2, 3}}},
-      {"calibration", {2, {4, 5}}},
-      {"control", {3, {6}}}};
-  for (const auto& [id, entries] : by_group) {
-    REQUIRE(layout.count(id) == 1);
-    for (const Seen& entry : entries) {
-      CHECK(entry.group == layout.at(id).first);
+  struct Layout {
+    const char* id;
+    std::size_t index;
+    std::size_t first_port;
+    std::size_t port_count;
+  };
+  const std::array<Layout, 4> layout = {
+      {{"stereo", 0, 0, 2}, {"pose", 1, 2, 2}, {"calibration", 2, 4, 2}, {"control", 3, 6, 1}}};
+  for (const auto& group_entries : by_group) {
+    const std::string& id = group_entries.first;
+    const auto it = std::find_if(layout.begin(), layout.end(),
+                                 [&](const Layout& entry) { return id == entry.id; });
+    REQUIRE(it != layout.end());
+    for (const Seen& entry : group_entries.second) {
+      CHECK(entry.group == it->index);
       for (std::size_t port = 0; port < entry.ids.size(); ++port) {
-        const auto& own = layout.at(id).second;
-        if (std::find(own.begin(), own.end(), port) == own.end()) {
+        if (port < it->first_port || port >= it->first_port + it->port_count) {
           CHECK(entry.ids[port].empty());
         }
       }
@@ -786,4 +792,94 @@ TEST_CASE("source and flush activations report no input group") {
   builder.add_node("s", "t.src");
   REQUIRE(fe_test::make_engine()->run_single_shot(fe_test::build(builder), {}).ok());
   CHECK(checked.load() == 2);
+}
+
+// ---- Regressions found in review ----
+
+TEST_CASE("backpressure into a group that resolves at the end of input is not a stall") {
+  fe::NodeRegistry registry;
+  fe_test::NodeHooks splitter;
+  splitter.process = [](fe::ProcessContext& ctx) {
+    for (std::uint64_t i = 0; i < 20; ++i) {
+      FE_RETURN_IF_ERROR(ctx.emit(0, packet(i)));
+    }
+    return fe::Status();
+  };
+  fe_test::add_type(registry, describe("t.split", {"in"}, {"out"}), splitter);
+  fe_test::Recorder<Seen> seen;
+  InputGroupConfig zip = InputGroupConfig::zip_by_order();
+  zip.missing = MissingPolicy::EmitPartial;
+  fe::NodeDescriptor descriptor = describe("t.zip", {"a", "b"}, {});
+  descriptor.input_groups.push_back(group("pair", {"a", "b"}, zip));
+  add_recording_type(registry, descriptor, seen);
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("s", "t.split")
+      .add_node("z", "t.zip")
+      .add_input("in", {"s", "in"})
+      .add_input("b", {"z", "b"})
+      .connect({"s", "out"}, {"z", "a"});
+  fe::SingleShotRequest request;
+  request.inputs["in"] = {packet(100)};
+  const fe::Status status =
+      fe_test::make_engine()->run_single_shot(fe_test::build(builder), std::move(request)).status();
+  INFO(status.to_string());
+  CHECK(status.ok());
+  CHECK(seen.size() == 20);
+}
+
+TEST_CASE("delivered values kept for reuse are not unconsumed") {
+  fe::NodeRegistry registry;
+  fe_test::Recorder<Seen> seen;
+  fe::NodeDescriptor descriptor = describe("t.latest", {"main", "cfg"}, {});
+  descriptor.input_groups.push_back(
+      group("g", {"main", "cfg"}, InputGroupConfig::latest_value("main")));
+  add_recording_type(registry, descriptor, seen);
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("l", "t.latest").add_input("main", {"l", "main"}).add_input("cfg", {"l", "cfg"});
+  const auto engine = fe_test::make_engine();
+  fe::Result<std::unique_ptr<fe::GraphInstance>> instance =
+      engine->instantiate(fe_test::build(builder));
+  REQUIRE(instance.ok());
+  // Under Wait the main packets wait for the value, so all three use it.
+  fe::SingleShotRequest request;
+  request.inputs["main"] = {packet(1), packet(2), packet(3)};
+  request.inputs["cfg"] = {packet(9)};
+  const fe::Result<fe::SingleShotResult> result = (*instance)->run_single_shot(std::move(request));
+  REQUIRE(result.ok());
+  CHECK(seen.size() == 3);
+  CHECK(result->stats.unconsumed_packets == 0);  // cfg 9 was delivered and kept for reuse
+}
+
+TEST_CASE("a burst of late packets is forwarded under backpressure") {
+  fe::NodeRegistry registry;
+  InputGroupConfig config = exact_key();
+  config.watermark = fe::WatermarkSource::EventTime;
+  config.late = fe::LatePolicy::SideOutput;
+  config.late_output_port = "late";
+  std::atomic<int> calls{0};
+  fe_test::NodeHooks hooks;
+  hooks.process = [&](fe::ProcessContext&) {
+    if (calls.fetch_add(1) == 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));  // late packets queue up
+    }
+    return fe::Status();
+  };
+  fe_test::add_type(registry, join_type(config, {"out", "late"}), hooks);
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("j", "t.join")
+      .add_input("left", {"j", "left"},
+                 fe::EdgeOptions::with_policy(fe::QueueFullPolicy::Block, 64))
+      .add_input("right", {"j", "right"})
+      .add_output("late", {"j", "late"});
+  fe::SingleShotRequest request;
+  request.inputs["left"].push_back(keyed(1, 1, 100));
+  for (std::uint64_t i = 0; i < 40; ++i) {
+    request.inputs["left"].push_back(keyed(10 + i, 50, 10));
+  }
+  request.inputs["right"] = {keyed(2, 1, 100)};
+  const fe::Result<fe::SingleShotResult> result =
+      fe_test::make_engine()->run_single_shot(fe_test::build(builder), std::move(request));
+  INFO(result.status().to_string());
+  REQUIRE(result.ok());
+  CHECK(result->outputs.at("late").size() == 40);
 }
