@@ -172,6 +172,14 @@ std::int64_t InputGroupRuntime::earliest_bundle_time(std::int64_t time) const {
   return time;
 }
 
+std::size_t InputGroupRuntime::consumed_count(const Picks& picks) const {
+  std::size_t count = 0;
+  for (std::size_t local = 0; local < picks.size(); ++local) {
+    count += consumes(local) ? picks[local].size() : 0;
+  }
+  return count;
+}
+
 bool InputGroupRuntime::consumes(std::size_t local) const {
   return ports_[local].role != PortRole::Side;
 }
@@ -371,13 +379,15 @@ bool InputGroupRuntime::must_wait(std::size_t local, const Packet& packet,
     return false;  // can never fit: admit() fails the run
   }
   std::int64_t time = 0;
-  const bool timed = uses_time() && is_normal(local) && config_.max_time_span_ns > 0;
+  bool timed = uses_time() && is_normal(local) && config_.max_time_span_ns > 0;
   if (timed) {
     Result<std::int64_t> value = read_integer(packet, config_.timestamp_field);
     if (!value.ok()) {
       return false;  // admit() reports the missing field
     }
     time = *value;
+    const std::int64_t threshold = progress(local);
+    timed = threshold == kNoWatermark || time >= threshold;  // a late packet never joins the span
   }
   return !fits(local, bytes, time, timed);
 }
@@ -412,7 +422,7 @@ Status InputGroupRuntime::admit(std::size_t local, PacketRef packet, std::size_t
       discard(local, 0);  // superseded value
     }
   }
-  FE_ASSIGN_OR_RETURN(const bool fits_now, make_room(local, entry));
+  FE_ASSIGN_OR_RETURN(const bool fits_now, make_room(local, entry, /*in_port=*/true));
   if (fits_now) {
     push(local, std::move(entry));
   }
@@ -437,7 +447,7 @@ Status InputGroupRuntime::handle_late(std::size_t local, GroupPacket packet,
         return {};
       }
       // A reopened window is buffered like any packet: the overflow policy applies.
-      FE_ASSIGN_OR_RETURN(const bool room, make_room(local, packet));
+      FE_ASSIGN_OR_RETURN(const bool room, make_room(local, packet, /*in_port=*/false));
       if (!room) {
         return {};
       }
@@ -490,8 +500,10 @@ Result<bool> InputGroupRuntime::handle_duplicate(std::size_t local, const GroupP
                 describe() + ": duplicate packet on port '" + port.id + "'; duplicate policy Fail");
 }
 
-Result<bool> InputGroupRuntime::make_room(std::size_t local, const GroupPacket& packet) {
-  const bool timed = uses_time() && is_normal(local);
+Result<bool> InputGroupRuntime::make_room(std::size_t local, const GroupPacket& packet,
+                                          bool in_port) {
+  // The time span bounds the port buffers; a reopened late window is outside them.
+  const bool timed = in_port && uses_time() && is_normal(local);
   if (fits(local, packet.bytes, packet.time, timed)) {
     return true;
   }
@@ -679,10 +691,7 @@ void InputGroupRuntime::fill_bundle(Picks& picks, MatchReason reason, std::size_
   attach_side_inputs(reference, ref_time, out);
   out.info.key = bundle_key(reference, out);
   record_bundle(out, oldest_ingest(picks), now);
-  out.consumed = 0;
-  for (std::size_t local = 0; local < picks.size(); ++local) {
-    out.consumed += consumes(local) ? picks[local].size() : 0;
-  }
+  out.consumed = consumed_count(picks);
   discard_picks(picks);
 }
 
@@ -777,6 +786,7 @@ bool InputGroupRuntime::poll_reopened(std::int64_t now, MatchBundle& out) {
   out.info.window_end_ns = window.end_ns;
   out.info.key = window.packet.packet->header().stream_key;
   out.inputs[ports_[window.local].node_port].push_back(window.packet.packet);
+  out.consumed = 1;
   ++delivered_;
   record_bundle(out, window.packet.ingest_ns, now);
   return true;

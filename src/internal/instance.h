@@ -220,6 +220,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Whether the group owning `edge`'s consumer port resolves incomplete matches at the end
   // of input (missing policy other than Wait), so flush_nodes drains the edge.
   bool resolves_at_end_locked(std::size_t edge) const;
+  // After flush_nodes: fails the run if an exempted edge is still staged.
+  void report_unresolved_stall_locked();
   void flush_nodes(std::unique_lock<std::mutex>& lock);
   // Discards every Input Group buffer and parked bundle; returns the packets discarded.
   std::size_t clear_groups_locked();
@@ -246,6 +248,9 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Moves the oldest packet of group port `local` into the group; false when it took none.
   Result<bool> ingest_one_locked(const NodeRuntime& node, InputGroupRuntime& group,
                                  std::size_t local, std::int64_t now);
+  // Emits the late packets collected by admission (LatePolicy::SideOutput).
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
+  Status emit_late_locked(std::size_t node, std::int64_t now);
   // Edge of input `port` whose head arrived first, or kNoIndex when all are empty.
   std::size_t oldest_edge_locked(const NodeRuntime& node, std::size_t port) const;
   // Pushes `packet` to the edges of output `port` (shared by emit and late side outputs).
@@ -268,6 +273,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   std::vector<std::unique_ptr<EdgeQueue>> edges_;
   std::vector<std::size_t> edge_producer_;
   std::vector<std::size_t> edge_consumer_;
+  // Staged edges the stall check deferred to the end-of-input closure (run controller).
+  std::vector<std::size_t> exempt_edges_;
   // Consumer input port of each edge.
   std::vector<std::size_t> edge_consumer_port_;
   // Execution order for lifecycle calls and flush: graph inputs, graph topological

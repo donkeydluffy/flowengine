@@ -523,6 +523,24 @@ std::size_t InstanceCore::clear_groups_locked() {
   return discarded;
 }
 
+void InstanceCore::report_unresolved_stall_locked() {
+  if (!cancelled()) {
+    // Closing the consumer's group did not drain an edge that was already stalled before
+    // the flush (e.g. its consumer is itself backpressured): report the stall.
+    for (const std::size_t e : exempt_edges_) {
+      if (edges_[e]->staged() > 0) {
+        fail_locked(Status(StatusCode::Aborted,
+                           "run stalled: " + std::to_string(edges_[e]->staged()) +
+                               " packet(s) held by backpressure on edge '" + edges_[e]->id() +
+                               "' whose consumer '" + nodes_[edge_consumer_[e]]->id +
+                               "' cannot form an activation"));
+        break;
+      }
+    }
+  }
+  exempt_edges_.clear();
+}
+
 bool InstanceCore::resolves_at_end_locked(std::size_t edge) const {
   const std::size_t port = edge_consumer_port_[edge];
   for (const auto& group : nodes_[edge_consumer_[edge]]->groups) {
@@ -559,7 +577,11 @@ void InstanceCore::detect_stall_locked() {
   for (std::size_t e = 0; e < edges_.size(); ++e) {
     // An edge into a group that resolves incomplete matches at the end of input (missing
     // policy other than Wait) is drained when flush_nodes closes that group.
-    if (edges_[e]->staged() > 0 && !resolves_at_end_locked(e)) {
+    if (edges_[e]->staged() > 0 && resolves_at_end_locked(e)) {
+      exempt_edges_.push_back(e);  // re-checked after flush_nodes closed its group
+      continue;
+    }
+    if (edges_[e]->staged() > 0) {
       fail_locked(Status(StatusCode::Aborted,
                          "run stalled: " + std::to_string(edges_[e]->staged()) +
                              " packet(s) held by backpressure on edge '" + edges_[e]->id() +
@@ -664,6 +686,7 @@ Result<SingleShotResult> InstanceCore::run_single_shot(SingleShotRequest request
   if (!cancelled()) {
     flush_nodes(lock);
   }
+  report_unresolved_stall_locked();
 
   // Wind down: no admissions after this point, and nothing is in flight.
   run_active_ = false;
@@ -866,27 +889,29 @@ Result<bool> InstanceCore::ingest_one_locked(const NodeRuntime& node, InputGroup
   return true;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
+Status InstanceCore::emit_late_locked(std::size_t n, std::int64_t now) {
+  for (const SideOutput& late : side_outputs_) {
+    FE_RETURN_IF_ERROR(emit_locked(n, late.port, late.packet, now));
+  }
+  side_outputs_.clear();
+  return {};
+}
+
 Status InstanceCore::ingest_locked(std::size_t n, InputGroupRuntime& group, std::int64_t now) {
   const NodeRuntime& node = *nodes_[n];
   // Round-robin over the group's ports, one packet per port and round, so ports share
   // the group buffer fairly; fan-in edges of a port merge by arrival.
   for (bool progressed = true; progressed;) {
     progressed = false;
+    if (!outputs_accept_quiet_locked(n)) {
+      return {};  // an earlier round emitted late packets into a backpressured edge
+    }
     for (std::size_t local = 0; local < group.port_count(); ++local) {
       FE_ASSIGN_OR_RETURN(const bool taken, ingest_one_locked(node, group, local, now));
       progressed = progressed || taken;
     }
-    if (!side_outputs_.empty()) {
-      for (const SideOutput& late : side_outputs_) {
-        FE_RETURN_IF_ERROR(emit_locked(n, late.port, late.packet, now));
-      }
-      side_outputs_.clear();
-      // Late packets are emitted on the node's behalf: stop taking input once an output
-      // edge applies backpressure, as for any producer (bounded by max_staged_packets).
-      if (!outputs_accept_quiet_locked(n)) {
-        return {};
-      }
-    }
+    FE_RETURN_IF_ERROR(emit_late_locked(n, now));
   }
   return {};
 }

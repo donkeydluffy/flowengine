@@ -1179,24 +1179,40 @@ TEST_CASE("DropOldest never evicts the barrier a blocked port holds") {
   CHECK(ids(*bundle, 1) == Ids{3});
 }
 
-TEST_CASE("without a watermark, candidates are not pruned by the primary's time") {
-  InputGroupConfig config = InputGroupConfig::nearest_timestamp("cam", 0);
+TEST_CASE("without a watermark, values stay bounded as primary packets advance") {
+  InputGroupConfig config = InputGroupConfig::latest_before("frame");
   config.watermark = fe::WatermarkSource::None;
   config.missing = MissingPolicy::EmitPartial;
   config.timeout_ns = kMs;
-  Harness h({"cam", "imu"}, config);
-  h.push("cam", packet(1, 100));
-  h.push("imu", packet(50, 50));
-  h.push("imu", packet(51, 100));
-  h.now = kMs;
-  std::optional<MatchBundle> bundle = h.poll();
+  config.max_packets = 8;
+  Harness h({"frame", "calib"}, config);
+  for (std::int64_t t = 0; t < 100; ++t) {
+    REQUIRE(h.wants("calib"));  // pruning keeps room under Block
+    h.push("calib", packet(static_cast<std::uint64_t>(1000 + t), t * 10));
+    h.push("frame", packet(static_cast<std::uint64_t>(t), (t * 10) + 5));
+    h.now += kMs;  // no watermark: the frame is decided by its timeout
+    const std::optional<MatchBundle> bundle = h.poll();
+    REQUIRE(bundle.has_value());
+    CHECK(ids(*bundle, 1) == Ids{static_cast<std::uint64_t>(1000 + t)});
+  }
+  CHECK(h.metrics().peak_packets <= 3);
+}
+
+TEST_CASE("a reopened late window is not held to the time span of the live buffer") {
+  fe::WindowSpec window;
+  window.size_ns = 10;
+  window.allowed_lateness_ns = 1'000'000;
+  InputGroupConfig config = InputGroupConfig::window_join(window);
+  config.late = fe::LatePolicy::ReopenWindow;
+  config.overflow = fe::OverflowPolicy::Fail;
+  config.max_time_span_ns = 50;
+  Harness h({"a"}, config);
+  h.push("a", packet(1, 1000));
+  CHECK_FALSE(h.must_wait("a", packet(2, 5)));
+  h.push("a", packet(2, 5));  // late by 995 ns: reopens [0, 10) without failing the span
+  const std::optional<MatchBundle> bundle = h.poll();
   REQUIRE(bundle.has_value());
-  CHECK(ids(*bundle, 1) == Ids{51});
-  h.push("cam", packet(2, 50));  // an earlier primary time is legal without a watermark
-  h.now = 2 * kMs;
-  bundle = h.poll();
-  REQUIRE(bundle.has_value());
-  CHECK(ids(*bundle, 1) == Ids{50});
+  CHECK(bundle->info.reason == MatchReason::Late);
 }
 
 TEST_CASE("WindowJoin keeps the side value at or before a window's start") {
@@ -1232,11 +1248,15 @@ TEST_CASE("extreme timestamps do not overflow") {
     window.kind = fe::WindowKind::Sliding;
     window.size_ns = 10;
     window.slide_ns = 5;
-    window.origin_ns = kMin;
+    window.origin_ns = -(std::int64_t{1} << 62U);
     Harness h({"a"}, InputGroupConfig::window_join(window));
-    h.push("a", packet(1, 5));
+    h.push("a", packet(1, kMax));
     h.group().close();
     CHECK(h.poll().has_value());
+    window.origin_ns = kMin;
+    CHECK(fe::detail::validate_group_config(node_with({"a"}), nullptr, {"a"},
+                                            InputGroupConfig::window_join(window))
+              .message() == "window.origin_ns must be within +-2^62 ns");
   }
   SUBCASE("session gap across the whole range") {
     fe::WindowSpec window;

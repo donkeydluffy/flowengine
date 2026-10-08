@@ -26,7 +26,7 @@
 // take them all (bytes are not reserved per port: under OverflowPolicy::Block a buffer
 // whose bytes are held by packets that cannot match waits for a timeout or the end of
 // input). Matcher state is run-scoped: it is discarded when a run ends. Packets flagged
-// EndOfStream or Watermark-like control packets are matched as data in this release; A4
+// EndOfStream or other control packets are matched as data in this release; A4
 // intercepts control packets before matching (see InputGroupRuntime::close_port and
 // advance_watermark).
 //
@@ -216,8 +216,9 @@ enum class EpochRule : std::uint8_t {
 
 enum class WatermarkSource : std::uint8_t {
   // No event-time progress: no late packets; time-based matchers decide only through
-  // timeouts and the end of input, and keep candidates until they are used or the buffer
-  // bound evicts them (a later primary packet may have any time).
+  // timeouts and the end of input. Packets are still assumed to arrive in time order per
+  // port: candidates and side values older than the current primary / bundle time are
+  // pruned, so an out-of-order primary packet may not find them.
   None = 0,
   // Derived from observed packet times and max_out_of_order_ns.
   EventTime = 1,

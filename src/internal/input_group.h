@@ -210,6 +210,8 @@ class InputGroupRuntime {
   virtual bool matcher_late(std::size_t local, const GroupPacket& packet) const;
   virtual Result<PollResult> match(std::int64_t now, MatchBundle& out) = 0;
   virtual std::int64_t match_deadline() const = 0;
+  // Packets of `picks` a bundle takes out of the buffer for good (MatchBundle::consumed).
+  virtual std::size_t consumed_count(const Picks& picks) const;
   // Whether bundles consume (remove) the packets of `local`.
   virtual bool consumes(std::size_t local) const;
   // ReopenWindow: fills the window bounds; false when the packet must be dropped instead.
@@ -294,7 +296,7 @@ class InputGroupRuntime {
   Result<bool> handle_duplicate(std::size_t local, const GroupPacket& packet);
   bool fits(std::size_t local, std::size_t bytes, std::int64_t time, bool timed) const;
   // Applies the overflow policy; false when the arriving packet is dropped.
-  Result<bool> make_room(std::size_t local, const GroupPacket& packet);
+  Result<bool> make_room(std::size_t local, const GroupPacket& packet, bool in_port);
   // Drops the oldest evictable packet; false when there is none.
   bool evict_oldest();
   void push(std::size_t local, GroupPacket packet);

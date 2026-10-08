@@ -366,6 +366,11 @@ Status check_window(const std::vector<std::string>& ports, const InputGroupConfi
   if (config.matcher != MatcherKind::WindowJoin) {
     return {};
   }
+  // Keeps time - origin representable for packet times within +-2^62 ns (~146 years).
+  constexpr std::int64_t kOriginLimit = std::int64_t{1} << 62U;
+  if (window.origin_ns < -kOriginLimit || window.origin_ns > kOriginLimit) {
+    return invalid_argument_error("window.origin_ns must be within +-2^62 ns");
+  }
   switch (window.kind) {
     case WindowKind::Tumbling:
     case WindowKind::Sliding:

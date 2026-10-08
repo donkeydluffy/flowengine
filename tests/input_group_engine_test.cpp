@@ -916,3 +916,40 @@ TEST_CASE("a stalled Wait group is reported even when another group of the node 
   CHECK(status.code() == fe::StatusCode::Aborted);
   CHECK(status.message().find("held by backpressure on edge 's.out->m.c'") != std::string::npos);
 }
+
+TEST_CASE("an edge still staged after its group was closed is reported as a stall") {
+  fe::NodeRegistry registry;
+  fe_test::NodeHooks splitter;
+  splitter.process = [](fe::ProcessContext& ctx) {
+    for (std::uint64_t i = 0; i < 20; ++i) {
+      FE_RETURN_IF_ERROR(ctx.emit(0, packet(i)));
+    }
+    return fe::Status();
+  };
+  fe_test::add_type(registry, describe("t.split", {"in"}, {"out"}), splitter);
+  InputGroupConfig partial = InputGroupConfig::zip_by_order();
+  partial.missing = MissingPolicy::EmitPartial;
+  fe::NodeDescriptor middle = describe("t.mid", {"a", "b"}, {"out"});
+  middle.input_groups.push_back(group("pair", {"a", "b"}, partial));
+  fe_test::NodeHooks forward;
+  forward.process = [](fe::ProcessContext& ctx) { return ctx.emit(0, ctx.input_ref(0)); };
+  fe_test::add_type(registry, middle, forward);
+  fe_test::Recorder<Seen> seen;
+  add_recording_type(registry, describe("t.stuck", {"x", "y"}, {}), seen);  // waits for y
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("s", "t.split")
+      .add_node("m", "t.mid")
+      .add_node("c", "t.stuck")
+      .add_input("in", {"s", "in"})
+      .add_input("b", {"m", "b"})
+      .add_input("y", {"c", "y"})
+      .connect({"s", "out"}, {"m", "a"})
+      .connect({"m", "out"}, {"c", "x"},
+               fe::EdgeOptions::with_policy(fe::QueueFullPolicy::Block, 1));
+  fe::SingleShotRequest request;
+  request.inputs["in"] = {packet(100)};
+  const fe::Status status =
+      fe_test::make_engine()->run_single_shot(fe_test::build(builder), std::move(request)).status();
+  CHECK(status.code() == fe::StatusCode::Aborted);
+  CHECK(status.message().find("held by backpressure on edge 's.out->m.a'") != std::string::npos);
+}

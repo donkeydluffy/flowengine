@@ -555,11 +555,12 @@ class NearestTimestampGroup final : public PrimaryGroup {
     if (ports()[primary()].closed && ports()[primary()].packets.empty()) {
       horizon = kForever;
     }
-    if (horizon == kNoWatermark) {
-      return;  // without a watermark a later primary packet may have any time
-    }
     if (const GroupPacket* first = head()) {
-      horizon = std::min(horizon, first->time);
+      // Without a watermark, primary packets are assumed to arrive in time order.
+      horizon = horizon == kNoWatermark ? first->time : std::min(horizon, first->time);
+    }
+    if (horizon == kNoWatermark) {
+      return;
     }
     const std::int64_t limit =
         horizon == kForever ? kForever : less_by(horizon, config().tolerance_ns);
@@ -710,12 +711,13 @@ class LatestBeforeGroup final : public PrimaryGroup {
   // Values older than the latest value at or before every present or future primary time.
   void prune() {
     std::int64_t horizon = progress(primary());
-    if (horizon == kNoWatermark) {
-      return;  // without a watermark a later primary packet may have any time
-    }
     const GroupPacket* first = head();
     if (first != nullptr) {
-      horizon = std::min(horizon, first->time);
+      // Without a watermark, primary packets are assumed to arrive in time order.
+      horizon = horizon == kNoWatermark ? first->time : std::min(horizon, first->time);
+    }
+    if (horizon == kNoWatermark) {
+      return;
     }
     for (const std::size_t local : values()) {
       auto& packets = ports()[local].packets;
@@ -833,6 +835,15 @@ class WindowJoinGroup final : public InputGroupRuntime {
 
   std::int64_t earliest_bundle_time(std::int64_t time) const override {
     return first_window_start(time);
+  }
+
+  // Window packets leave the buffer when their last window fired.
+  std::size_t consumed_count(const Picks& picks) const override {
+    std::size_t count = 0;
+    for (const auto& positions : picks) {
+      count += positions.size();
+    }
+    return count;
   }
 
   void reset_matcher() override { fired_.clear(); }
