@@ -1,11 +1,23 @@
 #!/usr/bin/env bash
 # Boots an available iPhone simulator and runs the smoke executables of an iOS simulator
 # build in it (xcrun simctl spawn), then validates and runs the example Run Plan with the
-# flowengine CLI when the build has it. Usage: ios_smoke.sh <build-dir>
+# flowengine CLI. Every target in smoke_targets.txt and the CLI must exist in the build (a
+# default-module build). Usage: ios_smoke.sh <build-dir>
 set -euo pipefail
 build_dir=$(cd "$1" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 examples=$(cd "$here/../../examples/basic_graph" && pwd)
+cli="$build_dir/tools/cli/flowengine"
+status=0
+ran=0
+
+# Targets are read up front so no spawned process can consume the loop's input.
+targets=()
+while read -r target; do
+  case "$target" in ''|'#'*) continue ;; esac
+  targets+=("$target")
+done < "$here/smoke_targets.txt"
+
 udid=$(xcrun simctl list devices available -j | python3 -c '
 import json, sys
 devices = json.load(sys.stdin)["devices"]
@@ -19,35 +31,32 @@ for runtime in sorted(devices, reverse=True):
 sys.exit("no available iPhone simulator")
 ')
 echo "simulator: $udid"
-xcrun simctl boot "$udid" 2>/dev/null || true
-xcrun simctl bootstatus "$udid" -b
-status=0
+xcrun simctl boot "$udid" </dev/null 2>/dev/null || true
+xcrun simctl bootstatus "$udid" -b </dev/null
 
 run_sim() {
-  if ! xcrun simctl spawn "$udid" "$@"; then
+  ran=$((ran + 1))
+  if [ ! -f "$1" ]; then
+    echo "FAILED: $1 is missing"
+    status=1
+  elif ! xcrun simctl spawn "$udid" "$@" </dev/null; then
     echo "FAILED: $*"
     status=1
   fi
 }
 
-while read -r target; do
-  case "$target" in ''|'#'*) continue ;; esac
-  if [ ! -f "$build_dir/$target" ]; then
-    echo "skipped: $target (not built)"
-    continue
-  fi
+for target in "${targets[@]}"; do
   echo "=== $(basename "$target")"
   run_sim "$build_dir/$target"
-done < "$here/smoke_targets.txt"
+done
 
-cli="$build_dir/tools/cli/flowengine"
-if [ -f "$cli" ]; then
-  echo "=== flowengine"
-  run_sim "$cli" capabilities
-  run_sim "$cli" validate "$examples/basic_plan.json" --profile "$examples/basic_profile.json" \
-    --run-config "$examples/basic_run_config.json"
-  run_sim "$cli" run "$examples/basic_plan.json" --profile "$examples/basic_profile.json" \
-    --run-config "$examples/basic_run_config.json"
-fi
-xcrun simctl shutdown "$udid" || true
+echo "=== flowengine"
+run_sim "$cli" capabilities
+run_sim "$cli" validate "$examples/basic_plan.json" --profile "$examples/basic_profile.json" \
+  --run-config "$examples/basic_run_config.json"
+run_sim "$cli" run "$examples/basic_plan.json" --profile "$examples/basic_profile.json" \
+  --run-config "$examples/basic_run_config.json"
+
+xcrun simctl shutdown "$udid" </dev/null || true
+echo "ran $ran commands"
 exit $status
