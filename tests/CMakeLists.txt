@@ -1,0 +1,27 @@
+# Unit tests. doctest v2.5.3 (single header, MIT) is vendored at
+# third_party/doctest/doctest.h from
+# https://raw.githubusercontent.com/doctest/doctest/v2.5.3/doctest/doctest.h
+# (sha256 cfd518a3ef90f67e1f3ba514df23fb3627437de1a2feeba78cf5062a40021421).
+# It is linked only into test executables, never into fe_core.
+
+add_library(fe_doctest_main OBJECT doctest_main.cpp)
+# SYSTEM keeps third-party warnings out of our -Wall/-Wpedantic/-Werror builds.
+target_include_directories(fe_doctest_main SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_compile_features(fe_doctest_main PUBLIC cxx_std_17)
+
+function(fe_add_test name)
+  add_executable(${name} ${name}.cpp $<TARGET_OBJECTS:fe_doctest_main>)
+  target_include_directories(${name} SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+  target_link_libraries(${name} PRIVATE fe_core)
+  fe_set_warnings(${name})
+  add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+fe_add_test(status_test)
+fe_add_test(buffer_pool_test)
+fe_add_test(write_lease_test)
+fe_add_test(buffer_view_test)
+fe_add_test(packet_test)
+fe_add_test(fanout_test)
+fe_add_test(refcount_stress_test)
+fe_add_test(buffer_tracking_test)
