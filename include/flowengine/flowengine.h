@@ -1,12 +1,16 @@
 // Umbrella header for the FlowEngine core API.
 #pragma once
 
-#include "flowengine/allocator.h"    // IWYU pragma: export
-#include "flowengine/buffer.h"       // IWYU pragma: export
-#include "flowengine/buffer_view.h"  // IWYU pragma: export
-#include "flowengine/copy_stats.h"   // IWYU pragma: export
-#include "flowengine/hooks.h"        // IWYU pragma: export
-#include "flowengine/log.h"          // IWYU pragma: export
-#include "flowengine/packet.h"       // IWYU pragma: export
-#include "flowengine/status.h"       // IWYU pragma: export
-#include "flowengine/version.h"      // IWYU pragma: export
+#include "flowengine/allocator.h"      // IWYU pragma: export
+#include "flowengine/buffer.h"         // IWYU pragma: export
+#include "flowengine/buffer_view.h"    // IWYU pragma: export
+#include "flowengine/copy_stats.h"     // IWYU pragma: export
+#include "flowengine/engine.h"         // IWYU pragma: export
+#include "flowengine/graph.h"          // IWYU pragma: export
+#include "flowengine/hooks.h"          // IWYU pragma: export
+#include "flowengine/log.h"            // IWYU pragma: export
+#include "flowengine/node.h"           // IWYU pragma: export
+#include "flowengine/node_registry.h"  // IWYU pragma: export
+#include "flowengine/packet.h"         // IWYU pragma: export
+#include "flowengine/status.h"         // IWYU pragma: export
+#include "flowengine/version.h"        // IWYU pragma: export

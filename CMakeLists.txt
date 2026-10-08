@@ -23,13 +23,23 @@ include(cmake/FlowEngineCompile.cmake)
 fe_apply_sanitizer("${FE_SANITIZE}")
 
 add_library(fe_core
+  src/activation.cpp
   src/allocator.cpp
   src/buffer.cpp
   src/buffer_pool.cpp
   src/buffer_view.cpp
   src/copy_stats.cpp
+  src/domain.cpp
+  src/edge_queue.cpp
+  src/engine.cpp
+  src/graph.cpp
+  src/input_coordinator.cpp
+  src/instance.cpp
   src/log.cpp
+  src/node.cpp
+  src/node_registry.cpp
   src/packet.cpp
+  src/spill_store.cpp
   src/status.cpp
   src/platform/aligned_alloc.cpp
 )
