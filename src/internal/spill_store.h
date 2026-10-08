@@ -42,6 +42,10 @@ class SpillStore {
   bool has_room(std::size_t payload_bytes) const noexcept;
   // Payload bytes of the oldest record. Precondition: !empty().
   std::size_t front_bytes() const noexcept { return records_.front().payload_bytes; }
+  // Whether the oldest record is a control packet. Precondition: !empty().
+  bool front_control() const noexcept { return records_.front().control; }
+  // Control packets among the records.
+  std::size_t control_count() const noexcept { return control_; }
 
   // Appends a packet. Precondition: has_room(). Fails with DataLoss on I/O errors.
   Status push(const Packet& packet, std::size_t payload_bytes);
@@ -64,6 +68,7 @@ class SpillStore {
     std::size_t offset = 0;
     std::size_t meta_bytes = 0;
     std::size_t payload_bytes = 0;
+    bool control = false;
   };
 
   Result<Segment*> writable_segment();
@@ -78,6 +83,7 @@ class SpillStore {
   std::deque<Segment> segments_;
   std::deque<Record> records_;
   std::size_t bytes_ = 0;
+  std::size_t control_ = 0;
   std::uint64_t next_segment_ = 0;
 };
 

@@ -301,10 +301,12 @@ Status SpillStore::push(const Packet& packet, std::size_t payload_bytes) {
   record.offset = target->write_offset;
   record.meta_bytes = meta.bytes().size();
   record.payload_bytes = payload_bytes;
+  record.control = is_control(packet);
   target->write_offset += meta.bytes().size() + payload_bytes;
   ++target->pending_records;
   records_.push_back(record);
   bytes_ += payload_bytes;
+  control_ += record.control ? 1 : 0;
   return {};
 }
 
@@ -346,6 +348,7 @@ Result<PacketRef> SpillStore::pop() {
 
   records_.pop_front();
   bytes_ -= record.payload_bytes;
+  control_ -= record.control ? 1 : 0;
   release_read_segment(record.segment);
   return PacketRef(std::move(packet));
 }
@@ -379,6 +382,7 @@ void SpillStore::clear() noexcept {
   segments_.clear();
   records_.clear();
   bytes_ = 0;
+  control_ = 0;
 }
 
 }  // namespace fe::detail

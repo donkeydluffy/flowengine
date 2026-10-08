@@ -23,58 +23,13 @@
 #include "internal/domain.h"
 #include "internal/edge_queue.h"
 #include "internal/graph_data.h"
+#include "internal/graph_io_nodes.h"
 #include "internal/input_group.h"
 #include "internal/input_group_config.h"
 
 namespace fe::detail {
 
-// ---- Internal nodes for graph inputs and outputs ----
-
-// Feeds the packets of one SingleShot graph input, one per activation, so Block edges
-// throttle it like any other source.
-class GraphInputNode final : public Node {
- public:
-  std::deque<Packet> pending;  // written by the controller only while no run is active
-
-  Status process(ProcessContext& ctx) override {
-    if (!pending.empty()) {
-      Packet packet = std::move(pending.front());
-      pending.pop_front();
-      const Status status = ctx.emit(0, std::move(packet));
-      if (!status.ok() && status.code() != StatusCode::Cancelled) {
-        return status;
-      }
-    }
-    if (pending.empty()) {
-      ctx.source_done();
-    }
-    return {};
-  }
-};
-
-// Collects the packets of one graph output.
-class GraphOutputNode final : public Node {
- public:
-  std::string name;
-  std::size_t limit = 0;
-  std::vector<PacketRef> collected;  // InstanceSerial; read by the controller when idle
-
-  Status process(ProcessContext& ctx) override {
-    if (collected.size() >= limit) {
-      return resource_exhausted_error("graph output '" + name + "' exceeded max_output_packets (" +
-                                      std::to_string(limit) + ")");
-    }
-    collected.push_back(ctx.input_ref(0));
-    return {};
-  }
-};
-
 namespace {
-
-std::uint64_t next_run_id() noexcept {
-  static std::atomic<std::uint64_t> counter{1};
-  return counter.fetch_add(1, std::memory_order_relaxed);
-}
 
 std::uint64_t next_instance_serial() noexcept {
   static std::atomic<std::uint64_t> counter{1};
@@ -144,9 +99,13 @@ void execute_activation(const std::shared_ptr<ActivationState>& state) {
 InstanceCore::InstanceCore(GraphRevision graph, EngineEnvironment environment)
     : graph_(std::move(graph)),
       environment_(std::move(environment)),
-      serial_(next_instance_serial()) {}
+      serial_(next_instance_serial()),
+      end_of_stream_(std::make_shared<const Packet>(make_end_of_stream())) {}
 
 InstanceCore::~InstanceCore() {
+  if (controller_.joinable()) {
+    controller_.join();  // GraphInstance joins it first; kept as a safety net
+  }
   if (environment_.matcher_budget != nullptr) {
     environment_.matcher_budget->release(reserved_);
   }
@@ -226,6 +185,7 @@ Status InstanceCore::reserve_matcher_budget() {
 }
 
 Status InstanceCore::finish_nodes(const GraphData& data) {
+  edge_control_.assign(edges_.size(), EdgeControl{});
   for (std::size_t n = 0; n < nodes_.size(); ++n) {
     NodeRuntime* node = nodes_[n].get();
     // Only nodes without input ports are sources. A node whose (optional) inputs are all
@@ -233,10 +193,25 @@ Status InstanceCore::finish_nodes(const GraphData& data) {
     node->is_source = node->descriptor.inputs.empty();
     node->has_inputs = std::any_of(node->input_edges.begin(), node->input_edges.end(),
                                    [](const auto& edges) { return !edges.empty(); });
+    node->is_sink = std::all_of(node->output_edges.begin(), node->output_edges.end(),
+                                [](const auto& edges) { return edges.empty(); });
+    for (const auto& edges : node->input_edges) {
+      node->input_edge_count += edges.size();
+    }
+    if (node->is_source) {
+      sources_.push_back(n);
+    }
+    sinks_ += node->is_sink ? 1 : 0;
     if (node->role == NodeRole::User) {
       FE_RETURN_IF_ERROR(create_groups(*node, data.nodes[n].input_groups));
     } else if (!node->descriptor.inputs.empty()) {
       FE_RETURN_IF_ERROR(create_groups(*node, {implicit_input_group(node->descriptor)}));
+    }
+    node->port_groups.resize(node->descriptor.inputs.size());
+    for (std::size_t g = 0; g < node->groups.size(); ++g) {
+      for (std::size_t local = 0; local < node->groups[g]->port_count(); ++local) {
+        node->port_groups[node->groups[g]->node_port(local)].push_back(GroupPort{g, local});
+      }
     }
     if (std::find(domains_used_.begin(), domains_used_.end(), node->domain) ==
         domains_used_.end()) {
@@ -360,7 +335,7 @@ Status InstanceCore::run_lifecycle_setup() {
   }
   const auto each = [this](std::string_view step, const auto& call) -> Status {
     for (const std::size_t n : order_) {
-      const Status status = call(*nodes_[n]);
+      const Status status = call(n, *nodes_[n]);
       if (!status.ok()) {
         Status error = lifecycle_error(n, step, status);
         destroy_nodes_reverse();
@@ -369,21 +344,32 @@ Status InstanceCore::run_lifecycle_setup() {
     }
     return {};
   };
-  FE_RETURN_IF_ERROR(each("configure", [](NodeRuntime& node) {
-    return node.node->configure(NodeConfig{node.id, node.options.params});
+  // NOLINTBEGIN(bugprone-easily-swappable-parameters)
+  FE_RETURN_IF_ERROR(each("configure", [this](std::size_t n, NodeRuntime& node) {
+    return call_node(n, "configure", node.options.lifecycle.configure_ns, [&node] {
+      return node.node->configure(NodeConfig{node.id, node.options.params});
+    });
   }));
-  FE_RETURN_IF_ERROR(each("prepare", [this](NodeRuntime& node) {
-    LifecycleContext ctx(node.id, environment_.hooks);
-    return node.node->prepare(ctx);
+  FE_RETURN_IF_ERROR(each("prepare", [this](std::size_t n, NodeRuntime& node) {
+    return call_node(n, "prepare", node.options.lifecycle.prepare_ns, [this, &node] {
+      LifecycleContext ctx(node.id, environment_.hooks);
+      return node.node->prepare(ctx);
+    });
   }));
-  FE_RETURN_IF_ERROR(each("initialize_state", [this](NodeRuntime& node) {
-    InitializeStateContext ctx(node.id, environment_.hooks);
-    return node.node->initialize_state(ctx);
+  FE_RETURN_IF_ERROR(each("initialize_state", [this](std::size_t n, NodeRuntime& node) {
+    return call_node(n, "initialize_state", node.options.lifecycle.initialize_state_ns,
+                     [this, &node] {
+                       InitializeStateContext ctx(node.id, environment_.hooks);
+                       return node.node->initialize_state(ctx);
+                     });
   }));
-  return each("warmup", [this](NodeRuntime& node) {
-    LifecycleContext ctx(node.id, environment_.hooks);
-    return node.node->warmup(ctx);
+  return each("warmup", [this](std::size_t n, NodeRuntime& node) {
+    return call_node(n, "warmup", node.options.lifecycle.warmup_ns, [this, &node] {
+      LifecycleContext ctx(node.id, environment_.hooks);
+      return node.node->warmup(ctx);
+    });
   });
+  // NOLINTEND(bugprone-easily-swappable-parameters)
 }
 
 void InstanceCore::destroy_nodes_reverse() noexcept {
@@ -391,369 +377,6 @@ void InstanceCore::destroy_nodes_reverse() noexcept {
     nodes_[*it]->node.reset();
   }
   created_.clear();
-}
-
-void InstanceCore::destroy_nodes() noexcept {
-  for (const auto& node : nodes_) {
-    if (node->dedicated) {
-      node->domain->stop();
-    }
-  }
-  destroy_nodes_reverse();
-}
-
-// ---- Run control ----
-
-Status InstanceCore::start_nodes() {
-  for (const std::size_t n : order_) {
-    NodeRuntime& node = *nodes_[n];
-    LifecycleContext ctx(node.id, environment_.hooks);
-    const Status status = node.node->start(ctx);
-    if (!status.ok()) {
-      Status error = lifecycle_error(n, "start", status);
-      (void)stop_nodes(StopMode::Abort);
-      return error;
-    }
-    node.started = true;
-  }
-  return {};
-}
-
-Status InstanceCore::stop_nodes(StopMode mode) {
-  Status first;
-  for (const std::size_t n : order_) {
-    NodeRuntime& node = *nodes_[n];
-    if (!node.started) {
-      continue;
-    }
-    node.started = false;
-    LifecycleContext ctx(node.id, environment_.hooks);
-    const Status status = node.node->stop(ctx, mode);
-    if (!status.ok() && first.ok()) {
-      first = lifecycle_error(n, "stop", status);
-    }
-  }
-  return first;
-}
-
-void InstanceCore::notify_cancel() noexcept {
-  for (const auto& node : nodes_) {
-    node->node->on_cancel();
-  }
-}
-
-void InstanceCore::wait_idle(std::unique_lock<std::mutex>& lock) {
-  for (;;) {
-    if (cancelled()) {
-      if (!cancel_notified_) {
-        cancel_notified_ = true;
-        lock.unlock();
-        notify_cancel();
-        lock.lock();
-        continue;
-      }
-      idle_.wait(lock, [this] { return in_flight_ == 0; });
-      return;
-    }
-    const std::int64_t deadline = earliest_deadline_locked();
-    if (in_flight_ == 0 && deadline == kNever) {
-      return;
-    }
-    const std::int64_t now = monotonic_ns();
-    if (deadline <= now) {
-      fire_timers_locked(now);
-      continue;
-    }
-    const bool activations = in_flight_ > 0;
-    const auto wake = [this, activations] {
-      return cancelled() || timers_changed_ || (activations && in_flight_ == 0);
-    };
-    timer_waiter_ = true;
-    wake_at_ = deadline;
-    timers_changed_ = false;
-    if (deadline == kNever) {
-      idle_.wait(lock, wake);
-    } else {
-      const std::chrono::steady_clock::time_point until{std::chrono::nanoseconds(deadline)};
-      idle_.wait_until(lock, until, wake);
-    }
-    timer_waiter_ = false;
-    wake_at_ = kNever;
-  }
-}
-
-void InstanceCore::set_deadline_locked(std::size_t node, std::int64_t deadline) {
-  nodes_[node]->deadline = deadline;
-  if (timer_waiter_ && deadline < wake_at_) {
-    timers_changed_ = true;
-    idle_.notify_all();
-  }
-}
-
-std::int64_t InstanceCore::earliest_deadline_locked() const {
-  std::int64_t earliest = kNever;
-  for (const auto& node : nodes_) {
-    earliest = std::min(earliest, node->deadline);
-  }
-  return earliest;
-}
-
-void InstanceCore::fire_timers_locked(std::int64_t now) {
-  for (std::size_t n = 0; n < nodes_.size(); ++n) {
-    if (nodes_[n]->deadline <= now) {
-      nodes_[n]->deadline = kNever;
-      mark_dirty_locked(n);
-    }
-  }
-  drain_locked();
-}
-
-std::size_t InstanceCore::clear_groups_locked() {
-  std::size_t discarded = 0;
-  for (const auto& node : nodes_) {
-    for (const auto& group : node->groups) {
-      discarded += group->clear();
-    }
-    if (node->parked != nullptr) {
-      discarded += node->parked->consumed;
-      node->parked.reset();
-    }
-    node->deadline = kNever;
-  }
-  return discarded;
-}
-
-void InstanceCore::report_unresolved_stall_locked() {
-  if (!cancelled()) {
-    // Closing the consumer's group did not drain an edge that was already stalled before
-    // the flush (e.g. its consumer is itself backpressured): report the stall.
-    for (const std::size_t e : exempt_edges_) {
-      if (edges_[e]->staged() > 0) {
-        fail_locked(Status(StatusCode::Aborted,
-                           "run stalled: " + std::to_string(edges_[e]->staged()) +
-                               " packet(s) held by backpressure on edge '" + edges_[e]->id() +
-                               "' whose consumer '" + nodes_[edge_consumer_[e]]->id +
-                               "' cannot form an activation"));
-        break;
-      }
-    }
-  }
-  exempt_edges_.clear();
-}
-
-bool InstanceCore::resolves_at_end_locked(std::size_t edge) const {
-  const std::size_t port = edge_consumer_port_[edge];
-  for (const auto& group : nodes_[edge_consumer_[edge]]->groups) {
-    for (std::size_t local = 0; local < group->port_count(); ++local) {
-      if (group->node_port(local) == port) {
-        return group->config().missing != MissingPolicy::Wait;
-      }
-    }
-  }
-  return false;
-}
-
-void InstanceCore::detect_stall_locked() {
-  for (const auto& node : nodes_) {
-    if (!node->is_source || node->source_done) {
-      continue;
-    }
-    std::string reason = "run stalled: source node '" + node->id + "' cannot make progress";
-    for (const auto& port : node->output_edges) {
-      for (const std::size_t e : port) {
-        if (!edges_[e]->accepts_activation()) {
-          reason += ": edge '" + edges_[e]->id() + "' is full (" +
-                    std::string(queue_full_policy_name(edges_[e]->options().policy)) +
-                    ") and its consumer '" + nodes_[edge_consumer_[e]]->id +
-                    "' cannot form an activation";
-          fail_locked(Status(StatusCode::Aborted, reason));
-          return;
-        }
-      }
-    }
-    fail_locked(Status(StatusCode::Aborted, reason));
-    return;
-  }
-  for (std::size_t e = 0; e < edges_.size(); ++e) {
-    // An edge into a group that resolves incomplete matches at the end of input (missing
-    // policy other than Wait) is drained when flush_nodes closes that group.
-    if (edges_[e]->staged() > 0 && resolves_at_end_locked(e)) {
-      exempt_edges_.push_back(e);  // re-checked after flush_nodes closed its group
-      continue;
-    }
-    if (edges_[e]->staged() > 0) {
-      fail_locked(Status(StatusCode::Aborted,
-                         "run stalled: " + std::to_string(edges_[e]->staged()) +
-                             " packet(s) held by backpressure on edge '" + edges_[e]->id() +
-                             "' whose consumer '" + nodes_[edge_consumer_[e]]->id +
-                             "' cannot form an activation"));
-      return;
-    }
-  }
-}
-
-void InstanceCore::flush_nodes(std::unique_lock<std::mutex>& lock) {
-  for (const std::size_t n : order_) {
-    if (cancelled()) {
-      return;
-    }
-    if (nodes_[n]->role != NodeRole::User) {
-      continue;
-    }
-    // End of input for this node: its upstream nodes have all been flushed.
-    for (const auto& group : nodes_[n]->groups) {
-      group->close();
-    }
-    mark_dirty_locked(n);
-    drain_locked();
-    wait_idle(lock);
-    if (cancelled()) {
-      return;
-    }
-    nodes_[n]->flush_pending = true;
-    mark_dirty_locked(n);
-    drain_locked();
-    wait_idle(lock);
-  }
-}
-
-Result<SingleShotResult> InstanceCore::run_single_shot(SingleShotRequest request) {
-  const std::int64_t started_ns = monotonic_ns();
-  {
-    const std::scoped_lock lock(mutex_);
-    if (shutdown_) {
-      return failed_precondition_error("graph '" + graph_.name() + "': the engine was destroyed");
-    }
-    if (busy_) {
-      return failed_precondition_error("graph '" + graph_.name() + "': a run is already active");
-    }
-    for (const auto& entry : request.inputs) {
-      const auto& inputs = graph_.inputs();
-      if (std::none_of(inputs.begin(), inputs.end(), [&](const GraphPortBinding& binding) {
-            return binding.name == entry.first;
-          })) {
-        return invalid_argument_error("graph '" + graph_.name() + "' has no input named '" +
-                                      entry.first + "'");
-      }
-    }
-    // Reserve the instance. Nothing is admitted until nodes are marked dirty below, but a
-    // cancel() from now on is recorded.
-    busy_ = true;
-    run_active_ = true;
-    run_id_ = next_run_id();
-    run_status_ = Status();
-    terminated_.store(false, std::memory_order_release);
-    cancel_notified_ = false;
-    cancel_requested_ = false;
-    activations_ = 0;
-    unconsumed_ = 0;
-  }
-
-  const Status start_status = start_nodes();
-  std::unique_lock lock(mutex_);
-  if (!start_status.ok()) {
-    run_active_ = false;
-    busy_ = false;
-    return start_status;
-  }
-  for (std::size_t i = 0; i < input_nodes_.size(); ++i) {
-    auto& input = *nodes_[input_nodes_[i]]->graph_input;
-    input.pending.clear();
-    const auto it = request.inputs.find(graph_.inputs()[i].name);
-    if (it != request.inputs.end()) {
-      for (Packet& packet : it->second) {
-        input.pending.push_back(std::move(packet));
-      }
-    }
-  }
-  for (const std::size_t n : output_nodes_) {
-    auto& output = *nodes_[n]->graph_output;
-    output.collected.clear();
-    output.limit = request.max_output_packets;
-  }
-  for (std::size_t n = 0; n < nodes_.size(); ++n) {
-    NodeRuntime& node = *nodes_[n];
-    node.source_done = node.role == NodeRole::GraphInput && node.graph_input->pending.empty();
-    node.flush_pending = false;
-    mark_dirty_locked(n);
-  }
-  drain_locked();
-  wait_idle(lock);
-  if (!cancelled()) {
-    detect_stall_locked();
-    wait_idle(lock);
-  }
-  if (!cancelled()) {
-    flush_nodes(lock);
-  }
-  report_unresolved_stall_locked();
-
-  // Wind down: no admissions after this point, and nothing is in flight.
-  run_active_ = false;
-  const std::int64_t now = monotonic_ns();
-  for (const auto& edge : edges_) {
-    unconsumed_ += edge->clear(now);
-  }
-  unconsumed_ += clear_groups_locked();
-  SingleShotResult result;
-  for (std::size_t i = 0; i < output_nodes_.size(); ++i) {
-    auto& output = *nodes_[output_nodes_[i]]->graph_output;
-    result.outputs[graph_.outputs()[i].name] = std::move(output.collected);
-    output.collected.clear();
-  }
-  for (const std::size_t n : input_nodes_) {
-    auto& input = *nodes_[n]->graph_input;
-    unconsumed_ += input.pending.size();
-    input.pending.clear();
-  }
-  result.stats.run_id = run_id_;
-  result.stats.activations = activations_;
-  result.stats.unconsumed_packets = unconsumed_;
-  Status status = run_status_;
-  const bool cancel_requested = cancel_requested_;
-  lock.unlock();
-
-  // The stop mode follows why the run ended, not the status code: a node may fail with
-  // a Cancelled-coded status without anyone cancelling the run.
-  StopMode mode = StopMode::Graceful;
-  if (cancel_requested) {
-    mode = StopMode::Immediate;
-  } else if (!status.ok()) {
-    mode = StopMode::Abort;
-  }
-  const Status stop_status = stop_nodes(mode);
-  {
-    // Release the reservation only now: Stop must not overlap the next run's Start.
-    const std::scoped_lock reservation(mutex_);
-    busy_ = false;
-  }
-  if (status.ok()) {
-    status = stop_status;
-  }
-  if (!status.ok()) {
-    return status;  // outputs are released here
-  }
-  result.stats.duration_ns = monotonic_ns() - started_ns;
-  return result;
-}
-
-void InstanceCore::cancel() noexcept {
-  const std::scoped_lock lock(mutex_);
-  if (run_active_ && !cancelled()) {
-    cancel_requested_ = true;
-    fail_locked(Status(StatusCode::Cancelled, "graph '" + graph_.name() + "': run cancelled"));
-  }
-}
-
-void InstanceCore::shutdown_for_engine() noexcept {
-  std::unique_lock lock(mutex_);
-  shutdown_ = true;
-  if (run_active_ && !cancelled()) {
-    cancel_requested_ = true;
-    fail_locked(Status(StatusCode::Cancelled,
-                       "graph '" + graph_.name() + "': the engine is shutting down"));
-  }
-  idle_.wait(lock, [this] { return in_flight_ == 0; });
 }
 
 std::vector<EdgeMetrics> InstanceCore::edge_metrics() const {
@@ -799,6 +422,12 @@ void InstanceCore::mark_dirty_locked(std::size_t node) {
   if (!nodes_[node]->dirty) {
     nodes_[node]->dirty = true;
     worklist_.push_back(node);
+  }
+}
+
+void InstanceCore::mark_all_dirty_locked() {
+  for (std::size_t n = 0; n < nodes_.size(); ++n) {
+    mark_dirty_locked(n);
   }
 }
 
@@ -858,8 +487,13 @@ bool InstanceCore::has_pending_input_locked(std::size_t n) const {
 std::size_t InstanceCore::oldest_edge_locked(const NodeRuntime& node, std::size_t port) const {
   std::size_t best = kNoIndex;
   for (const std::size_t e : node.input_edges[port]) {
-    if (!edges_[e]->empty() &&
-        (best == kNoIndex || edges_[e]->at(0).arrival < edges_[best]->at(0).arrival)) {
+    const EdgeControl& control = edge_control_[e];
+    // Ended and barrier-blocked edges are not read; a control head is taken first by
+    // take_control_heads_locked.
+    if (control.eos || control.barrier != 0 || edges_[e]->empty() || edges_[e]->at(0).control) {
+      continue;
+    }
+    if (best == kNoIndex || edges_[e]->at(0).arrival < edges_[best]->at(0).arrival) {
       best = e;
     }
   }
@@ -868,7 +502,7 @@ std::size_t InstanceCore::oldest_edge_locked(const NodeRuntime& node, std::size_
 
 Result<bool> InstanceCore::ingest_one_locked(const NodeRuntime& node, InputGroupRuntime& group,
                                              std::size_t local, std::int64_t now) {
-  if (!group.wants(local)) {
+  if (ingest_blocked(node) || !group.wants(local)) {
     return false;
   }
   const std::size_t best = oldest_edge_locked(node, group.node_port(local));
@@ -901,12 +535,13 @@ Status InstanceCore::emit_late_locked(std::size_t n, std::int64_t now) {
 Status InstanceCore::ingest_locked(std::size_t n, InputGroupRuntime& group, std::int64_t now) {
   const NodeRuntime& node = *nodes_[n];
   // Round-robin over the group's ports, one packet per port and round, so ports share
-  // the group buffer fairly; fan-in edges of a port merge by arrival.
+  // the group buffer fairly; fan-in edges of a port merge by arrival. Control packets at
+  // the edge heads are consumed first, in order with the data around them.
   for (bool progressed = true; progressed;) {
-    progressed = false;
     if (!outputs_accept_quiet_locked(n)) {
       return {};  // an earlier round emitted late packets into a backpressured edge
     }
+    FE_ASSIGN_OR_RETURN(progressed, take_control_heads_locked(n, now));
     for (std::size_t local = 0; local < group.port_count(); ++local) {
       FE_ASSIGN_OR_RETURN(const bool taken, ingest_one_locked(node, group, local, now));
       progressed = progressed || taken;
@@ -952,62 +587,72 @@ bool InstanceCore::next_bundle_locked(std::size_t n, std::int64_t now) {
   return false;
 }
 
-InstanceCore::Readiness InstanceCore::readiness_locked(std::size_t n) {
-  const NodeRuntime& node = *nodes_[n];
-  if (!run_active_ || cancelled() || node.in_flight >= node.slot_limit) {
-    return Readiness::None;
-  }
-  if (node.flush_pending) {
-    return node.in_flight == 0 ? Readiness::Flush : Readiness::None;
-  }
-  if (node.is_source) {
-    if (node.source_done || (node.key_serial && !node.busy_keys.empty())) {
-      return Readiness::None;  // KeySerial sources all use key 0
-    }
-    return Readiness::Source;
-  }
-  if (!node.has_inputs || !has_pending_input_locked(n)) {
-    return Readiness::None;
-  }
-  if (node_key_busy_locked(n)) {
-    return Readiness::None;  // KeySerial: the parked bundle waits for its key
-  }
-  return Readiness::Inputs;
-}
-
 void InstanceCore::schedule_locked(std::size_t n) {
+  NodeRuntime& node = *nodes_[n];
   for (;;) {
-    const Readiness readiness = readiness_locked(n);
-    if (readiness == Readiness::None) {
-      // Timers re-arm when the node becomes schedulable again (slot freed, key released,
-      // outputs drained, new input), which always marks it dirty.
+    // Timers re-arm when the node becomes schedulable again (slot freed, key released,
+    // outputs drained, new input, resume), which always marks it dirty.
+    if (!dispatching_ || cancelled() || paused_ || node.phase == NodePhase::Finished) {
       set_deadline_locked(n, kNever);
       return;
     }
     const std::int64_t now = monotonic_ns();
-    // Flush runs once at quiescence even under backpressure; what it cannot deliver is
-    // staged (bounded) and counted as unconsumed when the run ends.
-    if (readiness != Readiness::Flush && !outputs_accept_locked(n, now)) {
-      set_deadline_locked(n, kNever);
-      return;  // backpressure; rescheduled when a consumer drains the edge
-    }
-    if (readiness == Readiness::Inputs && !next_bundle_locked(n, now)) {
-      std::int64_t deadline = kNever;
-      if (!cancelled()) {
-        for (const auto& group : nodes_[n]->groups) {
-          deadline = std::min(deadline, group->next_deadline());
-        }
+    if (node.phase != NodePhase::Active || node.in_flight >= node.slot_limit) {
+      if (try_settle_locked(n, now)) {
+        continue;
       }
-      set_deadline_locked(n, deadline);
-      return;
-    }
-    if (readiness == Readiness::Inputs && node_key_busy_locked(n)) {
       set_deadline_locked(n, kNever);
-      return;  // the parked bundle waits for its key
-    }
-    if (!dispatch_locked(n, readiness, now)) {
       return;
     }
+    if (node.is_source) {
+      if (!node.pending_barriers.empty() || node.source_done || stopping_ || draining_ ||
+          (node.key_serial && !node.busy_keys.empty())) {  // KeySerial sources all use key 0
+        if (try_settle_locked(n, now)) {
+          continue;
+        }
+        set_deadline_locked(n, kNever);
+        return;
+      }
+      if (!outputs_accept_locked(n, now)) {
+        set_deadline_locked(n, kNever);
+        return;  // backpressure; rescheduled when a consumer drains the edge
+      }
+      if (!dispatch_locked(n, Readiness::Source, now)) {
+        return;
+      }
+      continue;
+    }
+    if (has_pending_input_locked(n)) {
+      const bool accept = outputs_accept_locked(n, now);
+      // Under backpressure only a node waiting for a control step polls its groups (to see
+      // whether it settled); the others wait until their outputs drain.
+      if (!accept && !control_phase(node)) {
+        set_deadline_locked(n, kNever);
+        return;
+      }
+      if (next_bundle_locked(n, now)) {
+        if (!accept || node_key_busy_locked(n)) {
+          set_deadline_locked(n, kNever);
+          return;  // the parked bundle waits for room or for its key
+        }
+        if (!dispatch_locked(n, Readiness::Inputs, now)) {
+          return;
+        }
+        continue;
+      }
+      if (cancelled()) {
+        return;
+      }
+    }
+    if (try_settle_locked(n, now)) {
+      continue;
+    }
+    std::int64_t deadline = kNever;
+    for (const auto& group : node.groups) {
+      deadline = std::min(deadline, group->next_deadline());
+    }
+    set_deadline_locked(n, deadline);
+    return;
   }
 }
 
@@ -1026,7 +671,7 @@ bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int6
   state->run_id = run_id_;
   if (readiness == Readiness::Flush) {
     state->kind = ActivationKind::Flush;
-    node.flush_pending = false;
+    node.phase = NodePhase::Flushing;
   }
   if (readiness == Readiness::Source) {
     state->keyed = node.key_serial;
@@ -1037,6 +682,9 @@ bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int6
     state->key = node.parked->info.key;
     state->inputs = std::move(node.parked->inputs);
     state->match = node.parked->info;
+    if (node.is_sink) {
+      sink_packets_ += node.parked->consumed;
+    }
     node.parked.reset();
   }
   ++node.in_flight;
@@ -1066,7 +714,7 @@ void InstanceCore::release_slot_locked(const ActivationState& state) {
     }
   }
   if (in_flight_ == 0) {
-    idle_.notify_all();
+    notify_controller_locked();
   }
 }
 
@@ -1097,7 +745,10 @@ void InstanceCore::fail_locked(Status status) {
     unconsumed_ += edge->clear(now);
   }
   unconsumed_ += clear_groups_locked();
-  idle_.notify_all();
+  if (state_ != RunState::Starting) {
+    set_state_locked(RunState::Stopping);
+  }
+  notify_controller_locked();
 }
 
 void InstanceCore::finalize_locked(ActivationState& state, const Status& status) {
@@ -1105,6 +756,11 @@ void InstanceCore::finalize_locked(ActivationState& state, const Status& status)
     return;
   }
   state.finished = true;
+  if (state.deadline != kNever) {
+    timed_.erase({state.deadline, &state});
+    state.deadline = kNever;
+  }
+  open_deferred_.erase(&state);
   ++activations_;
   if (!status.ok()) {
     fail_locked(annotate(state.node,
@@ -1128,6 +784,18 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
       release_slot_locked(*state);
       return;
     }
+    const NodeRuntime& runtime = *nodes_[state->node];
+    std::int64_t timeout = runtime.options.activation_timeout_ns;
+    if (state->kind == ActivationKind::Flush && runtime.options.lifecycle.flush_ns > 0) {
+      timeout = runtime.options.lifecycle.flush_ns;
+    }
+    if (timeout > 0) {
+      state->deadline = monotonic_ns() + timeout;
+      timed_.insert({state->deadline, state.get()});
+      if (state->deadline < wake_at_) {
+        notify_controller_locked();
+      }
+    }
   }
   Node& node = *nodes_[state->node]->node;
   ProcessContext ctx = ContextAccess::process_context(state.get());
@@ -1140,7 +808,8 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
       fail_locked(annotate(state->node, "process failed", status));
     }
     if (!state->completed) {
-      return;  // the AsyncCompletion finishes it
+      open_deferred_.insert(state.get());
+      return;  // the AsyncCompletion (or the engine: timeout, Abort) finishes it
     }
     status = state->completion_status;
   }
@@ -1149,7 +818,7 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
 
 Status InstanceCore::emit(ActivationState& state, std::size_t port, const PacketRef& packet) {
   const std::scoped_lock lock(mutex_);
-  const NodeRuntime& node = *nodes_[state.node];
+  NodeRuntime& node = *nodes_[state.node];
   if (state.finished || (state.deferred && state.completed)) {
     return failed_precondition_error("node '" + node.id + "': emit after the activation completed");
   }
@@ -1162,6 +831,19 @@ Status InstanceCore::emit(ActivationState& state, std::size_t port, const Packet
   }
   if (packet == nullptr) {
     return invalid_argument_error("node '" + node.id + "': emit of an empty PacketRef");
+  }
+  const ControlKind kind = control_kind(*packet);
+  if (kind == ControlKind::EndOfStream || kind == ControlKind::Barrier) {
+    return invalid_argument_error("node '" + node.id +
+                                  "': " + std::string(control_kind_name(kind)) +
+                                  " packets are generated by the engine and cannot be emitted");
+  }
+  if (kind == ControlKind::Watermark && packet->payload_count() > 0) {
+    return invalid_argument_error("node '" + node.id + "': a watermark packet carries no payload");
+  }
+  if (kind == ControlKind::None && node.is_source) {
+    ++node.emitted;
+    ++source_packets_;
   }
   Status status = emit_locked(state.node, port, packet, monotonic_ns());
   if (!status.ok()) {
@@ -1202,26 +884,40 @@ AsyncCompletion InstanceCore::defer(ActivationState& state) {
 }
 
 void InstanceCore::abandon(ActivationState& state) {
-  complete(state, Status(StatusCode::Aborted,
-                         "asynchronous activation abandoned (completion handle released while "
-                         "pending)"));
+  (void)complete(state, Status(StatusCode::Aborted,
+                               "asynchronous activation abandoned (completion handle released "
+                               "while pending)"));
 }
 
-void InstanceCore::complete(ActivationState& state, Status status) {
+bool InstanceCore::complete(ActivationState& state, Status status) {
   const std::scoped_lock lock(mutex_);
   if (state.completed || state.finished) {
-    return;
+    return false;  // the engine already finished it (timeout, Abort)
   }
   state.completed = true;
   state.completion_status = std::move(status);
   if (state.process_returned) {
     finalize_locked(state, state.completion_status);
   }
+  return true;
 }
 
 void InstanceCore::source_done(const ActivationState& state) noexcept {
   const std::scoped_lock lock(mutex_);
   nodes_[state.node]->source_done = true;
+}
+
+Status InstanceCore::report_position(const ActivationState& state, const SourcePosition& position) {
+  const std::scoped_lock lock(mutex_);
+  NodeRuntime& node = *nodes_[state.node];
+  if (!node.is_source) {
+    return failed_precondition_error("node '" + node.id +
+                                     "': only sources (nodes without input ports) report a "
+                                     "position");
+  }
+  node.position = position;
+  node.has_position = true;
+  return {};
 }
 
 }  // namespace fe::detail

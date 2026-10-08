@@ -69,6 +69,30 @@ std::string_view concurrency_model_name(ConcurrencyModel model) noexcept {
   return "Unknown";
 }
 
+std::string_view source_recovery_name(SourceRecovery recovery) noexcept {
+  switch (recovery) {
+    case SourceRecovery::NotRecoverable:
+      return "NotRecoverable";
+    case SourceRecovery::Offset:
+      return "Offset";
+    case SourceRecovery::FrameRange:
+      return "FrameRange";
+  }
+  return "Unknown";
+}
+
+std::string_view stop_mode_name(StopMode mode) noexcept {
+  switch (mode) {
+    case StopMode::Graceful:
+      return "Graceful";
+    case StopMode::Immediate:
+      return "Immediate";
+    case StopMode::Abort:
+      return "Abort";
+  }
+  return "Unknown";
+}
+
 std::size_t NodeDescriptor::input_index(std::string_view id) const noexcept {
   for (std::size_t i = 0; i < inputs.size(); ++i) {
     if (inputs[i].id == id) {

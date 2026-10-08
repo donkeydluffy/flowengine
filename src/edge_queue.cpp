@@ -33,28 +33,89 @@ EdgeQueue::EdgeQueue(std::string id, EdgeOptions options, SpillEnvironment spill
       arrival_counter_(&arrival_counter) {}
 
 bool EdgeQueue::fits(std::size_t bytes) const noexcept {
-  return queue_.size() < options_.max_packets &&
-         (queue_.empty() || bytes_ + bytes <= options_.max_bytes);
+  return data_count_ < options_.max_packets &&
+         (data_count_ == 0 || bytes_ + bytes <= options_.max_bytes);
 }
 
-void EdgeQueue::enqueue(PacketRef packet, std::size_t bytes, std::int64_t now_ns) {
-  queue_.push_back(QueuedPacket{std::move(packet), bytes, now_ns, (*arrival_counter_)++});
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): see the declaration.
+void EdgeQueue::enqueue(PacketRef packet, std::size_t bytes, std::int64_t now_ns, bool control) {
+  queue_.push_back(QueuedPacket{std::move(packet), bytes, now_ns, (*arrival_counter_)++, control});
   bytes_ += bytes;
-  peak_depth_ = std::max(peak_depth_, queue_.size());
+  data_count_ += control ? 0 : 1;
+  peak_depth_ = std::max(peak_depth_, data_count_);
   peak_bytes_ = std::max(peak_bytes_, bytes_);
 }
 
+void EdgeQueue::drop_data_at(std::size_t position) noexcept {
+  const auto it = queue_.begin() + static_cast<std::ptrdiff_t>(position);
+  bytes_ -= it->bytes;
+  --data_count_;
+  queue_.erase(it);
+  ++dropped_;
+}
+
 void EdgeQueue::drop_until_fits(std::size_t bytes) noexcept {
-  while (!queue_.empty() && !fits(bytes)) {
-    bytes_ -= queue_.front().bytes;
-    queue_.pop_front();
-    ++dropped_;
+  // Control packets are never evicted; the oldest data packet goes first.
+  for (std::size_t position = 0; position < queue_.size() && !fits(bytes);) {
+    if (queue_[position].control) {
+      ++position;
+    } else {
+      drop_data_at(position);
+    }
   }
+}
+
+namespace {
+
+bool is_watermark(const PacketRef& packet) noexcept {
+  return control_kind(*packet) == ControlKind::Watermark;
+}
+
+// Replaces watermark `held` with `incoming` when it is later.
+void merge_watermark(PacketRef& held, PacketRef incoming) noexcept {
+  if (incoming->header().event_time_ns > held->header().event_time_ns) {
+    held = std::move(incoming);
+  }
+}
+
+}  // namespace
+
+Result<PushOutcome> EdgeQueue::push_control(PacketRef packet, std::size_t bytes,
+                                            std::int64_t now_ns) {
+  const bool watermark = is_watermark(packet);
+  if (!staged_.empty()) {
+    // Behind staged packets, keeping FIFO order; not bounded by max_staged_packets.
+    if (watermark && staged_.back().control && is_watermark(staged_.back().packet)) {
+      merge_watermark(staged_.back().packet, std::move(packet));
+    } else {
+      staged_.push_back(StagedPacket{std::move(packet), bytes, true});
+      peak_staged_ = std::max(peak_staged_, staged_.size());
+    }
+    return PushOutcome::Staged;
+  }
+  if (spill_ != nullptr && !spill_->empty()) {
+    if (spill_->has_room(bytes)) {
+      FE_RETURN_IF_ERROR(spill_->push(*packet, bytes));  // spilled/restored count data only
+      return PushOutcome::Spilled;
+    }
+    staged_.push_back(StagedPacket{std::move(packet), bytes, true});
+    peak_staged_ = std::max(peak_staged_, staged_.size());
+    return PushOutcome::Staged;
+  }
+  if (watermark && !queue_.empty() && queue_.back().control && is_watermark(queue_.back().packet)) {
+    merge_watermark(queue_.back().packet, std::move(packet));
+    return PushOutcome::Queued;
+  }
+  enqueue(std::move(packet), bytes, now_ns, true);
+  return PushOutcome::Queued;
 }
 
 Result<PushOutcome> EdgeQueue::push(PacketRef packet, std::int64_t now_ns) {
   ++pushed_;
   const std::size_t bytes = payload_bytes(*packet);
+  if (is_control(*packet)) {
+    return push_control(std::move(packet), bytes, now_ns);
+  }
   if (!staged_.empty()) {
     ++overflows_;
     return stage(now_ns, std::move(packet), bytes);  // keep FIFO behind staged packets
@@ -64,7 +125,7 @@ Result<PushOutcome> EdgeQueue::push(PacketRef packet, std::int64_t now_ns) {
     return spill_or_stage(now_ns, std::move(packet), bytes);  // keep FIFO behind spilled ones
   }
   if (fits(bytes)) {
-    enqueue(std::move(packet), bytes, now_ns);
+    enqueue(std::move(packet), bytes, now_ns, false);
     return PushOutcome::Queued;
   }
   ++overflows_;
@@ -73,27 +134,29 @@ Result<PushOutcome> EdgeQueue::push(PacketRef packet, std::int64_t now_ns) {
       return stage(now_ns, std::move(packet), bytes);
     case QueueFullPolicy::DropOldest:
       drop_until_fits(bytes);
-      enqueue(std::move(packet), bytes, now_ns);
+      enqueue(std::move(packet), bytes, now_ns, false);
       return PushOutcome::Queued;
     case QueueFullPolicy::DropNewest:
       ++dropped_;
       return PushOutcome::Dropped;
     case QueueFullPolicy::LatestOnly:
-      dropped_ += queue_.size();
-      queue_.clear();
-      bytes_ = 0;
-      enqueue(std::move(packet), bytes, now_ns);
+      for (std::size_t position = queue_.size(); position-- > 0;) {
+        if (!queue_[position].control) {
+          drop_data_at(position);
+        }
+      }
+      enqueue(std::move(packet), bytes, now_ns, false);
       return PushOutcome::Queued;
     case QueueFullPolicy::Sample:
       if (++sample_counter_ % options_.sample_every == 0) {
         drop_until_fits(bytes);
-        enqueue(std::move(packet), bytes, now_ns);
+        enqueue(std::move(packet), bytes, now_ns, false);
         return PushOutcome::Queued;
       }
       ++dropped_;
       return PushOutcome::Dropped;
     case QueueFullPolicy::Coalesce:
-      return coalesce(std::move(packet), bytes);
+      return coalesce(std::move(packet), bytes, now_ns);
     case QueueFullPolicy::SpillToDisk:
       return spill_or_stage(now_ns, std::move(packet), bytes);
     case QueueFullPolicy::Fail:
@@ -105,12 +168,16 @@ Result<PushOutcome> EdgeQueue::push(PacketRef packet, std::int64_t now_ns) {
 }
 
 Result<PushOutcome> EdgeQueue::stage(std::int64_t now_ns, PacketRef packet, std::size_t bytes) {
-  if (staged_.size() >= options_.max_staged_packets) {
+  std::size_t staged_data = 0;
+  for (const StagedPacket& staged : staged_) {
+    staged_data += staged.control ? 0 : 1;
+  }
+  if (staged_data >= options_.max_staged_packets) {
     return resource_exhausted_error(
         "edge '" + id_ + "': producer emitted more than max_staged_packets (" +
         std::to_string(options_.max_staged_packets) + ") packets while the queue was full");
   }
-  staged_.emplace_back(std::move(packet), bytes);
+  staged_.push_back(StagedPacket{std::move(packet), bytes, false});
   peak_staged_ = std::max(peak_staged_, staged_.size());
   note_blocked(now_ns);
   return PushOutcome::Staged;
@@ -130,7 +197,13 @@ Result<PushOutcome> EdgeQueue::spill_or_stage(std::int64_t now_ns, PacketRef pac
   return PushOutcome::Spilled;
 }
 
-Result<PushOutcome> EdgeQueue::coalesce(PacketRef packet, std::size_t bytes) {
+Result<PushOutcome> EdgeQueue::coalesce(PacketRef packet, std::size_t bytes, std::int64_t now_ns) {
+  if (queue_.back().control) {
+    // Merging into an older data packet would move data ahead of the control packet.
+    drop_until_fits(bytes);
+    enqueue(std::move(packet), bytes, now_ns, false);
+    return PushOutcome::Queued;
+  }
   QueuedPacket& newest = queue_.back();
   if (options_.coalesce) {
     Result<Packet> merged = options_.coalesce(*newest.packet, *packet);
@@ -145,10 +218,14 @@ Result<PushOutcome> EdgeQueue::coalesce(PacketRef packet, std::size_t bytes) {
   newest.packet = std::move(packet);
   newest.bytes = bytes;
   ++coalesced_;
-  while (queue_.size() > 1 && bytes_ > options_.max_bytes) {
-    bytes_ -= queue_.front().bytes;
-    queue_.pop_front();
-    ++dropped_;
+  // Trim the oldest data packets (never the merged one, never control packets).
+  for (std::size_t position = 0;
+       bytes_ > options_.max_bytes && data_count_ > 1 && position + 1 < queue_.size();) {
+    if (queue_[position].control) {
+      ++position;
+    } else {
+      drop_data_at(position);
+    }
   }
   peak_bytes_ = std::max(peak_bytes_, bytes_);
   return PushOutcome::Queued;
@@ -165,7 +242,7 @@ bool EdgeQueue::accepts_activation() const noexcept {
   }
   switch (options_.policy) {
     case QueueFullPolicy::Block:
-      return queue_.size() < options_.max_packets && bytes_ < options_.max_bytes;
+      return data_count_ < options_.max_packets && bytes_ < options_.max_bytes;
     case QueueFullPolicy::SpillToDisk:
       return !spill_full();
     case QueueFullPolicy::DropOldest:
@@ -201,6 +278,7 @@ Result<PacketRef> EdgeQueue::take(std::size_t position, std::int64_t now_ns) {
   QueuedPacket entry = std::move(*it);
   queue_.erase(it);
   bytes_ -= entry.bytes;
+  data_count_ -= entry.control ? 0 : 1;
   ++popped_;
   const auto waited =
       static_cast<std::uint64_t>(std::max<std::int64_t>(0, now_ns - entry.enqueued_ns));
@@ -212,16 +290,18 @@ Result<PacketRef> EdgeQueue::take(std::size_t position, std::int64_t now_ns) {
 
 Status EdgeQueue::refill(std::int64_t now_ns) {
   // Spilled packets are older than staged ones, so they enter the queue first.
-  while (spill_ != nullptr && !spill_->empty() && fits(spill_->front_bytes())) {
+  while (spill_ != nullptr && !spill_->empty() &&
+         (spill_->front_control() || fits(spill_->front_bytes()))) {
     const std::size_t bytes = spill_->front_bytes();
+    const bool control = spill_->front_control();
     Result<PacketRef> restored = spill_->pop();
     if (!restored.ok()) {
       return {restored.status().code(),
               "edge '" + id_ + "': spill restore failed: " + restored.status().message()};
     }
     PacketRef packet = std::move(restored).value();
-    ++restored_;
-    enqueue(std::move(packet), bytes, now_ns);
+    restored_ += control ? 0 : 1;
+    enqueue(std::move(packet), bytes, now_ns, control);
   }
   FE_RETURN_IF_ERROR(unstage(now_ns));
   if (accepts_activation()) {
@@ -233,13 +313,16 @@ Status EdgeQueue::refill(std::int64_t now_ns) {
 Status EdgeQueue::unstage(std::int64_t now_ns) {
   const bool spill_policy = options_.policy == QueueFullPolicy::SpillToDisk;
   while (!staged_.empty()) {
-    auto& [packet, bytes] = staged_.front();
+    StagedPacket& front = staged_.front();
     const bool behind_spill = spill_ != nullptr && !spill_->empty();
-    if (!behind_spill && fits(bytes)) {
-      enqueue(std::move(packet), bytes, now_ns);
-    } else if (spill_policy && (spill_ == nullptr || spill_->has_room(bytes))) {
+    if (!behind_spill && (front.control || fits(front.bytes))) {
+      enqueue(std::move(front.packet), front.bytes, now_ns, front.control);
+    } else if (behind_spill && front.control && spill_->has_room(front.bytes)) {
+      FE_RETURN_IF_ERROR(spill_->push(*front.packet, front.bytes));
+    } else if (spill_policy && !front.control &&
+               (spill_ == nullptr || spill_->has_room(front.bytes))) {
       FE_ASSIGN_OR_RETURN(const PushOutcome outcome,
-                          spill_or_stage(now_ns, std::move(packet), bytes));
+                          spill_or_stage(now_ns, std::move(front.packet), front.bytes));
       (void)outcome;  // has_room() was checked, so the packet was spilled
     } else {
       break;
@@ -251,12 +334,16 @@ Status EdgeQueue::unstage(std::int64_t now_ns) {
 
 std::size_t EdgeQueue::clear(std::int64_t now_ns) noexcept {
   sample_counter_ = 0;  // Sample counts overflows per run
-  std::size_t discarded = queue_.size() + staged_.size();
+  std::size_t discarded = data_count_;
+  for (const StagedPacket& staged : staged_) {
+    discarded += staged.control ? 0 : 1;
+  }
   queue_.clear();
   staged_.clear();
   bytes_ = 0;
+  data_count_ = 0;
   if (spill_ != nullptr) {
-    discarded += spill_->size();
+    discarded += spill_->size() - spill_->control_count();
     spill_->clear();
   }
   end_backpressure(now_ns);
@@ -269,7 +356,7 @@ EdgeMetrics EdgeQueue::metrics(std::int64_t now_ns) const {
   m.policy = options_.policy;
   m.max_packets = options_.max_packets;
   m.max_bytes = options_.max_bytes;
-  m.depth = queue_.size();
+  m.depth = data_count_;
   m.bytes = bytes_;
   m.peak_depth = peak_depth_;
   m.peak_bytes = peak_bytes_;

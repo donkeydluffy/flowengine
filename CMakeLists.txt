@@ -37,6 +37,8 @@ add_library(fe_core
   src/input_group_matchers.cpp
   src/input_group_runtime.cpp
   src/instance.cpp
+  src/instance_control.cpp
+  src/instance_run.cpp
   src/log.cpp
   src/node.cpp
   src/node_registry.cpp

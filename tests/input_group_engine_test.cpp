@@ -125,6 +125,26 @@ fe::GraphRevision join_graph(const fe::NodeRegistry& registry, fe::NodeOptions o
   return fe_test::build(builder);
 }
 
+// Like join_graph, but port "right" is fed by a source that emits nothing and ends after
+// `hold`: the port stays open (no End-of-Stream) until then, so incomplete matches wait for
+// their timeout instead of resolving at once by EndOfInput.
+fe::GraphRevision join_graph_open_right(fe::NodeRegistry& registry, std::chrono::milliseconds hold,
+                                        fe::NodeOptions options = {}) {
+  fe_test::NodeHooks hooks;
+  hooks.process = [hold](fe::ProcessContext& ctx) {
+    std::this_thread::sleep_for(hold);
+    ctx.source_done();
+    return fe::Status();
+  };
+  fe_test::add_type(registry, describe("t.hold", {}, {"out"}), hooks);
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("j", "t.join", std::move(options))
+      .add_node("h", "t.hold")
+      .add_input("left", {"j", "left"})
+      .connect({"h", "out"}, {"j", "right"});
+  return fe_test::build(builder);
+}
+
 fe::InputGroupMetrics group_metrics(const fe::GraphInstance& instance, const std::string& node,
                                     const std::string& id) {
   for (fe::InputGroupMetrics& metrics : instance.input_group_metrics()) {
@@ -479,7 +499,7 @@ TEST_CASE("a timeout fires without new input arriving") {
   add_recording_type(registry, join_type(config), seen);
   const auto engine = fe_test::make_engine();
   fe::Result<std::unique_ptr<fe::GraphInstance>> instance =
-      engine->instantiate(join_graph(registry));
+      engine->instantiate(join_graph_open_right(registry, std::chrono::milliseconds(300)));
   REQUIRE(instance.ok());
   fe::SingleShotRequest request;
   request.inputs["left"] = {keyed(1, 7)};
@@ -525,11 +545,19 @@ TEST_CASE("timeouts that fall due while the node is busy or backpressured still 
     return fe::Status();
   };
   fe_test::add_type(registry, describe("t.sink", {"in"}, {}), sink_hooks);
+  fe_test::NodeHooks hold_hooks;  // keeps "right" open until every timeout fired
+  hold_hooks.process = [](fe::ProcessContext& ctx) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    ctx.source_done();
+    return fe::Status();
+  };
+  fe_test::add_type(registry, describe("t.hold", {}, {"out"}), hold_hooks);
   fe::GraphBuilder builder("g", registry);
   builder.add_node("j", "t.join")
       .add_node("s", "t.sink")
+      .add_node("h", "t.hold")
       .add_input("left", {"j", "left"})
-      .add_input("right", {"j", "right"})
+      .connect({"h", "out"}, {"j", "right"})
       .connect({"j", "out"}, {"s", "in"},
                fe::EdgeOptions::with_policy(fe::QueueFullPolicy::Block, 1));
   const auto engine = fe_test::make_engine();
@@ -581,7 +609,10 @@ TEST_CASE("FailRun fails the run with a clear status") {
     fe::SingleShotRequest request;
     request.inputs["left"] = {keyed(1, 1)};
     const fe::Status status =
-        fe_test::make_engine()->run_single_shot(join_graph(registry), std::move(request)).status();
+        fe_test::make_engine()
+            ->run_single_shot(join_graph_open_right(registry, std::chrono::milliseconds(300)),
+                              std::move(request))
+            .status();
     CHECK(status.code() == fe::StatusCode::DeadlineExceeded);
     CHECK(status.message() ==
           "graph 'g': node 'j' (type t.join) input matching failed: input group 'pair' "
@@ -635,10 +666,13 @@ TEST_CASE("missing policies at the end of input") {
     REQUIRE(fe_test::make_engine()->run_single_shot(join_graph(registry), std::move(request)).ok());
     const std::vector<Seen> values = seen.values();
     REQUIRE(values.size() == 2);
-    CHECK(values[1].defaulted);
-    CHECK(values[1].reason == MatchReason::EndOfInput);
-    CHECK(values[1].ids[0] == std::vector<std::uint64_t>{1});
-    CHECK(values[1].ids[1] == std::vector<std::uint64_t>{60});
+    // "right" ends after its packet, so packet 1 may resolve before or after the 2+3 match.
+    const auto defaulted = std::find_if(values.begin(), values.end(),
+                                        [](const Seen& entry) { return entry.defaulted; });
+    REQUIRE(defaulted != values.end());
+    CHECK(defaulted->reason == MatchReason::EndOfInput);
+    CHECK(defaulted->ids[0] == std::vector<std::uint64_t>{1});
+    CHECK(defaulted->ids[1] == std::vector<std::uint64_t>{60});
   }
 }
 
