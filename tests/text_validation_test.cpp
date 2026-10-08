@@ -39,6 +39,7 @@ void populate(fe::NodeRegistry& registry) {
   blocking.may_block = true;
   fe::NodeDescriptor dedicated =
       describe("t.dedicated", {"in"}, {"out"}, fe::Concurrency::dedicated_thread());
+  dedicated.may_block = true;  // runs on its own thread: low-latency domains do not apply
   fe::NodeDescriptor gpu = describe("t.gpu", {"in"}, {"out"}, fe::Concurrency::gpu_queue_bound());
 
   fe::NodeDescriptor configured = describe("t.configured", {"in"}, {"out"});
@@ -290,8 +291,14 @@ TEST_CASE("platform capabilities and execution domains") {
       std::count_if(report.diagnostics.begin(), report.diagnostics.end(), [](const Diagnostic& d) {
         return d.code == "platform.placement-unsupported";
       }) == 2);  // Restrict and Prefer
+  // One problem per domain (as Engine::create() reports it), plus the duplicate name.
   CHECK(std::count_if(report.diagnostics.begin(), report.diagnostics.end(),
-                      [](const Diagnostic& d) { return d.code == "domain.invalid"; }) == 3);
+                      [](const Diagnostic& d) { return d.code == "domain.invalid"; }) == 2);
+  // Only the blocking node on the low-latency domain: the DedicatedThread node "d" (which
+  // also may block) gets its own thread, as Engine::instantiate() decides.
+  CHECK(std::count_if(
+            report.diagnostics.begin(), report.diagnostics.end(),
+            [](const Diagnostic& d) { return d.code == "domain.blocking-on-low-latency"; }) == 1);
 
   // A platform that supports Restrict accepts it.
   f.options.capabilities.placement_restrict = true;
@@ -589,4 +596,61 @@ TEST_CASE("semantic diff of plans and deployments") {
   CHECK(fe::text::diff_documents("{", graph).status().message().find("first document: line 1") ==
         0);
   CHECK(fe::text::diff_change_name(fe::text::DiffChange::Added) == "added");
+}
+
+TEST_CASE("Run Plans: only graphs that phases run are instantiated") {
+  Fixture f;
+  // "u" is run by no phase: its nodes are never configured or placed, and layers cannot
+  // configure them (Engine::start_run() looks at phase graphs only).
+  const std::string used = graph_doc(kValidNodes, kValidEdges);
+  const std::string unused = R"({"schemaVersion": 1, "kind": "flowengine.graph", "name": "u",
+    "nodes": [{"id": "c", "type": "t.configured", "domain": "nowhere"}, {"id": "a2", "type": "t.source"}],
+    "edges": [{"from": "a2.out", "to": "c.in"}]})";
+  const std::string plan =
+      R"({"schemaVersion": 1, "kind": "flowengine.runplan", "name": "p", "graphs": [)" + used +
+      "," + unused + R"(], "phases": [{"kind": "Main", "graph": "g"}]})";
+  fe::text::ValidationReport report = f.validate(plan);
+  INFO(dump(report));
+  CHECK(report.ok());
+  expect(report, "plan.unused-graph", "$.graphs[1]", Severity::Warning);
+  CHECK(find(report, "params.missing-required") == nullptr);
+  CHECK(find(report, "domain.unknown") == nullptr);
+
+  fe::text::RunConfigDocument run_config;
+  run_config.params["c"].set("mode", fe::ParamValue{std::string("x")});
+  f.options.run_config = &run_config;
+  report = f.validate(plan);
+  expect(report, "params.unknown-node", "$.params.c", Severity::Error, "run-config");
+
+  // An unused graph must still build: the plan loads every graph.
+  const std::string broken = R"({"schemaVersion": 1, "kind": "flowengine.graph", "name": "u",
+    "nodes": [{"id": "x", "type": "t.nope"}]})";
+  f.options.run_config = nullptr;
+  report =
+      f.validate(R"({"schemaVersion": 1, "kind": "flowengine.runplan", "name": "p", "graphs": [)" +
+                 used + "," + broken + R"(], "phases": [{"kind": "Main", "graph": "g"}]})");
+  expect(report, "graph.node-type", "$.graphs[1].nodes[0].type");
+}
+
+TEST_CASE("the built-in default domain and nested kinds are checked as the engine does") {
+  Fixture f;
+  fe::text::DeploymentDocument deployment;
+  deployment.default_domain_workers = 1000;
+  f.options.deployment = &deployment;
+  fe::text::ValidationReport report = f.validate(graph_doc(kValidNodes, kValidEdges));
+  expect(report, "domain.invalid", "$.defaultDomainWorkers", Severity::Error, "deployment");
+  deployment.domains.push_back({"default", 2, false, 0, fe::PlacementMode::Automatic});
+  report = f.validate(graph_doc(kValidNodes, kValidEdges));  // the named domain replaces it
+  INFO(dump(report));
+  CHECK(report.ok());
+
+  // A "kind" or "schemaVersion" inside the document is not the document header.
+  f.options = {};
+  f.options.registry = &f.registry;
+  report = f.validate(R"({"schemaVersion": 1, "kind": "flowengine.runplan", "name": "p",
+    "phases": [{"kind": "Bogus", "graph": "g"}]})");
+  expect(report, "document.schema", "$.phases[0].kind");
+  report = f.validate(R"({"schemaVersion": 1, "kind": "flowengine.runplan", "name": "p",
+    "graphs": [{"schemaVersion": 2, "kind": "flowengine.graph", "name": "g"}]})");
+  expect(report, "document.version", "$.graphs[0].schemaVersion");
 }

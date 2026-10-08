@@ -65,7 +65,8 @@
 //
 // Not representable (saving fails with InvalidArgument naming the path): coalesce
 // functions of Coalesce edges (EdgeOptions::coalesce; a Coalesce edge loaded from text
-// replaces the newest packet), payloads of default or input packets. Semantic validators
+// replaces the newest packet), payloads of default or input packets, non-finite numbers
+// and text that is not valid UTF-8. Semantic validators
 // (NodeDescriptor::validate_params), factories and descriptors come from the NodeRegistry
 // when loading, never from text.
 #pragma once

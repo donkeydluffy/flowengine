@@ -12,8 +12,9 @@
 //
 // Writing is deterministic: object members keep their order, doubles are written in the
 // shortest form that reads back to the same value and always carry a '.' or an exponent (so
-// they read back as doubles), and non-ASCII text is written as UTF-8. write_json(parse_json(
-// write_json(v))) == write_json(v) for every value.
+// they read back as doubles), and non-ASCII text is written as is. write_json(parse_json(
+// write_json(v))) == write_json(v) for every value whose strings are valid UTF-8 and whose
+// numbers are finite (as every parsed value is).
 #pragma once
 
 #include <cstddef>
@@ -143,6 +144,11 @@ struct JsonWriteOptions {
 // Serializes `value` (with a trailing newline when indenting). Non-finite doubles, which
 // JSON cannot represent, are written as null.
 std::string write_json(const JsonValue& value, const JsonWriteOptions& options = {});
+
+// `text` with control characters (below 0x20, and 0x7F) escaped as in JSON strings ("\n",
+// "\u001b"), so text taken from a document cannot inject lines or terminal escape sequences
+// into plain-text output.
+std::string printable(std::string_view text);
 
 // Shortest decimal text of `value` that reads back to the same double, always with a '.'
 // or an exponent ("1.0", "0.1", "1e+300"). Locale-independent.

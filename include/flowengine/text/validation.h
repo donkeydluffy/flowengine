@@ -27,6 +27,7 @@
 //   execution domains    domain.unknown, domain.invalid, domain.blocking-on-low-latency,
 //                        domain.dedicated-thread (info)
 //   phase bindings       plan.graph-ref, plan.phase, plan.binding, plan.unfed-input (warning),
+//                        plan.unused-graph (warning; such a graph is only checked to build),
 //                        runconfig.unknown-phase, runconfig.unknown-input,
 //                        runconfig.bound-input
 // Cross-process / remote bandwidth and serialization boundaries do not exist in this
@@ -82,9 +83,9 @@ struct ValidationOptions {
   // layers and execution domains are checked against the graphs.
   const DeploymentDocument* deployment = nullptr;
   const RunConfigDocument* run_config = nullptr;
-  // What the target platform supports (PRD §21.1). The default is this release's engine:
-  // Automatic placement only (Engine::capabilities()).
-  EngineCapabilities capabilities;
+  // What the target platform supports (PRD §21.1); by default this platform's engines
+  // (engine_capabilities()).
+  EngineCapabilities capabilities = engine_capabilities();
   // Secrets the target's resolver knows; when set, a SecretRef naming another fails.
   std::optional<std::vector<std::string>> known_secrets;
   // Bound on the bytes the edge queues of one graph may hold together (0 = none).

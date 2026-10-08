@@ -1,5 +1,6 @@
 #include "flowengine/text/documents.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -9,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "flowengine/config.h"
@@ -51,9 +53,9 @@ JsonValue header(DocumentKind kind) {
 void expect_kind(Decoder& decoder, ObjectReader& in, DocumentKind expected) {
   DocumentKind kind = expected;
   if (decode_header(decoder, in, kind) && kind != expected) {
-    decoder.fail(in.path_of("kind"),
-                 "expected \"" + std::string(enum_name(kDocumentKinds, expected)) + "\", found \"" +
-                     std::string(enum_name(kDocumentKinds, kind)) + "\"");
+    decoder.fail_header(in.path_of("kind"),
+                        "expected \"" + std::string(enum_name(kDocumentKinds, expected)) +
+                            "\", found \"" + std::string(enum_name(kDocumentKinds, kind)) + "\"");
   }
 }
 
@@ -232,17 +234,9 @@ JsonValue encode_port_binding(const PortBindingSpec& binding, std::string_view p
   return out.take();
 }
 
-// The options GraphBuilder::connect() picks without explicit ones: defaults_for() of the
-// output port's traffic class, or of the input port's when that is Control or State.
-EdgeOptions scenario_defaults(const PortDescriptor& from, const PortDescriptor& to) {
-  const bool strict =
-      to.traffic_class == TrafficClass::Control || to.traffic_class == TrafficClass::State;
-  return EdgeOptions::defaults_for(strict ? to.traffic_class : from.traffic_class);
-}
-
 std::optional<EdgeOptions> explicit_options(const EdgeOptions& options, const PortDescriptor& from,
                                             const PortDescriptor& to) {
-  if (same_edge_options(options, scenario_defaults(from, to))) {
+  if (same_edge_options(options, EdgeOptions::defaults_for(from, to))) {
     return std::nullopt;
   }
   return options;
@@ -468,18 +462,19 @@ bool decode_header(Decoder& decoder, ObjectReader& in, DocumentKind& kind) {
     return false;
   }
   if (version->type() != JsonType::Int) {
-    decoder.fail(in.path_of("schemaVersion"), "expected an integer, found " + describe(*version));
+    decoder.fail_header(in.path_of("schemaVersion"),
+                        "expected an integer, found " + describe(*version));
     return false;
   }
   if (version->as_int() != kSchemaVersion) {
-    decoder.fail(in.path_of("schemaVersion"),
-                 "unsupported schemaVersion " + std::to_string(version->as_int()) +
-                     " (this release reads " + std::to_string(kSchemaVersion) + ")",
-                 StatusCode::FailedPrecondition);
+    decoder.fail_header(in.path_of("schemaVersion"),
+                        "unsupported schemaVersion " + std::to_string(version->as_int()) +
+                            " (this release reads " + std::to_string(kSchemaVersion) + ")",
+                        StatusCode::FailedPrecondition);
     return false;
   }
   if (!name->is_string() || !enum_value(kDocumentKinds, name->as_string(), kind)) {
-    decoder.fail(in.path_of("kind"), "expected one of " + enum_choices(kDocumentKinds));
+    decoder.fail_header(in.path_of("kind"), "expected one of " + enum_choices(kDocumentKinds));
     return false;
   }
   return true;
@@ -666,6 +661,7 @@ void decode_run_config(Decoder& decoder, const JsonValue& document, RunConfigDoc
       if (!named.present()) {
         return;
       }
+      out.inputs[kind];  // a phase without inputs is kept, so documents round-trip
       for (const JsonValue::Member& input : phase.second.members()) {
         named.get(input.first);
         const std::string input_path = named.path_of(input.first);
@@ -797,7 +793,24 @@ GraphSpec spec_from_revision(const GraphRevision& graph) {
   const std::string nodes_path = "$.nodes";
   for (std::size_t i = 0; i < graph.nodes().size(); ++i) {
     const GraphNode& node = graph.nodes()[i];
-    spec.nodes.push_back(NodeSpec{node.id, node.type_id, node.options, index_path(nodes_path, i)});
+    NodeSpec spec_node{node.id, node.type_id, node.options, index_path(nodes_path, i)};
+    // Values in the declared type (an integer given for a Double parameter is written as the
+    // double it loads as), so saved documents are canonical.
+    ParamSet config;
+    for (const auto& entry : node.options.config.entries()) {
+      const auto declared =
+          std::find_if(node.descriptor.params.begin(), node.descriptor.params.end(),
+                       [&entry](const ParamSpec& p) { return p.id == entry.first; });
+      const auto* integer = std::get_if<std::int64_t>(&entry.second);
+      if (declared != node.descriptor.params.end() && declared->type == ParamType::Double &&
+          integer != nullptr) {
+        config.set(entry.first, ParamValue{static_cast<double>(*integer)});
+      } else {
+        config.set(entry.first, entry.second);
+      }
+    }
+    spec_node.options.config = std::move(config);
+    spec.nodes.push_back(std::move(spec_node));
   }
   const auto output_port = [&graph](const std::string& node,
                                     const std::string& port) -> const PortDescriptor& {
@@ -1049,6 +1062,7 @@ Result<RunConfigDocument> load_run_config(const JsonValue& document) {
 Result<JsonValue> graph_to_json(const GraphRevision& graph) {
   detail::Decoder errors;
   JsonValue out = detail::encode_graph(detail::spec_from_revision(graph), false, errors);
+  detail::check_representable(out, "$", errors);
   if (!errors.ok()) {
     return errors.status();
   }
@@ -1059,6 +1073,7 @@ Result<JsonValue> run_plan_to_json(const RunPlan& plan) {
   FE_ASSIGN_OR_RETURN(detail::PlanSpec spec, detail::spec_from_plan(plan));
   detail::Decoder errors;
   JsonValue out = detail::encode_plan(spec, false, errors);
+  detail::check_representable(out, "$", errors);
   if (!errors.ok()) {
     return errors.status();
   }
@@ -1066,12 +1081,19 @@ Result<JsonValue> run_plan_to_json(const RunPlan& plan) {
 }
 
 Result<JsonValue> deployment_to_json(const DeploymentDocument& deployment) {
-  return detail::encode_deployment(deployment, false);
+  detail::Decoder errors;
+  JsonValue out = detail::encode_deployment(deployment, false);
+  detail::check_representable(out, "$", errors);
+  if (!errors.ok()) {
+    return errors.status();
+  }
+  return out;
 }
 
 Result<JsonValue> run_config_to_json(const RunConfigDocument& run_config) {
   detail::Decoder errors;
   JsonValue out = detail::encode_run_config(run_config, false, errors);
+  detail::check_representable(out, "$", errors);
   if (!errors.ok()) {
     return errors.status();
   }

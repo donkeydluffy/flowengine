@@ -332,14 +332,16 @@ std::string format_diff(const std::vector<DiffEntry>& entries) {
     category.resize(std::max<std::size_t>(category.size(), 8), ' ');
     switch (entry.change) {
       case DiffChange::Added:
-        out += "+ " + category + " " + entry.path + ": " + value_text(entry.after) + "\n";
+        out +=
+            "+ " + category + " " + printable(entry.path) + ": " + value_text(entry.after) + "\n";
         break;
       case DiffChange::Removed:
-        out += "- " + category + " " + entry.path + ": " + value_text(entry.before) + "\n";
+        out +=
+            "- " + category + " " + printable(entry.path) + ": " + value_text(entry.before) + "\n";
         break;
       case DiffChange::Changed:
-        out += "~ " + category + " " + entry.path + ": " + value_text(entry.before) + " -> " +
-               value_text(entry.after) + "\n";
+        out += "~ " + category + " " + printable(entry.path) + ": " + value_text(entry.before) +
+               " -> " + value_text(entry.after) + "\n";
         break;
     }
   }

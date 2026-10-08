@@ -8,7 +8,6 @@
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -26,9 +25,6 @@
 
 namespace fe::text {
 namespace {
-
-constexpr std::uint32_t kMinDefaultWorkers = 2;
-constexpr std::uint32_t kMaxDefaultWorkers = 8;
 
 std::size_t saturating_add(std::size_t a, std::size_t b) noexcept {
   return b > SIZE_MAX - a ? SIZE_MAX : a + b;
@@ -102,21 +98,17 @@ class GraphReporter {
     return nullptr;
   }
 
-  // Worker count of a domain, 0 when unknown.
+  // Worker count of a domain, 0 when unknown: the built-in default domain without a
+  // deployment setting depends on the target's hardware, not on the host reporting.
   std::uint32_t workers_of(std::string_view name) const {
     if (const ExecutionDomainOptions* domain = find_domain(name)) {
       return domain->workers;
     }
-    if (name != kDefaultDomain) {
+    if (name != kDefaultDomain || options_->deployment == nullptr ||
+        options_->deployment->default_domain_workers == 0) {
       return 0;
     }
-    std::uint32_t workers =
-        options_->deployment != nullptr ? options_->deployment->default_domain_workers : 0;
-    if (workers == 0) {
-      workers =
-          std::clamp(std::thread::hardware_concurrency(), kMinDefaultWorkers, kMaxDefaultWorkers);
-    }
-    return workers;
+    return default_domain_workers(options_->deployment->default_domain_workers);
   }
 
   static void place(const GraphNode& node, GraphReport& report) {
@@ -227,7 +219,8 @@ class GraphReporter {
                                         "defines it)");
     }
     if (defined != nullptr && defined->low_latency && node.descriptor.may_block &&
-        node.options.allow_blocking_on_low_latency) {
+        node.options.allow_blocking_on_low_latency &&
+        node.descriptor.concurrency.model != ConcurrencyModel::DedicatedThread) {
       report.domain_conflicts.push_back("node '" + node.id + "' may block on low-latency domain '" +
                                         name + "' (allowed by allowBlockingOnLowLatency)");
     }
@@ -274,8 +267,9 @@ std::string phases_text(const std::vector<PhaseKind>& phases) {
   return out;
 }
 
+// Names and messages come from documents: printable() keeps them on one line.
 void format_graph(const GraphReport& g, std::string& out) {
-  out += "graph '" + g.graph + "'";
+  out += "graph '" + printable(g.graph) + "'";
   if (!g.phases.empty()) {
     out += " (phases: " + phases_text(g.phases) + ")";
   }
@@ -283,15 +277,15 @@ void format_graph(const GraphReport& g, std::string& out) {
   out += "  execution boundaries: none (every node runs in-process)\n";
   out += "  placement:\n";
   for (const ReportPlacement& p : g.placements) {
-    out += "    " + p.node + " (" + p.type + ") on " + p.domain + ", " +
-           std::string(concurrency_model_name(p.concurrency)) + " (" +
+    out += "    " + printable(p.node) + " (" + printable(p.type) + ") on " + printable(p.domain) +
+           ", " + std::string(concurrency_model_name(p.concurrency)) + " (" +
            (p.max_concurrency == 0 ? std::string("domain-bounded")
                                    : "max " + std::to_string(p.max_concurrency)) +
            ")\n";
   }
   out += "  potential copies:" + std::string(g.copies.empty() ? " none\n" : "\n");
   for (const ReportCopy& c : g.copies) {
-    out += "    " + c.kind + " " + c.where + ": " + c.detail + "\n";
+    out += "    " + c.kind + " " + printable(c.where) + ": " + printable(c.detail) + "\n";
   }
   out +=
       "  memory-domain transitions: none (ports of an edge share one memory domain; "
@@ -310,18 +304,20 @@ void format_graph(const GraphReport& g, std::string& out) {
          "\n";
   out += "  single-threaded bottlenecks:" + std::string(g.bottlenecks.empty() ? " none\n" : "\n");
   for (const ReportBottleneck& b : g.bottlenecks) {
-    out += "    " + b.node + " on " + b.domain + ": " + b.reason + "\n";
+    out += "    " + printable(b.node) + " on " + printable(b.domain) + ": " + printable(b.reason) +
+           "\n";
   }
   out += "  domain / CPU conflicts:" +
          std::string(g.domain_conflicts.empty() ? " none (Automatic CPU placement)\n" : "\n");
   for (const std::string& c : g.domain_conflicts) {
-    out += "    " + c + "\n";
+    out += "    " + printable(c) + "\n";
   }
   out += "  remote bandwidth: none (no remote nodes in this release)\n";
   out +=
       "  non-hot-updatable parameters:" + std::string(g.non_hot_params.empty() ? " none\n" : "\n");
   for (const ReportParam& p : g.non_hot_params) {
-    out += "    " + p.node + "." + p.param + " (" + std::string(update_mode_name(p.mode)) + ", " +
+    out += "    " + printable(p.node) + "." + printable(p.param) + " (" +
+           std::string(update_mode_name(p.mode)) + ", " +
            std::string(param_category_name(p.category)) + ")\n";
   }
 }

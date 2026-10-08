@@ -39,7 +39,6 @@ using detail::PlanSpec;
 
 constexpr std::string_view kDeploymentDocument = "deployment";
 constexpr std::string_view kRunConfigDocument = "run-config";
-constexpr std::uint32_t kMaxDomainWorkers = 256;
 
 std::string check_code(GraphCheck check) {
   switch (check) {
@@ -79,13 +78,6 @@ bool ends_with(std::string_view text, std::string_view suffix) {
   return text.size() >= suffix.size() && text.substr(text.size() - suffix.size()) == suffix;
 }
 
-bool is_identifier(std::string_view text) noexcept {
-  return !text.empty() && std::all_of(text.begin(), text.end(), [](char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
-           c == '-';
-  });
-}
-
 class Checker {
  public:
   Checker(const ValidationOptions& options, ValidationReport& report)
@@ -110,19 +102,18 @@ class Checker {
   void decode_failure(const Decoder& decoder, std::string_view document = {}) {
     const std::string& path = decoder.error_path();
     std::string code = "document.schema";
-    if (ends_with(path, ".schemaVersion")) {
-      code = "document.version";
-    } else if (ends_with(path, ".kind")) {
-      code = "document.kind";
+    if (decoder.header_failure()) {
+      code = ends_with(path, ".schemaVersion") ? "document.version" : "document.kind";
     } else if (decoder.status().code() == StatusCode::NotFound) {
       code = "document.file";
     }
     error(std::move(code), path, decoder.error_message(), document);
   }
 
-  // Structure, ports, types, groups, budgets and cycles (GraphBuilder::check()), then the
-  // checks of every accepted node. Returns the built graph when it has no problem.
-  std::optional<GraphRevision> check_graph(const GraphSpec& graph) {
+  // Structure, ports, types, groups, budgets and cycles (GraphBuilder::check()), then, for a
+  // graph that is instantiated, the checks of every accepted node. Returns the built graph
+  // when it has no problem.
+  std::optional<GraphRevision> check_graph(const GraphSpec& graph, bool instantiated = true) {
     const GraphBuilder builder = detail::make_builder(graph, *registry_);
     const std::vector<GraphIssue> issues = builder.check();
     std::set<std::size_t> rejected;
@@ -133,7 +124,7 @@ class Checker {
         rejected.insert(issue.index);
       }
     }
-    for (std::size_t i = 0; i < graph.nodes.size(); ++i) {
+    for (std::size_t i = 0; i < graph.nodes.size() && instantiated; ++i) {
       if (rejected.count(i) == 0) {
         check_node(graph.nodes[i]);
       }
@@ -160,23 +151,21 @@ class Checker {
     }
   }
 
+  // Each domain as Engine::create() checks it, except the placement, which is checked
+  // against the target's capabilities (PRD §21.1: reported, never silently ignored).
   void check_domains(const DeploymentDocument& deployment, std::string_view document) {
     std::set<std::string, std::less<>> names;
     for (std::size_t i = 0; i < deployment.domains.size(); ++i) {
       const ExecutionDomainOptions& domain = deployment.domains[i];
       const std::string path = detail::index_path("$.executionDomains", i);
-      if (!is_identifier(domain.name)) {
-        error("domain.invalid", member_path(path, "name"),
-              "invalid execution domain name '" + domain.name + "'", document);
+      ExecutionDomainOptions automatic = domain;
+      automatic.placement = PlacementMode::Automatic;
+      const Status valid = validate_execution_domain(automatic);
+      if (!valid.ok()) {
+        error("domain.invalid", path, valid.message(), document);
       } else if (!names.insert(domain.name).second) {
         error("domain.invalid", member_path(path, "name"),
               "duplicate execution domain '" + domain.name + "'", document);
-      }
-      if (domain.workers < 1 || domain.workers > kMaxDomainWorkers) {
-        error("domain.invalid", member_path(path, "workers"),
-              "execution domain '" + domain.name + "' needs 1.." +
-                  std::to_string(kMaxDomainWorkers) + " workers",
-              document);
       }
       const bool supported =
           domain.placement == PlacementMode::Automatic ||
@@ -190,6 +179,16 @@ class Checker {
                   " CPU placement, which this platform does not support (Automatic only); "
                   "Engine::create() rejects it",
               document);
+      }
+    }
+    // The built-in default domain Engine::create() adds when none is named "default".
+    if (names.count(kDefaultDomain) == 0) {
+      ExecutionDomainOptions fallback;
+      fallback.name = std::string(kDefaultDomain);
+      fallback.workers = default_domain_workers(deployment.default_domain_workers);
+      const Status valid = validate_execution_domain(fallback);
+      if (!valid.ok()) {
+        error("domain.invalid", "$.defaultDomainWorkers", valid.message(), document);
       }
     }
   }
@@ -209,14 +208,14 @@ class Checker {
   }
 
  private:
-  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node, then parameter.
-  static const ParamValue* layer(const ConfigOverlay* overlay, const std::string& node,
-                                 const std::string& param) {
+  // The values `overlay` sets for `node` (none when absent).
+  static const ParamSet& layer(const ConfigOverlay* overlay, const std::string& node) {
+    static const ParamSet kNone;
     if (overlay == nullptr) {
-      return nullptr;
+      return kNone;
     }
     const auto it = overlay->find(node);
-    return it != overlay->end() ? it->second.find(param) : nullptr;
+    return it != overlay->end() ? it->second : kNone;
   }
   const ConfigOverlay* deployment_params() const {
     return options_->deployment != nullptr ? &options_->deployment->profile.params : nullptr;
@@ -240,64 +239,49 @@ class Checker {
     }
   }
 
+  // The override chain as the engine resolves it (effective_params()); each value was
+  // checked against the schema where its layer is (graph.params, params.invalid).
   void check_params(const NodeSpec& node, const NodeDescriptor& descriptor) {
-    ParamSet effective;
-    bool complete = true;
+    const ParamSet& deployment = layer(deployment_params(), node.id);
+    const ParamSet& run = layer(run_params(), node.id);
+    Result<ParamSet> effective =
+        effective_params(descriptor.params, node.options.config, deployment, run);
+    if (!effective.ok()) {
+      error("params.missing-required", member_path(node.path, "config"),
+            "node '" + node.id + "': " + effective.status().message() +
+                " (graph config, deployment or run config)");
+      return;
+    }
+    bool valid = true;
     bool has_secret = false;
     for (const ParamSpec& spec : descriptor.params) {
-      const ParamValue* graph = node.options.config.find(spec.id);
-      const ParamValue* deployment = layer(deployment_params(), node.id, spec.id);
-      const ParamValue* run = layer(run_params(), node.id, spec.id);
-      std::string where = member_path(member_path(node.path, "config"), spec.id);
-      std::string_view document;
-      const ParamValue* value = graph;
-      if (run != nullptr) {
-        value = run;
-        where = member_path(member_path("$.params", node.id), spec.id);
-        document = kRunConfigDocument;
-      } else if (deployment != nullptr) {
-        value = deployment;
-        where = member_path(member_path("$.params", node.id), spec.id);
-        document = kDeploymentDocument;
-      } else if (value == nullptr && spec.default_value.has_value()) {
-        value = &*spec.default_value;
-        document = {};
-      }
-      if (value == nullptr) {
-        complete = false;
-        error("params.missing-required", member_path(node.path, "config"),
-              "node '" + node.id + "': parameter '" + spec.id +
-                  "' has no default and no layer sets it (graph config, deployment or run "
-                  "config)");
-        continue;
-      }
-      if (!check_param(spec, *value).ok()) {
-        complete = false;  // reported by graph.params / params.invalid
+      const ParamValue* value = effective->find(spec.id);
+      if (value == nullptr || !check_param(spec, *value).ok()) {
+        valid = false;
         continue;
       }
       if (const auto* secret = std::get_if<SecretRef>(value)) {
         has_secret = true;
+        std::string where = member_path(member_path(node.path, "config"), spec.id);
+        std::string_view document;
+        if (run.contains(spec.id)) {
+          where = member_path(member_path("$.params", node.id), spec.id);
+          document = kRunConfigDocument;
+        } else if (deployment.contains(spec.id)) {
+          where = member_path(member_path("$.params", node.id), spec.id);
+          document = kDeploymentDocument;
+        }
         check_secret(*secret, node, spec, where, document);
       }
-      effective.set(spec.id, as_declared(spec, *value));
     }
-    if (complete && !has_secret && descriptor.validate_params) {
-      const Status status = descriptor.validate_params(effective);
+    // Secrets are resolved only by the target, so the semantic validator cannot run then.
+    if (valid && !has_secret && descriptor.validate_params) {
+      const Status status = descriptor.validate_params(*effective);
       if (!status.ok()) {
         error("params.validator", member_path(node.path, "config"),
               "node '" + node.id + "': " + status.message());
       }
     }
-  }
-
-  // Integers of Double parameters are converted, as the engine does when resolving.
-  static ParamValue as_declared(const ParamSpec& spec, const ParamValue& value) {
-    if (spec.type == ParamType::Double) {
-      if (const auto* i = std::get_if<std::int64_t>(&value)) {
-        return ParamValue{static_cast<double>(*i)};
-      }
-    }
-    return value;
   }
 
   void check_secret(const SecretRef& secret, const NodeSpec& node, const ParamSpec& spec,
@@ -314,42 +298,48 @@ class Checker {
     }
   }
 
-  const ExecutionDomainOptions* find_domain(std::string_view name) const {
-    if (options_->deployment == nullptr) {
-      return nullptr;
+  // The domains of an engine created from the deployment (EngineOptions::domains plus the
+  // built-in default).
+  std::vector<ExecutionDomainOptions> engine_domains() const {
+    std::vector<ExecutionDomainOptions> domains;
+    std::uint32_t default_workers = 0;
+    if (options_->deployment != nullptr) {
+      domains = options_->deployment->domains;
+      default_workers = options_->deployment->default_domain_workers;
     }
-    for (const ExecutionDomainOptions& domain : options_->deployment->domains) {
-      if (domain.name == name) {
-        return &domain;
-      }
+    if (std::none_of(domains.begin(), domains.end(),
+                     [](const ExecutionDomainOptions& d) { return d.name == kDefaultDomain; })) {
+      ExecutionDomainOptions fallback;
+      fallback.name = std::string(kDefaultDomain);
+      fallback.workers = default_domain_workers(default_workers);
+      domains.push_back(std::move(fallback));
     }
-    return nullptr;
+    return domains;
   }
 
+  // Placement as Engine::instantiate() checks it (check_node_placement()).
   void check_node_domain(const NodeSpec& node, const NodeDescriptor& descriptor) {
     const std::string path = member_path(node.path, "domain");
-    const std::string name =
-        node.options.domain.empty() ? std::string(kDefaultDomain) : node.options.domain;
     if (descriptor.concurrency.model == ConcurrencyModel::DedicatedThread &&
         !node.options.domain.empty()) {
       add(Severity::Info, "domain.dedicated-thread", path,
-          "node '" + node.id + "' runs on its own DedicatedThread; domain '" + name +
+          "node '" + node.id + "' runs on its own DedicatedThread; domain '" + node.options.domain +
               "' is not used for its placement");
     }
-    const ExecutionDomainOptions* domain = find_domain(name);
-    if (domain == nullptr && name != kDefaultDomain) {
-      const bool deployed = options_->deployment != nullptr;
-      add(deployed ? Severity::Error : Severity::Warning, "domain.unknown", path,
-          "node '" + node.id + "' names execution domain '" + name + "', which " +
-              (deployed ? "the deployment does not define" : "no deployment was given to define") +
-              " (Engine::instantiate() fails with NotFound unless the engine defines it)");
+    const Status placement = check_node_placement(descriptor, node.options, engine_domains());
+    if (placement.ok()) {
       return;
     }
-    if (domain != nullptr && domain->low_latency && descriptor.may_block &&
-        !node.options.allow_blocking_on_low_latency) {
-      error("domain.blocking-on-low-latency", path,
-            "node '" + node.id + "' (type " + descriptor.type_id + ") may block but domain '" +
-                name + "' is low-latency; set allowBlockingOnLowLatency or move it");
+    const std::string message = "node '" + node.id + "': " + placement.message();
+    if (placement.code() != StatusCode::NotFound) {
+      error("domain.blocking-on-low-latency", path, message);
+    } else if (options_->deployment != nullptr) {
+      error("domain.unknown", path, message + " (the deployment does not define it)");
+    } else {
+      add(Severity::Warning, "domain.unknown", path,
+          message +
+              " (no deployment was given; Engine::instantiate() fails unless the engine "
+              "defines it)");
     }
   }
 
@@ -525,12 +515,24 @@ void validate_plan_document(Checker& checker, const JsonValue& document, detail:
     checker.decode_failure(decoder);
     return;
   }
+  // Only graphs that phases name are instantiated by a Run (and their nodes configured);
+  // the others must still build, since the plan loads every graph.
+  std::set<std::string, std::less<>> used;
+  for (const detail::PhaseSpec& phase : plan.phases) {
+    used.insert(phase.graph);
+  }
   std::map<std::string, GraphRevision, std::less<>> graphs;
   std::vector<const GraphSpec*> specs;
   bool all_built = true;
   for (const detail::GraphEntry& entry : plan.graphs) {
-    specs.push_back(&entry.spec);
-    std::optional<GraphRevision> graph = checker.check_graph(entry.spec);
+    const bool instantiated = used.count(entry.spec.name) != 0;
+    if (instantiated) {
+      specs.push_back(&entry.spec);
+    } else {
+      checker.add(Severity::Warning, "plan.unused-graph", entry.spec.path,
+                  "graph '" + entry.spec.name + "' is run by no phase");
+    }
+    std::optional<GraphRevision> graph = checker.check_graph(entry.spec, instantiated);
     if (!graph.has_value()) {
       all_built = false;
       continue;
@@ -553,7 +555,9 @@ void validate_plan_document(Checker& checker, const JsonValue& document, detail:
         phases.push_back(phase.kind);
       }
     }
-    out.graphs.push_back({graph, std::move(phases)});
+    if (!phases.empty()) {
+      out.graphs.push_back({graph, std::move(phases)});
+    }
   }
 }
 
@@ -675,7 +679,8 @@ std::string format_diagnostics(const ValidationReport& report) {
   std::string out;
   for (const Diagnostic& d : report.diagnostics) {
     out += std::string(severity_name(d.severity)) + " " + d.code + " " +
-           (d.document.empty() ? "" : d.document + ":") + d.path + ": " + d.message + "\n";
+           (d.document.empty() ? "" : d.document + ":") + printable(d.path) + ": " +
+           printable(d.message) + "\n";
   }
   return out;
 }

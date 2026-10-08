@@ -17,7 +17,48 @@
 
 #include "flowengine/status.h"
 
+#include "text/codec.h"
+
 namespace fe::text {
+namespace detail {
+
+std::size_t utf8_sequence(std::string_view text, std::size_t pos) noexcept {
+  const auto lead = static_cast<unsigned char>(text[pos]);
+  if (lead < 0x80) {
+    return 1;
+  }
+  std::size_t length = 0;
+  unsigned char low = 0x80;
+  unsigned char high = 0xBF;
+  if (lead >= 0xC2 && lead <= 0xDF) {
+    length = 2;
+  } else if (lead >= 0xE0 && lead <= 0xEF) {
+    length = 3;
+    low = lead == 0xE0 ? 0xA0 : 0x80;   // no overlong forms
+    high = lead == 0xED ? 0x9F : 0xBF;  // no UTF-16 surrogates
+  } else if (lead >= 0xF0 && lead <= 0xF4) {
+    length = 4;
+    low = lead == 0xF0 ? 0x90 : 0x80;
+    high = lead == 0xF4 ? 0x8F : 0xBF;  // at most U+10FFFF
+  } else {
+    return 0;
+  }
+  if (pos + length > text.size()) {
+    return 0;
+  }
+  for (std::size_t i = 1; i < length; ++i) {
+    const auto c = static_cast<unsigned char>(text[pos + i]);
+    const unsigned char min = i == 1 ? low : 0x80;
+    const unsigned char max = i == 1 ? high : 0xBF;
+    if (c < min || c > max) {
+      return 0;
+    }
+  }
+  return length;
+}
+
+}  // namespace detail
+
 namespace {
 
 constexpr std::uint64_t kInt64Max =
@@ -197,7 +238,10 @@ class Parser {
       ++pos_;
       return true;
     }
+    // Keys are proven unique here, so members are appended directly (JsonValue::set would
+    // rescan them: quadratic for large objects).
     std::set<std::string, std::less<>> keys;
+    JsonValue::Object members;
     while (true) {
       skip_whitespace();
       if (peek() != '"') {
@@ -222,7 +266,7 @@ class Parser {
       if (!parse_value(value, depth + 1)) {
         return false;
       }
-      out.set(std::move(key), std::move(value));
+      members.emplace_back(std::move(key), std::move(value));
       skip_whitespace();
       if (peek() == ',') {
         ++pos_;
@@ -230,6 +274,7 @@ class Parser {
       }
       if (peek() == '}') {
         ++pos_;
+        out = JsonValue::object(std::move(members));
         return true;
       }
       return fail("expected ',' or '}' in an object");
@@ -347,33 +392,9 @@ class Parser {
 
   // One raw (unescaped) UTF-8 sequence starting with a byte >= 0x80.
   bool parse_utf8(std::string& out) {
-    const auto lead = static_cast<unsigned char>(text_[pos_]);
-    std::size_t length = 0;
-    unsigned char low = 0x80;
-    unsigned char high = 0xBF;
-    if (lead >= 0xC2 && lead <= 0xDF) {
-      length = 2;
-    } else if (lead >= 0xE0 && lead <= 0xEF) {
-      length = 3;
-      low = lead == 0xE0 ? 0xA0 : 0x80;   // no overlong forms
-      high = lead == 0xED ? 0x9F : 0xBF;  // no UTF-16 surrogates
-    } else if (lead >= 0xF0 && lead <= 0xF4) {
-      length = 4;
-      low = lead == 0xF0 ? 0x90 : 0x80;
-      high = lead == 0xF4 ? 0x8F : 0xBF;  // at most U+10FFFF
-    } else {
-      return fail("invalid UTF-8 byte in a string");
-    }
-    if (pos_ + length > text_.size()) {
-      return fail("truncated UTF-8 sequence in a string");
-    }
-    for (std::size_t i = 1; i < length; ++i) {
-      const auto c = static_cast<unsigned char>(text_[pos_ + i]);
-      const unsigned char min = i == 1 ? low : 0x80;
-      const unsigned char max = i == 1 ? high : 0xBF;
-      if (c < min || c > max) {
-        return fail("invalid UTF-8 sequence in a string");
-      }
+    const std::size_t length = detail::utf8_sequence(text_, pos_);
+    if (length == 0) {
+      return fail("invalid UTF-8 sequence in a string");
     }
     out.append(text_.substr(pos_, length));
     pos_ += length;
@@ -497,9 +518,9 @@ class Parser {
 };
 // NOLINTEND(misc-no-recursion)
 
-void append_escaped(std::string& out, std::string_view text) {
+// Escapes `"`, `\` and control characters (and DEL when `del` is set) of `text`.
+void append_escaped_text(std::string& out, std::string_view text, bool del) {
   constexpr std::string_view kHex = "0123456789abcdef";
-  out += '"';
   for (const char c : text) {
     switch (c) {
       case '"':
@@ -525,7 +546,7 @@ void append_escaped(std::string& out, std::string_view text) {
         break;
       default: {
         const auto byte = static_cast<unsigned char>(c);
-        if (byte < 0x20U) {
+        if (byte < 0x20U || (del && byte == 0x7FU)) {
           out += "\\u00";
           out += kHex[byte >> 4U];
           out += kHex[byte & 0xFU];
@@ -535,6 +556,11 @@ void append_escaped(std::string& out, std::string_view text) {
       }
     }
   }
+}
+
+void append_escaped(std::string& out, std::string_view text) {
+  out += '"';
+  append_escaped_text(out, text, false);
   out += '"';
 }
 
@@ -821,6 +847,20 @@ Result<JsonValue> parse_json(std::string_view text, const JsonParseOptions& opti
 
 std::string write_json(const JsonValue& value, const JsonWriteOptions& options) {
   return Writer(options.indent).finish(value);
+}
+
+std::string printable(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (const char c : text) {
+    const auto byte = static_cast<unsigned char>(c);
+    if (byte < 0x20U || byte == 0x7FU) {
+      append_escaped_text(out, std::string_view(&c, 1), true);
+    } else {
+      out += c;
+    }
+  }
+  return out;
 }
 
 std::string format_double(double value) {

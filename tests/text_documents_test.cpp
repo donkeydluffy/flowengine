@@ -1,6 +1,9 @@
 // fe_text documents: graph, Run Plan, deployment and run-config load/save round trips,
 // schemaVersion and unknown-field handling, precise error paths.
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -21,9 +24,11 @@
 #include "flowengine/status.h"
 #include "flowengine/text/documents.h"
 #include "flowengine/text/json.h"
+#include "flowengine/text/validation.h"
 
 #include "doctest/doctest.h"
 #include "engine_support.h"
+#include "text/tables.h"
 
 namespace {
 
@@ -583,3 +588,102 @@ TEST_CASE("a Run Plan loaded from text runs on the engine") {
   CHECK(*sums[3]->metadata().get<std::int64_t>("value") == 2 * (1 + (3 * 2)));
 }
 #endif
+
+namespace {
+
+// Every name of `table` equals the core's name for the value, and the table covers every
+// enumerator (the core names the value past the last one "Unknown").
+template <typename E, std::size_t N, typename CoreName>
+void check_table(const fe::text::detail::EnumTable<E, N>& table, CoreName core_name) {
+  for (std::size_t i = 0; i <= N; ++i) {
+    const auto value = static_cast<E>(i);
+    INFO(i);
+    if (i == N) {
+      CHECK(core_name(value) == "Unknown");
+    } else {
+      CHECK(fe::text::detail::enum_name(table, value) == core_name(value));
+    }
+  }
+}
+
+}  // namespace
+
+TEST_CASE("document enum names are the core enumerator names") {
+  namespace d = fe::text::detail;
+  check_table(d::kQueueFullPolicies, fe::queue_full_policy_name);
+  check_table(d::kMatcherKinds, fe::matcher_kind_name);
+  check_table(d::kPortRoles, fe::port_role_name);
+  check_table(d::kMissingPolicies, fe::missing_policy_name);
+  check_table(d::kLatePolicies, fe::late_policy_name);
+  check_table(d::kDuplicatePolicies, fe::duplicate_policy_name);
+  check_table(d::kOverflowPolicies, fe::overflow_policy_name);
+  check_table(d::kPhaseKinds, fe::phase_kind_name);
+  check_table(d::kPhaseStates, fe::phase_state_name);
+  check_table(d::kRunModes, fe::run_mode_name);
+  check_table(d::kValueTypes, fe::value_type_name);
+  check_table(d::kStorageDomains, fe::storage_domain_name);
+  check_table(d::kParamTypes, fe::param_type_name);
+}
+
+TEST_CASE("text output escapes control characters taken from documents") {
+  CHECK(fe::text::printable("plain é") == "plain é");
+  CHECK(fe::text::printable("a\nb\x1b]52;c\x07\x7f") == "a\\nb\\u001b]52;c\\u0007\\u007f");
+  // A key with a newline cannot fake an extra diagnostic line.
+  const std::string text = R"({"schemaVersion": 1, "kind": "flowengine.graph", "name": "g",
+    "x\nx.json: valid flowengine.graph": 1})";
+  fe::NodeRegistry registry;
+  fe::text::ValidationOptions options;
+  options.registry = &registry;
+  const std::string lines =
+      fe::text::format_diagnostics(fe::text::validate_document(text, options));
+  CHECK(lines.find("\\nx.json: valid") != std::string::npos);
+  CHECK(std::count(lines.begin(), lines.end(), '\n') == 1);
+}
+
+TEST_CASE("large objects parse in linear time") {
+  std::string text = "{";
+  constexpr int kMembers = 200000;
+  for (int i = 0; i < kMembers; ++i) {
+    text += (i == 0 ? "\"k" : ",\"k") + std::to_string(i) + "\":" + std::to_string(i);
+  }
+  text += "}";
+  const fe::Result<fe::text::JsonValue> value = fe::text::parse_json(text);
+  REQUIRE(value.ok());
+  CHECK(value->size() == kMembers);
+  CHECK(value->members().back().first == "k199999");
+}
+
+TEST_CASE("saved documents always load back to the same document") {
+  fe::NodeRegistry registry;
+  populate(registry);
+  // An integer given for a Double parameter is written as the double it loads as.
+  fe::NodeOptions all;
+  all.config.set("d", fe::ParamValue{std::int64_t{5}});
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("src", "t.source")
+      .add_node("all", "t.all", all)
+      .connect({"src", "out"}, {"all", "in"});
+  const std::string first = saved(*builder.build());
+  CHECK(first.find("\"d\": 5.0") != std::string::npos);
+  CHECK(saved(*fe::text::load_graph(first, with(registry))) == first);
+
+  // Values JSON cannot carry fail the save instead of writing an unloadable document.
+  fe::NodeOptions bad;
+  REQUIRE(bad.params.set_double("x", std::numeric_limits<double>::quiet_NaN()).ok());
+  fe::GraphBuilder nan("g", registry);
+  nan.add_node("src", "t.source", bad);
+  CHECK(fe::text::save_graph(*nan.build()).status().message() ==
+        "$.nodes[0].params.x: a non-finite number cannot be represented in JSON");
+  fe::NodeOptions bytes;
+  REQUIRE(bytes.params.set_string("x", "\xff\xfe").ok());
+  fe::GraphBuilder utf8("g", registry);
+  utf8.add_node("src", "t.source", bytes);
+  CHECK(fe::text::save_graph(*utf8.build()).status().message() ==
+        "$.nodes[0].params.x: text that is not valid UTF-8 cannot be represented in JSON");
+
+  // A phase listed without inputs is kept.
+  fe::text::RunConfigDocument run_config;
+  run_config.inputs[fe::PhaseKind::Main];
+  const std::string text = *fe::text::save_run_config(run_config);
+  CHECK(*fe::text::save_run_config(*fe::text::load_run_config(text)) == text);
+}

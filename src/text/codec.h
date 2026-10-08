@@ -33,8 +33,14 @@ class Decoder {
 
   void fail(const std::string& path, const std::string& message,
             StatusCode code = StatusCode::InvalidArgument);
+  // As fail(), for the document header ("schemaVersion" / "kind" values).
+  void fail_header(const std::string& path, const std::string& message,
+                   StatusCode code = StatusCode::InvalidArgument);
+  // Whether the first failure concerns the document header.
+  bool header_failure() const noexcept { return header_; }
 
  private:
+  bool header_ = false;
   Status status_;
   std::string path_;
   std::string message_;
@@ -159,5 +165,15 @@ class ObjectWriter {
 
 // Type description for messages: "a string", "an integer", ...
 std::string describe(const JsonValue& value);
+
+// Length of the UTF-8 sequence starting at text[pos] (1 for ASCII), 0 when it is invalid
+// (overlong form, surrogate, code point above U+10FFFF, truncated). Defined in json.cpp.
+std::size_t utf8_sequence(std::string_view text, std::size_t pos) noexcept;
+// Whether `text` is valid UTF-8, as the parser requires.
+bool valid_utf8(std::string_view text) noexcept;
+
+// Records in `errors` the first value the parser would not read back the same: a
+// non-finite number (written as null) or a string or key that is not valid UTF-8.
+void check_representable(const JsonValue& value, const std::string& path, Decoder& errors);
 
 }  // namespace fe::text::detail
