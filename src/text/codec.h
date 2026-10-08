@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -60,14 +59,17 @@ std::string_view enum_name(const EnumTable<E, N>& table, E value) noexcept {
   return "Unknown";
 }
 
+// Sets `out` to the value named `name`; false when there is none. (Not std::optional: GCC's
+// -O2 -Wmaybe-uninitialized misfires on std::optional of small enums.)
 template <typename E, std::size_t N>
-std::optional<E> enum_value(const EnumTable<E, N>& table, std::string_view name) noexcept {
+bool enum_value(const EnumTable<E, N>& table, std::string_view name, E& out) noexcept {
   for (const EnumName<E>& entry : table) {
     if (entry.name == name) {
-      return entry.value;
+      out = entry.value;
+      return true;
     }
   }
-  return std::nullopt;
+  return false;
 }
 
 template <typename E, std::size_t N>
@@ -117,10 +119,9 @@ class ObjectReader {
     if (value == nullptr) {
       return fallback;
     }
-    if (value->is_string()) {
-      if (const std::optional<E> parsed = enum_value(table, value->as_string())) {
-        return *parsed;
-      }
+    E parsed = fallback;
+    if (value->is_string() && enum_value(table, value->as_string(), parsed)) {
+      return parsed;
     }
     decoder_->fail(path_of(key), "expected one of " + enum_choices(table));
     return fallback;

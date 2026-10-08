@@ -566,8 +566,8 @@ Validated validate(const JsonValue& document, const ValidationOptions& options) 
   Checker checker(options, out.report);
   Decoder decoder;
   ObjectReader header(decoder, &document, "$");
-  const std::optional<DocumentKind> kind = decode_header(decoder, header);
-  if (!decoder.ok() || !kind.has_value()) {
+  DocumentKind kind = DocumentKind::Graph;
+  if (!decode_header(decoder, header, kind)) {
     checker.decode_failure(decoder);
     return out;
   }
@@ -575,7 +575,7 @@ Validated validate(const JsonValue& document, const ValidationOptions& options) 
   if (options.deployment != nullptr) {
     checker.check_domains(*options.deployment, kDeploymentDocument);
   }
-  switch (*kind) {
+  switch (kind) {
     case DocumentKind::Graph:
       validate_graph_document(checker, document, out);
       break;

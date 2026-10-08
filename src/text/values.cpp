@@ -158,16 +158,14 @@ std::optional<ParamValue> decode_param_object(Decoder& decoder, const JsonValue&
     return ParamValue{SecretRef{std::move(name)}};
   }
   ObjectReader reader(decoder, &value, path);
-  const std::optional<ParamType> type =
-      reader.require("type") != nullptr
-          ? std::optional<ParamType>(reader.enumeration("type", ParamType::Bool, kParamTypes))
-          : std::nullopt;
+  const bool typed_form = reader.require("type") != nullptr;
+  const ParamType type = reader.enumeration("type", ParamType::Bool, kParamTypes);
   const JsonValue* inner = reader.require("value");
   reader.finish();
-  if (!decoder.ok() || !type.has_value() || inner == nullptr) {
+  if (!decoder.ok() || !typed_form || inner == nullptr) {
     return std::nullopt;
   }
-  return decode_as(decoder, *inner, reader.path_of("value"), *type);
+  return decode_as(decoder, *inner, reader.path_of("value"), type);
 }
 
 // ---- packet fields ----
@@ -194,8 +192,9 @@ PacketField decode_field(Decoder& decoder, const JsonValue& value, const std::st
     if (text.rfind(kMetadataPrefix, 0) == 0 && text.size() > kMetadataPrefix.size()) {
       return PacketField::metadata(text.substr(kMetadataPrefix.size()));
     }
-    if (const std::optional<PacketField::Source> source = enum_value(kHeaderFields, text)) {
-      return PacketField{*source, {}};
+    PacketField::Source source = PacketField::Source::EventTime;
+    if (enum_value(kHeaderFields, text, source)) {
+      return PacketField{source, {}};
     }
   }
   decoder.fail(
@@ -234,13 +233,12 @@ PacketFlags decode_flags(Decoder& decoder, const JsonValue* value, const std::st
   }
   for (std::size_t i = 0; i < value->size(); ++i) {
     const JsonValue& item = value->items()[i];
-    const std::optional<PacketFlags> flag =
-        item.is_string() ? enum_value(kPacketFlags, item.as_string()) : std::nullopt;
-    if (!flag.has_value()) {
+    PacketFlags flag = PacketFlags::None;
+    if (!item.is_string() || !enum_value(kPacketFlags, item.as_string(), flag)) {
       decoder.fail(index_path(path, i), "expected one of " + enum_choices(kPacketFlags));
       return flags;
     }
-    flags |= *flag;
+    flags |= flag;
   }
   return flags;
 }
@@ -560,12 +558,11 @@ JsonValue encode_param_value(const ParamValue& value) {
 }
 
 std::optional<ParamValue> decode_param_value(Decoder& decoder, const JsonValue& value,
-                                             const std::string& path,
-                                             std::optional<ParamType> expected) {
+                                             const std::string& path, const ParamType* expected) {
   if (value.is_object()) {
     return decode_param_object(decoder, value, path);
   }
-  if (expected.has_value()) {
+  if (expected != nullptr) {
     const bool numeric_to_double = *expected == ParamType::Double && value.is_number();
     const bool array_type = *expected == ParamType::IntArray ||
                             *expected == ParamType::DoubleArray ||
@@ -618,11 +615,11 @@ ParamSet decode_params(Decoder& decoder, const JsonValue* value, const std::stri
     return params;
   }
   for (const JsonValue::Member& member : value->members()) {
-    std::optional<ParamType> expected;
+    const ParamType* expected = nullptr;
     if (specs != nullptr) {
       for (const ParamSpec& spec : *specs) {
         if (spec.id == member.first && !spec.sensitive) {
-          expected = spec.type;
+          expected = &spec.type;
         }
       }
     }

@@ -81,8 +81,9 @@ struct PlanSpec {
   std::vector<BindingSpec> bindings;
 };
 
-// "schemaVersion" and "kind" of a document at `path`; records failures in `decoder`.
-std::optional<DocumentKind> decode_header(Decoder& decoder, ObjectReader& in);
+// Reads "schemaVersion" and "kind" of a document into `kind`; false (with the failure
+// recorded in `decoder`) when either is missing or invalid.
+bool decode_header(Decoder& decoder, ObjectReader& in, DocumentKind& kind);
 
 // Decoders. `registry` (may be null) converts graph parameter values to their declared
 // types; without it values are taken literally. `read_file` resolves {"file": ...} graphs.

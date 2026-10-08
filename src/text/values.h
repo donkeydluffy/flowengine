@@ -15,12 +15,11 @@
 
 namespace fe::text::detail {
 
-// Parameter values (see flowengine/text/documents.h). `expected` converts to a declared
-// type where the JSON form allows it.
+// Parameter values (see flowengine/text/documents.h). `expected` (may be null) converts to
+// a declared type where the JSON form allows it.
 JsonValue encode_param_value(const ParamValue& value);
 std::optional<ParamValue> decode_param_value(Decoder& decoder, const JsonValue& value,
-                                             const std::string& path,
-                                             std::optional<ParamType> expected);
+                                             const std::string& path, const ParamType* expected);
 JsonValue encode_params(const ParamSet& params);
 // `specs` (may be null) gives the declared types.
 ParamSet decode_params(Decoder& decoder, const JsonValue* value, const std::string& path,

@@ -49,11 +49,11 @@ JsonValue header(DocumentKind kind) {
 }
 
 void expect_kind(Decoder& decoder, ObjectReader& in, DocumentKind expected) {
-  const std::optional<DocumentKind> kind = decode_header(decoder, in);
-  if (kind.has_value() && *kind != expected) {
+  DocumentKind kind = expected;
+  if (decode_header(decoder, in, kind) && kind != expected) {
     decoder.fail(in.path_of("kind"),
                  "expected \"" + std::string(enum_name(kDocumentKinds, expected)) + "\", found \"" +
-                     std::string(enum_name(kDocumentKinds, *kind)) + "\"");
+                     std::string(enum_name(kDocumentKinds, kind)) + "\"");
   }
 }
 
@@ -461,29 +461,28 @@ std::string phase_name(PhaseKind kind) {
 
 }  // namespace
 
-std::optional<DocumentKind> decode_header(Decoder& decoder, ObjectReader& in) {
+bool decode_header(Decoder& decoder, ObjectReader& in, DocumentKind& kind) {
   const JsonValue* version = in.require("schemaVersion");
-  const JsonValue* kind = in.require("kind");
-  if (version == nullptr || kind == nullptr) {
-    return std::nullopt;
+  const JsonValue* name = in.require("kind");
+  if (version == nullptr || name == nullptr) {
+    return false;
   }
   if (version->type() != JsonType::Int) {
     decoder.fail(in.path_of("schemaVersion"), "expected an integer, found " + describe(*version));
-    return std::nullopt;
+    return false;
   }
   if (version->as_int() != kSchemaVersion) {
     decoder.fail(in.path_of("schemaVersion"),
                  "unsupported schemaVersion " + std::to_string(version->as_int()) +
                      " (this release reads " + std::to_string(kSchemaVersion) + ")",
                  StatusCode::FailedPrecondition);
-    return std::nullopt;
+    return false;
   }
-  const std::optional<DocumentKind> parsed =
-      kind->is_string() ? enum_value(kDocumentKinds, kind->as_string()) : std::nullopt;
-  if (!parsed.has_value()) {
+  if (!name->is_string() || !enum_value(kDocumentKinds, name->as_string(), kind)) {
     decoder.fail(in.path_of("kind"), "expected one of " + enum_choices(kDocumentKinds));
+    return false;
   }
-  return parsed;
+  return true;
 }
 
 void decode_graph(Decoder& decoder, const JsonValue& document, const std::string& path,
@@ -657,8 +656,8 @@ void decode_run_config(Decoder& decoder, const JsonValue& document, RunConfigDoc
   if (phases.present()) {
     for (const JsonValue::Member& phase : inputs->members()) {
       const std::string phase_path = phases.path_of(phase.first);
-      const std::optional<PhaseKind> kind = enum_value(kPhaseKinds, phase.first);
-      if (!kind.has_value()) {
+      PhaseKind kind = PhaseKind::Main;
+      if (!enum_value(kPhaseKinds, phase.first, kind)) {
         decoder.fail(phase_path, "expected a phase: " + enum_choices(kPhaseKinds));
         return;
       }
@@ -674,7 +673,7 @@ void decode_run_config(Decoder& decoder, const JsonValue& document, RunConfigDoc
           decoder.fail(input_path, "expected an array of packets");
           return;
         }
-        std::vector<Packet>& packets = out.inputs[*kind][input.first];
+        std::vector<Packet>& packets = out.inputs[kind][input.first];
         for (std::size_t i = 0; i < input.second.size(); ++i) {
           packets.push_back(
               decode_packet(decoder, input.second.items()[i], index_path(input_path, i)));
@@ -978,11 +977,11 @@ std::string_view document_kind_name(DocumentKind kind) noexcept {
 Result<DocumentKind> document_kind(const JsonValue& document) {
   detail::Decoder decoder;
   detail::ObjectReader in(decoder, &document, "$");
-  const std::optional<DocumentKind> kind = detail::decode_header(decoder, in);
-  if (!decoder.ok() || !kind.has_value()) {
+  DocumentKind kind = DocumentKind::Graph;
+  if (!detail::decode_header(decoder, in, kind)) {
     return decoder.status();
   }
-  return *kind;
+  return kind;
 }
 
 Result<GraphRevision> load_graph(std::string_view json, const LoadOptions& options) {
@@ -1101,7 +1100,7 @@ JsonValue param_value_to_json(const ParamValue& value) {
 
 Result<ParamValue> param_value_from_json(const JsonValue& value) {
   detail::Decoder decoder;
-  std::optional<ParamValue> out = detail::decode_param_value(decoder, value, "$", std::nullopt);
+  std::optional<ParamValue> out = detail::decode_param_value(decoder, value, "$", nullptr);
   if (!decoder.ok() || !out.has_value()) {
     return decoder.status();
   }
