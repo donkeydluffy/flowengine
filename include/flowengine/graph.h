@@ -99,6 +99,11 @@ struct EdgeOptions {
   //   Control -> Block, 64 packets             (control data is never dropped)
   //   State   -> Block, 64 packets             (state data is never dropped)
   static EdgeOptions defaults_for(TrafficClass traffic_class);
+  // The options GraphBuilder gives an edge from `from` to `to` without explicit ones:
+  // defaults_for() of the output port's traffic class, or of the input port's when that is
+  // Control or State (data headed to a Control/State input is never dropped by default).
+  // Graph inputs and outputs pass their port as both ends.
+  static EdgeOptions defaults_for(const PortDescriptor& from, const PortDescriptor& to);
 };
 
 // What the engine does when a lifecycle call overruns its timeout (FR-NODE-018). Node
@@ -212,6 +217,65 @@ struct GraphAccess;
 class Validator;
 }  // namespace detail
 
+// The part of a graph a GraphBuilder problem concerns: the graph as a whole, or one builder
+// call (add_node, connect, add_input, add_output), see GraphIssue::index.
+enum class GraphElement : std::uint8_t {
+  Graph = 0,
+  Node = 1,
+  Edge = 2,
+  Input = 3,
+  Output = 4,
+};
+
+std::string_view graph_element_name(GraphElement element) noexcept;
+
+// What a GraphBuilder check found wrong (static validation, FR-GRAPH-004).
+enum class GraphCheck : std::uint8_t {
+  // Empty graph name.
+  GraphName = 0,
+  // Invalid or duplicate node ID.
+  NodeId = 1,
+  // Node type not registered.
+  NodeType = 2,
+  // A NodeOptions::config value the type does not declare or its schema rejects.
+  Params = 3,
+  // Invalid per-node options (negative timeouts).
+  NodeOptions = 4,
+  // Invalid Input Group selection or configuration (unknown group, unsupported matcher,
+  // value outside the declared limits, inconsistent roles/fields/policies).
+  InputGroup = 5,
+  // Group buffers exceeding the node or graph MatcherBudget.
+  MatcherBudget = 6,
+  // An edge or binding naming an unknown node or port.
+  PortRef = 7,
+  // Incompatible port data types, schemas or memory domains.
+  PortType = 8,
+  // Duplicate edge, or an invalid or duplicate graph input/output name.
+  Duplicate = 9,
+  // Invalid edge queue options, or a dropping policy on a Control/State port.
+  EdgeOptions = 10,
+  // Several upstream edges on a FanIn::Single input.
+  FanIn = 11,
+  // A required input port (or a Required Input Group port) is not connected.
+  RequiredInput = 12,
+  // The graph contains a cycle.
+  Cycle = 13,
+};
+
+std::string_view graph_check_name(GraphCheck check) noexcept;
+
+// One problem found by GraphBuilder::check().
+struct GraphIssue {
+  GraphElement element = GraphElement::Graph;
+  // Index of the builder call among the calls of the same kind, in call order (the third
+  // connect() is Edge 2); 0 for GraphElement::Graph. Problems of a node's inputs (FanIn,
+  // RequiredInput) refer to the node's add_node() call.
+  std::size_t index = 0;
+  GraphCheck check = GraphCheck::GraphName;
+  // The Status build() would report for this problem.
+  Status status;
+};
+
 // Validated, immutable graph version (FR-GRAPH-005). Copies share the same data. To
 // change a graph, start a GraphBuilder from a revision and build a new one.
 class GraphRevision {
@@ -278,6 +342,14 @@ class GraphBuilder {
 
   Result<GraphRevision> build() const;
 
+  // Checks the graph like build() but does not stop at the first problem: returns every
+  // problem found, in the order build() checks them, so the first one carries the Status
+  // build() returns. Empty when build() succeeds. Problems that follow from an earlier one
+  // are not reported: edges and bindings touching a node that was not accepted are skipped,
+  // the inputs of a node with a failed or skipped incoming edge are not checked for
+  // completeness, and cycles are looked for only when every node and edge was accepted.
+  std::vector<GraphIssue> check() const;
+
  private:
   struct PendingEdge {
     OutputPortRef from;
@@ -299,8 +371,10 @@ class GraphBuilder {
     NodeFactory factory;
   };
 
-  Status add_nodes(detail::Validator& validator) const;
-  Status add_connections(detail::Validator& validator) const;
+  // Each returns false once checking should stop (first-problem mode of build()).
+  bool run_checks(detail::Validator& validator) const;
+  bool add_nodes(detail::Validator& validator) const;
+  bool add_connections(detail::Validator& validator) const;
 
   std::string name_;
   const NodeRegistry* registry_;

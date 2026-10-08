@@ -555,7 +555,9 @@ TEST_CASE("a file artifact never replaces an existing file at its final path") {
   CHECK(result.status.code() == StatusCode::AlreadyExists);
   CHECK(fe_test::read_file(taken + "/file") == "old");
   CHECK(engine->artifacts().size() == 0);
-  CHECK(dir.files() == std::vector<std::string>{taken + "/file"});
+  // files() lists native paths (backslash separators on Windows).
+  CHECK(dir.files() ==
+        std::vector<std::string>{std::filesystem::path(taken + "/file").make_preferred().string()});
 }
 
 TEST_CASE("Prepare's commit check does not deploy a phase that a predicted skip skips too") {

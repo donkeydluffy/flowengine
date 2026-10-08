@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "kind": "flowengine.graph",
+  "name": "basic_graph",
+  "nodes": [
+    {
+      "id": "source",
+      "type": "fe.ref.counter_source",
+      "config": {"count": 5, "start": 1, "payload_bytes": 4096}
+    },
+    {"id": "fanout", "type": "fe.ref.fanout"},
+    {"id": "pass", "type": "fe.ref.passthrough"},
+    {"id": "add", "type": "fe.ref.add"},
+    {"id": "sink", "type": "fe.ref.null_sink"}
+  ],
+  "edges": [
+    {"from": "source.out", "to": "fanout.in"},
+    {"from": "fanout.a", "to": "pass.in"},
+    {"from": "pass.out", "to": "add.a"},
+    {"from": "fanout.b", "to": "add.b"},
+    {"from": "add.out", "to": "sink.in"}
+  ],
+  "outputs": [
+    {"name": "sum", "from": "add.out"}
+  ]
+}

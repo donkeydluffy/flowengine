@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "kind": "flowengine.graph",
+  "name": "basic_graph",
+  "nodes": [
+    {"id": "fanout", "type": "fe.ref.fanout"},
+    {
+      "id": "source",
+      "type": "fe.ref.counter_source",
+      "config": {"payload_bytes": 4096, "count": 7, "start": 1}
+    },
+    {"id": "pass", "type": "fe.ref.passthrough", "domain": "io"},
+    {"id": "add", "type": "fe.ref.add"},
+    {"id": "sink", "type": "fe.ref.null_sink"},
+    {"id": "extra", "type": "fe.ref.null_sink"}
+  ],
+  "edges": [
+    {"from": "source.out", "to": "fanout.in"},
+    {"from": "fanout.a", "to": "pass.in"},
+    {"from": "pass.out", "to": "add.a"},
+    {"from": "fanout.b", "to": "add.b", "options": {"policy": "DropOldest", "maxPackets": 4}},
+    {"from": "add.out", "to": "sink.in"},
+    {"from": "add.out", "to": "extra.in"}
+  ],
+  "outputs": [
+    {"name": "sum", "from": "add.out"}
+  ]
+}

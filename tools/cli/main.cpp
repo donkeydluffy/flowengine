@@ -1,0 +1,716 @@
+// flowengine: command-line front end of the fe_text module (validate, report, diff) and of
+// the engine (run), with the reference nodes statically linked in.
+//
+// Exit codes: 0 success (validate/report: no errors; diff: identical; run: the Run
+// succeeded), 1 failure (errors found; documents differ; run: the plan does not load, the
+// engine refuses the deployment, or the Run did not succeed), 2 usage or input errors (bad
+// arguments, unreadable files, --profile / --run-config documents that do not load, a
+// document of the wrong kind for the command).
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "flowengine/flowengine.h"
+#include "flowengine/reference_nodes.h"
+#include "flowengine/text/diff.h"
+#include "flowengine/text/documents.h"
+#include "flowengine/text/json.h"
+#include "flowengine/text/validation.h"
+
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+
+namespace {
+
+namespace text = fe::text;
+namespace fs = std::filesystem;
+
+constexpr int kOk = 0;
+constexpr int kFailed = 1;
+constexpr int kUsage = 2;
+constexpr std::size_t kMaxPacketsShown = 10;
+constexpr double kNsPerMs = 1e6;
+
+constexpr std::string_view kUsageText = R"(usage: flowengine <command> [arguments] [options]
+
+commands:
+  validate <document.json>        static validation of a graph, run plan, deployment or
+                                  run config document (FR-GRAPH-004)
+  report <document.json>          compile report of a graph or run plan (FR-GRAPH-012)
+  diff <before.json> <after.json> semantic diff of two documents of one kind (FR-GRAPH-006)
+  run <runplan.json>              runs a run plan with the reference nodes and prints its
+                                  audit events and outputs
+  types                           lists the node types this binary provides
+  capabilities                    prints the platform's capability query
+  help, version
+
+options:
+  --profile <deployment.json>     deployment profile (parameters, execution domains)
+  --run-config <runconfig.json>   run config (parameters, input packets)
+  --secrets <name,name,...>       secrets the target resolves (validate, report)
+  --queue-budget <bytes>          bound on the edge queue bytes of one graph (validate)
+  --format text|json              output format (default text)
+
+exit codes: 0 success, 1 errors / differences / Run not succeeded, 2 usage or input error.
+run resolves SecretRef <name> from the environment variable FLOWENGINE_SECRET_<NAME>.
+)";
+
+struct Args {
+  std::string command;
+  std::vector<std::string> positional;
+  std::map<std::string, std::string, std::less<>> options;
+
+  bool json() const {
+    const auto it = options.find("--format");
+    return it != options.end() && it->second == "json";
+  }
+  std::string option(std::string_view name) const {
+    const auto it = options.find(name);
+    return it != options.end() ? it->second : std::string();
+  }
+};
+
+int usage_error(const std::string& message) {
+  std::cerr << "flowengine: " << text::printable(message) << "\nRun 'flowengine help' for usage.\n";
+  return kUsage;
+}
+
+int input_error(const std::string& message) {
+  std::cerr << "flowengine: " << text::printable(message) << "\n";
+  return kUsage;
+}
+
+std::optional<Args> parse_args(int argc, char** argv, std::string& error) {
+  Args args;
+  const std::vector<std::string> words(argv + 1, argv + argc);
+  if (words.empty()) {
+    error = "missing command";
+    return std::nullopt;
+  }
+  args.command = words[0];
+  for (std::size_t i = 1; i < words.size(); ++i) {
+    const std::string& word = words[i];
+    if (word.rfind("--", 0) != 0) {
+      args.positional.push_back(word);
+      continue;
+    }
+    static const std::vector<std::string> kValued = {"--profile", "--run-config", "--format",
+                                                     "--secrets", "--queue-budget"};
+    if (std::find(kValued.begin(), kValued.end(), word) == kValued.end()) {
+      error = "unknown option '" + word + "'";
+      return std::nullopt;
+    }
+    if (i + 1 >= words.size()) {
+      error = "option '" + word + "' needs a value";
+      return std::nullopt;
+    }
+    args.options[word] = words[++i];
+  }
+  const std::string format = args.option("--format");
+  if (!format.empty() && format != "text" && format != "json") {
+    error = "--format must be 'text' or 'json'";
+    return std::nullopt;
+  }
+  return args;
+}
+
+fe::Result<std::string> read_file(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    return fe::not_found_error("cannot read '" + path.string() + "'");
+  }
+  std::ostringstream content;
+  content << in.rdbuf();
+  return content.str();
+}
+
+// Reads {"file": ...} references relative to the directory of `document`.
+text::FileReader reader_for(const fs::path& document) {
+  fs::path base = document.parent_path();
+  return [base = std::move(base)](std::string_view reference) -> fe::Result<std::string> {
+    const fs::path path(reference);
+    return read_file(path.is_absolute() ? path : base / path);
+  };
+}
+
+void print_json(const text::JsonValue& value) {
+  std::cout << text::write_json(value);
+}
+
+// --profile / --run-config / --secrets / --queue-budget.
+struct Inputs {
+  std::optional<text::DeploymentDocument> deployment;
+  std::optional<text::RunConfigDocument> run_config;
+  std::string profile_path;
+  std::string run_config_path;
+  std::optional<std::vector<std::string>> secrets;
+  std::size_t queue_budget = 0;
+
+  text::ValidationOptions validation(const fe::NodeRegistry& registry,
+                                     const fs::path& document) const {
+    text::ValidationOptions options;
+    options.registry = &registry;
+    options.read_file = reader_for(document);
+    options.deployment = deployment.has_value() ? &*deployment : nullptr;
+    options.run_config = run_config.has_value() ? &*run_config : nullptr;
+    options.known_secrets = secrets;
+    options.queue_memory_budget = queue_budget;
+    return options;
+  }
+};
+
+std::optional<Inputs> load_inputs(const Args& args, std::string& error) {
+  Inputs inputs;
+  inputs.profile_path = args.option("--profile");
+  if (!inputs.profile_path.empty()) {
+    fe::Result<std::string> content = read_file(inputs.profile_path);
+    fe::Result<text::DeploymentDocument> deployment =
+        content.ok() ? text::load_deployment(*content)
+                     : fe::Result<text::DeploymentDocument>(content.status());
+    if (!deployment.ok()) {
+      error = inputs.profile_path + ": " + deployment.status().message();
+      return std::nullopt;
+    }
+    inputs.deployment = std::move(deployment).value();
+  }
+  inputs.run_config_path = args.option("--run-config");
+  if (!inputs.run_config_path.empty()) {
+    fe::Result<std::string> content = read_file(inputs.run_config_path);
+    fe::Result<text::RunConfigDocument> run_config =
+        content.ok() ? text::load_run_config(*content)
+                     : fe::Result<text::RunConfigDocument>(content.status());
+    if (!run_config.ok()) {
+      error = inputs.run_config_path + ": " + run_config.status().message();
+      return std::nullopt;
+    }
+    inputs.run_config = std::move(run_config).value();
+  }
+  if (args.options.count("--secrets") != 0) {
+    std::vector<std::string> names;
+    std::stringstream list(args.option("--secrets"));
+    for (std::string name; std::getline(list, name, ',');) {
+      if (!name.empty()) {
+        names.push_back(name);
+      }
+    }
+    inputs.secrets = std::move(names);
+  }
+  const std::string budget = args.option("--queue-budget");
+  if (!budget.empty()) {
+    std::size_t value = 0;
+    for (const char c : budget) {
+      const auto digit = static_cast<std::size_t>(c - '0');
+      if (c < '0' || c > '9' || value > (SIZE_MAX - digit) / 10) {
+        error = "--queue-budget must be a number of bytes up to " + std::to_string(SIZE_MAX);
+        return std::nullopt;
+      }
+      value = (value * 10) + digit;
+    }
+    inputs.queue_budget = value;
+  }
+  return inputs;
+}
+
+// The document names of diagnostics that concern --profile / --run-config.
+std::string with_document_names(std::string lines, const Inputs& inputs) {
+  const auto replace = [&lines](const std::string& from, const std::string& to) {
+    for (std::size_t at = lines.find(from); at != std::string::npos;
+         at = lines.find(from, at + to.size())) {
+      lines.replace(at, from.size(), to);
+    }
+  };
+  if (!inputs.profile_path.empty()) {
+    replace(" deployment:$", " " + inputs.profile_path + ":$");
+  }
+  if (!inputs.run_config_path.empty()) {
+    replace(" run-config:$", " " + inputs.run_config_path + ":$");
+  }
+  return lines;
+}
+
+void print_summary(const std::string& file, const text::ValidationReport& report) {
+  const std::size_t errors = report.count(text::Severity::Error);
+  const std::size_t warnings = report.count(text::Severity::Warning);
+  const std::string kind =
+      report.kind.has_value() ? std::string(text::document_kind_name(*report.kind)) : "document";
+  if (errors == 0) {
+    std::cout << file << ": valid " << kind;
+  } else {
+    std::cout << file << ": " << errors << (errors == 1 ? " error" : " errors");
+  }
+  if (warnings > 0) {
+    std::cout << ", " << warnings << (warnings == 1 ? " warning" : " warnings");
+  }
+  std::cout << "\n";
+}
+
+struct Document {
+  fs::path path;
+  std::string content;
+};
+
+std::optional<Document> read_document(const Args& args, std::size_t count, std::string& error) {
+  if (args.positional.size() != count) {
+    error = "'" + args.command + "' takes " + std::to_string(count) +
+            (count == 1 ? " document" : " documents");
+    return std::nullopt;
+  }
+  Document document{args.positional[0], {}};
+  fe::Result<std::string> content = read_file(document.path);
+  if (!content.ok()) {
+    error = content.status().message();
+    return std::nullopt;
+  }
+  document.content = std::move(content).value();
+  return document;
+}
+
+int cmd_validate(const Args& args, const fe::NodeRegistry& registry) {
+  std::string error;
+  const std::optional<Document> document = read_document(args, 1, error);
+  if (!document.has_value()) {
+    return args.positional.size() != 1 ? usage_error(error) : input_error(error);
+  }
+  const std::optional<Inputs> inputs = load_inputs(args, error);
+  if (!inputs.has_value()) {
+    return input_error(error);
+  }
+  const text::ValidationReport report =
+      text::validate_document(document->content, inputs->validation(registry, document->path));
+  if (args.json()) {
+    print_json(text::diagnostics_to_json(report));
+  } else {
+    std::cout << with_document_names(text::format_diagnostics(report), *inputs);
+    print_summary(document->path.string(), report);
+  }
+  return report.ok() ? kOk : kFailed;
+}
+
+int cmd_report(const Args& args, const fe::NodeRegistry& registry) {
+  std::string error;
+  const std::optional<Document> document = read_document(args, 1, error);
+  if (!document.has_value()) {
+    return args.positional.size() != 1 ? usage_error(error) : input_error(error);
+  }
+  const std::optional<Inputs> inputs = load_inputs(args, error);
+  if (!inputs.has_value()) {
+    return input_error(error);
+  }
+  const text::CompileReport report =
+      text::compile_report(document->content, inputs->validation(registry, document->path));
+  if (report.kind.has_value() && *report.kind != text::DocumentKind::Graph &&
+      *report.kind != text::DocumentKind::RunPlan) {
+    return input_error("'report' takes a graph or run plan document, not a " +
+                       std::string(text::document_kind_name(*report.kind)) + " document");
+  }
+  if (args.json()) {
+    print_json(text::report_to_json(report));
+  } else {
+    std::cout << with_document_names(text::format_diagnostics(report.validation), *inputs);
+    if (report.validation.ok()) {
+      std::cout << text::format_report(report);
+    } else {
+      print_summary(document->path.string(), report.validation);
+    }
+  }
+  return report.validation.ok() ? kOk : kFailed;
+}
+
+int cmd_diff(const Args& args, const fe::NodeRegistry& registry) {
+  if (args.positional.size() != 2) {
+    return usage_error("'diff' takes two documents");
+  }
+  const fs::path before_path = args.positional[0];
+  const fs::path after_path = args.positional[1];
+  fe::Result<std::string> before = read_file(before_path);
+  fe::Result<std::string> after = read_file(after_path);
+  if (!before.ok() || !after.ok()) {
+    return input_error(before.ok() ? after.status().message() : before.status().message());
+  }
+  text::DiffOptions options;
+  options.registry = &registry;
+  options.read_file = reader_for(before_path);
+  options.read_file_after = reader_for(after_path);
+  fe::Result<std::vector<text::DiffEntry>> entries = text::diff_documents(*before, *after, options);
+  if (!entries.ok()) {
+    return input_error(entries.status().message());
+  }
+  if (args.json()) {
+    print_json(text::diff_to_json(*entries));
+  } else if (entries->empty()) {
+    std::cout << "no differences\n";
+  } else {
+    std::cout << text::format_diff(*entries) << entries->size()
+              << (entries->size() == 1 ? " difference\n" : " differences\n");
+  }
+  return entries->empty() ? kOk : kFailed;
+}
+
+// ---- run ----
+
+std::string env_name(std::string_view secret) {
+  std::string name = "FLOWENGINE_SECRET_";
+  for (const char c : secret) {
+    const auto byte = static_cast<unsigned char>(c);
+    name += std::isalnum(byte) != 0 ? static_cast<char>(std::toupper(byte)) : '_';
+  }
+  return name;
+}
+
+text::JsonValue metadata_json(const fe::Metadata& metadata) {
+  text::JsonValue out = text::JsonValue::object();
+  for (const auto& [key, value] : metadata.entries()) {
+    if (const auto* b = std::get_if<bool>(&value)) {
+      out.set(key, text::JsonValue::boolean(*b));
+    } else if (const auto* i = std::get_if<std::int64_t>(&value)) {
+      out.set(key, text::JsonValue::integer(*i));
+    } else if (const auto* d = std::get_if<double>(&value)) {
+      out.set(key, text::JsonValue::number(*d));
+    } else {
+      out.set(key, text::JsonValue::string(std::get<std::string>(value)));
+    }
+  }
+  return out;
+}
+
+text::JsonValue packet_json(const fe::Packet& packet) {
+  std::size_t bytes = 0;
+  for (std::size_t i = 0; i < packet.payload_count(); ++i) {
+    bytes += packet.payload(i).length();
+  }
+  text::JsonValue out = text::JsonValue::object();
+  out.set("sequence", text::JsonValue::unsigned_integer(packet.header().sequence));
+  out.set("eventTimeNs", text::JsonValue::integer(packet.header().event_time_ns));
+  out.set("metadata", metadata_json(packet.metadata()));
+  out.set("payloadBytes", text::JsonValue::unsigned_integer(bytes));
+  return out;
+}
+
+text::JsonValue strings_json(const std::vector<std::string>& items) {
+  text::JsonValue out = text::JsonValue::array();
+  for (const std::string& item : items) {
+    out.push_back(text::JsonValue::string(item));
+  }
+  return out;
+}
+
+text::JsonValue event_json(const fe::RunEvent& event) {
+  text::JsonValue out = text::JsonValue::object();
+  out.set("kind", text::JsonValue::string(std::string(fe::run_event_kind_name(event.kind))));
+  if (event.phase.has_value()) {
+    out.set("phase", text::JsonValue::string(std::string(fe::phase_kind_name(*event.phase))));
+  }
+  out.set("state", text::JsonValue::string(std::string(fe::phase_state_name(event.state))));
+  out.set("attempt", text::JsonValue::unsigned_integer(event.attempt));
+  out.set("timeNs", text::JsonValue::integer(event.time_ns));
+  out.set("trigger", text::JsonValue::string(event.trigger));
+  out.set("inputs", strings_json(event.inputs));
+  out.set("artifacts", strings_json(event.artifacts));
+  if (!event.error.ok()) {
+    out.set("error", text::JsonValue::string(event.error.to_string()));
+  }
+  if (!event.detail.empty()) {
+    out.set("detail", text::JsonValue::string(event.detail));
+  }
+  return out;
+}
+
+std::string join(const std::vector<std::string>& items) {
+  std::string out;
+  for (const std::string& item : items) {
+    out += (out.empty() ? "" : ", ") + item;
+  }
+  return out;
+}
+
+void print_event(const fe::RunEvent& event, std::int64_t start_ns) {
+  std::ostringstream line;
+  line.imbue(std::locale::classic());
+  line.setf(std::ios::fixed);
+  line.precision(3);
+  line << "  +" << static_cast<double>(event.time_ns - start_ns) / kNsPerMs << " ms "
+       << fe::run_event_kind_name(event.kind);
+  if (event.phase.has_value()) {
+    line << " " << fe::phase_kind_name(*event.phase) << " " << fe::phase_state_name(event.state)
+         << " attempt=" << event.attempt;
+  }
+  if (!event.trigger.empty()) {
+    line << " trigger=" << event.trigger;
+  }
+  if (!event.inputs.empty()) {
+    line << " inputs=[" << join(event.inputs) << "]";
+  }
+  if (!event.artifacts.empty()) {
+    line << " artifacts=[" << join(event.artifacts) << "]";
+  }
+  if (!event.error.ok()) {
+    line << " error=" << event.error.to_string();
+  }
+  if (!event.detail.empty()) {
+    line << " (" << event.detail << ")";
+  }
+  std::cout << text::printable(line.str()) << "\n";
+}
+
+void print_run_text(const fe::RunPlan& plan, const fe::PlanRunResult& result) {
+  std::cout << "run plan '" << text::printable(plan.name()) << "', run " << result.run_id << "\n";
+  const std::int64_t start = result.events.empty() ? 0 : result.events.front().time_ns;
+  for (const fe::RunEvent& event : result.events) {
+    print_event(event, start);
+  }
+  std::cout << "outcome: " << fe::run_outcome_name(result.outcome) << "\n";
+  if (!result.status.ok()) {
+    std::cout << "status: " << text::printable(result.status.to_string()) << "\n";
+  }
+  if (!result.cleanup_status.ok()) {
+    std::cout << "cleanup status: " << text::printable(result.cleanup_status.to_string()) << "\n";
+  }
+  for (const fe::PhaseResult& phase : result.phases) {
+    std::cout << "phase " << fe::phase_kind_name(phase.phase) << ": "
+              << fe::phase_state_name(phase.state) << " (" << phase.attempts
+              << (phase.attempts == 1 ? " attempt, " : " attempts, ") << phase.stats.activations
+              << " activations)\n";
+    for (const auto& [name, packets] : phase.outputs) {
+      std::cout << "  output " << text::printable(name) << ": " << packets.size() << " packets\n";
+      for (std::size_t i = 0; i < packets.size() && i < kMaxPacketsShown; ++i) {
+        std::cout << "    " << text::write_json(packet_json(*packets[i]), {0}) << "\n";
+      }
+      if (packets.size() > kMaxPacketsShown) {
+        std::cout << "    ...\n";
+      }
+    }
+  }
+}
+
+text::JsonValue run_json(const fe::RunPlan& plan, const fe::PlanRunResult& result) {
+  text::JsonValue out = text::JsonValue::object();
+  out.set("plan", text::JsonValue::string(plan.name()));
+  out.set("runId", text::JsonValue::unsigned_integer(result.run_id));
+  out.set("outcome", text::JsonValue::string(std::string(fe::run_outcome_name(result.outcome))));
+  out.set("status", text::JsonValue::string(result.status.to_string()));
+  out.set("cleanupStatus", text::JsonValue::string(result.cleanup_status.to_string()));
+  text::JsonValue events = text::JsonValue::array();
+  for (const fe::RunEvent& event : result.events) {
+    events.push_back(event_json(event));
+  }
+  out.set("events", std::move(events));
+  text::JsonValue phases = text::JsonValue::array();
+  for (const fe::PhaseResult& phase : result.phases) {
+    text::JsonValue item = text::JsonValue::object();
+    item.set("phase", text::JsonValue::string(std::string(fe::phase_kind_name(phase.phase))));
+    item.set("state", text::JsonValue::string(std::string(fe::phase_state_name(phase.state))));
+    item.set("attempts", text::JsonValue::unsigned_integer(phase.attempts));
+    item.set("status", text::JsonValue::string(phase.status.to_string()));
+    text::JsonValue outputs = text::JsonValue::object();
+    for (const auto& [name, packets] : phase.outputs) {
+      text::JsonValue list = text::JsonValue::array();
+      for (const fe::PacketRef& packet : packets) {
+        list.push_back(packet_json(*packet));
+      }
+      outputs.set(name, std::move(list));
+    }
+    item.set("outputs", std::move(outputs));
+    phases.push_back(std::move(item));
+  }
+  out.set("phases", std::move(phases));
+  return out;
+}
+
+int cmd_run(const Args& args, const fe::NodeRegistry& registry) {
+  std::string error;
+  const std::optional<Document> document = read_document(args, 1, error);
+  if (!document.has_value()) {
+    return args.positional.size() != 1 ? usage_error(error) : input_error(error);
+  }
+  std::optional<Inputs> inputs = load_inputs(args, error);
+  if (!inputs.has_value()) {
+    return input_error(error);
+  }
+  text::LoadOptions load;
+  load.registry = &registry;
+  load.read_file = reader_for(document->path);
+  fe::Result<fe::RunPlan> plan = text::load_run_plan(document->content, load);
+  if (!plan.ok()) {
+    std::cerr << document->path.string() << ": " << text::printable(plan.status().to_string())
+              << "\n";
+    return kFailed;
+  }
+  fe::EngineOptions engine_options;
+  fe::RunRequest request;
+  if (inputs->deployment.has_value()) {
+    engine_options.domains = inputs->deployment->domains;
+    engine_options.default_domain_workers = inputs->deployment->default_domain_workers;
+    request.deployment = inputs->deployment->profile;
+  }
+  if (inputs->run_config.has_value()) {
+    request.run_config = inputs->run_config->params;
+    request.inputs = inputs->run_config->inputs;
+  }
+  engine_options.secret_resolver = [](std::string_view name) -> fe::Result<std::string> {
+    const char* value = std::getenv(env_name(name).c_str());  // NOLINT(concurrency-mt-unsafe)
+    if (value == nullptr) {
+      return fe::not_found_error("secret '" + std::string(name) + "' is not set (" +
+                                 env_name(name) + ")");
+    }
+    return std::string(value);
+  };
+  fe::Result<std::unique_ptr<fe::Engine>> engine = fe::Engine::create(std::move(engine_options));
+  if (!engine.ok()) {
+    std::cerr << "engine: " << text::printable(engine.status().to_string()) << "\n";
+    return kFailed;
+  }
+  fe::Result<fe::PlanRunResult> result = (*engine)->run_plan(*plan, std::move(request));
+  if (!result.ok()) {
+    std::cerr << "run: " << text::printable(result.status().to_string()) << "\n";
+    return kFailed;
+  }
+  if (args.json()) {
+    print_json(run_json(*plan, *result));
+  } else {
+    print_run_text(*plan, *result);
+  }
+  return result->outcome == fe::RunOutcome::Succeeded ? kOk : kFailed;
+}
+
+// ---- types, capabilities ----
+
+std::string ports_text(const std::vector<fe::PortDescriptor>& ports) {
+  std::string out;
+  for (const fe::PortDescriptor& port : ports) {
+    out += (out.empty() ? "" : ",") + port.id;
+  }
+  return out.empty() ? "-" : out;
+}
+
+int cmd_types(const Args& args, const fe::NodeRegistry& registry) {
+  text::JsonValue list = text::JsonValue::array();
+  for (const std::string& id : registry.type_ids()) {
+    const fe::NodeDescriptor descriptor = *registry.descriptor(id);
+    if (args.json()) {
+      text::JsonValue item = text::JsonValue::object();
+      item.set("type", text::JsonValue::string(id));
+      item.set("version", text::JsonValue::string(descriptor.version.to_string()));
+      text::JsonValue params = text::JsonValue::array();
+      for (const fe::ParamSpec& spec : descriptor.params) {
+        params.push_back(text::JsonValue::string(spec.id));
+      }
+      item.set("params", std::move(params));
+      list.push_back(std::move(item));
+    } else {
+      std::cout << id << " " << descriptor.version.to_string()
+                << "  in: " << ports_text(descriptor.inputs)
+                << "  out: " << ports_text(descriptor.outputs) << "\n";
+    }
+  }
+  if (args.json()) {
+    print_json(list);
+  }
+  return kOk;
+}
+
+const char* platform_name() {
+#ifdef _WIN32
+  return "Windows";
+#elif defined(__ANDROID__)
+  return "Android";
+#elif defined(__APPLE__) && TARGET_OS_SIMULATOR
+  return "iOS Simulator";
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+  return "iOS";
+#elif defined(__APPLE__)
+  return "macOS";
+#elif defined(__linux__)
+  return "Linux";
+#else
+  return "unknown";
+#endif
+}
+
+const char* support(bool supported) {
+  return supported ? "supported" : "unsupported";
+}
+
+int cmd_capabilities(const Args& args) {
+  const fe::EngineCapabilities caps = fe::engine_capabilities();
+  if (args.json()) {
+    text::JsonValue out = text::JsonValue::object();
+    out.set("platform", text::JsonValue::string(platform_name()));
+    out.set("placementAutomatic", text::JsonValue::boolean(caps.placement_automatic));
+    out.set("placementPrefer", text::JsonValue::boolean(caps.placement_prefer));
+    out.set("placementRestrict", text::JsonValue::boolean(caps.placement_restrict));
+    out.set("cpuMetrics", text::JsonValue::boolean(caps.cpu_metrics));
+    print_json(out);
+  } else {
+    std::cout << "platform: " << platform_name() << "\n"
+              << "placement: automatic=" << support(caps.placement_automatic)
+              << " prefer=" << support(caps.placement_prefer)
+              << " restrict=" << support(caps.placement_restrict) << "\n"
+              << "cpu metrics: " << support(caps.cpu_metrics) << "\n";
+  }
+  return kOk;
+}
+
+int run(int argc, char** argv) {
+  std::string error;
+  const std::optional<Args> args = parse_args(argc, argv, error);
+  if (!args.has_value()) {
+    return usage_error(error);
+  }
+  const std::string& command = args->command;
+  if (command == "help" || command == "--help" || command == "-h") {
+    std::cout << kUsageText;
+    return kOk;
+  }
+  if (command == "version" || command == "--version") {
+    std::cout << "flowengine " << fe::kApiVersionMajor << "." << fe::kApiVersionMinor << "."
+              << fe::kApiVersionPatch << " (document schemaVersion " << text::kSchemaVersion
+              << ")\n";
+    return kOk;
+  }
+  fe::NodeRegistry registry;
+  const fe::Status registered = fe::reference_nodes::register_all(registry);
+  if (!registered.ok()) {
+    std::cerr << "flowengine: " << registered.to_string() << "\n";
+    return kFailed;
+  }
+  if (command == "validate") {
+    return cmd_validate(*args, registry);
+  }
+  if (command == "report") {
+    return cmd_report(*args, registry);
+  }
+  if (command == "diff") {
+    return cmd_diff(*args, registry);
+  }
+  if (command == "run") {
+    return cmd_run(*args, registry);
+  }
+  if (command == "types") {
+    return cmd_types(*args, registry);
+  }
+  if (command == "capabilities") {
+    return cmd_capabilities(*args);
+  }
+  return usage_error("unknown command '" + command + "'");
+}
+
+}  // namespace
+
+// NOLINTNEXTLINE(bugprone-exception-escape): an allocation failure may terminate the tool.
+int main(int argc, char** argv) {
+  return run(argc, argv);
+}

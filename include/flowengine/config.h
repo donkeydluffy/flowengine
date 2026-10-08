@@ -233,6 +233,14 @@ Status validate_param_specs(const std::vector<ParamSpec>& specs);
 // non-sensitive one never does. InvalidArgument / OutOfRange name the parameter.
 Status check_param(const ParamSpec& spec, const ParamValue& value);
 
+// The values a node instance's configuration starts from, before runtime transactions: for
+// every declared parameter the value of the highest of `run`, `deployment` and `graph` that
+// sets it, else its default (the override chain above); integers of Double parameters are
+// converted and SecretRefs are kept unresolved. InvalidArgument names a parameter no layer
+// sets. The values are not checked (see check_param()).
+Result<ParamSet> effective_params(const std::vector<ParamSpec>& specs, const ParamSet& graph,
+                                  const ParamSet& deployment, const ParamSet& run);
+
 // Cross-field and resource checks of a node type on its complete, resolved parameter set
 // (FR-CONFIG-003); secrets are resolved. Called after the schema checks when an instance
 // is created (Engine::instantiate) and in every transaction.

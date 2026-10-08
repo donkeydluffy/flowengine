@@ -8,11 +8,20 @@ add_library(fe_doctest_main OBJECT doctest_main.cpp)
 # SYSTEM keeps third-party warnings out of our -Wall/-Wpedantic/-Werror builds.
 target_include_directories(fe_doctest_main SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 target_compile_features(fe_doctest_main PUBLIC cxx_std_17)
+# doctest forward-declares std stream types unless told to include the standard headers;
+# recent MSVC standard libraries reject those declarations.
+target_compile_definitions(fe_doctest_main PRIVATE DOCTEST_CONFIG_USE_STD_HEADERS)
 
+# fe_add_test(name [libraries...]): links fe_core unless other libraries are given.
 function(fe_add_test name)
+  set(libraries ${ARGN})
+  if(NOT libraries)
+    set(libraries fe_core)
+  endif()
   add_executable(${name} ${name}.cpp $<TARGET_OBJECTS:fe_doctest_main>)
   target_include_directories(${name} SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
-  target_link_libraries(${name} PRIVATE fe_core)
+  target_link_libraries(${name} PRIVATE ${libraries})
+  target_compile_definitions(${name} PRIVATE DOCTEST_CONFIG_USE_STD_HEADERS)
   fe_set_warnings(${name})
   add_test(NAME ${name} COMMAND ${name})
 endfunction()
@@ -52,3 +61,90 @@ fe_add_test(config_test)
 fe_add_test(config_stress_test)
 fe_add_test(operation_test)
 fe_add_test(state_test)
+
+if(TARGET fe_reference_nodes)
+  fe_add_test(reference_nodes_test fe_reference_nodes)
+endif()
+
+# fe_text tests (optional module).
+if(TARGET fe_text)
+  function(fe_add_text_test name)
+    if(TARGET fe_reference_nodes)
+      fe_add_test(${name} fe_text fe_reference_nodes)
+      target_compile_definitions(${name} PRIVATE FE_TEST_REFERENCE_NODES=1)
+    else()
+      fe_add_test(${name} fe_text)
+    endif()
+    target_include_directories(${name} PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  endfunction()
+
+  fe_add_text_test(text_json_test)
+  fe_add_text_test(text_documents_test)
+  fe_add_text_test(text_validation_test)
+endif()
+
+# CLI tests (tools/cli): run the binary on fixtures and check exit codes and output through
+# cli/run_cli.cmake (portable; '|' separates arguments and expected regexes).
+if(TARGET fe_cli)
+  set(fe_examples ${PROJECT_SOURCE_DIR}/examples/basic_graph)
+  set(fe_cli_dir ${CMAKE_CURRENT_SOURCE_DIR}/cli)
+
+  # fe_add_cli_test(<name> <exit code> <args> [EXPECT <regexes>] [REJECT <regexes>])
+  function(fe_add_cli_test name code args)
+    cmake_parse_arguments(CLI "" "EXPECT;REJECT" "" ${ARGN})
+    set(command ${CMAKE_COMMAND} -DCLI=$<TARGET_FILE:fe_cli> "-DARGS=${args}"
+                -DEXPECT_CODE=${code} -DWORKDIR=${fe_cli_dir})
+    if(DEFINED CLI_EXPECT)
+      list(APPEND command "-DEXPECT_OUTPUT=${CLI_EXPECT}")
+    endif()
+    if(DEFINED CLI_REJECT)
+      list(APPEND command "-DREJECT_OUTPUT=${CLI_REJECT}")
+    endif()
+    list(APPEND command -P ${fe_cli_dir}/run_cli.cmake)
+    add_test(NAME cli_${name} COMMAND ${command})
+  endfunction()
+
+  set(basic_inputs
+      "--profile|${fe_examples}/basic_profile.json|--run-config|${fe_examples}/basic_run_config.json")
+
+  fe_add_cli_test(validate_graph 0 "validate|${fe_examples}/basic_graph.json"
+                  EXPECT "valid flowengine\\.graph" REJECT "error ")
+  fe_add_cli_test(validate_plan 0 "validate|${fe_examples}/basic_plan.json|${basic_inputs}"
+                  EXPECT "valid flowengine\\.runplan")
+  fe_add_cli_test(validate_errors 1 "validate|bad_graph.json"
+                  EXPECT "error graph\\.node-type \\$\\.nodes\\[1\\]\\.type|error graph\\.params \\$\\.nodes\\[0\\]\\.config|error graph\\.required-input \\$\\.nodes\\[3\\]|error params\\.missing-required|warning domain\\.unknown|4 errors, 1 warning")
+  fe_add_cli_test(validate_json 1 "validate|bad_graph.json|--format|json"
+                  EXPECT "\"code\": \"graph\\.node-type\"|\"path\": \"\\$\\.nodes\\[1\\]\\.type\"|\"errors\": 4")
+  fe_add_cli_test(validate_restrict_placement 1
+                  "validate|${fe_examples}/basic_graph.json|--profile|restrict_profile.json"
+                  EXPECT "error platform\\.placement-unsupported restrict_profile\\.json:\\$\\.executionDomains\\[0\\]\\.placement")
+  fe_add_cli_test(usage_missing_document 2 "validate" EXPECT "takes 1 document")
+  fe_add_cli_test(usage_unknown_command 2 "frobnicate" EXPECT "unknown command")
+  fe_add_cli_test(usage_bad_format 2 "validate|bad_graph.json|--format|xml" EXPECT "--format")
+  fe_add_cli_test(usage_unknown_option 2 "validate|bad_graph.json|--frob|1" EXPECT "unknown option")
+  fe_add_cli_test(missing_file 2 "validate|no_such_file.json" EXPECT "cannot read")
+  fe_add_cli_test(diff_identical 0 "diff|${fe_examples}/basic_graph.json|${fe_examples}/basic_graph.json"
+                  EXPECT "no differences")
+  fe_add_cli_test(diff_changed 1 "diff|${fe_examples}/basic_graph.json|basic_graph_changed.json"
+                  EXPECT "~ param +nodes\\[source\\]\\.config\\.count: 5 -> 7|~ domain +nodes\\[pass\\]\\.domain: \"\" -> \"io\"|\\+ node +nodes\\[extra\\]|\\+ edge +edges\\[add\\.out->extra\\.in\\]|\\+ edge +edges\\[fanout\\.b->add\\.b\\]\\.options|5 differences")
+  fe_add_cli_test(diff_json 1 "diff|${fe_examples}/basic_graph.json|basic_graph_changed.json|--format|json"
+                  EXPECT "\"differences\": 5|\"category\": \"domain\"|\"category\": \"param\"|\"category\": \"edge\"")
+  fe_add_cli_test(run_plan 0 "run|${fe_examples}/basic_plan.json|${basic_inputs}"
+                  EXPECT "RunStarted|PhaseSucceeded Main|RunFinished|outcome: Succeeded|output sum: 5 packets|\"value\":10")
+  fe_add_cli_test(run_plan_json 0 "run|${fe_examples}/basic_plan.json|--format|json"
+                  EXPECT "\"outcome\": \"Succeeded\"|\"kind\": \"RunFinished\"")
+  fe_add_cli_test(run_rejects_graph 1 "run|${fe_examples}/basic_graph.json"
+                  EXPECT "expected \"flowengine\\.runplan\"")
+  fe_add_cli_test(report_graph 0 "report|${fe_examples}/basic_graph.json"
+                  EXPECT "execution boundaries: none|potential copies:|queue budget: 96 packets|single-threaded bottlenecks:|non-hot-updatable parameters:|source\\.count \\(Cold, Run\\)")
+  fe_add_cli_test(report_json 0 "report|${fe_examples}/basic_plan.json|--format|json"
+                  EXPECT "\"nonHotParams\"|\"phases\": \\[\"Main\"\\]")
+  fe_add_cli_test(report_errors 1 "report|bad_graph.json" EXPECT "4 errors")
+  fe_add_cli_test(report_wrong_kind 2 "report|${fe_examples}/basic_profile.json"
+                  EXPECT "takes a graph or run plan document")
+  fe_add_cli_test(usage_queue_budget_overflow 2
+                  "validate|bad_graph.json|--queue-budget|99999999999999999999999999"
+                  EXPECT "--queue-budget must be a number")
+  fe_add_cli_test(capabilities 0 "capabilities" EXPECT "automatic=supported|restrict=unsupported")
+  fe_add_cli_test(types 0 "types" EXPECT "fe\\.ref\\.counter_source|fe\\.ref\\.file_sink")
+endif()

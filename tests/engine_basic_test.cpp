@@ -720,3 +720,41 @@ TEST_CASE("concurrent run_single_shot calls never overlap one run's Stop with th
   CHECK(starts.load() == completed.load());
   CHECK(stops.load() == completed.load());
 }
+
+TEST_CASE("domain and placement checks are available before an engine exists") {
+  CHECK(fe::engine_capabilities().placement_automatic);
+  CHECK_FALSE(fe::engine_capabilities().placement_restrict);
+  CHECK(fe::validate_execution_domain({"io", 2, false, 0, fe::PlacementMode::Automatic}).ok());
+  CHECK(fe::validate_execution_domain({"bad name", 1, false, 0, fe::PlacementMode::Automatic})
+            .code() == fe::StatusCode::InvalidArgument);
+  CHECK(fe::validate_execution_domain({"io", 0, false, 0, fe::PlacementMode::Automatic}).code() ==
+        fe::StatusCode::InvalidArgument);
+  CHECK(fe::validate_execution_domain({"io", 1, false, 0, fe::PlacementMode::Restrict}).code() ==
+        fe::StatusCode::Unimplemented);
+  CHECK(fe::default_domain_workers(3) == 3);
+  CHECK(fe::default_domain_workers(0) >= 2);
+  CHECK(fe::default_domain_workers(0) <= 8);
+
+  const std::vector<fe::ExecutionDomainOptions> domains = {
+      {"default", 2, false, 0, fe::PlacementMode::Automatic},
+      {"rt", 1, true, 0, fe::PlacementMode::Automatic}};
+  fe::NodeDescriptor blocking = describe("t.blocking", {"in"}, {});
+  blocking.may_block = true;
+  fe::NodeOptions on_rt;
+  on_rt.domain = "rt";
+  CHECK(fe::check_node_placement(blocking, {}, domains).ok());
+  CHECK(fe::check_node_placement(blocking, on_rt, domains).code() ==
+        fe::StatusCode::FailedPrecondition);
+  on_rt.allow_blocking_on_low_latency = true;
+  CHECK(fe::check_node_placement(blocking, on_rt, domains).ok());
+  fe::NodeOptions on_io;
+  on_io.domain = "io";
+  CHECK(fe::check_node_placement(blocking, on_io, domains).code() == fe::StatusCode::NotFound);
+  // A DedicatedThread node only needs a named domain to exist.
+  fe::NodeDescriptor dedicated =
+      describe("t.dedicated", {"in"}, {}, fe::Concurrency::dedicated_thread());
+  dedicated.may_block = true;
+  on_rt.allow_blocking_on_low_latency = false;
+  CHECK(fe::check_node_placement(dedicated, on_rt, domains).ok());
+  CHECK(fe::check_node_placement(dedicated, on_io, domains).code() == fe::StatusCode::NotFound);
+}

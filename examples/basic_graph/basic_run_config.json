@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "kind": "flowengine.runconfig",
+  "params": {
+    "source": {"count": 5, "start": 1}
+  }
+}

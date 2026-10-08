@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "kind": "flowengine.deployment",
+  "name": "local",
+  "executionDomains": [
+    {"name": "default", "workers": 2}
+  ]
+}

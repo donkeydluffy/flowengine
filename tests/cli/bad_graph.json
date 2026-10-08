@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "kind": "flowengine.graph",
+  "name": "bad_graph",
+  "nodes": [
+    {"id": "source", "type": "fe.ref.counter_source", "config": {"count": "five"}},
+    {"id": "ghost", "type": "fe.ref.nope"},
+    {"id": "sink", "type": "fe.ref.file_sink", "domain": "io"},
+    {"id": "add", "type": "fe.ref.add"}
+  ],
+  "edges": [
+    {"from": "source.out", "to": "sink.in"},
+    {"from": "source.out", "to": "ghost.in"},
+    {"from": "source.out", "to": "add.a"}
+  ]
+}

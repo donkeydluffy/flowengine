@@ -754,3 +754,36 @@ TEST_CASE("A Run applies deployment and run config layers to its phase graphs") 
   CHECK(failed->outcome == fe::RunOutcome::MainFailed);
   CHECK(failed->status.code() == fe::StatusCode::InvalidArgument);
 }
+
+TEST_CASE("effective_params resolves the layers the way instantiation does") {
+  fe::ParamSpec gain;
+  gain.id = "gain";
+  gain.type = fe::ParamType::Double;
+  gain.default_value = 1.0;
+  fe::ParamSpec mode;
+  mode.id = "mode";
+  mode.type = fe::ParamType::String;
+  fe::ParamSpec token;
+  token.id = "token";
+  token.type = fe::ParamType::String;
+  token.sensitive = true;
+  const std::vector<fe::ParamSpec> specs = {gain, mode, token};
+
+  fe::ParamSet graph;
+  graph.set("mode", fe::ParamValue{std::string("graph")})
+      .set("gain", fe::ParamValue{std::int64_t{2}});
+  fe::ParamSet deployment;
+  deployment.set("mode", fe::ParamValue{std::string("deployment")})
+      .set("token", fe::ParamValue{fe::SecretRef{"t"}});
+  fe::ParamSet run;
+  run.set("mode", fe::ParamValue{std::string("run")});
+  fe::Result<fe::ParamSet> values = fe::effective_params(specs, graph, deployment, run);
+  REQUIRE(values.ok());
+  CHECK(*values->get<std::string>("mode") == "run");
+  CHECK(*values->get<double>("gain") == 2.0);  // integer of a Double parameter converted
+  CHECK(values->get<fe::SecretRef>("token")->name == "t");  // kept unresolved
+
+  values = fe::effective_params(specs, {}, {}, {});
+  CHECK(values.status().code() == fe::StatusCode::InvalidArgument);
+  CHECK(values.status().message() == "parameter 'mode' has no default and no layer sets it");
+}

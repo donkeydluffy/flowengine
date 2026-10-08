@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "kind": "flowengine.runplan",
+  "name": "basic_plan",
+  "graphs": [
+    {"file": "basic_graph.json"}
+  ],
+  "phases": [
+    {"kind": "Main", "graph": "basic_graph", "options": {"mode": "FiniteBatch"}}
+  ]
+}

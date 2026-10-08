@@ -1,4 +1,5 @@
 // Node registry, descriptors and graph validation (FR-NODE-001..003, FR-GRAPH-001..005).
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -384,4 +385,153 @@ TEST_CASE("invalid graphs are rejected with a precise status") {
     fe::GraphBuilder builder("", registry);
     CHECK(build_status(builder).code() == fe::StatusCode::InvalidArgument);
   }
+}
+
+TEST_CASE("check() reports every problem and build() the first one") {
+  fe::NodeRegistry registry;
+  populate(registry);
+
+  SUBCASE("a valid graph has no issues") {
+    fe::GraphBuilder builder("g", registry);
+    builder.add_node("a", "t.source").add_node("b", "t.sink").connect({"a", "out"}, {"b", "in"});
+    CHECK(builder.check().empty());
+    CHECK(builder.build().ok());
+  }
+
+  SUBCASE("independent problems are all reported, consequences are not") {
+    fe::GraphBuilder builder("g", registry);
+    builder
+        .add_node("a", "t.source")            // node 0
+        .add_node("b", "t.nope")              // node 1: unknown type
+        .add_node("c", "t.pass")              // node 2
+        .add_node("x.y", "t.source")          // node 3: invalid id
+        .add_node("t", "t.text_sink")         // node 4
+        .add_node("s", "t.sink")              // node 5: required input never connected
+        .connect({"a", "out"}, {"c", "in"})   // edge 0
+        .connect({"a", "out"}, {"b", "in"})   // edge 1: skipped (b was not accepted)
+        .connect({"c", "nope"}, {"t", "in"})  // edge 2: unknown port
+        .connect({"c", "out"}, {"t", "in"})   // edge 3: incompatible types
+        .add_output("o", {"b", "out"});       // skipped (b was not accepted)
+    const std::vector<fe::GraphIssue> issues = builder.check();
+    REQUIRE(issues.size() == 5);
+    CHECK(issues[0].element == fe::GraphElement::Node);
+    CHECK(issues[0].index == 1);
+    CHECK(issues[0].check == fe::GraphCheck::NodeType);
+    CHECK(issues[0].status.code() == fe::StatusCode::NotFound);
+    CHECK(issues[1].index == 3);
+    CHECK(issues[1].check == fe::GraphCheck::NodeId);
+    CHECK(issues[2].element == fe::GraphElement::Edge);
+    CHECK(issues[2].index == 2);
+    CHECK(issues[2].check == fe::GraphCheck::PortRef);
+    CHECK(issues[3].index == 3);
+    CHECK(issues[3].check == fe::GraphCheck::PortType);
+    // t has failed incoming edges, so only s is checked for missing inputs.
+    CHECK(issues[4].element == fe::GraphElement::Node);
+    CHECK(issues[4].index == 5);
+    CHECK(issues[4].check == fe::GraphCheck::RequiredInput);
+    CHECK(issues[0].status == build_status(builder));
+  }
+
+  SUBCASE("a config problem keeps the node, so its edges are still checked") {
+    fe::NodeDescriptor gain = describe("t.gain", {"in"}, {"out"});
+    fe::ParamSpec spec;
+    spec.id = "gain";
+    spec.type = fe::ParamType::Double;
+    spec.default_value = 1.0;
+    gain.params.push_back(spec);
+    fe_test::add_type(registry, gain, {});
+    fe::NodeOptions bad;
+    bad.config.set("gain", fe::ParamValue{std::string("loud")}).set("other", fe::ParamValue{true});
+    fe::GraphBuilder builder("g", registry);
+    builder.add_node("a", "t.source")
+        .add_node("g", "t.gain", bad)
+        .add_node("b", "t.sink")
+        .connect({"a", "out"}, {"g", "in"})
+        .connect({"g", "out"}, {"b", "in"});
+    const std::vector<fe::GraphIssue> issues = builder.check();
+    REQUIRE(issues.size() == 1);
+    CHECK(issues[0].check == fe::GraphCheck::Params);
+    CHECK(issues[0].index == 1);
+  }
+
+  SUBCASE("cycles are reported only for a complete graph") {
+    fe::GraphBuilder builder("g", registry);
+    builder.add_node("p", "t.pass")
+        .add_node("q", "t.pass")
+        .connect({"p", "out"}, {"q", "in"})
+        .connect({"q", "out"}, {"p", "in"});
+    std::vector<fe::GraphIssue> issues = builder.check();
+    REQUIRE(issues.size() == 1);
+    CHECK(issues[0].element == fe::GraphElement::Graph);
+    CHECK(issues[0].check == fe::GraphCheck::Cycle);
+
+    builder.add_node("z", "t.nope");
+    issues = builder.check();
+    REQUIRE(issues.size() == 1);
+    CHECK(issues[0].check == fe::GraphCheck::NodeType);
+  }
+
+  SUBCASE("fan-in and budget problems name their node or the graph") {
+    fe::GraphBuilder builder("g", registry);
+    builder.add_node("a", "t.source")
+        .add_node("b", "t.source")
+        .add_node("s", "t.sink")
+        .add_node("j", "t.join")
+        .connect({"a", "out"}, {"s", "in"})
+        .connect({"b", "out"}, {"s", "in"})
+        .connect({"a", "out"}, {"j", "left"})
+        .connect({"b", "out"}, {"j", "right"})
+        .set_matcher_budget({2, 0});
+    const std::vector<fe::GraphIssue> issues = builder.check();
+    REQUIRE(issues.size() == 2);
+    CHECK(issues[0].check == fe::GraphCheck::FanIn);
+    CHECK(issues[0].index == 2);
+    CHECK(issues[1].check == fe::GraphCheck::MatcherBudget);
+    CHECK(issues[1].element == fe::GraphElement::Graph);
+    CHECK(fe::graph_check_name(fe::GraphCheck::FanIn) == "FanIn");
+    CHECK(fe::graph_element_name(fe::GraphElement::Edge) == "Edge");
+  }
+}
+
+TEST_CASE("edge defaults follow the stricter end") {
+  fe::PortDescriptor preview = fe::PortDescriptor::of("p");
+  preview.traffic_class = fe::TrafficClass::Preview;
+  fe::PortDescriptor control = fe::PortDescriptor::of("c");
+  control.traffic_class = fe::TrafficClass::Control;
+  const fe::PortDescriptor data = fe::PortDescriptor::of("d");
+  CHECK(fe::EdgeOptions::defaults_for(preview, data).policy == fe::QueueFullPolicy::LatestOnly);
+  CHECK(fe::EdgeOptions::defaults_for(preview, control).policy == fe::QueueFullPolicy::Block);
+  CHECK(fe::EdgeOptions::defaults_for(preview, control).max_packets == 64);
+  CHECK(fe::EdgeOptions::defaults_for(data, data).max_packets == 16);
+}
+
+TEST_CASE("check(): a rejected duplicate ID or a bad binding hides no other problem") {
+  fe::NodeRegistry registry;
+  populate(registry);
+  // The second "a" is rejected; edges naming "a" still resolve to the accepted one.
+  for (const bool bad_first : {false, true}) {
+    fe::GraphBuilder builder("g", registry);
+    if (bad_first) {
+      builder.add_node("a", "t.nope").add_node("a", "t.pass");
+    } else {
+      builder.add_node("a", "t.pass").add_node("a", "t.nope");
+    }
+    builder.add_node("s", "t.source").connect({"a", "out"}, {"a", "bogus"});
+    const std::vector<fe::GraphIssue> issues = builder.check();
+    INFO(bad_first);
+    const bool port_ref = std::any_of(issues.begin(), issues.end(), [](const fe::GraphIssue& i) {
+      return i.check == fe::GraphCheck::PortRef;
+    });
+    CHECK(port_ref);
+  }
+  // A bad graph input binding does not turn off the cycle check.
+  fe::GraphBuilder cyclic("g", registry);
+  cyclic.add_node("p", "t.pass")
+      .add_node("q", "t.pass")
+      .connect({"p", "out"}, {"q", "in"})
+      .connect({"q", "out"}, {"p", "in"})
+      .add_input("bad name", {"p", "in"});
+  const std::vector<fe::GraphIssue> issues = cyclic.check();
+  CHECK(std::any_of(issues.begin(), issues.end(),
+                    [](const fe::GraphIssue& i) { return i.check == fe::GraphCheck::Cycle; }));
 }
