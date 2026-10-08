@@ -93,9 +93,6 @@ class Metadata {
   bool erase(std::string_view key) noexcept;
   std::size_t size() const noexcept { return entries_.size(); }
   bool empty() const noexcept { return entries_.empty(); }
-  const std::vector<std::pair<std::string, MetadataValue>>& entries() const noexcept {
-    return entries_;
-  }
 
  private:
   Status set(std::string_view key, MetadataValue value);
@@ -120,7 +117,6 @@ class Packet {
   std::size_t payload_count() const noexcept { return payloads_.size(); }
   // Precondition: index < payload_count().
   const BufferView& payload(std::size_t index) const noexcept { return payloads_[index]; }
-  const std::vector<BufferView>& payloads() const noexcept { return payloads_; }
   void clear_payloads() noexcept { payloads_.clear(); }
 
   bool has_flag(PacketFlags flag) const noexcept { return fe::has_flag(header_.flags, flag); }

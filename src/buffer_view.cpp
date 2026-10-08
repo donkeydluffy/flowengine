@@ -65,6 +65,14 @@ Status validate_layout(const ViewLayout& layout) {
   if (!compute_span(layout, span)) {
     return invalid_argument_error("view layout span overflows");
   }
+  // Strides may be 0 (broadcast), so the span does not bound the element count; check it
+  // separately so element_count() * element_size (the packed copy size) cannot wrap.
+  std::size_t packed_bytes = layout.element_size;
+  for (std::uint32_t axis = 0; axis < layout.rank; ++axis) {
+    if (!checked_mul(packed_bytes, layout.dims[axis], packed_bytes)) {
+      return invalid_argument_error("view layout element count overflows");
+    }
+  }
   return {};
 }
 
@@ -245,10 +253,12 @@ Result<BufferView> BufferView::roi(std::initializer_list<std::size_t> origin,
   const std::size_t* e = extent.begin();
   for (std::uint32_t axis = 0; axis < layout_.rank; ++axis) {
     std::size_t end = 0;
-    if (!checked_add(o[axis], e[axis], end) || end > layout_.dims[axis]) {
+    // origin < dims (even for a zero extent) keeps origin * stride within the parent span.
+    if (o[axis] >= layout_.dims[axis] || !checked_add(o[axis], e[axis], end) ||
+        end > layout_.dims[axis]) {
       return out_of_range_error("roi exceeds view dims on axis " + std::to_string(axis));
     }
-    start += o[axis] * layout_.strides[axis];  // Bounded by the validated parent span.
+    start += o[axis] * layout_.strides[axis];  // <= (dims - 1) * stride <= parent span
     layout.dims[axis] = e[axis];
   }
   BufferView view = *this;

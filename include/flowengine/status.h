@@ -145,7 +145,9 @@ class [[nodiscard]] Result {
 #define FE_DETAIL_CONCAT(a, b) FE_DETAIL_CONCAT_INNER(a, b)
 
 // Evaluates `expr` (a Result<T>); on error returns its Status, otherwise move-assigns the
-// value to `lhs` (which may be a declaration such as `auto x`).
+// value to `lhs` (which may be a declaration such as `auto x`). Expands to several
+// statements: use it only at block scope (not as the body of an unbraced if/else) and at
+// most once per source line.
 #define FE_ASSIGN_OR_RETURN(lhs, expr) \
   FE_DETAIL_ASSIGN_OR_RETURN(FE_DETAIL_CONCAT(fe_result_tmp_, __LINE__), lhs, expr)
 

@@ -25,27 +25,36 @@ STANDARD_HEADERS = frozenset(
     """.split()
 )
 
-INCLUDE_RE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]')
+# The only accepted include form: one literal header per line, optional trailing comment.
+INCLUDE_RE = re.compile(r'^\s*#\s*include\s*(<([^<>"]+)>|"([^<>"]+)")\s*(//.*)?$')
+# Anything that looks like an include directive (including #include_next, macro includes,
+# comments before the directive, or line continuations) must match INCLUDE_RE exactly.
+INCLUDE_LIKE_RE = re.compile(r'#\s*include')
 
 
 def check_file(path: pathlib.Path, include_root: pathlib.Path) -> list[str]:
     errors = []
     rel = path.relative_to(include_root.parent)
+    flowengine_root = (include_root / "flowengine").resolve()
     for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not INCLUDE_LIKE_RE.search(line):
+            continue
         match = INCLUDE_RE.match(line)
         if not match:
+            errors.append(f"{rel}:{lineno}: unsupported include form: {line.strip()}")
             continue
-        delimiter, header = match.groups()
-        if delimiter == "<" and header in STANDARD_HEADERS:
+        _, system_header, quoted_header = match.groups()[:3]
+        if system_header is not None:
+            if system_header not in STANDARD_HEADERS:
+                errors.append(f"{rel}:{lineno}: <{system_header}> is not a C++ standard header")
             continue
-        if delimiter == '"' and header.startswith("flowengine/"):
-            if not (include_root / header).is_file():
-                errors.append(f"{rel}:{lineno}: missing flowengine header '{header}'")
-            continue
-        errors.append(
-            f"{rel}:{lineno}: {delimiter}{header}{'>' if delimiter == '<' else delimiter} is not a C++ standard header or a "
-            '"flowengine/..." header'
-        )
+        target = (include_root / quoted_header).resolve()
+        if not quoted_header.startswith("flowengine/") or not target.is_relative_to(
+            flowengine_root
+        ):
+            errors.append(f'{rel}:{lineno}: "{quoted_header}" is not a "flowengine/..." header')
+        elif not target.is_file():
+            errors.append(f'{rel}:{lineno}: missing flowengine header "{quoted_header}"')
     return errors
 
 

@@ -155,3 +155,50 @@ TEST_CASE("copy_payload packs an ROI and records an explicit copy") {
   CHECK(stats.snapshot().copies == 2);
   CHECK(stats.snapshot().bytes_copied == 13);
 }
+
+TEST_CASE("broadcast (zero-stride) layouts are allowed but element counts may not overflow") {
+  // Regression: a zero stride keeps the span tiny, so an overflowing element count used to
+  // pass validation and make copy_payload allocate a wrapped (too small) size.
+  CHECK(fe::ViewLayout::strided({SIZE_MAX, SIZE_MAX}, {0, 0}, 1).status().code() ==
+        fe::StatusCode::InvalidArgument);
+  CHECK(fe::ViewLayout::strided({(SIZE_MAX / 2) + 1, 2}, {0, 0}, 1).status().code() ==
+        fe::StatusCode::InvalidArgument);
+
+  fe::CopyStats stats;
+  const fe::BufferPool pool = fe_test::make_pool(64, 2, &stats);
+  const fe::BufferHandle value = fe_test::make_filled(pool, 2);  // bytes {0, 1}
+  fe::Result<fe::ViewLayout> broadcast = fe::ViewLayout::strided({4}, {0}, 2);
+  REQUIRE(broadcast.ok());
+  CHECK(broadcast->span_bytes() == 2);
+  fe::Result<fe::BufferView> view = fe::BufferView(value).with_layout(*broadcast);
+  REQUIRE(view.ok());
+  fe::Result<fe::BufferHandle> packed = fe::copy_payload(*view, pool);
+  REQUIRE(packed.ok());
+  REQUIRE(packed->size() == 8);
+  for (std::size_t i = 0; i < 8; ++i) {
+    CHECK(packed->data()[i] == static_cast<std::byte>(i % 2));
+  }
+}
+
+TEST_CASE("roi origin must lie inside the parent even for an empty extent") {
+  // Regression: origin == dims with extent 0, or a dims == 1 axis with a huge stride, used
+  // to place the view offset past (or wrapped around) the buffer.
+  const fe::BufferPool pool = fe_test::make_pool(64, 1);
+  const fe::BufferView whole(fe_test::make_filled(pool, 64));
+
+  fe::Result<fe::ViewLayout> rows = fe::ViewLayout::strided({2, 4}, {40, 1}, 1);
+  REQUIRE(rows.ok());
+  fe::Result<fe::BufferView> shaped = whole.with_layout(*rows);
+  REQUIRE(shaped.ok());
+  CHECK(shaped->roi({2, 0}, {0, 4}).status().code() == fe::StatusCode::OutOfRange);
+  fe::Result<fe::BufferView> empty = shaped->roi({1, 0}, {0, 4});
+  REQUIRE(empty.ok());
+  CHECK(empty->length() == 0);
+  CHECK(empty->offset() + empty->length() <= whole.length());
+
+  fe::Result<fe::ViewLayout> single = fe::ViewLayout::strided({1, 4}, {SIZE_MAX, 1}, 1);
+  REQUIRE(single.ok());
+  fe::Result<fe::BufferView> single_view = whole.with_layout(*single);
+  REQUIRE(single_view.ok());
+  CHECK(single_view->roi({1, 0}, {0, 4}).status().code() == fe::StatusCode::OutOfRange);
+}

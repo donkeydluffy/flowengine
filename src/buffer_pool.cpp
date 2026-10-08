@@ -208,7 +208,7 @@ Result<BufferBlock*> PoolCore::acquire(std::size_t size) {
   }
   ++classes_[class_index].in_use;
   ++acquisitions_;
-  block->size = size;
+  block->size.store(size, std::memory_order_relaxed);
   block->refs.store(1, std::memory_order_relaxed);
   if constexpr (kBufferTracking) {
     block->acquired_at_ns = now_ns();
@@ -259,7 +259,7 @@ void PoolCore::recycle(BufferBlock* block) noexcept {
       block->live_prev = nullptr;
       block->live_next = nullptr;
     }
-    block->size = 0;
+    block->size.store(0, std::memory_order_relaxed);
     block->next_free = size_class.free_list;
     size_class.free_list = block;
   }
@@ -303,7 +303,7 @@ void PoolCore::report_leaks() const noexcept {
       if (total < kMaxReported) {
         OutstandingBuffer& entry = reported[total];
         entry.buffer_id = block->id;
-        entry.size = block->size;
+        entry.size = block->size.load(std::memory_order_relaxed);
         entry.use_count = block->refs.load(std::memory_order_relaxed);
         entry.held_ns = now - block->acquired_at_ns;
       }
@@ -358,7 +358,7 @@ BufferTrackingReport PoolCore::tracking_report() const {
   for (const BufferBlock* block = live_head_; block != nullptr; block = block->live_next) {
     OutstandingBuffer entry;
     entry.buffer_id = block->id;
-    entry.size = block->size;
+    entry.size = block->size.load(std::memory_order_relaxed);
     entry.capacity = block->capacity;
     entry.use_count = block->refs.load(std::memory_order_relaxed);
     entry.held_ns = now - block->acquired_at_ns;

@@ -15,13 +15,14 @@
 namespace fe::detail {
 
 // Header placed at the start of every pooled allocation; the payload follows it at
-// `data`. Fields other than `refs` are owned by the pool and changed only under its mutex
-// or while the block is exclusively held.
+// `data`. Fields other than `refs` and `size` are owned by the pool and changed only under
+// its mutex or while the block is exclusively held. `size` is atomic (relaxed) because a
+// lease may resize while debug tracking reads it from another thread.
 struct BufferBlock {
   std::atomic<std::uint32_t> refs{0};
   std::uint32_t size_class = 0;
   std::size_t capacity = 0;
-  std::size_t size = 0;
+  std::atomic<std::size_t> size{0};
   std::byte* data = nullptr;
   PoolCore* pool = nullptr;
   std::uint64_t id = 0;

@@ -81,3 +81,23 @@ TEST_CASE("last release on any thread recycles the buffer; acquire races stay bo
   CHECK(stats.acquisitions + static_cast<std::uint64_t>(exhausted.load()) ==
         static_cast<std::uint64_t>(kThreads) * kRounds);
 }
+
+TEST_CASE("resizing a lease while tracking reports are taken is race-free") {
+  // Regression (TSan, FE_DEBUG_BUFFER_TRACKING): BufferBlock::size was written by
+  // WritableLease::resize without synchronization while tracking_report() read it.
+  const fe::BufferPool pool = fe_test::make_pool(256, 1);
+  fe::Result<fe::WritableLease> lease = pool.acquire(16);
+  REQUIRE(lease.ok());
+  std::atomic<bool> done{false};
+  std::thread reporter([&pool, &done] {
+    while (!done.load()) {
+      const fe::BufferTrackingReport report = pool.tracking_report();
+      CHECK(report.outstanding.size() == (report.enabled ? 1U : 0U));
+    }
+  });
+  for (std::size_t i = 0; i < 20000; ++i) {
+    CHECK(lease->resize(i % 256).ok());
+  }
+  done.store(true);
+  reporter.join();
+}

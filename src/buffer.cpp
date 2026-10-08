@@ -75,7 +75,7 @@ const std::byte* BufferHandle::data() const noexcept {
 }
 
 std::size_t BufferHandle::size() const noexcept {
-  return block_ != nullptr ? block_->size : 0;
+  return block_ != nullptr ? block_->size.load(std::memory_order_relaxed) : 0;
 }
 
 std::size_t BufferHandle::capacity() const noexcept {
@@ -130,11 +130,12 @@ Result<WritableLease> WritableLease::acquire(BufferHandle& handle, WritePolicy p
                                      " is shared; exclusive write access denied");
   }
   detail::PoolCore* pool = source->pool;
-  FE_ASSIGN_OR_RETURN(detail::BufferBlock * copy, pool->acquire(source->size));
-  if (source->size != 0) {
-    std::memcpy(copy->data, source->data, source->size);
+  const std::size_t size = source->size.load(std::memory_order_relaxed);
+  FE_ASSIGN_OR_RETURN(detail::BufferBlock * copy, pool->acquire(size));
+  if (size != 0) {
+    std::memcpy(copy->data, source->data, size);
   }
-  pool->copy_stats().record(CopyReason::CopyOnWrite, source->size);
+  pool->copy_stats().record(CopyReason::CopyOnWrite, size);
   handle.reset();
   return WritableLease(copy);
 }
@@ -148,7 +149,7 @@ const std::byte* WritableLease::data() const noexcept {
 }
 
 std::size_t WritableLease::size() const noexcept {
-  return block_ != nullptr ? block_->size : 0;
+  return block_ != nullptr ? block_->size.load(std::memory_order_relaxed) : 0;
 }
 
 std::size_t WritableLease::capacity() const noexcept {
@@ -171,7 +172,7 @@ Status WritableLease::resize(std::size_t size) {
     return out_of_range_error("resize to " + std::to_string(size) + " exceeds capacity " +
                               std::to_string(block_->capacity));
   }
-  block_->size = size;
+  block_->size.store(size, std::memory_order_relaxed);
   return {};
 }
 
