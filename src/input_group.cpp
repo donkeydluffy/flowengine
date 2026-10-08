@@ -547,7 +547,8 @@ InputGroupSpec implicit_input_group(const NodeDescriptor& descriptor) {
   InputGroupSpec spec;
   spec.id = std::string(kDefaultInputGroup);
   spec.config = InputGroupConfig::zip_by_order();
-  spec.config.epoch_rule = EpochRule::Ignore;
+  // FR-MATCH-022: normal inputs require the same Config Epoch by default.
+  spec.config.epoch_rule = EpochRule::SameConfigEpoch;
   spec.config.max_bytes = 0;
   spec.config.max_packets = std::max<std::size_t>(1, descriptor.inputs.size());
   for (const PortDescriptor& port : descriptor.inputs) {

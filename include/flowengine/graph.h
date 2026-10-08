@@ -147,8 +147,12 @@ enum class ActivationTimeoutPolicy : std::uint8_t {
 struct NodeOptions {
   // Execution domain name (FR-EXEC-001); empty selects the "default" domain.
   std::string domain;
-  // Parameters passed to Node::configure.
+  // Free-form parameters passed to Node::configure unchecked (NodeConfig::params).
   Metadata params;
+  // Graph Revision values of the type's declared parameters (NodeDescriptor::params, the
+  // "Graph" layer of the override chain, flowengine/config.h); checked against the schema
+  // by GraphBuilder::build().
+  ParamSet config;
   // Activation priority within the domain (higher runs first).
   std::int32_t priority = 0;
   // Allows a node that declares may_block to run on a low-latency domain (FR-SCHED-006).
@@ -237,14 +241,16 @@ class GraphRevision {
 
 // Builds a GraphRevision. Calls record the graph; build() validates it as a whole and
 // reports the first problem with a precise Status:
-//   NotFound        unknown node type, node, port or Input Group
+//   NotFound        unknown node type, node, port or Input Group, or a NodeOptions::config
+//                   entry the type does not declare
 //   AlreadyExists   duplicate node ID, edge, or graph input/output name
 //   InvalidArgument bad identifier, incompatible port types/schemas/memory domains,
 //                   undeclared fan-in, unconnected required input, invalid edge options,
 //                   dropping policy on a Control/State port, invalid Input Group
 //                   configuration (unsupported matcher, value outside the declared
 //                   limits, inconsistent roles/fields/policies), or a cycle (feedback
-//                   loops, FR-GRAPH-010, are not supported in this release)
+//                   loops, FR-GRAPH-010, are not supported in this release), or a
+//                   NodeOptions::config value that fails check_param()
 //   ResourceExhausted group buffer bounds exceeding the node or graph MatcherBudget
 class GraphBuilder {
  public:

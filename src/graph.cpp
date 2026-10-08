@@ -16,6 +16,7 @@
 #include "flowengine/node_registry.h"
 #include "flowengine/status.h"
 
+#include "internal/config_resolve.h"
 #include "internal/graph_data.h"
 #include "internal/identifiers.h"
 #include "internal/input_group_config.h"
@@ -565,6 +566,9 @@ Status GraphBuilder::add_nodes(detail::Validator& validator) const {
       node.descriptor = std::move(descriptor).value();
       factory = std::move(registered).value();
     }
+    // Graph-layer parameter values must be declared and pass the schema.
+    FE_RETURN_IF_ERROR(detail::check_layer(node.descriptor.params, node.options.config,
+                                           validator.prefix() + "node '" + pending.id + "'"));
     FE_RETURN_IF_ERROR(validator.add_node(std::move(node), std::move(factory)));
   }
   return {};

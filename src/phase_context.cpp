@@ -123,7 +123,7 @@ Status PhaseServices::set_value(std::string_view key, MetadataValue value) {
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node, then artifact name.
 Status PhaseServices::publish_artifact(std::string_view node, std::string_view name,
-                                       BufferView data) {
+                                       BufferView data, std::uint64_t config_epoch) {
   const ArtifactDecl* decl = find_artifact_decl(name);
   if (decl == nullptr) {
     return not_found_error("phase " + std::string(phase_kind_name(setup_.phase)) +
@@ -142,13 +142,15 @@ Status PhaseServices::publish_artifact(std::string_view node, std::string_view n
   if (memory_.find(name) != memory_.end()) {
     return {StatusCode::AlreadyExists, "artifact '" + std::string(name) + "' is already published"};
   }
-  memory_.emplace(std::string(name), MemoryCandidate{std::string(node), std::move(data), checksum});
+  memory_.emplace(std::string(name),
+                  MemoryCandidate{std::string(node), std::move(data), checksum, config_epoch});
   return {};
 }
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node, then artifact name.
 Result<std::string> PhaseServices::create_file_artifact(std::string_view node,
-                                                        std::string_view name) {
+                                                        std::string_view name,
+                                                        std::uint64_t config_epoch) {
   const ArtifactDecl* decl = find_artifact_decl(name);
   if (decl == nullptr) {
     return not_found_error("phase " + std::string(phase_kind_name(setup_.phase)) +
@@ -178,7 +180,8 @@ Result<std::string> PhaseServices::create_file_artifact(std::string_view node,
                            phase_dir_name(setup_.phase) + "-a" + std::to_string(setup_.attempt) +
                            "-" + std::string(name) + ".tmp";
   std::string path = (staging / file).string();
-  files_.emplace(std::string(name), FileCandidate{std::string(node), path, false, 0, 0});
+  files_.emplace(std::string(name),
+                 FileCandidate{std::string(node), path, false, 0, 0, config_epoch});
   return path;
 }
 
@@ -284,7 +287,8 @@ Status PhaseServices::validate() {
   return {};
 }
 
-ArtifactInfo PhaseServices::base_info(const ArtifactDecl& decl, const std::string& node) const {
+ArtifactInfo PhaseServices::base_info(const ArtifactDecl& decl, const std::string& node,
+                                      std::uint64_t config_epoch) const {
   ArtifactInfo info;
   info.name = decl.name;
   info.type = decl.type;
@@ -294,6 +298,7 @@ ArtifactInfo PhaseServices::base_info(const ArtifactDecl& decl, const std::strin
   info.attempt = setup_.attempt;
   info.producer_node = node;
   info.storage = decl.storage;
+  info.config_epoch = config_epoch;
   return info;
 }
 
@@ -303,7 +308,8 @@ Result<StagedOutputs> PhaseServices::stage(CatalogCore& catalog) {
   staged.values = values_;
   for (const auto& entry : memory_) {
     auto data = std::make_shared<ArtifactData>();
-    data->info = base_info(*find_artifact_decl(entry.first), entry.second.node);
+    data->info =
+        base_info(*find_artifact_decl(entry.first), entry.second.node, entry.second.config_epoch);
     data->info.id = catalog.reserve_id();
     data->info.uri = "memory://run-" + std::to_string(setup_.run_id) + "/" +
                      phase_dir_name(setup_.phase) + "/" + entry.first;
@@ -339,7 +345,8 @@ Result<StagedOutputs> PhaseServices::stage(CatalogCore& catalog) {
       }
       staged_files_.push_back(final_path);
       auto data = std::make_shared<ArtifactData>();
-      data->info = base_info(*find_artifact_decl(entry.first), entry.second.node);
+      data->info =
+          base_info(*find_artifact_decl(entry.first), entry.second.node, entry.second.config_epoch);
       data->info.id = catalog.reserve_id();
       data->info.uri = final_path;
       data->info.size = digest.size;
@@ -472,15 +479,16 @@ Status PhaseContext::set_value(std::string_view key, MetadataValue value) {
 }
 
 Status PhaseContext::publish_artifact(std::string_view name, BufferView data) {
-  return services_ != nullptr ? services_->publish_artifact(node_, name, std::move(data))
-                              : no_phase();
+  return services_ != nullptr
+             ? services_->publish_artifact(node_, name, std::move(data), config_epoch_)
+             : no_phase();
 }
 
 Result<std::string> PhaseContext::create_file_artifact(std::string_view name) {
   if (services_ == nullptr) {
     return no_phase();
   }
-  return services_->create_file_artifact(node_, name);
+  return services_->create_file_artifact(node_, name, config_epoch_);
 }
 
 Status PhaseContext::publish_file_artifact(std::string_view name) {
@@ -510,7 +518,7 @@ Status PhaseContext::set_output_location(std::string location) {
 // ---- Node contexts ----
 
 PhaseContext LifecycleContext::phase() const noexcept {
-  return detail::PhaseAccess::make(phase_, instance_id_);
+  return detail::PhaseAccess::make(phase_, instance_id_, config().epoch);
 }
 
 }  // namespace fe

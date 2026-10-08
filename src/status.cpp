@@ -43,6 +43,10 @@ std::string_view status_code_name(StatusCode code) noexcept {
       return "Unavailable";
     case StatusCode::DataLoss:
       return "DataLoss";
+    case StatusCode::EpochConflict:
+      return "EpochConflict";
+    case StatusCode::RequiresNewGraphRevision:
+      return "RequiresNewGraphRevision";
   }
   return "Unknown";
 }

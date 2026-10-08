@@ -89,6 +89,19 @@ void MatcherBudgetPool::release(const MatcherBudget& demand) noexcept {
   used_.max_bytes -= std::min(used_.max_bytes, demand.max_bytes);
 }
 
+std::int64_t activation_timeout(const NodeOptions& options, ActivationKind kind) noexcept {
+  switch (kind) {
+    case ActivationKind::Flush:
+      return options.lifecycle.flush_ns > 0 ? options.lifecycle.flush_ns
+                                            : options.activation_timeout_ns;
+    case ActivationKind::Snapshot:
+      return 0;  // bounded by CheckpointRequest::timeout_ns instead
+    case ActivationKind::Process:
+      break;
+  }
+  return options.activation_timeout_ns;
+}
+
 void execute_activation(const std::shared_ptr<ActivationState>& state) {
   const std::shared_ptr<InstanceCore> instance = state->instance;
   instance->execute(state);
@@ -97,9 +110,11 @@ void execute_activation(const std::shared_ptr<ActivationState>& state) {
 // ---- Construction ----
 
 InstanceCore::InstanceCore(GraphRevision graph, EngineEnvironment environment,
-                           std::shared_ptr<PhaseServices> services)
+                           std::shared_ptr<PhaseServices> services, InstanceOptions options)
     : graph_(std::move(graph)),
       environment_(std::move(environment)),
+      options_(std::move(options)),
+      store_(options_.state_store != nullptr ? options_.state_store : environment_.state_store),
       services_(std::move(services)),
       serial_(next_instance_serial()),
       end_of_stream_(std::make_shared<const Packet>(make_end_of_stream())) {}
@@ -113,39 +128,69 @@ InstanceCore::~InstanceCore() {
   }
 }
 
-Result<std::shared_ptr<InstanceCore>> InstanceCore::create(
-    const GraphRevision& graph, EngineEnvironment environment,
-    std::shared_ptr<PhaseServices> services) {
+Result<std::shared_ptr<InstanceCore>> InstanceCore::create(const GraphRevision& graph,
+                                                           EngineEnvironment environment,
+                                                           std::shared_ptr<PhaseServices> services,
+                                                           InstanceOptions options) {
   std::shared_ptr<InstanceCore> core(
-      new InstanceCore(graph, std::move(environment), std::move(services)));
+      new InstanceCore(graph, std::move(environment), std::move(services), std::move(options)));
   const GraphData& data = GraphAccess::data(graph);
+  // A restore is validated before anything is reserved or created.
+  std::unique_ptr<Manifest> manifest;
+  FE_RETURN_IF_ERROR(core->read_restore_manifest(manifest));
   FE_RETURN_IF_ERROR(core->reserve_matcher_budget());
-  for (std::size_t i = 0; i < data.nodes.size(); ++i) {
-    FE_RETURN_IF_ERROR(core->add_user_node(data.nodes[i], data.factories[i]));
+  FE_RETURN_IF_ERROR(core->build_nodes(data));
+  FE_RETURN_IF_ERROR(core->setup_config(manifest.get()));
+  if (manifest != nullptr) {
+    FE_RETURN_IF_ERROR(core->load_restore(*manifest));
   }
-  for (const GraphPortBinding& binding : data.inputs) {
-    core->input_nodes_.push_back(core->nodes_.size());
-    core->add_internal_node(NodeRole::GraphInput, binding.name);
-  }
-  for (const GraphPortBinding& binding : data.outputs) {
-    core->output_nodes_.push_back(core->nodes_.size());
-    core->add_internal_node(NodeRole::GraphOutput, binding.name);
-  }
-
-  core->wire_edges(data);
-  FE_RETURN_IF_ERROR(core->finish_nodes(data));
-  core->order_ = core->input_nodes_;
-  core->order_.insert(core->order_.end(), data.topological_order.begin(),
-                      data.topological_order.end());
-  core->order_.insert(core->order_.end(), core->output_nodes_.begin(), core->output_nodes_.end());
-
   FE_RETURN_IF_ERROR(core->run_lifecycle_setup());
-  for (const auto& node : core->nodes_) {
+  core->start_dedicated_domains();
+  return core;
+}
+
+void InstanceCore::start_dedicated_domains() {
+  for (const auto& node : nodes_) {
     if (node->dedicated) {
       node->domain->start();
     }
   }
-  return core;
+}
+
+Status InstanceCore::build_nodes(const GraphData& data) {
+  for (std::size_t i = 0; i < data.nodes.size(); ++i) {
+    FE_RETURN_IF_ERROR(add_user_node(data.nodes[i], data.factories[i]));
+  }
+  for (const GraphPortBinding& binding : data.inputs) {
+    input_nodes_.push_back(nodes_.size());
+    add_internal_node(NodeRole::GraphInput, binding.name);
+  }
+  for (const GraphPortBinding& binding : data.outputs) {
+    output_nodes_.push_back(nodes_.size());
+    add_internal_node(NodeRole::GraphOutput, binding.name);
+  }
+  wire_edges(data);
+  FE_RETURN_IF_ERROR(finish_nodes(data));
+  order_ = input_nodes_;
+  order_.insert(order_.end(), data.topological_order.begin(), data.topological_order.end());
+  order_.insert(order_.end(), output_nodes_.begin(), output_nodes_.end());
+  return {};
+}
+
+Status InstanceCore::read_restore_manifest(std::unique_ptr<Manifest>& manifest) const {
+  if (options_.restore_from.empty()) {
+    return {};
+  }
+  if (store_ == nullptr) {
+    return failed_precondition_error("graph '" + graph_.name() + "': restore needs a state store");
+  }
+  Result<Manifest> read = read_manifest(*store_, options_.restore_from);
+  if (!read.ok()) {
+    return {read.status().code(),
+            "graph '" + graph_.name() + "': restore: " + read.status().message()};
+  }
+  manifest = std::make_unique<Manifest>(std::move(read).value());
+  return {};
 }
 
 void InstanceCore::wire_edges(const GraphData& data) {
@@ -353,27 +398,34 @@ Status InstanceCore::run_lifecycle_setup() {
     return {};
   };
   // NOLINTBEGIN(bugprone-easily-swappable-parameters)
+  // No run exists yet: the configuration is read without the lock.
   FE_RETURN_IF_ERROR(each("configure", [this](std::size_t n, NodeRuntime& node) {
     return call_node(n, "configure", node.options.lifecycle.configure_ns, [&node] {
-      return node.node->configure(NodeConfig{node.id, node.options.params});
+      NodeConfig config{node.id, node.options.params, node.config->values, node.config->epoch};
+      return node.node->configure(config);
     });
   }));
   FE_RETURN_IF_ERROR(each("prepare", [this](std::size_t n, NodeRuntime& node) {
     return call_node(n, "prepare", node.options.lifecycle.prepare_ns, [this, &node] {
-      LifecycleContext ctx(node.id, environment_.hooks, services_.get());
+      LifecycleContext ctx(node.id, environment_.hooks, services_.get(), node.config);
       return node.node->prepare(ctx);
     });
   }));
   FE_RETURN_IF_ERROR(each("initialize_state", [this](std::size_t n, NodeRuntime& node) {
     return call_node(n, "initialize_state", node.options.lifecycle.initialize_state_ns,
                      [this, &node] {
-                       InitializeStateContext ctx(node.id, environment_.hooks, services_.get());
+                       InitializeStateContext ctx(node.id, environment_.hooks, services_.get(),
+                                                  node.config, &node.restore);
                        return node.node->initialize_state(ctx);
                      });
   }));
+  // The restored records are not needed any more.
+  for (const auto& node : nodes_) {
+    node->restore.records.clear();
+  }
   return each("warmup", [this](std::size_t n, NodeRuntime& node) {
     return call_node(n, "warmup", node.options.lifecycle.warmup_ns, [this, &node] {
-      LifecycleContext ctx(node.id, environment_.hooks, services_.get());
+      LifecycleContext ctx(node.id, environment_.hooks, services_.get(), node.config);
       return node.node->warmup(ctx);
     });
   });
@@ -606,7 +658,8 @@ void InstanceCore::schedule_locked(std::size_t n) {
     }
     const std::int64_t now = monotonic_ns();
     bool again = false;
-    if (node.phase != NodePhase::Active || node.in_flight >= node.slot_limit) {
+    if (node.phase != NodePhase::Active || node.in_flight >= node.slot_limit ||
+        node.checkpoint_hold) {
       again = settle_or_idle_locked(n, now);
     } else if (node.is_source) {
       again = schedule_source_locked(n, now);
@@ -685,7 +738,8 @@ bool InstanceCore::node_key_busy_locked(std::size_t n) const {
              node.busy_keys.end();
 }
 
-bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int64_t now) {
+bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int64_t now,
+                                   std::shared_ptr<CheckpointBuild> checkpoint) {
   NodeRuntime& node = *nodes_[n];
   auto state = std::make_shared<ActivationState>();
   state->instance = shared_from_this();
@@ -695,9 +749,14 @@ bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int6
     state->kind = ActivationKind::Flush;
     node.phase = NodePhase::Flushing;
   }
+  if (readiness == Readiness::Snapshot) {
+    state->kind = ActivationKind::Snapshot;
+    state->checkpoint = std::move(checkpoint);
+  }
   if (readiness == Readiness::Source) {
     state->keyed = node.key_serial;
     state->key = 0;
+    config_at_source_dispatch_locked(n);
   }
   if (readiness == Readiness::Inputs) {
     state->keyed = node.key_serial;
@@ -708,7 +767,16 @@ bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int6
       sink_packets_ += node.parked->consumed;
     }
     node.parked.reset();
+    // A bundle of a newer epoch switches the node to it (effect boundaries).
+    std::uint64_t epoch = 0;
+    for (const auto& port : state->inputs) {
+      for (const PacketRef& packet : port) {
+        epoch = std::max(epoch, packet->header().config_epoch);
+      }
+    }
+    config_at_data_locked(n, epoch);
   }
+  state->config = node.config;
   ++node.in_flight;
   ++in_flight_;
   if (state->keyed) {
@@ -725,6 +793,24 @@ bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int6
   return true;
 }
 
+void InstanceCore::drop_unrun_locked(ActivationState& state) {
+  state.finished = true;
+  state.inputs.clear();
+  if (state.kind == ActivationKind::Snapshot) {
+    CheckpointBuild& build = *state.checkpoint;
+    --build.outstanding;
+    {
+      const std::scoped_lock build_lock(build.mutex);
+      if (build.error.ok()) {
+        build.error = Status(StatusCode::Aborted, "the run ended before node '" +
+                                                      nodes_[state.node]->id + "' was snapshotted");
+      }
+    }
+    state_cv_.notify_all();
+  }
+  release_slot_locked(state);
+}
+
 void InstanceCore::release_slot_locked(const ActivationState& state) {
   NodeRuntime& node = *nodes_[state.node];
   --node.in_flight;
@@ -737,6 +823,7 @@ void InstanceCore::release_slot_locked(const ActivationState& state) {
   }
   if (in_flight_ == 0) {
     notify_controller_locked();
+    state_cv_.notify_all();  // a Warm update waits for quiescence
   }
 }
 
@@ -757,9 +844,7 @@ void InstanceCore::fail_locked(Status status) {
   for (const auto& domain : domains_used_) {
     std::vector<ReadyItem> purged = domain->purge(this);
     for (const ReadyItem& item : purged) {
-      item.state->finished = true;
-      item.state->inputs.clear();
-      release_slot_locked(*item.state);
+      drop_unrun_locked(*item.state);
     }
   }
   const std::int64_t now = monotonic_ns();
@@ -783,11 +868,23 @@ void InstanceCore::finalize_locked(ActivationState& state, const Status& status)
     state.deadline = kNever;
   }
   open_deferred_.erase(&state);
-  ++activations_;
-  if (!status.ok()) {
-    fail_locked(annotate(state.node,
-                         state.kind == ActivationKind::Flush ? "flush failed" : "process failed",
-                         status));
+  if (state.kind == ActivationKind::Snapshot) {
+    CheckpointBuild& build = *state.checkpoint;
+    --build.outstanding;
+    if (!status.ok()) {
+      const std::scoped_lock build_lock(build.mutex);
+      if (build.error.ok()) {
+        build.error = annotate(state.node, "snapshot failed", status);
+      }
+    }
+    state_cv_.notify_all();
+  } else {
+    ++activations_;
+    if (!status.ok()) {
+      fail_locked(annotate(state.node,
+                           state.kind == ActivationKind::Flush ? "flush failed" : "process failed",
+                           status));
+    }
   }
   if (!state.engine_finished.load(std::memory_order_relaxed)) {
     // A handle the engine finished early (timeout, Abort) may still read its inputs: they
@@ -805,16 +902,11 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
   {
     const std::scoped_lock lock(mutex_);
     if (cancelled()) {
-      state->finished = true;  // dequeued after cancellation: never runs
-      state->inputs.clear();
-      release_slot_locked(*state);
+      drop_unrun_locked(*state);  // dequeued after cancellation: never runs
       return;
     }
     const NodeRuntime& runtime = *nodes_[state->node];
-    std::int64_t timeout = runtime.options.activation_timeout_ns;
-    if (state->kind == ActivationKind::Flush && runtime.options.lifecycle.flush_ns > 0) {
-      timeout = runtime.options.lifecycle.flush_ns;
-    }
+    const std::int64_t timeout = activation_timeout(runtime.options, state->kind);
     if (timeout > 0) {
       state->deadline = saturating_add(monotonic_ns(), timeout);
       timed_.insert({state->deadline, state.get()});
@@ -824,8 +916,24 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
     }
   }
   Node& node = *nodes_[state->node]->node;
-  ProcessContext ctx = ContextAccess::process_context(state.get());
-  Status status = state->kind == ActivationKind::Flush ? node.flush(ctx) : node.process(ctx);
+  Status status;
+  if (state->kind == ActivationKind::Snapshot) {
+    bool abandoned = false;
+    {
+      const std::scoped_lock build_lock(state->checkpoint->mutex);
+      abandoned = state->checkpoint->abandoned;
+    }
+    if (!abandoned) {
+      const NodeRuntime& runtime = *nodes_[state->node];
+      SnapshotWriter writer(state->checkpoint, state->node, store_,
+                            state_namespace(state->node, state->run_id));
+      SnapshotContext ctx(runtime.id, environment_.hooks, services_.get(), state->config, &writer);
+      status = node.snapshot(ctx);
+    }
+  } else {
+    ProcessContext ctx = ContextAccess::process_context(state.get());
+    status = state->kind == ActivationKind::Flush ? node.flush(ctx) : node.process(ctx);
+  }
 
   const std::scoped_lock lock(mutex_);
   state->process_returned = true;
@@ -856,6 +964,17 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
 
 Status InstanceCore::emit(ActivationState& state, std::size_t port, const PacketRef& packet) {
   const std::scoped_lock lock(mutex_);
+  return emit_checked_locked(state, port, packet, nullptr);
+}
+
+Status InstanceCore::emit(ActivationState& state, std::size_t port, Packet packet) {
+  const std::scoped_lock lock(mutex_);
+  return emit_checked_locked(state, port, nullptr, &packet);
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): state, port, then the packet forms.
+Status InstanceCore::emit_checked_locked(ActivationState& state, std::size_t port,
+                                         const PacketRef& shared, Packet* owned) {
   NodeRuntime& node = *nodes_[state.node];
   if (state.finished || (state.deferred && state.completed)) {
     return failed_precondition_error("node '" + node.id + "': emit after the activation completed");
@@ -867,26 +986,44 @@ Status InstanceCore::emit(ActivationState& state, std::size_t port, const Packet
     return invalid_argument_error("node '" + node.id + "' has no output port #" +
                                   std::to_string(port));
   }
-  if (packet == nullptr) {
+  if (owned == nullptr && shared == nullptr) {
     return invalid_argument_error("node '" + node.id + "': emit of an empty PacketRef");
   }
-  const ControlKind kind = control_kind(*packet);
+  const Packet& view = owned != nullptr ? *owned : *shared;
+  const ControlKind kind = control_kind(view);
   if (kind == ControlKind::EndOfStream || kind == ControlKind::Barrier) {
     return invalid_argument_error("node '" + node.id +
                                   "': " + std::string(control_kind_name(kind)) +
                                   " packets are generated by the engine and cannot be emitted");
   }
-  if (kind == ControlKind::Watermark && packet->payload_count() > 0) {
+  if (kind == ControlKind::Watermark && view.payload_count() > 0) {
     return invalid_argument_error("node '" + node.id + "': a watermark packet carries no payload");
   }
   if (kind == ControlKind::None && node.is_source) {
     ++node.emitted;
     ++source_packets_;
   }
+  if (node.is_source) {
+    config_before_emit_locked(state.node, view);
+  }
+  PacketRef packet;
+  if (owned != nullptr) {
+    // Packets entering through a graph input belong to this instance's configuration.
+    if (kind == ControlKind::None &&
+        (owned->header().config_epoch == 0 || node.role == NodeRole::GraphInput)) {
+      owned->header().config_epoch = emit_epoch_locked(state);
+    }
+    packet = std::make_shared<const Packet>(std::move(*owned));
+  } else {
+    packet = stamp_locked(state, shared);
+  }
   Status status = emit_locked(state.node, port, packet, monotonic_ns());
   if (!status.ok()) {
     fail_locked(status);
     return status;
+  }
+  if (node.is_source) {
+    config_after_emit_locked(state.node, *packet);
   }
   drain_locked();
   return {};

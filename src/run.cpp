@@ -24,6 +24,7 @@
 
 #include "internal/artifact_catalog.h"
 #include "internal/clock.h"
+#include "internal/config_resolve.h"
 #include "internal/engine_core.h"
 #include "internal/instance.h"
 #include "internal/phase_services.h"
@@ -149,6 +150,23 @@ RunCore::RunCore(std::shared_ptr<EngineCore> engine, RunPlan plan, RunRequest re
 
 RunCore::~RunCore() {
   join();
+}
+
+InstanceOptions RunCore::instance_options(PhaseKind kind) const {
+  const GraphRevision& graph = plan_.phase(kind)->graph;
+  InstanceOptions options;
+  options.deployment.name = request_.deployment.name;
+  for (const auto& entry : request_.deployment.params) {
+    if (graph.find_node(entry.first) != nullptr) {
+      options.deployment.params.insert(entry);
+    }
+  }
+  for (const auto& entry : request_.run_config) {
+    if (graph.find_node(entry.first) != nullptr) {
+      options.run_config.insert(entry);
+    }
+  }
+  return options;
 }
 
 void RunCore::start() {
@@ -678,7 +696,8 @@ RunCore::Attempt RunCore::run_attempt(PhaseKind kind, std::uint32_t attempt) {
   const std::shared_ptr<PhaseServices>& services = entry.services;
   std::shared_ptr<InstanceCore>& instance = entry.instance;
   if (instance == nullptr) {
-    Result<std::shared_ptr<InstanceCore>> created = engine_->instantiate(phase.graph, services);
+    Result<std::shared_ptr<InstanceCore>> created =
+        engine_->instantiate(phase.graph, services, instance_options(kind));
     if (!created.ok()) {
       if (engine_->shutting_down()) {
         services->request_cancel(CancelReason::Shutdown);
@@ -998,7 +1017,7 @@ Status RunCore::deploy_next(PhaseKind next, const PhaseResult& candidate,
   }
   auto services = std::make_shared<PhaseServices>(std::move(inputs->setup));
   Result<std::shared_ptr<InstanceCore>> created =
-      engine_->instantiate(plan_.phase(next)->graph, services);
+      engine_->instantiate(plan_.phase(next)->graph, services, instance_options(next));
   if (!created.ok()) {
     services->close();
     rollback(next, 1, *services);
@@ -1237,6 +1256,36 @@ std::shared_ptr<const PreparedRunContext> Run::prepared() const {
 
 // ---- Engine entry points ----
 
+namespace {
+
+// Deployment / run config entries name nodes of some phase graph and pass their schema
+// (checked before any phase runs, so a typo cannot fail a phase after Prepare's effects).
+Status check_run_overlays(const RunPlan& plan, const RunRequest& request) {
+  for (const ConfigOverlay* overlay : {&request.deployment.params, &request.run_config}) {
+    for (const auto& entry : *overlay) {
+      bool found = false;
+      for (const PhaseKind kind : plan.phases()) {
+        const GraphNode* node = plan.phase(kind)->graph.find_node(entry.first);
+        if (node == nullptr) {
+          continue;
+        }
+        found = true;
+        FE_RETURN_IF_ERROR(detail::check_layer(node->descriptor.params, entry.second,
+                                               "run request: phase " +
+                                                   std::string(phase_kind_name(kind)) + ": node '" +
+                                                   entry.first + "'"));
+      }
+      if (!found) {
+        return not_found_error("run request: no phase graph has a node '" + entry.first +
+                               "' to configure");
+      }
+    }
+  }
+  return {};
+}
+
+}  // namespace
+
 Result<std::unique_ptr<Run>> Engine::start_run(const RunPlan& plan, RunRequest request) {
   for (const auto& phase_inputs : request.inputs) {
     const PhasePlan* phase = plan.phase(phase_inputs.first);
@@ -1263,6 +1312,7 @@ Result<std::unique_ptr<Run>> Engine::start_run(const RunPlan& plan, RunRequest r
       }
     }
   }
+  FE_RETURN_IF_ERROR(check_run_overlays(plan, request));
   auto core = std::make_shared<detail::RunCore>(core_, plan, std::move(request));
   FE_RETURN_IF_ERROR(core_->register_run(core));
   core->start();

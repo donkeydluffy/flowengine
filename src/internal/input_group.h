@@ -86,8 +86,9 @@ enum class PollResult : std::uint8_t {
 
 // Run state of a group for checkpointing (FR-MATCH-025). Buffered packets are kept by
 // reference (no payload copy) with their admission order and age; counters and reopened
-// late windows are not part of the state. Provisional: A6 defines the serialized form
-// (and an opaque per-matcher section for CustomMatcher).
+// late windows are not part of the state. The serialized form (packets with their payload
+// bytes) is encode_groups() in internal/state_services.h; `matcher_state` is an opaque
+// per-matcher section (empty for the built-in matchers, reserved for CustomMatcher).
 struct GroupSnapshot {
   struct Port {
     std::vector<PacketRef> packets;
@@ -110,6 +111,7 @@ struct GroupSnapshot {
   std::int64_t aligning_since_ns = 0;
   bool has_completed = false;
   std::uint64_t last_completed_id = 0;
+  std::vector<std::uint8_t> matcher_state;
 };
 
 class InputGroupRuntime {

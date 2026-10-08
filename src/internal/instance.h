@@ -50,17 +50,22 @@
 #include <vector>
 
 #include "flowengine/buffer.h"
+#include "flowengine/config.h"
 #include "flowengine/engine.h"
 #include "flowengine/graph.h"
 #include "flowengine/hooks.h"
 #include "flowengine/log.h"
 #include "flowengine/node.h"
 #include "flowengine/node_registry.h"
+#include "flowengine/operation.h"
+#include "flowengine/state.h"
 #include "flowengine/status.h"
 
+#include "internal/config_resolve.h"
 #include "internal/domain.h"
 #include "internal/edge_queue.h"
 #include "internal/input_group.h"
+#include "internal/state_services.h"
 
 namespace fe::detail {
 
@@ -71,7 +76,8 @@ struct GraphData;
 // Process-unique id shared by graph runs and Run Plan Runs.
 std::uint64_t next_run_id() noexcept;
 
-enum class ActivationKind : std::uint8_t { Process = 0, Flush = 1 };
+// Snapshot: Node::snapshot() for a checkpoint barrier (no inputs, emits nothing).
+enum class ActivationKind : std::uint8_t { Process = 0, Flush = 1, Snapshot = 2 };
 
 // One activation: node + consumed inputs. Shared by the ready queue, the executing worker
 // and (for deferred activations) the AsyncCompletion handle.
@@ -87,6 +93,10 @@ class ActivationState : public std::enable_shared_from_this<ActivationState> {
   std::vector<std::vector<PacketRef>> inputs;
   // The bundle's group, trigger and reason (default for source/flush activations).
   MatchInfo match;
+  // The node's configuration when the activation was dispatched.
+  std::shared_ptr<const ConfigSnapshot> config;
+  // Snapshot activations: the checkpoint being built.
+  std::shared_ptr<CheckpointBuild> checkpoint;
 
   // Guarded by the instance lock.
   bool deferred = false;
@@ -103,6 +113,9 @@ class ActivationState : public std::enable_shared_from_this<ActivationState> {
   bool overdue = false;
   bool overdue_counts = false;
 };
+
+// Timeout of an activation of `kind` (0 = none).
+std::int64_t activation_timeout(const NodeOptions& options, ActivationKind kind) noexcept;
 
 // Runs a dequeued activation on the calling worker.
 void execute_activation(const std::shared_ptr<ActivationState>& state);
@@ -141,6 +154,51 @@ struct EngineEnvironment {
   std::string spill_prefix;
   BufferPool spill_pool;
   std::shared_ptr<MatcherBudgetPool> matcher_budget;
+  SecretResolver secret_resolver;
+  std::shared_ptr<StateStore> state_store;
+};
+
+// A committed config transaction a node has not switched to yet.
+struct PendingConfig {
+  std::shared_ptr<const ConfigSnapshot> snapshot;
+  EffectBoundary boundary = EffectBoundary::NextFrameBarrier;
+  // NextFrameBarrier / NamedBarrier: the barrier to switch at (0 = a NamedBarrier not
+  // injected yet).
+  std::uint64_t barrier = 0;
+  std::string barrier_name;
+  std::int64_t timestamp_ns = 0;
+};
+
+// A validated config transaction (instance_config.cpp): per patched node its new runtime
+// layer, the IDs set / reset and the update handed to the node.
+struct ConfigPlanEntry {
+  std::size_t node = 0;
+  ParamSet runtime;
+  std::vector<std::string> set;
+  std::vector<std::string> reset;
+  ConfigUpdate update;
+};
+
+struct ConfigPlan {
+  // In graph order.
+  std::vector<ConfigPlanEntry> entries;
+  UpdateMode mode = UpdateMode::Hot;
+  std::uint64_t epoch = 0;
+};
+
+// An operation invocation in progress (behind OperationContext).
+class OperationCall {
+ public:
+  std::string instance_id;
+  std::string operation;
+  ParamSet args;
+  std::shared_ptr<const ConfigSnapshot> config;
+  const RuntimeHooks* hooks = nullptr;
+  ParamSet result;
+};
+
+struct OperationAccess {
+  static OperationContext context(OperationCall* call) noexcept { return OperationContext(call); }
 };
 
 class GraphInputNode;
@@ -250,6 +308,18 @@ struct NodeRuntime {
   std::uint64_t emitted = 0;
   bool has_position = false;
   SourcePosition position;
+
+  // Configuration (instance lock): override layers, the epoch each runtime value was set
+  // in, the applied snapshot, and committed transactions not applied yet (oldest first).
+  ParamLayers layers;
+  std::map<std::string, std::uint64_t, std::less<>> runtime_epochs;
+  std::shared_ptr<const ConfigSnapshot> config;
+  std::deque<PendingConfig> pending_config;
+  // Captured for a checkpoint whose barrier it has not forwarded yet: no bundle is formed.
+  bool checkpoint_hold = false;
+  // Restore: the records for initialize_state() and the Input Group state of the first run.
+  RestoreView restore;
+  std::vector<GroupSnapshot> restore_groups;
 };
 
 class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
@@ -259,7 +329,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // `services` attaches the instance to a Run Plan phase attempt (may be null).
   static Result<std::shared_ptr<InstanceCore>> create(const GraphRevision& graph,
                                                       EngineEnvironment environment,
-                                                      std::shared_ptr<PhaseServices> services);
+                                                      std::shared_ptr<PhaseServices> services,
+                                                      InstanceOptions options = {});
 
   InstanceCore(const InstanceCore&) = delete;
   InstanceCore& operator=(const InstanceCore&) = delete;
@@ -290,6 +361,20 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // threads and destroys the nodes. No run_single_shot() call may be executing.
   void destroy_nodes() noexcept;
 
+  // Configuration (instance_config.cpp).
+  std::uint64_t config_epoch() const;
+  Result<ConfigCommit> commit_config(const ConfigTransaction& transaction);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): epoch, then timeout.
+  Status wait_config(std::uint64_t epoch, std::int64_t timeout_ns);
+  Result<std::vector<ParamProvenance>> config_provenance(std::string_view node) const;
+  // Operations (instance_operation.cpp).
+  Result<OperationRecord> invoke_operation(const OperationRequest& request);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): id, then timeout.
+  Result<OperationRecord> watch_operation(std::uint64_t id, std::int64_t timeout_ns);
+  std::vector<OperationRecord> operation_audit() const;
+  // Checkpoints (instance_state.cpp).
+  Result<CheckpointInfo> checkpoint(const CheckpointRequest& request);
+
   const GraphRevision& revision() const noexcept { return graph_; }
   std::vector<EdgeMetrics> edge_metrics() const;
   std::vector<InputGroupMetrics> input_group_metrics() const;
@@ -298,6 +383,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Activation callbacks (from contexts and workers).
   void execute(const std::shared_ptr<ActivationState>& state);
   Status emit(ActivationState& state, std::size_t port, const PacketRef& packet);
+  // A fresh packet: its epoch is stamped before it becomes shared (no copy).
+  Status emit(ActivationState& state, std::size_t port, Packet packet);
   AsyncCompletion defer(ActivationState& state);
   // Returns whether this call finished the activation.
   bool complete(ActivationState& state, Status status);
@@ -315,8 +402,90 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
 
  private:
   InstanceCore(GraphRevision graph, EngineEnvironment environment,
-               std::shared_ptr<PhaseServices> services);
+               std::shared_ptr<PhaseServices> services, InstanceOptions options);
 
+  // Configuration setup: checks the overlays and builds every user node's configuration
+  // (before Configure); `manifest` restores the runtime layer and epoch.
+  Status read_restore_manifest(std::unique_ptr<Manifest>& manifest) const;
+  // Creates the runtime of every node and edge (no node object yet) and the lifecycle order.
+  Status build_nodes(const GraphData& data);
+  void start_dedicated_domains();
+  Status setup_config(const Manifest* manifest);
+  Status setup_node_config(NodeRuntime& node, const Manifest* manifest);
+  // Restore: validates the checkpoint against the graph, loads and migrates the records
+  // and the Input Group snapshots.
+  Status load_restore(const Manifest& manifest);
+  Status restore_groups();
+  // The node's applied configuration (takes the lock).
+  std::shared_ptr<const ConfigSnapshot> config_of(std::size_t node) const;
+  // Switches node `n` to every pending configuration up to `epoch`.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then epoch.
+  void apply_config_locked(std::size_t node, std::uint64_t epoch);
+  void apply_all_config_locked();
+  // Effect boundaries (see flowengine/config.h).
+  void config_at_source_dispatch_locked(std::size_t node);
+  // NOLINTBEGIN(bugprone-easily-swappable-parameters): node index, then a value.
+  void config_at_barrier_locked(std::size_t node, std::uint64_t barrier);
+  void config_at_data_locked(std::size_t node, std::uint64_t epoch);
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  // Sources: watermark / timestamp boundaries around an emitted packet.
+  void config_before_emit_locked(std::size_t node, const Packet& packet);
+  void config_after_emit_locked(std::size_t node, const Packet& packet);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): state, port, packet forms.
+  Status emit_checked_locked(ActivationState& state, std::size_t port, const PacketRef& shared,
+                             Packet* owned);
+  // Stamps the emitting activation's epoch on a data packet whose epoch is unset.
+  PacketRef stamp_locked(const ActivationState& state, const PacketRef& packet);
+  std::uint64_t emit_epoch_locked(const ActivationState& state) const;
+  // Commit steps of a transaction (instance_config.cpp).
+  Result<ConfigPlan> plan_config(const ConfigTransaction& transaction);
+  // Plan steps: the patched nodes and their layers (lock held), one node's new values, and
+  // the Immediate restriction.
+  Status collect_plan_locked(const ConfigTransaction& transaction, ConfigPlan& plan,
+                             std::vector<ParamLayers>& layers) const;
+  Status plan_entry(const ConfigTransaction& transaction, ConfigPlan& plan, ConfigPlanEntry& entry,
+                    ParamLayers& layers) const;
+  Status check_immediate(const ConfigPlan& plan) const;
+  // Warm steps: drain then pause the run (false on timeout), apply + warm up the patched
+  // nodes, resume.
+  bool quiesce_locked(std::unique_lock<std::mutex>& lock, std::int64_t deadline);
+  Status apply_warm(const ConfigPlan& plan);
+  enum class WarmResume : std::uint8_t { Running, Paused, Drained };
+  void resume_after_warm_locked(WarmResume resume);
+  Result<ConfigCommit> commit_hot(const ConfigTransaction& transaction, ConfigPlan& plan);
+  Result<ConfigCommit> commit_warm(const ConfigTransaction& transaction, ConfigPlan& plan);
+  void abort_prepared(const ConfigPlan& plan, std::size_t prepared);
+  // Records the plan's layers and the new epoch; schedules or applies the snapshots.
+  ConfigCommit commit_locked(const ConfigTransaction& transaction, const ConfigPlan& plan,
+                             std::uint64_t barrier, bool immediate);
+  bool run_dispatching_locked() const;
+
+  // Checkpoints (instance_state.cpp).
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then run id.
+  StateNamespace state_namespace(std::size_t node, std::uint64_t run_id) const;
+  // At a checkpoint barrier (or a node finishing before it): captures the node's Input
+  // Groups and dispatches its snapshot activation; returns whether one was dispatched.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then barrier id.
+  bool capture_checkpoint_locked(std::size_t node, std::uint64_t barrier);
+  void capture_finished_locked(std::size_t node);
+  // checkpoint() steps: register the build and inject its barrier; wait until the barrier
+  // and the snapshot activations settled; write the Input Group records and the manifest.
+  Result<std::shared_ptr<CheckpointBuild>> begin_checkpoint_locked(const std::string& name);
+  Status await_checkpoint(std::unique_lock<std::mutex>& lock, CheckpointBuild& build,
+                          std::int64_t timeout_ns, BarrierInfo& barrier);
+  Status write_checkpoint(CheckpointBuild& build, const BarrierInfo& barrier, CheckpointInfo& info,
+                          std::vector<std::string>& written);
+  NodeCheckpoint node_checkpoint(std::size_t node, const CheckpointBuild& build) const;
+  // Restore steps.
+  Status validate_restore(const Manifest& manifest,
+                          std::vector<std::vector<const StateMigrator*>>& paths) const;
+  Status load_node_restore(NodeRuntime& node, const ManifestNode& saved,
+                           const std::vector<const StateMigrator*>& path);
+  void join_operations() noexcept;
+  void reap_operations_locked();
+  // The node index of an invocable operation: NotFound, PermissionDenied otherwise.
+  Result<std::size_t> find_invocable(const OperationRequest& request,
+                                     const OperationDescriptor*& spec) const;
   // Construction.
   Status add_user_node(const GraphNode& node, NodeFactory factory);
   void add_internal_node(NodeRole role, const std::string& name);
@@ -414,6 +583,9 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   bool try_settle_locked(std::size_t node, std::int64_t now);
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
   bool start_flush_locked(std::size_t node, std::int64_t now);
+  // Records barrier `name` at the sources (marking them dirty); the caller runs
+  // drain_locked() afterwards, once it set up what the barrier triggers.
+  Result<std::uint64_t> inject_barrier_locked(const std::string& name);
   void finish_node_locked(std::size_t node);
   // Pushes a control packet to every output edge of the node.
   void forward_control_locked(std::size_t node, const PacketRef& packet);
@@ -432,7 +604,7 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   void mark_dirty_locked(std::size_t node);
   void mark_all_dirty_locked();
   void drain_locked();
-  enum class Readiness : std::uint8_t { Source, Inputs, Flush };
+  enum class Readiness : std::uint8_t { Source, Inputs, Flush, Snapshot };
   void schedule_locked(std::size_t node);
   // Steps of schedule_locked; each returns whether to evaluate the node again.
   // NOLINTBEGIN(bugprone-easily-swappable-parameters): node index, then time.
@@ -441,7 +613,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   bool schedule_inputs_locked(std::size_t node, std::int64_t now);
   // NOLINTEND(bugprone-easily-swappable-parameters)
   void init_node_topology(NodeRuntime& node, std::size_t index);
-  bool dispatch_locked(std::size_t node, Readiness readiness, std::int64_t now);
+  bool dispatch_locked(std::size_t node, Readiness readiness, std::int64_t now,
+                       std::shared_ptr<CheckpointBuild> checkpoint = nullptr);
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
   bool outputs_accept_locked(std::size_t node, std::int64_t now);
   // Whether every output edge accepts data, without recording backpressure.
@@ -469,10 +642,14 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   void finalize_locked(ActivationState& state, const Status& status);
   void fail_locked(Status status);
   void release_slot_locked(const ActivationState& state);
+  // An activation that never ran (purged or dequeued after cancellation).
+  void drop_unrun_locked(ActivationState& state);
   Status annotate(std::size_t node, std::string_view what, const Status& status) const;
 
   GraphRevision graph_;
   EngineEnvironment environment_;
+  InstanceOptions options_;
+  std::shared_ptr<StateStore> store_;
   // Run Plan phase attempt this instance executes (null outside of a Run). Its cancel
   // token is checked when a run begins, so a cancel that precedes the run is not lost.
   std::shared_ptr<PhaseServices> services_;
@@ -567,6 +744,30 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   std::thread controller_;
   bool result_ready_ = false;
   RunResult result_;
+
+  // Configuration (instance lock unless noted). Transactions are serialized by
+  // `txn_mutex_` (taken before the instance lock).
+  std::mutex txn_mutex_;
+  std::uint64_t config_epoch_ = 1;
+  // A Warm transaction owns the instance: no run may start; while nodes apply it, a run
+  // that ends waits before stopping its nodes.
+  bool reconfiguring_ = false;
+  bool warm_applying_ = false;
+
+  // Checkpoints in progress by barrier id, and the last checkpoint id.
+  std::map<std::uint64_t, std::shared_ptr<CheckpointBuild>> checkpoints_;
+  std::uint64_t next_checkpoint_ = 0;
+
+  // Operations (guarded by `op_mutex_`, never held with the instance lock).
+  mutable std::mutex op_mutex_;
+  std::condition_variable op_cv_;
+  std::map<std::uint64_t, OperationRecord> op_records_;
+  std::map<std::string, std::uint64_t, std::less<>> op_keys_;
+  // Async invocations by id, and the ids whose thread finished (joined on the next invoke).
+  std::vector<std::pair<std::uint64_t, std::thread>> op_threads_;
+  std::vector<std::uint64_t> op_finished_;
+  std::uint64_t next_operation_ = 0;
+  bool ops_closed_ = false;
 };
 
 }  // namespace fe::detail

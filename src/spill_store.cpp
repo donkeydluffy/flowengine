@@ -18,208 +18,10 @@
 #include "flowengine/packet.h"
 #include "flowengine/status.h"
 
+#include "internal/packet_codec.h"
+
 namespace fe::detail {
 namespace {
-
-// Metadata value tags in the record format.
-enum class ValueTag : std::uint8_t { Bool = 0, Int = 1, Double = 2, String = 3 };
-
-class Writer {
- public:
-  template <typename T>
-  void put(T value) {
-    static_assert(std::is_trivially_copyable_v<T>);
-    std::array<std::byte, sizeof(T)> raw{};
-    std::memcpy(raw.data(), &value, sizeof(T));
-    bytes_.insert(bytes_.end(), raw.begin(), raw.end());
-  }
-  void put_text(const std::string& text) {
-    put(static_cast<std::uint64_t>(text.size()));
-    const auto* begin =
-        reinterpret_cast<const std::byte*>(text.data());  // NOLINT(*-reinterpret-cast)
-    bytes_.insert(bytes_.end(), begin, begin + text.size());
-  }
-  const std::vector<std::byte>& bytes() const noexcept { return bytes_; }
-
- private:
-  std::vector<std::byte> bytes_;
-};
-
-class Reader {
- public:
-  explicit Reader(const std::vector<std::byte>& bytes) noexcept : bytes_(&bytes) {}
-
-  template <typename T>
-  bool get(T& value) noexcept {
-    static_assert(std::is_trivially_copyable_v<T>);
-    if (bytes_->size() - offset_ < sizeof(T)) {
-      return false;
-    }
-    std::memcpy(&value, bytes_->data() + offset_, sizeof(T));
-    offset_ += sizeof(T);
-    return true;
-  }
-  bool get_text(std::string& text) {
-    std::uint64_t size = 0;
-    if (!get(size) || bytes_->size() - offset_ < size) {
-      return false;
-    }
-    text.assign(
-        reinterpret_cast<const char*>(bytes_->data() + offset_),  // NOLINT(*-reinterpret-cast)
-        static_cast<std::size_t>(size));
-    offset_ += static_cast<std::size_t>(size);
-    return true;
-  }
-
- private:
-  const std::vector<std::byte>* bytes_;
-  std::size_t offset_ = 0;
-};
-
-void write_header(Writer& out, const PacketHeader& header) {
-  out.put(header.packet_id);
-  out.put(header.run_id);
-  out.put(header.graph_revision);
-  out.put(header.phase_id);
-  out.put(header.config_epoch);
-  out.put(header.membership_epoch);
-  out.put(header.stream_key);
-  out.put(header.sequence);
-  out.put(header.event_time_ns);
-  out.put(header.ingest_time_ns);
-  out.put(header.schema_id);
-  out.put(header.schema_version);
-  out.put(header.trace.trace_id_high);
-  out.put(header.trace.trace_id_low);
-  out.put(header.trace.span_id);
-  out.put(header.trace.trace_flags);
-  out.put(static_cast<std::uint32_t>(header.flags));
-}
-
-bool read_header(Reader& in, PacketHeader& header) {
-  std::uint32_t flags = 0;
-  const bool ok =
-      in.get(header.packet_id) && in.get(header.run_id) && in.get(header.graph_revision) &&
-      in.get(header.phase_id) && in.get(header.config_epoch) && in.get(header.membership_epoch) &&
-      in.get(header.stream_key) && in.get(header.sequence) && in.get(header.event_time_ns) &&
-      in.get(header.ingest_time_ns) && in.get(header.schema_id) && in.get(header.schema_version) &&
-      in.get(header.trace.trace_id_high) && in.get(header.trace.trace_id_low) &&
-      in.get(header.trace.span_id) && in.get(header.trace.trace_flags) && in.get(flags);
-  header.flags = static_cast<PacketFlags>(flags);
-  return ok;
-}
-
-void write_metadata(Writer& out, const Metadata& metadata) {
-  out.put(static_cast<std::uint32_t>(metadata.size()));
-  for (const auto& [key, value] : metadata.entries()) {
-    out.put_text(key);
-    if (const auto* flag = std::get_if<bool>(&value)) {
-      out.put(ValueTag::Bool);
-      out.put(static_cast<std::uint8_t>(*flag ? 1 : 0));
-    } else if (const auto* integer = std::get_if<std::int64_t>(&value)) {
-      out.put(ValueTag::Int);
-      out.put(*integer);
-    } else if (const auto* real = std::get_if<double>(&value)) {
-      out.put(ValueTag::Double);
-      out.put(*real);
-    } else {
-      out.put(ValueTag::String);
-      out.put_text(std::get<std::string>(value));
-    }
-  }
-}
-
-bool read_metadata(Reader& in, Metadata& metadata) {
-  std::uint32_t count = 0;
-  if (!in.get(count)) {
-    return false;
-  }
-  for (std::uint32_t i = 0; i < count; ++i) {
-    std::string key;
-    ValueTag tag = ValueTag::Bool;
-    if (!in.get_text(key) || !in.get(tag)) {
-      return false;
-    }
-    Status status;
-    switch (tag) {
-      case ValueTag::Bool: {
-        std::uint8_t flag = 0;
-        if (!in.get(flag)) {
-          return false;
-        }
-        status = metadata.set_bool(key, flag != 0);
-        break;
-      }
-      case ValueTag::Int: {
-        std::int64_t value = 0;
-        if (!in.get(value)) {
-          return false;
-        }
-        status = metadata.set_int(key, value);
-        break;
-      }
-      case ValueTag::Double: {
-        double value = 0.0;
-        if (!in.get(value)) {
-          return false;
-        }
-        status = metadata.set_double(key, value);
-        break;
-      }
-      case ValueTag::String: {
-        std::string value;
-        if (!in.get_text(value)) {
-          return false;
-        }
-        status = metadata.set_string(key, std::move(value));
-        break;
-      }
-      default:
-        return false;
-    }
-    if (!status.ok()) {
-      return false;
-    }
-  }
-  return true;
-}
-
-struct PayloadInfo {
-  std::uint32_t plane = 0;
-  std::uint64_t length = 0;
-  ViewLayout layout;
-};
-
-void write_payload_info(Writer& out, const BufferView& view) {
-  out.put(view.plane());
-  out.put(static_cast<std::uint64_t>(view.length()));
-  const ViewLayout& layout = view.layout();
-  out.put(layout.rank);
-  out.put(static_cast<std::uint64_t>(layout.element_size));
-  for (std::size_t i = 0; i < kMaxViewRank; ++i) {
-    out.put(static_cast<std::uint64_t>(layout.dims[i]));
-    out.put(static_cast<std::uint64_t>(layout.strides[i]));
-  }
-}
-
-bool read_payload_info(Reader& in, PayloadInfo& info) {
-  std::uint64_t element_size = 0;
-  if (!in.get(info.plane) || !in.get(info.length) || !in.get(info.layout.rank) ||
-      !in.get(element_size)) {
-    return false;
-  }
-  info.layout.element_size = static_cast<std::size_t>(element_size);
-  for (std::size_t i = 0; i < kMaxViewRank; ++i) {
-    std::uint64_t dim = 0;
-    std::uint64_t stride = 0;
-    if (!in.get(dim) || !in.get(stride)) {
-      return false;
-    }
-    info.layout.dims[i] = static_cast<std::size_t>(dim);
-    info.layout.strides[i] = static_cast<std::size_t>(stride);
-  }
-  return info.layout.rank <= kMaxViewRank;
-}
 
 Status data_loss(const std::string& what, const std::string& path) {
   return {StatusCode::DataLoss, what + " (spill file '" + path + "')"};
@@ -276,8 +78,8 @@ SpillStore::Segment* SpillStore::segment(std::uint64_t number) noexcept {
 }
 
 Status SpillStore::push(const Packet& packet, std::size_t payload_bytes) {
-  Writer meta;
-  write_header(meta, packet.header());
+  ByteWriter meta;
+  write_packet_header(meta, packet.header());
   write_metadata(meta, packet.metadata());
   meta.put(static_cast<std::uint32_t>(packet.payload_count()));
   for (std::size_t i = 0; i < packet.payload_count(); ++i) {
@@ -316,15 +118,15 @@ Result<PacketRef> SpillStore::pop() {
   if (source == nullptr) {
     return internal_error("spill record refers to a missing segment");
   }
-  std::vector<std::byte> meta(record.meta_bytes);
+  std::vector<std::uint8_t> meta(record.meta_bytes);
   if (std::fseek(source->file, static_cast<long>(record.offset), SEEK_SET) != 0 ||
       std::fread(meta.data(), 1, meta.size(), source->file) != meta.size()) {
     return data_loss("cannot read spill record", source->path);
   }
-  Reader in(meta);
+  ByteReader in(meta);
   auto packet = std::make_shared<Packet>();
   std::uint32_t payload_count = 0;
-  if (!read_header(in, packet->header()) || !read_metadata(in, packet->metadata()) ||
+  if (!read_packet_header(in, packet->header()) || !read_metadata(in, packet->metadata()) ||
       !in.get(payload_count)) {
     return data_loss("corrupt spill record", source->path);
   }
