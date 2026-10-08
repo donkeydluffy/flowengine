@@ -98,7 +98,8 @@ class PhaseContext {
   Artifact input_artifact(std::string_view name) const;
   // The PreparedRunContext of the Run's Prepare phase; nullptr when the plan has no
   // Prepare phase, it was skipped, or this is the Prepare phase itself. A phase deployed by
-  // Prepare's commit check sees it from Configure on.
+  // Prepare's commit check sees it from Node::prepare() on (Node::configure() gets only
+  // its NodeConfig), so resolved parameters are applied in prepare().
   const PreparedRunContext* prepared() const noexcept;
 
   // ---- Outputs (candidates until the phase commits) ----
@@ -115,9 +116,10 @@ class PhaseContext {
   // (its directory exists). Write and close the file, then publish_file_artifact(). The
   // temporary file is deleted if the attempt fails or the artifact is never published.
   Result<std::string> create_file_artifact(std::string_view name);
-  // Publishes the file written to the path returned by create_file_artifact(name): size
-  // and checksum are computed now. NotFound when create_file_artifact() was not called or
-  // the file is missing.
+  // Publishes the file written to the path returned by create_file_artifact(name); it
+  // should not change afterwards (size and checksum are registered from the content that
+  // is committed). NotFound when create_file_artifact() was not called or the file is
+  // missing.
   Status publish_file_artifact(std::string_view name);
   // Registers a compensation action for this attempt (FR-PREP-004); actions run in
   // reverse registration order when the attempt fails or is canceled, and are discarded

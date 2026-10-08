@@ -290,8 +290,15 @@ Status validate_options(const PhasePlan& phase) {
       return invalid_argument_error(where + ": artifact '" + decl.name +
                                     "' needs a type and a schema version >= 1");
     }
-    if (!names.insert(decl.name).second) {
-      return {StatusCode::AlreadyExists, where + ": artifact '" + decl.name + "' declared twice"};
+    // Names become file names: compare them case-insensitively, as case-insensitive file
+    // systems (APFS, NTFS by default) would map two names differing in case to one file.
+    std::string folded = decl.name;
+    std::transform(folded.begin(), folded.end(), folded.begin(), [](char c) {
+      return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    });
+    if (!names.insert(std::move(folded)).second) {
+      return {StatusCode::AlreadyExists,
+              where + ": artifact '" + decl.name + "' declared twice (names ignore case)"};
     }
   }
   return {};

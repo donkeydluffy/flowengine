@@ -318,8 +318,10 @@ struct RunEvent {
   std::string detail;
 };
 
-// Called on the Run's driver thread, with no engine lock held. Must not destroy the Run or
-// the engine, nor block on Run::wait().
+// Called on the Run's driver thread, with no engine lock held, in record order. The
+// Draining record that Run::stop_phase() adds is delivered with the driver's next record
+// (Run::events() has it at once). Must not destroy the Run or the engine, nor block on
+// Run::wait().
 using RunEventCallback = std::function<void(const RunEvent& event)>;
 
 // Per-Run inputs of Engine::start_run().

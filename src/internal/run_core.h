@@ -112,11 +112,9 @@ class RunCore {
     // Input versions for the audit trail.
     std::vector<std::string> versions;
   };
-  // Results of a phase that has not committed yet (Prepare's, during its commit check).
-  struct Candidate {
-    PhaseKind phase = PhaseKind::Prepare;
-    const PhaseResult* result = nullptr;
-  };
+  // Results that stand in for phases not decided yet, while Prepare's commit check
+  // predicts which phase runs next (null entries read results_).
+  using Overrides = std::array<const PhaseResult*, kPhaseCount>;
 
   // What an attempt starts from: its services and inputs, and the instance Prepare's
   // commit check deployed (first attempt only), or the binding error.
@@ -142,9 +140,8 @@ class RunCore {
   // Failure or cancel of an attempt, from its cancel token and graph run.
   Attempt classify(PhaseKind kind, const Status& status, const PhaseServices& services,
                    bool stop_requested, const GraphRun& graph) const;
-  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): phase, attempt, candidate.
-  Result<Inputs> resolve_inputs(PhaseKind kind, std::uint32_t attempt,
-                                const std::optional<Candidate>& candidate,
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): phase, attempt, overrides.
+  Result<Inputs> resolve_inputs(PhaseKind kind, std::uint32_t attempt, const Overrides* overrides,
                                 std::shared_ptr<const PreparedRunContext> prepared);
   GraphRun run_graph(PhaseKind kind, InstanceCore& instance, PhaseServices& services,
                      std::map<std::string, std::vector<Packet>> inputs);
@@ -163,8 +160,8 @@ class RunCore {
   void rollback(PhaseKind kind, std::uint32_t attempt, PhaseServices& services);
   void discard_deployed();
   // Whether a skip condition of `kind` holds; `why` describes it.
-  bool skip_condition_locked(PhaseKind kind, const std::optional<Candidate>& candidate,
-                             std::string& why) const;
+  bool skip_condition_locked(PhaseKind kind, const Overrides* overrides, std::string& why) const;
+  const PhaseResult& result_locked(PhaseKind kind, const Overrides* overrides) const;
   std::optional<PhaseKind> next_phase_after_prepare_locked(const PhaseResult& candidate) const;
   // Retains the committed artifacts consumed by bindings (and Prepare's) until the Run ends.
   void retain_artifacts(PhaseKind kind,
@@ -178,8 +175,11 @@ class RunCore {
   // Records `event` and delivers every pending event (log sink, callback); no lock held.
   void emit(RunEvent event);
   void flush_deferred();
-  // Waits up to `delay_ns` unless the current attempt is canceled; returns whether it was.
+  // Waits up to `delay_ns` unless the current attempt is canceled (returns true) or a
+  // stop_phase() arrives.
   bool sleep_unless_canceled(std::int64_t delay_ns);
+  // Whether cancel() was called since the current attempt was entered.
+  bool canceled_since_entry() const;
 
   std::shared_ptr<EngineCore> engine_;
   RunPlan plan_;
@@ -192,8 +192,9 @@ class RunCore {
   std::optional<PhaseKind> current_;
   bool cancel_requested_ = false;
   CancelReason cancel_reason_ = CancelReason::None;
-  // cancel() calls so far.
+  // cancel() calls so far, and when the current attempt was entered.
   std::uint64_t cancel_count_ = 0;
+  std::uint64_t attempt_cancels_ = 0;
   std::shared_ptr<PhaseServices> current_services_;
   InstanceCore* current_instance_ = nullptr;
   RunMode current_mode_ = RunMode::SingleShot;

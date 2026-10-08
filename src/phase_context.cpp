@@ -21,6 +21,7 @@
 #include "flowengine/status.h"
 
 #include "internal/artifact_catalog.h"
+#include "internal/clock.h"
 #include "internal/phase_services.h"
 
 namespace fe {
@@ -170,7 +171,10 @@ Result<std::string> PhaseServices::create_file_artifact(std::string_view node,
   if (error) {
     return internal_error("cannot create '" + staging.string() + "': " + error.message());
   }
+  // The stamp keeps names of processes sharing the directory apart (run ids are only
+  // process-unique).
   const std::string file = "run-" + std::to_string(setup_.run_id) + "-" +
+                           std::to_string(static_cast<std::uint64_t>(monotonic_ns())) + "-" +
                            phase_dir_name(setup_.phase) + "-a" + std::to_string(setup_.attempt) +
                            "-" + std::string(name) + ".tmp";
   std::string path = (staging / file).string();
@@ -320,6 +324,14 @@ Result<StagedOutputs> PhaseServices::stage(CatalogCore& catalog) {
     }
     for (const auto& entry : files_) {
       const std::string final_path = (directory / entry.first).string();
+      // Never replace an existing file (e.g. another process sharing the directory).
+      if (std::filesystem::exists(final_path, error) || error) {
+        return Status(StatusCode::AlreadyExists, "cannot commit artifact '" + entry.first + "': '" +
+                                                     final_path + "' already exists");
+      }
+      // The checksum registered is that of the content committed (the node may have
+      // written the file again after publishing it).
+      FE_ASSIGN_OR_RETURN(const FileDigest digest, digest_file(entry.second.temp_path));
       std::filesystem::rename(entry.second.temp_path, final_path, error);
       if (error) {
         return internal_error("cannot commit artifact '" + entry.first + "' to '" + final_path +
@@ -330,8 +342,8 @@ Result<StagedOutputs> PhaseServices::stage(CatalogCore& catalog) {
       data->info = base_info(*find_artifact_decl(entry.first), entry.second.node);
       data->info.id = catalog.reserve_id();
       data->info.uri = final_path;
-      data->info.size = entry.second.size;
-      data->info.checksum = entry.second.checksum;
+      data->info.size = digest.size;
+      data->info.checksum = digest.checksum;
       staged.artifacts.emplace(entry.first, ArtifactAccess::make(data));
       staged.catalog_entries.push_back(std::move(data));
     }

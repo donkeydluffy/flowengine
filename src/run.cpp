@@ -216,6 +216,7 @@ Status RunCore::stop_phase(std::int64_t timeout_ns) {
     }
     stop_requested_ = true;
     stop_timeout_ns_ = timeout_ns;
+    cv_.notify_all();
     if (graph_running_ && current_instance_ != nullptr) {
       // FailedPrecondition when the graph run is already ending: nothing left to stop.
       (void)current_instance_->stop(StopRequest::graceful(timeout_ns));
@@ -388,7 +389,7 @@ void RunCore::drive() {
         why = failed_phase_.has_value() ? "phase " + phase_name(*failed_phase_) + " did not succeed"
                                         : std::string("an earlier phase did not succeed");
         trigger = "failure";
-      } else if (skip_condition_locked(kind, std::nullopt, why)) {
+      } else if (skip_condition_locked(kind, nullptr, why)) {
         trigger = "condition";
       }
     }
@@ -412,7 +413,7 @@ void RunCore::drive() {
       } else if (cancel_reason_ == CancelReason::Shutdown) {
         why = "the engine is shutting down";
         trigger = "shutdown";
-      } else if (skip_condition_locked(PhaseKind::Cleanup, std::nullopt, why)) {
+      } else if (skip_condition_locked(PhaseKind::Cleanup, nullptr, why)) {
         trigger = "condition";
       }
     }
@@ -449,6 +450,14 @@ void RunCore::execute_phase(PhaseKind kind) {
   const std::uint32_t max_attempts = phase.repeatable ? phase.options.max_retries + 1 : 1;
   for (std::uint32_t attempt = 1;; ++attempt) {
     Attempt outcome = run_attempt(kind, attempt);
+    if (!outcome.status.ok() && !outcome.canceled && canceled_since_entry()) {
+      // A cancel reached the attempt after its token already held another reason (e.g.
+      // a timeout), or after its graph run ended: it still ends the phase.
+      outcome.canceled = true;
+      outcome.trigger = "cancel";
+      outcome.status = Status(StatusCode::Cancelled, "phase " + phase_name(kind) +
+                                                         " canceled: " + outcome.status.message());
+    }
     if (outcome.status.ok()) {
       std::vector<std::string> artifacts;
       {
@@ -471,7 +480,8 @@ void RunCore::execute_phase(PhaseKind kind) {
       end_phase(kind, PhaseState::Canceled, outcome.status, outcome.trigger, {});
       return;
     }
-    if (outcome.retryable && attempt < max_attempts) {
+    const bool stopping = stop_requested();
+    if (outcome.retryable && attempt < max_attempts && !stopping) {
       RunEvent event = make_event(RunEventKind::PhaseRetry, kind);
       event.state = phase_state(kind);
       event.attempt = attempt;
@@ -488,11 +498,17 @@ void RunCore::execute_phase(PhaseKind kind) {
                   "cancel", {});
         return;
       }
-      continue;
+      if (!stop_requested()) {
+        continue;
+      }
     }
     std::string detail;
     std::string trigger = outcome.trigger;
-    if (outcome.retryable && !phase.repeatable && phase.options.max_retries > 0) {
+    if (outcome.retryable && attempt < max_attempts && stop_requested()) {
+      // stop_phase() asked the phase to end: no further attempt.
+      detail = "not retried: stop_phase() was requested";
+      trigger = "stop";
+    } else if (outcome.retryable && !phase.repeatable && phase.options.max_retries > 0) {
       detail = "not retried: the phase is not repeatable";
       trigger = "retry-policy";
     }
@@ -538,14 +554,19 @@ void RunCore::end_phase(PhaseKind kind, PhaseState state, const Status& status,
 
 bool RunCore::sleep_unless_canceled(std::int64_t delay_ns) {
   std::unique_lock lock(mutex_);
-  // Any cancel() from now on cancels the phase (a cancel before Cleanup was entered does
-  // not cancel Cleanup, so the run-level flag alone does not tell).
-  const std::uint64_t cancels = cancel_count_;
-  const auto canceled = [this, cancels] { return cancel_count_ != cancels; };
+  // Any cancel() since the attempt was entered cancels the phase (a cancel before Cleanup
+  // was entered does not cancel Cleanup, so the run-level flag alone does not tell). A
+  // stop_phase() ends the wait too: the caller then does not retry.
+  const auto woken = [this] { return cancel_count_ != attempt_cancels_ || stop_requested_; };
   if (delay_ns > 0) {
-    (void)wait_until(cv_, lock, saturating_add(monotonic_ns(), delay_ns), canceled);
+    (void)wait_until(cv_, lock, saturating_add(monotonic_ns(), delay_ns), woken);
   }
-  return canceled();
+  return cancel_count_ != attempt_cancels_;
+}
+
+bool RunCore::canceled_since_entry() const {
+  const std::scoped_lock lock(mutex_);
+  return cancel_count_ != attempt_cancels_;
 }
 
 RunCore::Attempt RunCore::classify(PhaseKind kind, const Status& status,
@@ -596,7 +617,7 @@ RunCore::Entry RunCore::take_entry(PhaseKind kind, std::uint32_t attempt) {
     entry.versions = std::move(deployed.versions);
     return entry;
   }
-  Result<Inputs> inputs = resolve_inputs(kind, attempt, std::nullopt, prepared());
+  Result<Inputs> inputs = resolve_inputs(kind, attempt, nullptr, prepared());
   if (!inputs.ok()) {
     entry.error = inputs.status();
     return entry;
@@ -616,7 +637,11 @@ void RunCore::enter(PhaseKind kind, std::uint32_t attempt, const Entry& entry) {
     current_services_ = entry.services;
     current_instance_ = nullptr;
     graph_running_ = false;
-    stop_requested_ = false;
+    attempt_cancels_ = cancel_count_;
+    if (attempt == 1) {
+      // A stop requested during an earlier attempt of this phase stays in force.
+      stop_requested_ = false;
+    }
     if (entry.services != nullptr && cancel_requested_ && kind != PhaseKind::Cleanup) {
       entry.services->request_cancel(cancel_reason_);
     }
@@ -860,7 +885,7 @@ bool RunCore::bind_input(const PhaseBinding& binding, const PhaseResult& produce
 }
 
 Result<RunCore::Inputs> RunCore::resolve_inputs(
-    PhaseKind kind, std::uint32_t attempt, const std::optional<Candidate>& candidate,
+    PhaseKind kind, std::uint32_t attempt, const Overrides* overrides,
     std::shared_ptr<const PreparedRunContext> prepared) {
   Inputs inputs;
   PhaseSetup& setup = inputs.setup;
@@ -885,9 +910,7 @@ Result<RunCore::Inputs> RunCore::resolve_inputs(
     if (binding.to != kind) {
       continue;
     }
-    const PhaseResult& producer = candidate.has_value() && candidate->phase == binding.from
-                                      ? *candidate->result
-                                      : results_[phase_index(binding.from)];
+    const PhaseResult& producer = result_locked(binding.from, overrides);
     const bool bound = bind_input(binding, producer, inputs);
     if (!bound && binding.required) {
       return failed_precondition_error("phase " + phase_name(kind) + ": required binding " +
@@ -918,7 +941,13 @@ Status RunCore::commit(PhaseKind kind, PhaseServices& services, GraphRun& graph)
       next = next_phase_after_prepare_locked(candidate);
     }
     if (next.has_value()) {
-      FE_RETURN_IF_ERROR(deploy_next(*next, candidate, prepared));
+      const Status deployed = deploy_next(*next, candidate, prepared);
+      if (!deployed.ok()) {
+        if (engine_->shutting_down()) {
+          services.request_cancel(CancelReason::Shutdown);
+        }
+        return deployed;
+      }
     }
   }
   if (services.cancel_requested()) {
@@ -959,8 +988,9 @@ Status RunCore::deploy_next(PhaseKind next, const PhaseResult& candidate,
                             const std::shared_ptr<const PreparedRunContext>& prepared) {
   const std::string what =
       "Prepare commit check: phase " + phase_name(next) + " is not deployable: ";
-  Result<Inputs> inputs =
-      resolve_inputs(next, 1, Candidate{PhaseKind::Prepare, &candidate}, prepared);
+  Overrides overrides{};
+  overrides[phase_index(PhaseKind::Prepare)] = &candidate;
+  Result<Inputs> inputs = resolve_inputs(next, 1, &overrides, prepared);
   if (!inputs.ok()) {
     // A binding from a phase other than Prepare is unavailable: that phase fails on its
     // own when it is entered; it is not Prepare's failure.
@@ -1018,12 +1048,16 @@ void RunCore::rollback(PhaseKind kind, std::uint32_t attempt, PhaseServices& ser
   emit(std::move(event));
 }
 
-bool RunCore::skip_condition_locked(PhaseKind kind, const std::optional<Candidate>& candidate,
+const PhaseResult& RunCore::result_locked(PhaseKind kind, const Overrides* overrides) const {
+  const std::size_t index = phase_index(kind);
+  return overrides != nullptr && (*overrides)[index] != nullptr ? *(*overrides)[index]
+                                                                : results_[index];
+}
+
+bool RunCore::skip_condition_locked(PhaseKind kind, const Overrides* overrides,
                                     std::string& why) const {
   for (const PhaseCondition& condition : plan_.phase(kind)->options.skip_if) {
-    const PhaseResult& producer = candidate.has_value() && candidate->phase == condition.phase
-                                      ? *candidate->result
-                                      : results_[phase_index(condition.phase)];
+    const PhaseResult& producer = result_locked(condition.phase, overrides);
     const bool succeeded = producer.state == PhaseState::Succeeded;
     const auto value = producer.values.find(condition.key);
     const bool has_value = succeeded && value != producer.values.end();
@@ -1053,14 +1087,21 @@ bool RunCore::skip_condition_locked(PhaseKind kind, const std::optional<Candidat
 
 std::optional<PhaseKind> RunCore::next_phase_after_prepare_locked(
     const PhaseResult& candidate) const {
+  Overrides overrides{};
+  overrides[phase_index(PhaseKind::Prepare)] = &candidate;
+  // A phase predicted skipped is seen as Skipped by the conditions of the next one.
+  PhaseResult skipped;
+  skipped.state = PhaseState::Skipped;
   for (const PhaseKind kind : {PhaseKind::Main, PhaseKind::Finalize}) {
     if (plan_.phase(kind) == nullptr) {
       continue;
     }
     std::string why;
-    if (!skip_condition_locked(kind, Candidate{PhaseKind::Prepare, &candidate}, why)) {
+    if (!skip_condition_locked(kind, &overrides, why)) {
       return kind;
     }
+    skipped.phase = kind;
+    overrides[phase_index(kind)] = &skipped;
   }
   return std::nullopt;
 }

@@ -718,3 +718,64 @@ TEST_CASE("destroying the engine cancels an active Run; Cleanup is skipped") {
   CHECK(result.phase(PhaseKind::Cleanup)->detail == "the engine is shutting down");
   CHECK(l.script.runs[index_of(PhaseKind::Cleanup)].load() == 0);
 }
+
+TEST_CASE("a cancel or stop that arrives as a retry is announced ends the phase at once") {
+  fe::NodeRegistry registry;
+  std::atomic<int> runs{0};
+  fe_test::add_step_type(registry, "t.hang", [&runs](fe::ProcessContext& ctx) {
+    runs.fetch_add(1);
+    return fe_test::block_until_cancelled(ctx);
+  });
+  fe_test::NodeHooks failing;
+  failing.process = [&runs](fe::ProcessContext& ctx) {
+    runs.fetch_add(1);
+    ctx.source_done();
+    return fe::internal_error("transient");
+  };
+  fe_test::add_type(registry, fe_test::describe("t.fail", {}, {}), failing);
+  const auto engine = fe_test::make_engine();
+  std::atomic<fe::Run*> current{nullptr};
+  std::atomic<bool> stop_instead{false};
+  fe::RunRequest request;
+  // Runs synchronously on the driver, between the failed attempt and the retry delay.
+  request.on_event = [&](const fe::RunEvent& event) {
+    if (event.kind != RunEventKind::PhaseRetry) {
+      return;
+    }
+    REQUIRE(fe_test::eventually([&] { return current.load() != nullptr; }));
+    if (stop_instead.load()) {
+      CHECK(current.load()->stop_phase().ok());
+    } else {
+      current.load()->cancel();
+    }
+  };
+  fe::PhaseOptions main;
+  main.max_retries = 3;
+  main.retry_delay_ns = std::int64_t{60} * 1000 * kMs;  // never waited for in full
+  std::string type = "t.hang";
+  SUBCASE("cancel after a timeout already marked the attempt") {
+    main.timeout_ns = 20 * kMs;
+  }
+  SUBCASE("stop_phase() of a failed FiniteBatch attempt") {
+    stop_instead = true;
+    main.mode = fe::RunMode::FiniteBatch;
+    type = "t.fail";
+  }
+  fe::RunPlanBuilder builder("retry-interrupt");
+  builder.set_phase(PhaseKind::Main, fe_test::step_graph(registry, "m", type), main);
+  const auto started = std::chrono::steady_clock::now();
+  auto run = engine->start_run(fe_test::build_plan(builder), std::move(request));
+  REQUIRE(run.ok());
+  current = run->get();
+  const fe::PlanRunResult result = (*run)->wait().value();
+  CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(20));
+  CHECK(runs.load() == 1);
+  CHECK(result.phase(PhaseKind::Main)->attempts == 1);
+  if (stop_instead.load()) {
+    CHECK(result.outcome == RunOutcome::MainFailed);
+    CHECK(result.phase(PhaseKind::Main)->detail == "not retried: stop_phase() was requested");
+  } else {
+    CHECK(result.outcome == RunOutcome::Canceled);
+    CHECK(fe_test::state_of(result, PhaseKind::Main) == PhaseState::Canceled);
+  }
+}

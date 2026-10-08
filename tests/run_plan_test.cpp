@@ -4,6 +4,7 @@
 #include "flowengine/run_plan.h"
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <utility>
@@ -121,6 +122,11 @@ TEST_CASE("plan validation rejects malformed plans with precise statuses") {
     options.values = {value_decl("bad key", fe::ValueType::Int)};
     CHECK(build_status(fe::RunPlanBuilder("p").set_phase(PhaseKind::Main, f.noop("m"), options))
               .code() == StatusCode::InvalidArgument);
+    options = {};
+    options.artifacts = {artifact_decl("Report", fe::StorageDomain::File),
+                         artifact_decl("report", fe::StorageDomain::File)};
+    CHECK(build_status(fe::RunPlanBuilder("p").set_phase(PhaseKind::Main, f.noop("m"), options))
+              .code() == StatusCode::AlreadyExists);
     options = {};
     options.artifacts = {artifact_decl("a/b", fe::StorageDomain::File)};
     CHECK(build_status(fe::RunPlanBuilder("p").set_phase(PhaseKind::Main, f.noop("m"), options))
@@ -517,4 +523,67 @@ TEST_CASE("artifact reference counting prevents deletion (FR-ART-004)") {
   CHECK(catalog.find(file.info().id).status().code() == StatusCode::NotFound);
   REQUIRE(catalog.remove(bound_id).ok());
   CHECK(catalog.size() == 0);
+}
+
+TEST_CASE("a file artifact never replaces an existing file at its final path") {
+  fe::NodeRegistry registry;
+  fe_test::ScratchDir dir;
+  fe_test::Gate started;
+  fe_test::Gate release;
+  fe_test::add_step_type(registry, "t.publish", [&](fe::ProcessContext& ctx) -> fe::Status {
+    started.open();
+    release.wait();
+    FE_ASSIGN_OR_RETURN(const std::string path, ctx.phase().create_file_artifact("file"));
+    fe_test::write_file(path, "new");
+    return ctx.phase().publish_file_artifact("file");
+  });
+  fe::PhaseOptions main;
+  main.artifacts = {artifact_decl("file", fe::StorageDomain::File)};
+  fe::RunPlanBuilder builder("no-replace");
+  builder.set_phase(PhaseKind::Main, fe_test::step_graph(registry, "m", "t.publish"), main);
+  const auto engine = fe_test::make_engine(fe_test::artifact_engine(dir));
+  auto run = engine->start_run(fe_test::build_plan(builder), {});
+  REQUIRE(run.ok());
+  started.wait();
+  // Someone else already owns the final path (e.g. another process sharing the directory).
+  const std::string taken = dir.path() + "/run-" + std::to_string((*run)->id()) + "/main";
+  std::filesystem::create_directories(taken);
+  fe_test::write_file(taken + "/file", "old");
+  release.open();
+  const fe::PlanRunResult result = (*run)->wait().value();
+  CHECK(result.outcome == RunOutcome::MainFailed);
+  CHECK(result.status.code() == StatusCode::AlreadyExists);
+  CHECK(fe_test::read_file(taken + "/file") == "old");
+  CHECK(engine->artifacts().size() == 0);
+  CHECK(dir.files() == std::vector<std::string>{taken + "/file"});
+}
+
+TEST_CASE("Prepare's commit check does not deploy a phase that a predicted skip skips too") {
+  Fixture f;
+  std::atomic<int> finalize_configured{0};
+  fe_test::add_step_type(f.registry, "t.decide", [](fe::ProcessContext& ctx) {
+    return ctx.phase().set_value("mode", std::string("dry"));
+  });
+  fe_test::NodeHooks hooks;
+  hooks.configure = [&finalize_configured](const fe::NodeConfig&) {
+    finalize_configured.fetch_add(1);
+    return fe::Status();
+  };
+  fe_test::add_step_type(f.registry, "t.final", nullptr, hooks);
+  fe::PhaseOptions prepare;
+  prepare.values = {value_decl("mode", fe::ValueType::String)};
+  fe::PhaseOptions main;
+  main.skip_if = {fe::PhaseCondition::value_equals(PhaseKind::Prepare, "mode", std::string("dry"))};
+  fe::PhaseOptions finalize;
+  finalize.skip_if = {fe::PhaseCondition::phase_state_is(PhaseKind::Main, PhaseState::Skipped)};
+  fe::RunPlanBuilder builder("predicted-skip");
+  builder.set_phase(PhaseKind::Prepare, fe_test::step_graph(f.registry, "p", "t.decide"), prepare)
+      .set_phase(PhaseKind::Main, f.noop("m"), main)
+      .set_phase(PhaseKind::Finalize, fe_test::step_graph(f.registry, "f", "t.final"), finalize);
+  const auto engine = fe_test::make_engine();
+  const fe::PlanRunResult result = fe_test::run_to_end(*engine, fe_test::build_plan(builder));
+  CHECK(result.outcome == RunOutcome::Succeeded);
+  CHECK(fe_test::state_of(result, PhaseKind::Main) == PhaseState::Skipped);
+  CHECK(fe_test::state_of(result, PhaseKind::Finalize) == PhaseState::Skipped);
+  CHECK(finalize_configured.load() == 0);
 }
