@@ -91,6 +91,9 @@ class ActivationState : public std::enable_shared_from_this<ActivationState> {
   std::int64_t deadline = kNever;
   // The engine finished a deferred activation (timeout, Abort) before its handle did.
   std::atomic<bool> engine_finished{false};
+  // Its Drop timeout expired while process() was running: a deferred part is dropped as
+  // soon as process() returns.
+  bool overdue = false;
 };
 
 // Runs a dequeued activation on the calling worker.
@@ -331,6 +334,9 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   void control_loop(std::unique_lock<std::mutex>& lock);
   // Wind-down after control_loop: discards leftovers, stops the nodes, builds the result.
   RunResult end_run(std::unique_lock<std::mutex>& lock, std::int64_t started_ns);
+  // Releases the reservation; a start() run's result is published for wait() (and an empty
+  // result returned), a SingleShot result is returned.
+  RunResult release_run_locked(RunResult result);
   Status start_nodes();
   Status stop_nodes(StopMode mode);
   void set_state_locked(RunState state);

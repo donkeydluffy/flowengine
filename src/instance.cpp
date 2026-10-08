@@ -767,7 +767,11 @@ void InstanceCore::finalize_locked(ActivationState& state, const Status& status)
                          state.kind == ActivationKind::Flush ? "flush failed" : "process failed",
                          status));
   }
-  state.inputs.clear();
+  if (!state.engine_finished.load(std::memory_order_relaxed)) {
+    // A handle the engine finished early (timeout, Abort) may still read its inputs: they
+    // are released with the handle.
+    state.inputs.clear();
+  }
   mark_dirty_locked(state.node);
   release_slot_locked(state);
   drain_locked();
@@ -806,6 +810,18 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
   if (state->deferred) {
     if (!status.ok()) {
       fail_locked(annotate(state->node, "process failed", status));
+    }
+    if (!state->completed && cancel_requested_ && stop_mode_ == StopMode::Abort) {
+      // Aborting: the engine completes deferred activations instead of waiting.
+      state->completed = true;
+      state->engine_finished.store(true, std::memory_order_release);
+      state->completion_status = Status(StatusCode::Aborted, "run aborted");
+    } else if (!state->completed && state->overdue) {
+      // Timed out (ActivationTimeoutPolicy::Drop) while process() still ran: dropped now.
+      state->completed = true;
+      state->engine_finished.store(true, std::memory_order_release);
+      state->completion_status = Status();
+      ++activation_timeouts_;
     }
     if (!state->completed) {
       open_deferred_.insert(state.get());

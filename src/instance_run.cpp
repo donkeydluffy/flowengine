@@ -266,7 +266,11 @@ void InstanceCore::fire_activation_timeouts_locked(std::int64_t now,
     } else if (fail_run) {
       fail_locked(annotate(state.node, "timed out", Status(StatusCode::DeadlineExceeded, what)));
     } else {
-      warnings.push_back(node.id + ": " + what + "; still running (cannot be dropped)");
+      // process()/flush() is still running and cannot be dropped; a deferred part is
+      // dropped as soon as process() returns (see execute()).
+      --activation_timeouts_;
+      state.overdue = true;
+      warnings.push_back(node.id + ": " + what + "; still running");
     }
   }
 }
@@ -589,9 +593,7 @@ RunResult InstanceCore::run_body() {
     abort_barriers_locked();
     set_state_locked(RunState::Failed);
     result.progress = progress_locked(monotonic_ns());
-    busy_ = false;
-    state_cv_.notify_all();
-    return result;
+    return release_run_locked(std::move(result));
   }
   for (std::size_t i = 0; i < input_nodes_.size(); ++i) {
     auto& input = *nodes_[input_nodes_[i]]->graph_input;
@@ -689,9 +691,19 @@ RunResult InstanceCore::end_run(std::unique_lock<std::mutex>& lock, std::int64_t
   on_output_ = nullptr;
   on_progress_ = nullptr;
   // Release the reservation only now: Stop must not overlap the next run's Start.
+  return release_run_locked(std::move(result));
+}
+
+RunResult InstanceCore::release_run_locked(RunResult result) {
   busy_ = false;
   state_cv_.notify_all();
-  return result;
+  if (mode_ == RunMode::SingleShot) {
+    return result;  // returned by run_single_shot
+  }
+  // Published with the release, so wait() never sees a released run without its result.
+  result_ = std::move(result);
+  result_ready_ = true;
+  return {};
 }
 
 Result<SingleShotResult> InstanceCore::run_single_shot(SingleShotRequest request) {
@@ -714,11 +726,7 @@ Result<SingleShotResult> InstanceCore::run_single_shot(SingleShotRequest request
 }
 
 void InstanceCore::run_controller() noexcept {
-  RunResult result = run_body();
-  const std::scoped_lock lock(mutex_);
-  result_ = std::move(result);
-  result_ready_ = true;
-  state_cv_.notify_all();
+  (void)run_body();  // the result is published for wait()
 }
 
 Status InstanceCore::start(RunOptions options) {

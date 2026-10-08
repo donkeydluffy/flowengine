@@ -199,7 +199,8 @@ struct RunStats {
   // Data packets left in edge queues or Input Group buffers (never consumed) or discarded
   // by cancellation/failure. Control packets are not counted.
   std::uint64_t unconsumed_packets = 0;
-  // Activations that exceeded NodeOptions::activation_timeout_ns.
+  // Activations whose NodeOptions::activation_timeout_ns expired and that the engine
+  // failed or dropped (an overrun of a running process() under Drop is only logged).
   std::uint64_t activation_timeouts = 0;
   std::int64_t duration_ns = 0;
 };

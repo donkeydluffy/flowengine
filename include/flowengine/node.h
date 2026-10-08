@@ -370,7 +370,8 @@ class ProcessContext {
 
 // Completion handle of a deferred (ExternalAsync) activation. Move-only; may be passed to
 // and used from any thread, but by one thread at a time. The activation's inputs stay
-// alive until the handle completes. Destroying a pending handle completes the activation
+// alive until the handle completes (or, when the engine finished the activation first, until
+// the handle is completed or destroyed). Destroying a pending handle completes the activation
 // with Aborted ("abandoned"), which fails a run that is still active. The handle must
 // complete for a run to finish, unless NodeOptions::activation_timeout_ns lets the engine
 // complete it (timeout) or the run is stopped with StopMode::Abort. Exactly one outcome
