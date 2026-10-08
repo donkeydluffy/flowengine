@@ -452,7 +452,7 @@ class GraphInstance {
   // its activations, and returns its id (increasing within a run). FailedPrecondition when
   // no run is active or it is ending; ResourceExhausted when
   // RunOptions::max_pending_barriers barriers are still pending.
-  Result<std::uint64_t> inject_barrier(std::string name);
+  Result<std::uint64_t> inject_barrier(const std::string& name);
   // Waits until barrier `id` of the current (or last) run completed or was aborted, and
   // returns its record (NotFound for an unknown id, DeadlineExceeded on timeout).
   Result<BarrierInfo> wait_barrier(std::uint64_t id, std::int64_t timeout_ns = kWaitForever);

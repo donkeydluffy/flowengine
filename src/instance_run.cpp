@@ -408,83 +408,102 @@ void InstanceCore::force_next_locked() {
 
 // ---- The control loop ----
 
+bool InstanceCore::apply_timeouts(std::unique_lock<std::mutex>& lock, std::int64_t now) {
+  std::vector<std::size_t> cancel;
+  std::vector<std::string> warnings;
+  fire_activation_timeouts_locked(now, cancel, warnings);
+  if (cancel.empty() && warnings.empty()) {
+    return false;
+  }
+  lock.unlock();
+  for (const std::string& warning : warnings) {
+    log(LogLevel::Warn, graph_.name(), warning);
+  }
+  for (const std::size_t n : cancel) {
+    nodes_[n]->node->on_cancel();
+  }
+  lock.lock();
+  return true;
+}
+
+InstanceCore::LoopStep InstanceCore::step_ending(std::unique_lock<std::mutex>& lock) {
+  if (!cancel_notified_) {
+    cancel_notified_ = true;
+    lock.unlock();
+    notify_cancel();
+    lock.lock();
+    return LoopStep::Again;
+  }
+  if (cancel_requested_ && stop_mode_ == StopMode::Abort) {
+    abort_deferred_locked();
+  }
+  return in_flight_ == 0 ? LoopStep::Exit : LoopStep::Wait;
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): lock, time, then output.
+InstanceCore::LoopStep InstanceCore::step_running(std::unique_lock<std::mutex>& lock,
+                                                  std::int64_t now, std::int64_t& wake) {
+  if (stop_deadline_ <= now) {
+    escalate_stop_locked();
+    return LoopStep::Again;
+  }
+  if (on_progress_ && now >= next_progress_ns_) {
+    next_progress_ns_ = now + progress_interval_ns_;
+    const RunProgress progress = progress_locked(now);
+    lock.unlock();
+    on_progress_(progress);
+    lock.lock();
+    return LoopStep::Again;
+  }
+  const std::int64_t timers = earliest_deadline_locked();
+  if (timers <= now) {
+    fire_timers_locked(now);
+    return LoopStep::Again;
+  }
+  wake = std::min({wake, timers, stop_deadline_, on_progress_ ? next_progress_ns_ : kNever});
+  if (paused_) {
+    if (in_flight_ == 0 && state_ == RunState::Pausing) {
+      set_state_locked(RunState::Paused);
+    }
+    return LoopStep::Wait;
+  }
+  if (in_flight_ != 0 || timers != kNever) {
+    return LoopStep::Wait;
+  }
+  // Quiescent: nothing in flight and no Input Group timer pending.
+  if (finished_nodes_ == nodes_.size()) {
+    return LoopStep::Exit;
+  }
+  if (draining_) {
+    if (state_ == RunState::Draining) {
+      set_state_locked(RunState::Drained);
+    }
+    return LoopStep::Wait;
+  }
+  if (!forcing_) {
+    // Sources that cannot make progress are a stall; otherwise end the input of the nodes
+    // still waiting for it, one at a time in lifecycle order.
+    forcing_ = true;
+    detect_stall_locked();
+  } else {
+    force_next_locked();
+  }
+  return LoopStep::Again;
+}
+
 void InstanceCore::control_loop(std::unique_lock<std::mutex>& lock) {
   for (;;) {
     const std::int64_t now = monotonic_ns();
-    {
-      std::vector<std::size_t> cancel;
-      std::vector<std::string> warnings;
-      fire_activation_timeouts_locked(now, cancel, warnings);
-      if (!cancel.empty() || !warnings.empty()) {
-        lock.unlock();
-        for (const std::string& warning : warnings) {
-          log(LogLevel::Warn, graph_.name(), warning);
-        }
-        for (const std::size_t n : cancel) {
-          nodes_[n]->node->on_cancel();
-        }
-        lock.lock();
-        continue;
-      }
+    if (apply_timeouts(lock, now)) {
+      continue;
     }
     std::int64_t wake = timed_.empty() ? kNever : timed_.begin()->first;
-    if (cancelled()) {
-      if (!cancel_notified_) {
-        cancel_notified_ = true;
-        lock.unlock();
-        notify_cancel();
-        lock.lock();
-        continue;
-      }
-      if (cancel_requested_ && stop_mode_ == StopMode::Abort) {
-        abort_deferred_locked();
-      }
-      if (in_flight_ == 0) {
-        return;
-      }
-    } else {
-      if (stop_deadline_ <= now) {
-        escalate_stop_locked();
-        continue;
-      }
-      if (on_progress_ && now >= next_progress_ns_) {
-        next_progress_ns_ = now + progress_interval_ns_;
-        const RunProgress progress = progress_locked(now);
-        lock.unlock();
-        on_progress_(progress);
-        lock.lock();
-        continue;
-      }
-      const std::int64_t timers = earliest_deadline_locked();
-      if (timers <= now) {
-        fire_timers_locked(now);
-        continue;
-      }
-      if (paused_) {
-        if (in_flight_ == 0 && state_ == RunState::Pausing) {
-          set_state_locked(RunState::Paused);
-        }
-      } else if (in_flight_ == 0 && timers == kNever) {
-        // Quiescent: nothing in flight and no Input Group timer pending.
-        if (finished_nodes_ == nodes_.size()) {
-          return;
-        }
-        if (draining_) {
-          if (state_ == RunState::Draining) {
-            set_state_locked(RunState::Drained);
-          }
-        } else if (!forcing_) {
-          // Sources that cannot make progress are a stall; otherwise end the input of the
-          // nodes still waiting for it, one at a time in lifecycle order.
-          forcing_ = true;
-          detect_stall_locked();
-          continue;
-        } else {
-          force_next_locked();
-          continue;
-        }
-      }
-      wake = std::min({wake, timers, stop_deadline_, on_progress_ ? next_progress_ns_ : kNever});
+    const LoopStep step = cancelled() ? step_ending(lock) : step_running(lock, now, wake);
+    if (step == LoopStep::Exit) {
+      return;
+    }
+    if (step == LoopStep::Again) {
+      continue;
     }
     const std::uint64_t events = events_;
     wake_at_ = wake;
@@ -725,7 +744,7 @@ Result<SingleShotResult> InstanceCore::run_single_shot(SingleShotRequest request
   return result;
 }
 
-void InstanceCore::run_controller() noexcept {
+void InstanceCore::run_controller() {
   (void)run_body();  // the result is published for wait()
 }
 
@@ -952,7 +971,7 @@ Result<RunResult> InstanceCore::wait(std::int64_t timeout_ns) {
   RunResult result;
   {
     std::unique_lock lock(mutex_);
-    if (!result_ready_ && !(busy_ && mode_ != RunMode::SingleShot)) {
+    if (!result_ready_ && (!busy_ || mode_ == RunMode::SingleShot)) {
       return failed_precondition_error("graph '" + graph_.name() + "': no run result to wait for");
     }
     const std::int64_t deadline = wait_deadline(timeout_ns);
@@ -1021,7 +1040,7 @@ RunProgress InstanceCore::progress() const {
 
 // ---- Barriers ----
 
-Result<std::uint64_t> InstanceCore::inject_barrier(std::string name) {
+Result<std::uint64_t> InstanceCore::inject_barrier(const std::string& name) {
   const std::scoped_lock lock(mutex_);
   Status error;
   if (!control_api_ready_locked(error, "inject_barrier")) {
@@ -1077,6 +1096,7 @@ Result<std::uint64_t> InstanceCore::inject_barrier(std::string name) {
   return id;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): id, then timeout.
 Result<BarrierInfo> InstanceCore::wait_barrier(std::uint64_t id, std::int64_t timeout_ns) {
   std::unique_lock lock(mutex_);
   const auto pending = [this, id] {

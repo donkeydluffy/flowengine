@@ -21,22 +21,22 @@
 
 namespace fe::detail {
 
-bool InstanceCore::barrier_aligned(const NodeRuntime& node) const noexcept {
+bool InstanceCore::barrier_aligned(const NodeRuntime& node) noexcept {
   return node.aligning_barrier != 0 &&
          (node.forced_end || node.aligned_edges >= node.open_input_edges);
 }
 
-bool InstanceCore::ingest_blocked(const NodeRuntime& node) const noexcept {
+bool InstanceCore::ingest_blocked(const NodeRuntime& node) noexcept {
   return node.pending_watermark != kNoWatermark || node.forced_end || barrier_aligned(node);
 }
 
-bool InstanceCore::control_phase(const NodeRuntime& node) const noexcept {
+bool InstanceCore::control_phase(const NodeRuntime& node) noexcept {
   return ingest_blocked(node) || node.open_input_edges == 0;
 }
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
 Result<bool> InstanceCore::take_control_heads_locked(std::size_t n, std::int64_t now) {
-  NodeRuntime& node = *nodes_[n];
+  const NodeRuntime& node = *nodes_[n];
   bool progressed = false;
   for (const auto& port : node.input_edges) {
     for (const std::size_t e : port) {
@@ -56,6 +56,7 @@ Result<bool> InstanceCore::take_control_heads_locked(std::size_t n, std::int64_t
   return progressed;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node, edge, packet.
 Status InstanceCore::handle_control_locked(std::size_t n, std::size_t e, const PacketRef& packet) {
   NodeRuntime& node = *nodes_[n];
   EdgeControl& control = edge_control_[e];
@@ -110,8 +111,9 @@ Status InstanceCore::handle_control_locked(std::size_t n, std::size_t e, const P
   return {};
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node, then port.
 void InstanceCore::update_port_watermark_locked(std::size_t n, std::size_t port) {
-  NodeRuntime& node = *nodes_[n];
+  const NodeRuntime& node = *nodes_[n];
   std::int64_t watermark = kForever;
   bool open = false;
   for (const std::size_t e : node.input_edges[port]) {
@@ -192,7 +194,7 @@ bool InstanceCore::try_settle_locked(std::size_t n, std::int64_t now) {
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
 bool InstanceCore::start_flush_locked(std::size_t n, std::int64_t now) {
-  NodeRuntime& node = *nodes_[n];
+  const NodeRuntime& node = *nodes_[n];
   if (node.role != NodeRole::User) {
     finish_node_locked(n);  // graph inputs/outputs have nothing to flush
     return true;

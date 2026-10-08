@@ -269,7 +269,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   Result<RunState> wait_for_state(RunState target, std::int64_t timeout_ns);
   Result<RunResult> wait(std::int64_t timeout_ns);
   RunProgress progress() const;
-  Result<std::uint64_t> inject_barrier(std::string name);
+  Result<std::uint64_t> inject_barrier(const std::string& name);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): id, then timeout.
   Result<BarrierInfo> wait_barrier(std::uint64_t id, std::int64_t timeout_ns);
   // Engine destruction: no new runs; cancels the active run and waits until no activation
   // of this instance is queued or running.
@@ -329,9 +330,17 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Executes the reserved run on the calling thread: starts the nodes, drives the run,
   // stops the nodes, and releases the reservation.
   RunResult run_body();
-  void run_controller() noexcept;
+  void run_controller();
   // Drives the started run until it ended (lock held; released for user code).
   void control_loop(std::unique_lock<std::mutex>& lock);
+  enum class LoopStep : std::uint8_t { Again, Wait, Exit };
+  // Applies due activation timeouts (notifying nodes unlocked); true when it did anything.
+  bool apply_timeouts(std::unique_lock<std::mutex>& lock, std::int64_t now);
+  // One control step of a run that is ending (cancelled, stopped or failed).
+  LoopStep step_ending(std::unique_lock<std::mutex>& lock);
+  // One control step of a running run; lowers `wake` to the next timer it serves.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): lock, time, then output.
+  LoopStep step_running(std::unique_lock<std::mutex>& lock, std::int64_t now, std::int64_t& wake);
   // Wind-down after control_loop: discards leftovers, stops the nodes, builds the result.
   RunResult end_run(std::unique_lock<std::mutex>& lock, std::int64_t started_ns);
   // Releases the reservation; a start() run's result is published for wait() (and an empty
@@ -372,15 +381,17 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // whether any was consumed.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
   Result<bool> take_control_heads_locked(std::size_t node, std::int64_t now);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node, edge, packet.
   Status handle_control_locked(std::size_t node, std::size_t edge, const PacketRef& packet);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node, then port.
   void update_port_watermark_locked(std::size_t node, std::size_t port);
   // Fences the node when its input watermark rose above what it forwarded.
   void maybe_fence_watermark_locked(std::size_t node);
   // No data may be ingested: watermark fence, forced end, or a fully aligned barrier.
-  bool ingest_blocked(const NodeRuntime& node) const noexcept;
-  bool barrier_aligned(const NodeRuntime& node) const noexcept;
+  static bool ingest_blocked(const NodeRuntime& node) noexcept;
+  static bool barrier_aligned(const NodeRuntime& node) noexcept;
   // Ingestion stopped for a control step (fence, alignment, end of input).
-  bool control_phase(const NodeRuntime& node) const noexcept;
+  static bool control_phase(const NodeRuntime& node) noexcept;
   // Performs the node's next control step if it settled (nothing in flight or parked, and
   // the caller found no bundle to form); returns whether anything changed.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
@@ -404,6 +415,13 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   void drain_locked();
   enum class Readiness : std::uint8_t { Source, Inputs, Flush };
   void schedule_locked(std::size_t node);
+  // Steps of schedule_locked; each returns whether to evaluate the node again.
+  // NOLINTBEGIN(bugprone-easily-swappable-parameters): node index, then time.
+  bool settle_or_idle_locked(std::size_t node, std::int64_t now);
+  bool schedule_source_locked(std::size_t node, std::int64_t now);
+  bool schedule_inputs_locked(std::size_t node, std::int64_t now);
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  void init_node_topology(NodeRuntime& node, std::size_t index);
   bool dispatch_locked(std::size_t node, Readiness readiness, std::int64_t now);
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
   bool outputs_accept_locked(std::size_t node, std::int64_t now);

@@ -184,24 +184,28 @@ Status InstanceCore::reserve_matcher_budget() {
   return {};
 }
 
+void InstanceCore::init_node_topology(NodeRuntime& node, std::size_t index) {
+  // Only nodes without input ports are sources. A node whose (optional) inputs are all
+  // unconnected never receives data, so it only gets its flush activation.
+  node.is_source = node.descriptor.inputs.empty();
+  node.has_inputs = std::any_of(node.input_edges.begin(), node.input_edges.end(),
+                                [](const auto& edges) { return !edges.empty(); });
+  node.is_sink = std::all_of(node.output_edges.begin(), node.output_edges.end(),
+                             [](const auto& edges) { return edges.empty(); });
+  for (const auto& edges : node.input_edges) {
+    node.input_edge_count += edges.size();
+  }
+  if (node.is_source) {
+    sources_.push_back(index);
+  }
+  sinks_ += node.is_sink ? 1 : 0;
+}
+
 Status InstanceCore::finish_nodes(const GraphData& data) {
   edge_control_.assign(edges_.size(), EdgeControl{});
   for (std::size_t n = 0; n < nodes_.size(); ++n) {
     NodeRuntime* node = nodes_[n].get();
-    // Only nodes without input ports are sources. A node whose (optional) inputs are all
-    // unconnected never receives data, so it only gets its flush activation.
-    node->is_source = node->descriptor.inputs.empty();
-    node->has_inputs = std::any_of(node->input_edges.begin(), node->input_edges.end(),
-                                   [](const auto& edges) { return !edges.empty(); });
-    node->is_sink = std::all_of(node->output_edges.begin(), node->output_edges.end(),
-                                [](const auto& edges) { return edges.empty(); });
-    for (const auto& edges : node->input_edges) {
-      node->input_edge_count += edges.size();
-    }
-    if (node->is_source) {
-      sources_.push_back(n);
-    }
-    sinks_ += node->is_sink ? 1 : 0;
+    init_node_topology(*node, n);
     if (node->role == NodeRole::User) {
       FE_RETURN_IF_ERROR(create_groups(*node, data.nodes[n].input_groups));
     } else if (!node->descriptor.inputs.empty()) {
@@ -588,7 +592,7 @@ bool InstanceCore::next_bundle_locked(std::size_t n, std::int64_t now) {
 }
 
 void InstanceCore::schedule_locked(std::size_t n) {
-  NodeRuntime& node = *nodes_[n];
+  const NodeRuntime& node = *nodes_[n];
   for (;;) {
     // Timers re-arm when the node becomes schedulable again (slot freed, key released,
     // outputs drained, new input, resume), which always marks it dirty.
@@ -597,63 +601,74 @@ void InstanceCore::schedule_locked(std::size_t n) {
       return;
     }
     const std::int64_t now = monotonic_ns();
+    bool again = false;
     if (node.phase != NodePhase::Active || node.in_flight >= node.slot_limit) {
-      if (try_settle_locked(n, now)) {
-        continue;
-      }
-      set_deadline_locked(n, kNever);
+      again = settle_or_idle_locked(n, now);
+    } else if (node.is_source) {
+      again = schedule_source_locked(n, now);
+    } else {
+      again = schedule_inputs_locked(n, now);
+    }
+    if (!again) {
       return;
     }
-    if (node.is_source) {
-      if (!node.pending_barriers.empty() || node.source_done || stopping_ || draining_ ||
-          (node.key_serial && !node.busy_keys.empty())) {  // KeySerial sources all use key 0
-        if (try_settle_locked(n, now)) {
-          continue;
-        }
-        set_deadline_locked(n, kNever);
-        return;
-      }
-      if (!outputs_accept_locked(n, now)) {
-        set_deadline_locked(n, kNever);
-        return;  // backpressure; rescheduled when a consumer drains the edge
-      }
-      if (!dispatch_locked(n, Readiness::Source, now)) {
-        return;
-      }
-      continue;
-    }
-    if (has_pending_input_locked(n)) {
-      const bool accept = outputs_accept_locked(n, now);
-      // Under backpressure only a node waiting for a control step polls its groups (to see
-      // whether it settled); the others wait until their outputs drain.
-      if (!accept && !control_phase(node)) {
-        set_deadline_locked(n, kNever);
-        return;
-      }
-      if (next_bundle_locked(n, now)) {
-        if (!accept || node_key_busy_locked(n)) {
-          set_deadline_locked(n, kNever);
-          return;  // the parked bundle waits for room or for its key
-        }
-        if (!dispatch_locked(n, Readiness::Inputs, now)) {
-          return;
-        }
-        continue;
-      }
-      if (cancelled()) {
-        return;
-      }
-    }
-    if (try_settle_locked(n, now)) {
-      continue;
-    }
-    std::int64_t deadline = kNever;
-    for (const auto& group : node.groups) {
-      deadline = std::min(deadline, group->next_deadline());
-    }
-    set_deadline_locked(n, deadline);
-    return;
   }
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
+bool InstanceCore::settle_or_idle_locked(std::size_t n, std::int64_t now) {
+  if (try_settle_locked(n, now)) {
+    return true;
+  }
+  set_deadline_locked(n, kNever);
+  return false;
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
+bool InstanceCore::schedule_source_locked(std::size_t n, std::int64_t now) {
+  const NodeRuntime& node = *nodes_[n];
+  if (!node.pending_barriers.empty() || node.source_done || node.forced_end || stopping_ ||
+      draining_ || (node.key_serial && !node.busy_keys.empty())) {  // KeySerial sources: key 0
+    return settle_or_idle_locked(n, now);
+  }
+  if (!outputs_accept_locked(n, now)) {
+    set_deadline_locked(n, kNever);
+    return false;  // backpressure; rescheduled when a consumer drains the edge
+  }
+  return dispatch_locked(n, Readiness::Source, now);
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
+bool InstanceCore::schedule_inputs_locked(std::size_t n, std::int64_t now) {
+  const NodeRuntime& node = *nodes_[n];
+  if (has_pending_input_locked(n)) {
+    const bool accept = outputs_accept_locked(n, now);
+    // Under backpressure only a node waiting for a control step polls its groups (to see
+    // whether it settled); the others wait until their outputs drain.
+    if (!accept && !control_phase(node)) {
+      set_deadline_locked(n, kNever);
+      return false;
+    }
+    if (next_bundle_locked(n, now)) {
+      if (!accept || node_key_busy_locked(n)) {
+        set_deadline_locked(n, kNever);
+        return false;  // the parked bundle waits for room or for its key
+      }
+      return dispatch_locked(n, Readiness::Inputs, now);
+    }
+    if (cancelled()) {
+      return false;
+    }
+  }
+  if (try_settle_locked(n, now)) {
+    return true;
+  }
+  std::int64_t deadline = kNever;
+  for (const auto& group : node.groups) {
+    deadline = std::min(deadline, group->next_deadline());
+  }
+  set_deadline_locked(n, deadline);
+  return false;
 }
 
 bool InstanceCore::node_key_busy_locked(std::size_t n) const {

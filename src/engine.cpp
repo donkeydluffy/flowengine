@@ -348,8 +348,8 @@ RunProgress GraphInstance::progress() const {
   return core_->progress();
 }
 
-Result<std::uint64_t> GraphInstance::inject_barrier(std::string name) {
-  return core_->inject_barrier(std::move(name));
+Result<std::uint64_t> GraphInstance::inject_barrier(const std::string& name) {
+  return core_->inject_barrier(name);
 }
 
 Result<BarrierInfo> GraphInstance::wait_barrier(std::uint64_t id, std::int64_t timeout_ns) {
