@@ -654,3 +654,15 @@ TEST_CASE("the built-in default domain and nested kinds are checked as the engin
     "graphs": [{"schemaVersion": 2, "kind": "flowengine.graph", "name": "g"}]})");
   expect(report, "document.version", "$.graphs[0].schemaVersion");
 }
+
+TEST_CASE("an invalid domain named default replaces the built-in one") {
+  Fixture f;
+  fe::text::DeploymentDocument deployment;
+  deployment.default_domain_workers = 1000;  // unused: a domain named "default" exists
+  deployment.domains.push_back({"default", 0, false, 0, fe::PlacementMode::Automatic});
+  f.options.deployment = &deployment;
+  const fe::text::ValidationReport report = f.validate(graph_doc(kValidNodes, kValidEdges));
+  expect(report, "domain.invalid", "$.executionDomains[0]", Severity::Error, "deployment");
+  CHECK(std::count_if(report.diagnostics.begin(), report.diagnostics.end(),
+                      [](const Diagnostic& d) { return d.code == "domain.invalid"; }) == 1);
+}

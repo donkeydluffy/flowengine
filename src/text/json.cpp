@@ -850,12 +850,21 @@ std::string write_json(const JsonValue& value, const JsonWriteOptions& options) 
 }
 
 std::string printable(std::string_view text) {
+  constexpr std::string_view kHex = "0123456789abcdef";
   std::string out;
   out.reserve(text.size());
-  for (const char c : text) {
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
     const auto byte = static_cast<unsigned char>(c);
+    const auto next = i + 1 < text.size() ? static_cast<unsigned char>(text[i + 1]) : 0U;
     if (byte < 0x20U || byte == 0x7FU) {
       append_escaped_text(out, std::string_view(&c, 1), true);
+    } else if (byte == 0xC2U && next >= 0x80U && next <= 0x9FU) {
+      // C1 control (U+0080..U+009F, e.g. the 8-bit CSI), UTF-8 encoded.
+      out += "\\u00";
+      out += kHex[next >> 4U];
+      out += kHex[next & 0xFU];
+      ++i;
     } else {
       out += c;
     }

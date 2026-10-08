@@ -145,9 +145,9 @@ struct JsonWriteOptions {
 // JSON cannot represent, are written as null.
 std::string write_json(const JsonValue& value, const JsonWriteOptions& options = {});
 
-// `text` with control characters (below 0x20, and 0x7F) escaped as in JSON strings ("\n",
-// "\u001b"), so text taken from a document cannot inject lines or terminal escape sequences
-// into plain-text output.
+// `text` with control characters (C0 below 0x20, DEL and UTF-8 encoded C1 U+0080..U+009F)
+// escaped as in JSON strings ("\n", "\u001b", "\u009b"), so text taken from a document
+// cannot inject lines or terminal escape sequences into plain-text output.
 std::string printable(std::string_view text);
 
 // Shortest decimal text of `value` that reads back to the same double, always with a '.'

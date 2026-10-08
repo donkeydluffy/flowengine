@@ -85,12 +85,12 @@ struct Args {
 };
 
 int usage_error(const std::string& message) {
-  std::cerr << "flowengine: " << message << "\nRun 'flowengine help' for usage.\n";
+  std::cerr << "flowengine: " << text::printable(message) << "\nRun 'flowengine help' for usage.\n";
   return kUsage;
 }
 
 int input_error(const std::string& message) {
-  std::cerr << "flowengine: " << message << "\n";
+  std::cerr << "flowengine: " << text::printable(message) << "\n";
   return kUsage;
 }
 
@@ -545,7 +545,8 @@ int cmd_run(const Args& args, const fe::NodeRegistry& registry) {
   load.read_file = reader_for(document->path);
   fe::Result<fe::RunPlan> plan = text::load_run_plan(document->content, load);
   if (!plan.ok()) {
-    std::cerr << document->path.string() << ": " << plan.status().to_string() << "\n";
+    std::cerr << document->path.string() << ": " << text::printable(plan.status().to_string())
+              << "\n";
     return kFailed;
   }
   fe::EngineOptions engine_options;
@@ -569,12 +570,12 @@ int cmd_run(const Args& args, const fe::NodeRegistry& registry) {
   };
   fe::Result<std::unique_ptr<fe::Engine>> engine = fe::Engine::create(std::move(engine_options));
   if (!engine.ok()) {
-    std::cerr << "engine: " << engine.status().to_string() << "\n";
+    std::cerr << "engine: " << text::printable(engine.status().to_string()) << "\n";
     return kFailed;
   }
   fe::Result<fe::PlanRunResult> result = (*engine)->run_plan(*plan, std::move(request));
   if (!result.ok()) {
-    std::cerr << "run: " << result.status().to_string() << "\n";
+    std::cerr << "run: " << text::printable(result.status().to_string()) << "\n";
     return kFailed;
   }
   if (args.json()) {

@@ -182,7 +182,8 @@ class Checker {
       }
     }
     // The built-in default domain Engine::create() adds when none is named "default".
-    if (names.count(kDefaultDomain) == 0) {
+    if (std::none_of(deployment.domains.begin(), deployment.domains.end(),
+                     [](const ExecutionDomainOptions& d) { return d.name == kDefaultDomain; })) {
       ExecutionDomainOptions fallback;
       fallback.name = std::string(kDefaultDomain);
       fallback.workers = default_domain_workers(deployment.default_domain_workers);

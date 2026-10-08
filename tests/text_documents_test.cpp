@@ -628,6 +628,8 @@ TEST_CASE("document enum names are the core enumerator names") {
 TEST_CASE("text output escapes control characters taken from documents") {
   CHECK(fe::text::printable("plain é") == "plain é");
   CHECK(fe::text::printable("a\nb\x1b]52;c\x07\x7f") == "a\\nb\\u001b]52;c\\u0007\\u007f");
+  CHECK(fe::text::printable("x\xc2\x9b"
+                            "31m \xc2\xa0") == "x\\u009b31m \xc2\xa0");
   // A key with a newline cannot fake an extra diagnostic line.
   const std::string text = R"({"schemaVersion": 1, "kind": "flowengine.graph", "name": "g",
     "x\nx.json: valid flowengine.graph": 1})";
