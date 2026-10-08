@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -126,30 +127,6 @@ std::uint64_t next_engine_serial() noexcept {
   return counter.fetch_add(1, std::memory_order_relaxed);
 }
 
-Status validate_domain(const ExecutionDomainOptions& options) {
-  if (!is_identifier(options.name)) {
-    return invalid_argument_error("invalid execution domain name '" + options.name + "'");
-  }
-  if (options.workers == 0 || options.workers > kMaxWorkers) {
-    return invalid_argument_error("execution domain '" + options.name +
-                                  "': workers must be in [1, " + std::to_string(kMaxWorkers) + "]");
-  }
-  if (options.placement != PlacementMode::Automatic) {
-    return {StatusCode::Unimplemented,
-            "execution domain '" + options.name +
-                "': only Automatic CPU placement is supported in this release"};
-  }
-  return {};
-}
-
-std::uint32_t default_workers(std::uint32_t requested) {
-  if (requested != 0) {
-    return requested;
-  }
-  const unsigned hardware = std::thread::hardware_concurrency();
-  return std::clamp<std::uint32_t>(hardware, 2, 8);
-}
-
 // "<directory or system temp>/<stem>-<stamp>-<serial>": unique per engine within the
 // process, and very likely across processes.
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): directory, stem, then hooks.
@@ -266,7 +243,7 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
   environment.hooks = options.hooks;
   bool has_default = false;
   for (const ExecutionDomainOptions& domain : options.domains) {
-    FE_RETURN_IF_ERROR(detail::validate_domain(domain));
+    FE_RETURN_IF_ERROR(validate_execution_domain(domain));
     if (environment.domains.find(domain.name) != environment.domains.end()) {
       return invalid_argument_error("duplicate execution domain '" + domain.name + "'");
     }
@@ -276,8 +253,8 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
   if (!has_default) {
     ExecutionDomainOptions domain;
     domain.name = std::string(kDefaultDomain);
-    domain.workers = detail::default_workers(options.default_domain_workers);
-    FE_RETURN_IF_ERROR(detail::validate_domain(domain));
+    domain.workers = default_domain_workers(options.default_domain_workers);
+    FE_RETURN_IF_ERROR(validate_execution_domain(domain));
     environment.domains.emplace(domain.name, std::make_shared<detail::Domain>(domain, false));
   }
   environment.spill_prefix =
@@ -331,6 +308,65 @@ std::vector<DomainMetrics> Engine::domain_metrics() const {
 
 // NOLINTNEXTLINE(readability-convert-member-functions-to-static): depends on options later.
 EngineCapabilities Engine::capabilities() const noexcept {
+  return engine_capabilities();
+}
+
+EngineCapabilities engine_capabilities() noexcept {
+  return {};
+}
+
+Status validate_execution_domain(const ExecutionDomainOptions& options) {
+  if (!detail::is_identifier(options.name)) {
+    return invalid_argument_error("invalid execution domain name '" + options.name + "'");
+  }
+  if (options.workers == 0 || options.workers > detail::kMaxWorkers) {
+    return invalid_argument_error("execution domain '" + options.name +
+                                  "': workers must be in [1, " +
+                                  std::to_string(detail::kMaxWorkers) + "]");
+  }
+  if (options.placement != PlacementMode::Automatic) {
+    return {StatusCode::Unimplemented,
+            "execution domain '" + options.name +
+                "': only Automatic CPU placement is supported in this release"};
+  }
+  return {};
+}
+
+std::uint32_t default_domain_workers(std::uint32_t requested) noexcept {
+  if (requested != 0) {
+    return requested;
+  }
+  const unsigned hardware = std::thread::hardware_concurrency();
+  return std::clamp<std::uint32_t>(hardware, 2, 8);
+}
+
+Status check_node_placement(const NodeDescriptor& descriptor, const NodeOptions& options,
+                            const std::vector<ExecutionDomainOptions>& domains) {
+  const auto find = [&domains](std::string_view name) -> const ExecutionDomainOptions* {
+    for (const ExecutionDomainOptions& domain : domains) {
+      if (domain.name == name) {
+        return &domain;
+      }
+    }
+    return nullptr;
+  };
+  if (descriptor.concurrency.model == ConcurrencyModel::DedicatedThread) {
+    // The private thread replaces placement, but a named domain must still exist.
+    if (!options.domain.empty() && find(options.domain) == nullptr) {
+      return not_found_error("unknown execution domain '" + options.domain + "'");
+    }
+    return {};
+  }
+  const std::string name = options.domain.empty() ? std::string(kDefaultDomain) : options.domain;
+  const ExecutionDomainOptions* domain = find(name);
+  if (domain == nullptr) {
+    return not_found_error("unknown execution domain '" + name + "'");
+  }
+  if (descriptor.may_block && domain->low_latency && !options.allow_blocking_on_low_latency) {
+    return failed_precondition_error(
+        "type '" + descriptor.type_id + "' may block and cannot run on low-latency domain '" +
+        name + "' (set NodeOptions::allow_blocking_on_low_latency to override)");
+  }
   return {};
 }
 

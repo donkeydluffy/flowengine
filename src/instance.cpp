@@ -291,12 +291,16 @@ Status InstanceCore::add_user_node(const GraphNode& node, NodeFactory factory) {
   runtime->factory = std::move(factory);
   const Concurrency& concurrency = node.descriptor.concurrency;
   const std::string where = "graph '" + graph_.name() + "': node '" + node.id + "': ";
+  std::vector<ExecutionDomainOptions> domains;
+  domains.reserve(environment_.domains.size());
+  for (const auto& entry : environment_.domains) {
+    domains.push_back(entry.second->options());
+  }
+  const Status placement = check_node_placement(node.descriptor, node.options, domains);
+  if (!placement.ok()) {
+    return {placement.code(), where + placement.message()};
+  }
   if (concurrency.model == ConcurrencyModel::DedicatedThread) {
-    // The private thread replaces placement, but a named domain must still exist.
-    if (!node.options.domain.empty() &&
-        environment_.domains.find(node.options.domain) == environment_.domains.end()) {
-      return not_found_error(where + "unknown execution domain '" + node.options.domain + "'");
-    }
     ExecutionDomainOptions options;
     options.name = "dedicated:" + node.id;
     options.workers = 1;
@@ -305,18 +309,7 @@ Status InstanceCore::add_user_node(const GraphNode& node, NodeFactory factory) {
   } else {
     const std::string name =
         node.options.domain.empty() ? std::string(kDefaultDomain) : node.options.domain;
-    const auto it = environment_.domains.find(name);
-    if (it == environment_.domains.end()) {
-      return not_found_error(where + "unknown execution domain '" + name + "'");
-    }
-    runtime->domain = it->second;
-    if (node.descriptor.may_block && it->second->options().low_latency &&
-        !node.options.allow_blocking_on_low_latency) {
-      return failed_precondition_error(
-          where + "type '" + node.descriptor.type_id +
-          "' may block and cannot run on low-latency " + "domain '" + name +
-          "' (set NodeOptions::allow_blocking_on_low_latency to override)");
-    }
+    runtime->domain = environment_.domains.find(name)->second;  // checked above
   }
   runtime->slot_limit = slot_limit_for(concurrency, *runtime->domain);
   runtime->key_serial = concurrency.model == ConcurrencyModel::KeySerial;

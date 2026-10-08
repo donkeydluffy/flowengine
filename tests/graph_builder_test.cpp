@@ -1,4 +1,5 @@
 // Node registry, descriptors and graph validation (FR-NODE-001..003, FR-GRAPH-001..005).
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -490,4 +491,47 @@ TEST_CASE("check() reports every problem and build() the first one") {
     CHECK(fe::graph_check_name(fe::GraphCheck::FanIn) == "FanIn");
     CHECK(fe::graph_element_name(fe::GraphElement::Edge) == "Edge");
   }
+}
+
+TEST_CASE("edge defaults follow the stricter end") {
+  fe::PortDescriptor preview = fe::PortDescriptor::of("p");
+  preview.traffic_class = fe::TrafficClass::Preview;
+  fe::PortDescriptor control = fe::PortDescriptor::of("c");
+  control.traffic_class = fe::TrafficClass::Control;
+  const fe::PortDescriptor data = fe::PortDescriptor::of("d");
+  CHECK(fe::EdgeOptions::defaults_for(preview, data).policy == fe::QueueFullPolicy::LatestOnly);
+  CHECK(fe::EdgeOptions::defaults_for(preview, control).policy == fe::QueueFullPolicy::Block);
+  CHECK(fe::EdgeOptions::defaults_for(preview, control).max_packets == 64);
+  CHECK(fe::EdgeOptions::defaults_for(data, data).max_packets == 16);
+}
+
+TEST_CASE("check(): a rejected duplicate ID or a bad binding hides no other problem") {
+  fe::NodeRegistry registry;
+  populate(registry);
+  // The second "a" is rejected; edges naming "a" still resolve to the accepted one.
+  for (const bool bad_first : {false, true}) {
+    fe::GraphBuilder builder("g", registry);
+    if (bad_first) {
+      builder.add_node("a", "t.nope").add_node("a", "t.pass");
+    } else {
+      builder.add_node("a", "t.pass").add_node("a", "t.nope");
+    }
+    builder.add_node("s", "t.source").connect({"a", "out"}, {"a", "bogus"});
+    const std::vector<fe::GraphIssue> issues = builder.check();
+    INFO(bad_first);
+    const bool port_ref = std::any_of(issues.begin(), issues.end(), [](const fe::GraphIssue& i) {
+      return i.check == fe::GraphCheck::PortRef;
+    });
+    CHECK(port_ref);
+  }
+  // A bad graph input binding does not turn off the cycle check.
+  fe::GraphBuilder cyclic("g", registry);
+  cyclic.add_node("p", "t.pass")
+      .add_node("q", "t.pass")
+      .connect({"p", "out"}, {"q", "in"})
+      .connect({"q", "out"}, {"p", "in"})
+      .add_input("bad name", {"p", "in"});
+  const std::vector<fe::GraphIssue> issues = cyclic.check();
+  CHECK(std::any_of(issues.begin(), issues.end(),
+                    [](const fe::GraphIssue& i) { return i.check == fe::GraphCheck::Cycle; }));
 }

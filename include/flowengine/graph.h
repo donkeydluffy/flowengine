@@ -99,6 +99,11 @@ struct EdgeOptions {
   //   Control -> Block, 64 packets             (control data is never dropped)
   //   State   -> Block, 64 packets             (state data is never dropped)
   static EdgeOptions defaults_for(TrafficClass traffic_class);
+  // The options GraphBuilder gives an edge from `from` to `to` without explicit ones:
+  // defaults_for() of the output port's traffic class, or of the input port's when that is
+  // Control or State (data headed to a Control/State input is never dropped by default).
+  // Graph inputs and outputs pass their port as both ends.
+  static EdgeOptions defaults_for(const PortDescriptor& from, const PortDescriptor& to);
 };
 
 // What the engine does when a lifecycle call overruns its timeout (FR-NODE-018). Node

@@ -223,11 +223,11 @@ class Validator {
   bool add_input(const std::string& name, const InputPortRef& to,
                  const std::optional<EdgeOptions>& options, std::size_t index) {
     if (skipped(to.node)) {
-      return skip(to.node);
+      return skip(to.node, /*edge=*/false);
     }
     const std::string where = prefix_ + "graph input '" + name + "': ";
     const auto fail = [&](GraphCheck check, Status status) {
-      skip(to.node);
+      skip(to.node, /*edge=*/false);
       return record(GraphElement::Input, index, check, std::move(status));
     };
     const Status named = check_binding_name(name, data_->inputs, where);
@@ -390,12 +390,17 @@ class Validator {
  private:
   static constexpr std::size_t kMissing = static_cast<std::size_t>(-1);
 
-  bool skipped(const std::string& node) const { return failed_nodes_.count(node) != 0; }
+  // A node ID no accepted node has, after some node with it was rejected (a duplicate ID
+  // of an accepted node resolves to that node).
+  bool skipped(const std::string& node) const {
+    return failed_nodes_.count(node) != 0 && find(node) == kMissing;
+  }
 
-  // An edge or binding into `node` was not added: its input counts are incomplete.
-  bool skip(const std::string& node) {
+  // An edge (`edge`) or graph input binding into `node` was not added: its input counts
+  // are incomplete, and for an edge the topology too.
+  bool skip(const std::string& node, bool edge = true) {
     incomplete_.insert(node);
-    edges_incomplete_ = true;
+    edges_incomplete_ = edges_incomplete_ || edge;
     return true;
   }
 
@@ -445,12 +450,7 @@ class Validator {
   static Result<EdgeOptions> resolve(const std::optional<EdgeOptions>& options,
                                      const PortDescriptor& from, const PortDescriptor& to,
                                      const std::string& where) {
-    // Defaults follow the stricter end: data headed to a Control/State input is never
-    // dropped by default.
-    const TrafficClass default_class =
-        must_not_drop(to.traffic_class) ? to.traffic_class : from.traffic_class;
-    EdgeOptions resolved =
-        options.has_value() ? *options : EdgeOptions::defaults_for(default_class);
+    EdgeOptions resolved = options.has_value() ? *options : EdgeOptions::defaults_for(from, to);
     const Status valid =
         validate_edge_options(resolved, from.traffic_class, to.traffic_class, from.memory_domain);
     if (!valid.ok()) {
@@ -597,6 +597,11 @@ EdgeOptions EdgeOptions::with_policy(QueueFullPolicy policy, std::size_t max_pac
   options.policy = policy;
   options.max_packets = max_packets;
   return options;
+}
+
+EdgeOptions EdgeOptions::defaults_for(const PortDescriptor& from, const PortDescriptor& to) {
+  // Defaults follow the stricter end.
+  return defaults_for(must_not_drop(to.traffic_class) ? to.traffic_class : from.traffic_class);
 }
 
 EdgeOptions EdgeOptions::defaults_for(TrafficClass traffic_class) {

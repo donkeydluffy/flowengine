@@ -146,6 +146,26 @@ struct EngineCapabilities {
   bool cpu_metrics = false;
 };
 
+// What engines support on this platform (Engine::capabilities() of every engine), for
+// checks made before an engine exists (PRD §21.1).
+EngineCapabilities engine_capabilities() noexcept;
+
+// Checks one execution domain as Engine::create() does: InvalidArgument for a bad name or a
+// worker count outside [1, 256], Unimplemented for a placement other than Automatic.
+Status validate_execution_domain(const ExecutionDomainOptions& options);
+
+// Workers of the built-in default domain for EngineOptions::default_domain_workers =
+// `requested` (0 = hardware concurrency clamped to [2, 8]).
+std::uint32_t default_domain_workers(std::uint32_t requested) noexcept;
+
+// Checks where Engine::instantiate() can place a node instance. `domains` are the engine's
+// execution domains (EngineOptions::domains plus the built-in "default"). NotFound for a
+// domain that is not among them, FailedPrecondition for a node that may block on a
+// low-latency domain without NodeOptions::allow_blocking_on_low_latency. A DedicatedThread
+// node runs on its own thread: a domain it names must exist, nothing else applies.
+Status check_node_placement(const NodeDescriptor& descriptor, const NodeOptions& options,
+                            const std::vector<ExecutionDomainOptions>& domains);
+
 // CPU-related domain metrics. Unsupported in this release: `supported` is false and the
 // fields keep their defaults.
 struct CpuMetrics {

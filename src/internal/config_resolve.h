@@ -29,7 +29,8 @@ struct ParamLayers {
 };
 
 // The effective value of every declared parameter (SecretRefs kept): the highest layer that
-// sets it, else the default. InvalidArgument names a parameter no layer sets.
+// sets it, else the default. InvalidArgument names a parameter no layer sets. `where` (may be
+// empty) prefixes the message.
 Result<ParamSet> effective_values(const std::vector<ParamSpec>& specs, const ParamLayers& layers,
                                   const std::string& where);
 

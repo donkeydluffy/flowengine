@@ -389,6 +389,19 @@ Status check_layer(const std::vector<ParamSpec>& specs, const ParamSet& layer,
   return {};
 }
 
+namespace {
+
+// Integers of Double parameters become doubles.
+ParamValue as_declared(const ParamSpec* spec, const ParamValue& value) {
+  if (spec != nullptr && spec->type == ParamType::Double &&
+      std::holds_alternative<std::int64_t>(value)) {
+    return ParamValue{static_cast<double>(std::get<std::int64_t>(value))};
+  }
+  return value;
+}
+
+}  // namespace
+
 Result<ParamSet> effective_values(const std::vector<ParamSpec>& specs, const ParamLayers& layers,
                                   const std::string& where) {
   ParamSet out;
@@ -408,7 +421,7 @@ Result<ParamSet> effective_values(const std::vector<ParamSpec>& specs, const Par
       out.set(spec.id, *spec.default_value);  // NOLINT(bugprone-unchecked-optional-access)
       continue;
     }
-    return invalid_argument_error(where + ": parameter '" + spec.id +
+    return invalid_argument_error((where.empty() ? "" : where + ": ") + "parameter '" + spec.id +
                                   "' has no default and no layer sets it");
   }
   return out;
@@ -434,11 +447,8 @@ Result<ParamSet> resolve_values(const std::vector<ParamSpec>& specs, const Param
                                          ")");
       }
       out.set(entry.first, std::move(resolved).value());
-    } else if (spec != nullptr && spec->type == ParamType::Double &&
-               std::holds_alternative<std::int64_t>(entry.second)) {
-      out.set(entry.first, static_cast<double>(std::get<std::int64_t>(entry.second)));
     } else {
-      out.set(entry.first, entry.second);
+      out.set(entry.first, as_declared(spec, entry.second));
     }
   }
   return out;
@@ -477,4 +487,19 @@ std::string param_digest(const std::vector<ParamSpec>& specs, const ParamSet& va
 }
 
 }  // namespace detail
+
+Result<ParamSet> effective_params(const std::vector<ParamSpec>& specs, const ParamSet& graph,
+                                  const ParamSet& deployment, const ParamSet& run) {
+  detail::ParamLayers layers;
+  layers.graph = graph;
+  layers.deployment = deployment;
+  layers.run = run;
+  FE_ASSIGN_OR_RETURN(const ParamSet effective, detail::effective_values(specs, layers, {}));
+  ParamSet out;
+  for (const auto& entry : effective.entries()) {
+    out.set(entry.first, detail::as_declared(detail::find_spec(specs, entry.first), entry.second));
+  }
+  return out;
+}
+
 }  // namespace fe
