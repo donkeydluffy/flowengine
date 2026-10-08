@@ -98,11 +98,14 @@ bool InstanceCore::capture_checkpoint_locked(std::size_t n, std::uint64_t barrie
     return false;
   }
   CheckpointBuild& build = *it->second;
-  const NodeRuntime& node = *nodes_[n];
+  NodeRuntime& node = *nodes_[n];
   if (build.captured[n] || node.role != NodeRole::User) {
     return false;
   }
   build.captured[n] = true;
+  // Until the barrier moves on, the node forms no bundle: everything after the capture
+  // belongs to the next checkpoint interval (no timeout bundle from captured buffers).
+  node.checkpoint_hold = node.aligning_barrier == barrier;
   build.node_epoch[n] = node.config->epoch;
   const std::int64_t now = monotonic_ns();
   for (const auto& group : node.groups) {
@@ -153,7 +156,8 @@ Result<std::shared_ptr<CheckpointBuild>> InstanceCore::begin_checkpoint_locked(
   FE_ASSIGN_OR_RETURN(std::string prefix, location.path());
   // ".../<phase>/fe.checkpoints/v1/key-0" -> ".../<phase>/fe.checkpoints/<id>"
   prefix.resize(prefix.rfind("/v1/key-0"));
-  build->location = prefix + "/" + std::to_string(build->id);
+  build->token = std::to_string(build->id) + "-" + std::to_string(wall_ns());
+  build->location = prefix + "/" + build->token;
   FE_ASSIGN_OR_RETURN(build->barrier, inject_barrier_locked(name));
   ++next_checkpoint_;
   checkpoints_[build->barrier] = build;
@@ -175,7 +179,7 @@ Status InstanceCore::await_checkpoint(std::unique_lock<std::mutex>& lock, Checkp
   bool found = false;
   const auto settled = [&] {
     const auto it = barriers_.find(build.barrier);
-    found = it != barriers_.end();
+    found = it != barriers_.end() && it->second.info.run_id == build.run_id;
     if (found) {
       barrier = it->second.info;
     }
@@ -189,7 +193,10 @@ Status InstanceCore::await_checkpoint(std::unique_lock<std::mutex>& lock, Checkp
     done = state_cv_.wait_until(
         lock, std::chrono::steady_clock::time_point(std::chrono::nanoseconds(deadline)), settled);
   }
-  checkpoints_.erase(build.barrier);
+  const auto own = checkpoints_.find(build.barrier);
+  if (own != checkpoints_.end() && own->second.get() == &build) {
+    checkpoints_.erase(own);
+  }
   if (!done) {
     return {StatusCode::DeadlineExceeded, what + " timed out"};
   }
@@ -222,6 +229,9 @@ Status InstanceCore::write_checkpoint(CheckpointBuild& build, const BarrierInfo&
     if (node.role != NodeRole::User) {
       continue;
     }
+    if (!build.captured[n]) {
+      return {StatusCode::Aborted, "node '" + node.id + "' was not reached by the checkpoint"};
+    }
     ManifestNode entry;
     entry.info = node_checkpoint(n, build);
     {
@@ -232,7 +242,7 @@ Status InstanceCore::write_checkpoint(CheckpointBuild& build, const BarrierInfo&
     info.guarantee = std::min(info.guarantee, node.descriptor.recovery);
     if (entry.info.buffered_packets > 0) {
       FE_ASSIGN_OR_RETURN(const std::string ns, state_namespace(n, build.run_id).path());
-      entry.groups_key = ns + "/checkpoint-" + std::to_string(build.id) + ".groups";
+      entry.groups_key = ns + "/checkpoint-" + build.token + ".groups";
       written.push_back(entry.groups_key);
       FE_RETURN_IF_ERROR(store_->write(entry.groups_key, encode_groups(build.groups[n])));
     }
@@ -274,6 +284,9 @@ Result<CheckpointInfo> InstanceCore::checkpoint(const CheckpointRequest& request
     return invalid_argument_error("graph '" + graph_.name() + "': invalid checkpoint name '" +
                                   name + "'");
   }
+  // No config transaction commits during a checkpoint: the runtime layer saved and the
+  // epochs the nodes are captured at belong to the same committed configuration.
+  const std::scoped_lock txn_lock(txn_mutex_);
   std::unique_lock lock(mutex_);
   FE_ASSIGN_OR_RETURN(const std::shared_ptr<CheckpointBuild> build, begin_checkpoint_locked(name));
   BarrierInfo barrier;
@@ -416,7 +429,13 @@ Status InstanceCore::restore_groups() {
   const std::scoped_lock lock(mutex_);
   for (const auto& runtime : nodes_) {
     NodeRuntime& node = *runtime;
-    for (const GroupSnapshot& snapshot : node.restore_groups) {
+    for (GroupSnapshot& snapshot : node.restore_groups) {
+      // Ports reopen: their edges deliver End-of-Stream (and barriers) again in the new run.
+      for (GroupSnapshot::Port& port : snapshot.ports) {
+        port.closed = false;
+        port.blocked = false;
+      }
+      snapshot.aligning = false;
       const auto it =
           std::find_if(node.groups.begin(), node.groups.end(),
                        [&snapshot](const auto& group) { return group->id() == snapshot.group; });

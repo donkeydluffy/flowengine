@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -104,7 +106,12 @@ class MemoryStateStore final : public StateStore {
 // place, which replaces the record atomically.
 class FileStateStore final : public StateStore {
  public:
-  explicit FileStateStore(std::filesystem::path root) : root_(std::move(root)) {}
+  explicit FileStateStore(std::filesystem::path root)
+      : root_(std::move(root)),
+        // Keeps temporary names of stores (and processes) sharing the directory apart.
+        stamp_(std::random_device{}() ^
+               static_cast<std::uint64_t>(
+                   std::chrono::steady_clock::now().time_since_epoch().count())) {}
 
   Status write(std::string_view key, const StateBlob& data) override {
     FE_RETURN_IF_ERROR(validate_state_key(key));
@@ -114,8 +121,8 @@ class FileStateStore final : public StateStore {
     if (error) {
       return io_error("cannot create the directory of", key, error.message());
     }
-    const std::filesystem::path temp =
-        target.string() + ".tmp-" + std::to_string(counter_.fetch_add(1) + 1);
+    const std::filesystem::path temp = target.string() + ".tmp-" + std::to_string(stamp_) + "-" +
+                                       std::to_string(counter_.fetch_add(1) + 1);
     std::FILE* file = std::fopen(temp.string().c_str(), "wb");
     if (file == nullptr) {
       return io_error("cannot create a temporary file for", key, "fopen failed");
@@ -221,6 +228,7 @@ class FileStateStore final : public StateStore {
   }
 
   std::filesystem::path root_;
+  std::uint64_t stamp_;
   std::atomic<std::uint64_t> counter_{0};
 };
 

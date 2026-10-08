@@ -306,6 +306,7 @@ void InstanceCore::forward_barrier_locked(std::size_t n, bool forward) {
   if (forward) {
     config_at_barrier_locked(n, id);
   }
+  node.checkpoint_hold = false;
   if (!forward) {
     // Dropped (aborted barrier).
   } else if (node.is_sink) {

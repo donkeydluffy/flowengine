@@ -24,7 +24,11 @@
 // emit whose epoch is unset (0) with the epoch of the configuration the emitting
 // activation uses, and records it in progress (RunProgress::config_epoch), artifacts
 // (ArtifactInfo::config_epoch) and checkpoints. A packet forwarded unchanged keeps the
-// epoch it was created with.
+// epoch it was created with. Sources are the exception: they stamp the epoch they switched
+// to, which may change within an activation (Immediate, NextWatermark and Timestamp switch
+// at a packet), while their ProcessContext::config() stays the one of the activation's
+// dispatch; a source that reads Hot values itself should use NextPacket or a barrier.
+// Packets entering through graph inputs always get the instance's epoch.
 //
 // Transactions (FR-CONFIG-020/021). GraphInstance::commit_config() runs, under one
 // transaction lock per instance:
@@ -46,9 +50,9 @@
 // no active run every boundary takes effect at once). Each node switches to the new
 // configuration (values and epoch) at a defined point; activations already dispatched
 // keep the configuration they started with:
-//   Immediate         every node switches at commit, so packets already in flight are
-//                     processed with the new values. Only parameters declaring
-//                     ParamSpec::immediate_safe may use it.
+//   Immediate         every node switches at commit, so packets already in flight (queued,
+//                     not yet dispatched) are processed with the new values. Only
+//                     parameters declaring ParamSpec::immediate_safe may use it.
 //   NextPacket        sources switch at their next activation; every other node switches
 //                     at the first bundle carrying a packet of the new epoch. Packets
 //                     emitted before the commit are processed with the old values
@@ -67,8 +71,21 @@
 //                     NextPacket.
 // A node that has not switched when the run ends (a source that finished first, an
 // aborted barrier) switches when the run ends. GraphInstance::wait_config() waits until
-// every node switched. Warm transactions ignore the boundary: the whole graph is drained
-// (Pause -> Drain -> Apply -> Warmup -> Resume, FR-CONFIG-011).
+// every node switched.
+//
+// Joins: Input Groups with EpochRule::SameConfigEpoch (the default, also of the implicit
+// group) never bundle packets of different epochs (FR-MATCH-022). With the per-packet
+// boundaries (Immediate, NextPacket, NextWatermark, Timestamp) the inputs of a join may
+// switch at different packets, and such mixed pairs are resolved as EpochChange by the
+// group's missing policy (dropped under Wait): use NextFrameBarrier for graphs that join
+// streams. A group with EpochRule::Ignore may bundle epochs; its activation then runs with
+// the newest epoch of the bundle.
+//
+// Warm transactions ignore the boundary: the whole graph is drained, then paused (pause
+// stops all dispatch, so nothing could drain under it: Drain -> Pause -> Apply -> Warmup ->
+// Resume, FR-CONFIG-011), and the run continues in the mode it had (Running, Paused or
+// Drained). A run that ends meanwhile is waited for until its nodes stopped; it does not
+// stop them while nodes apply. Operations (Node::invoke) are not paused.
 #pragma once
 
 #include <cstddef>
@@ -252,7 +269,9 @@ struct ParamProvenance {
   ParamCategory category = ParamCategory::Runtime;
   bool sensitive = false;
   std::string unit;
-  // The value in effect at the node's applied epoch and the layer it comes from.
+  // The value in effect at the node's applied epoch (a sensitive one as its reference), and
+  // the layer that sets it in the committed configuration (a Hot change not applied yet
+  // already shows its layer).
   std::optional<ParamValue> current;
   ParamLayer source = ParamLayer::TypeDefault;
   // The value of each layer that sets it.

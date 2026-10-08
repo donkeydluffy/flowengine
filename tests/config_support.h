@@ -76,6 +76,10 @@ struct ConfigProbe {
   std::atomic<int> warmups{0};
   std::atomic<int> in_process{0};
   std::atomic<bool> overlap{false};
+  // Data packets the sources emitted, and whether every one of them had reached the sink
+  // when apply_update() ran (Warm drains the graph first).
+  std::atomic<std::uint64_t> emitted{0};
+  std::atomic<bool> drained_at_apply{false};
   std::vector<fe::NodeConfig> configs;
   std::vector<std::string> applied_modes;
 
@@ -103,9 +107,9 @@ inline std::int64_t meta_int(const fe::Metadata& metadata, const std::string& ke
 // optional watermark after every `watermark_every` packets.
 class CountingSource final : public fe::Node {
  public:
-  CountingSource(std::uint64_t count, std::uint64_t watermark_every,
+  CountingSource(ConfigProbe* probe, std::uint64_t count, std::uint64_t watermark_every,
                  std::chrono::microseconds pause)
-      : count_(count), watermark_every_(watermark_every), pause_(pause) {}
+      : probe_(probe), count_(count), watermark_every_(watermark_every), pause_(pause) {}
 
   static fe::NodeDescriptor descriptor() {
     fe::NodeDescriptor d = describe("c.source", {}, {"out"});
@@ -133,6 +137,7 @@ class CountingSource final : public fe::Node {
     if (!status.ok()) {
       return status.code() == fe::StatusCode::Cancelled ? fe::Status() : status;
     }
+    probe_->emitted.fetch_add(1);
     if (watermark_every_ != 0 && (n + 1) % watermark_every_ == 0) {
       status = ctx.emit(0, fe::make_watermark(static_cast<std::int64_t>(n + 1)));
       if (!status.ok() && status.code() != fe::StatusCode::Cancelled) {
@@ -146,6 +151,7 @@ class CountingSource final : public fe::Node {
   }
 
  private:
+  ConfigProbe* probe_;
   std::uint64_t count_;
   std::uint64_t watermark_every_;
   std::chrono::microseconds pause_;
@@ -245,6 +251,8 @@ class GainNode final : public fe::Node {
     probe_->applies.fetch_add(1);
     const std::string* mode = update.values.get<std::string>("mode");
     const std::scoped_lock lock(probe_->mutex);
+    // Two gain nodes per chain: each emitted packet reaches the sink once.
+    probe_->drained_at_apply = probe_->seen.size() == probe_->emitted.load();
     probe_->applied_modes.push_back(mode != nullptr ? *mode : "?");
     (void)ctx;
     return {};
@@ -282,9 +290,9 @@ inline void register_config_types(
   ConfigProbe* p = &probe;
   REQUIRE(registry
               .register_node(CountingSource::descriptor(),
-                             [count, watermark_every, pause] {
+                             [p, count, watermark_every, pause] {
                                return std::unique_ptr<fe::Node>(
-                                   new CountingSource(count, watermark_every, pause));
+                                   new CountingSource(p, count, watermark_every, pause));
                              })
               .ok());
   REQUIRE(registry

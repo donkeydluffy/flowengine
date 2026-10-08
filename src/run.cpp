@@ -24,6 +24,7 @@
 
 #include "internal/artifact_catalog.h"
 #include "internal/clock.h"
+#include "internal/config_resolve.h"
 #include "internal/engine_core.h"
 #include "internal/instance.h"
 #include "internal/phase_services.h"
@@ -1255,6 +1256,36 @@ std::shared_ptr<const PreparedRunContext> Run::prepared() const {
 
 // ---- Engine entry points ----
 
+namespace {
+
+// Deployment / run config entries name nodes of some phase graph and pass their schema
+// (checked before any phase runs, so a typo cannot fail a phase after Prepare's effects).
+Status check_run_overlays(const RunPlan& plan, const RunRequest& request) {
+  for (const ConfigOverlay* overlay : {&request.deployment.params, &request.run_config}) {
+    for (const auto& entry : *overlay) {
+      bool found = false;
+      for (const PhaseKind kind : plan.phases()) {
+        const GraphNode* node = plan.phase(kind)->graph.find_node(entry.first);
+        if (node == nullptr) {
+          continue;
+        }
+        found = true;
+        FE_RETURN_IF_ERROR(detail::check_layer(node->descriptor.params, entry.second,
+                                               "run request: phase " +
+                                                   std::string(phase_kind_name(kind)) + ": node '" +
+                                                   entry.first + "'"));
+      }
+      if (!found) {
+        return not_found_error("run request: no phase graph has a node '" + entry.first +
+                               "' to configure");
+      }
+    }
+  }
+  return {};
+}
+
+}  // namespace
+
 Result<std::unique_ptr<Run>> Engine::start_run(const RunPlan& plan, RunRequest request) {
   for (const auto& phase_inputs : request.inputs) {
     const PhasePlan* phase = plan.phase(phase_inputs.first);
@@ -1281,17 +1312,7 @@ Result<std::unique_ptr<Run>> Engine::start_run(const RunPlan& plan, RunRequest r
       }
     }
   }
-  for (const ConfigOverlay* overlay : {&request.deployment.params, &request.run_config}) {
-    for (const auto& entry : *overlay) {
-      const std::vector<PhaseKind> kinds = plan.phases();
-      if (std::none_of(kinds.begin(), kinds.end(), [&](PhaseKind kind) {
-            return plan.phase(kind)->graph.find_node(entry.first) != nullptr;
-          })) {
-        return not_found_error("run request: no phase graph has a node '" + entry.first +
-                               "' to configure");
-      }
-    }
-  }
+  FE_RETURN_IF_ERROR(check_run_overlays(plan, request));
   auto core = std::make_shared<detail::RunCore>(core_, plan, std::move(request));
   FE_RETURN_IF_ERROR(core_->register_run(core));
   core->start();

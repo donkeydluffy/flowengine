@@ -4,7 +4,9 @@
 // Operations, never "set a parameter to true and back" (FR-OP-001). A node type declares
 // its operations (NodeDescriptor::operations) with a parameter schema, a permission tag,
 // idempotency, a sync/async mode and a result type (FR-OP-002). Callers invoke them with
-// GraphInstance::invoke_operation(); the engine checks the arguments and the permission,
+// GraphInstance::invoke_operation(); the engine checks the arguments and that the caller
+// declares the permission (OperationRequest::permissions; callers are not authenticated in
+// milestone A),
 // calls Node::invoke(), and keeps an audit record of every invocation (caller, run, node,
 // parameter digest, start/end time and result, FR-OP-003), also written to the log sink
 // (component "operation").
@@ -58,7 +60,8 @@ struct OperationRequest {
   // Permission tags the caller holds.
   std::vector<std::string> permissions;
   // A repeated non-empty key for the same node and operation returns the earlier
-  // invocation's record instead of invoking again.
+  // invocation's record instead of invoking again (AlreadyExists when the arguments
+  // differ).
   std::string idempotency_key;
 };
 

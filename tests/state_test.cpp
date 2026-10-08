@@ -481,8 +481,12 @@ TEST_CASE(
     const auto keys = store->list(info.location.substr(0, info.location.find("/fe.checkpoints")));
     REQUIRE(keys.ok());
     CHECK(std::any_of(keys->begin(), keys->end(), [](const std::string& key) {
-      return key.find("/sink/v1/key-0/checkpoint-1/values") != std::string::npos;
+      return key.find("/sink/v1/key-0/checkpoint-1-") != std::string::npos && key.size() > 7 &&
+             key.compare(key.size() - 7, 7, "/values") == 0;
     }));
+    // Keys carry a stamp besides the id: a restored process taking its own checkpoint 1
+    // never overwrites the one it restored from.
+    CHECK(info.location.find("/fe.checkpoints/1-") != std::string::npos);
 
     // Restore on a new engine: sources resume from their offsets, nodes and matchers
     // from their state, and the result equals the uninterrupted run.
@@ -537,11 +541,16 @@ TEST_CASE("A failing snapshot fails the checkpoint and leaves no records") {
   REQUIRE(instance.ok());
   REQUIRE((*instance)->start(batch()).ok());
   REQUIRE(fe_test::eventually([&] { return probe.sunk.load() >= 20; }));
+  const auto good = (*instance)->checkpoint({"good", 30 * kSecond});
+  REQUIRE(good.ok());
+  const std::size_t records = options.state_store->list("")->size();
   probe.fail_snapshot = true;
   const auto failed = (*instance)->checkpoint({"broken", 30 * kSecond});
   CHECK(failed.status().code() == fe::StatusCode::Internal);
   CHECK(failed.status().message().find("disk full") != std::string::npos);
-  CHECK(options.state_store->list("")->empty());
+  // Only the failed checkpoint's records were removed.
+  CHECK(options.state_store->list("")->size() == records);
+  CHECK(fe::read_checkpoint(*options.state_store, good->location).ok());
   probe.fail_snapshot = false;
   // The run itself is unaffected.
   REQUIRE((*instance)->checkpoint({"retry", 30 * kSecond}).ok());
@@ -643,7 +652,8 @@ TEST_CASE("State migrators convert old checkpoints; a missing path blocks the re
     const auto record = store->list(location.substr(0, location.find("/fe.checkpoints")));
     REQUIRE(record.ok());
     for (const std::string& key : *record) {
-      if (key.find("/src/v1/key-0/checkpoint-1/count") != std::string::npos) {
+      if (key.find("/src/v1/key-0/checkpoint-1-") != std::string::npos &&
+          key.find("/count") != std::string::npos) {
         offset = u64_of(*store->read(key));
       }
     }
@@ -688,6 +698,34 @@ TEST_CASE("State migrators convert old checkpoints; a missing path blocks the re
           std::string::npos);
     const std::scoped_lock lock(probe.mutex);
     CHECK(probe.restored.empty());  // no node code ran
+  }
+  SUBCASE("a path that needs backtracking: 1 -> 2 -> 4, not the dead end 1 -> 3") {
+    fe::StateMigrator dead_end;
+    dead_end.from_version = 1;
+    dead_end.to_version = 3;
+    dead_end.migrate = [](fe::StateRecords&) { return fe::Status(); };
+    fe::StateMigrator to_text;
+    to_text.from_version = 1;
+    to_text.to_version = 2;
+    to_text.migrate = [](fe::StateRecords& records) {
+      for (fe::StateRecord& record : records) {
+        const std::string text = std::to_string(u64_of(record.data));
+        record.name = "count_text";
+        record.data.assign(text.begin(), text.end());
+      }
+      return fe::Status();
+    };
+    fe::StateMigrator two_to_four;
+    two_to_four.from_version = 2;
+    two_to_four.to_version = 4;
+    two_to_four.migrate = [](fe::StateRecords&) { return fe::Status(); };
+    fe::NodeRegistry v4;
+    const fe::GraphRevision graph = migration_graph(v4, probe, 4, {dead_end, to_text, two_to_four});
+    auto restored = engine->instantiate(graph, options);
+    INFO(restored.status().to_string());
+    REQUIRE(restored.ok());
+    const std::scoped_lock lock(probe.mutex);
+    CHECK(probe.restored == std::to_string(offset));
   }
   SUBCASE("migrators must step forward") {
     fe::NodeRegistry bad;

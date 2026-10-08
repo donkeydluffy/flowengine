@@ -33,6 +33,9 @@ struct RecordKey {
 // A checkpoint in progress. The instance lock guards everything except `mutex` members.
 struct CheckpointBuild {
   std::uint64_t id = 0;
+  // "<id>-<wall clock ns>": names the checkpoint's keys uniquely, also across processes
+  // (run and checkpoint ids restart in every process, e.g. after a restore).
+  std::string token;
   std::string name;
   std::uint64_t run_id = 0;
   std::uint64_t barrier = 0;

@@ -73,23 +73,37 @@ TEST_CASE("Transactions commit under load without mixed-epoch bundles") {
   options.default_domain_workers = 4;
   auto engine = fe_test::make_engine(std::move(options));
   auto instance = fe_test::instantiate(*engine, fe_test::build(builder));
-  fe::RunOptions run = fe_test::stream_options();
-  // The sink only counts: keep memory flat over a long stream.
-  REQUIRE(instance->start(run).ok());
+  REQUIRE(instance->start(fe_test::stream_options()).ok());
   REQUIRE(fe_test::eventually([&] { return bundles.load() >= 100; }));
 
   const int transactions = fe_test::kSanitized ? 12 : 40;
   const fe::EffectBoundary boundaries[] = {
       fe::EffectBoundary::NextPacket, fe::EffectBoundary::NextFrameBarrier,
       fe::EffectBoundary::Immediate, fe::EffectBoundary::Timestamp};
+  // Concurrent readers of the configuration state while transactions commit.
+  std::atomic<bool> done{false};
   std::thread reader([&] {
-    // Concurrent readers of the configuration state.
-    for (int i = 0; i < 200; ++i) {
+    while (!done.load()) {
       (void)instance->config_epoch();
       (void)instance->config_provenance("a");
       (void)instance->progress();
+      std::this_thread::yield();
     }
   });
+  struct JoinReader {
+    std::atomic<bool>& done;
+    std::thread& thread;
+    JoinReader(const JoinReader&) = delete;
+    JoinReader& operator=(const JoinReader&) = delete;
+    JoinReader(JoinReader&&) = delete;
+    JoinReader& operator=(JoinReader&&) = delete;
+    ~JoinReader() {
+      done = true;
+      if (thread.joinable()) {
+        thread.join();
+      }
+    }
+  } join_reader{done, reader};
   for (int i = 0; i < transactions; ++i) {
     fe::ConfigTransaction txn;
     txn.expected_epoch = instance->config_epoch();
@@ -109,6 +123,7 @@ TEST_CASE("Transactions commit under load without mixed-epoch bundles") {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
+  done = true;
   reader.join();
   const std::uint64_t last = static_cast<std::uint64_t>(transactions + 1);
   const fe::Status applied = instance->wait_config(last, 30'000'000'000);
@@ -119,6 +134,14 @@ TEST_CASE("Transactions commit under load without mixed-epoch bundles") {
   const fe::RunResult result = fe_test::wait_result(*instance);
   CHECK(result.status.ok());
   CHECK(mixed.load() == 0);
+  // The two branches switched at different packets, so the join saw (and refused) pairs of
+  // different epochs; how many depends on timing.
+  std::uint64_t refused = 0;
+  for (const fe::InputGroupMetrics& metrics : instance->input_group_metrics()) {
+    refused += metrics.node == "join" ? metrics.dropped : 0;
+  }
+  CAPTURE(refused);
+  WARN(refused > 0);
 
   CHECK(bundles.load() > 100);
   for (const fe_test::Seen& seen : probe.snapshot()) {

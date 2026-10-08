@@ -508,7 +508,7 @@ TEST_CASE("Hot updates apply atomically across nodes at each effect boundary") {
     Chain chain;
     chain.start();
     // The source emits sequence = event time = number of packets emitted so far.
-    const std::uint64_t first = chain.instance->progress().source_packets + 100;
+    const std::uint64_t first = chain.instance->progress().source_packets + 500;
     fe::ConfigTransaction txn = fe_test::gains(1, 2, 3, fe::EffectBoundary::Timestamp);
     txn.timestamp_ns = static_cast<std::int64_t>(first);
     REQUIRE(chain.instance->commit_config(txn).ok());
@@ -562,7 +562,8 @@ TEST_CASE("Warm updates pause, drain, apply, warm up and resume the whole graph"
   CHECK(commit->applied);
   CHECK(chain.probe.applies.load() == 1);
   CHECK(chain.probe.warmups.load() == warmups + 1);
-  CHECK_FALSE(chain.probe.overlap.load());  // applied with no activation in flight
+  CHECK_FALSE(chain.probe.overlap.load());     // applied with no activation in flight
+  CHECK(chain.probe.drained_at_apply.load());  // every emitted packet reached the sink
   CHECK(chain.instance->state() == fe::RunState::Running);
   const std::size_t after = chain.probe.count();
   REQUIRE(fe_test::wait_count(chain.probe, after + 10));
@@ -585,6 +586,25 @@ TEST_CASE("Warm updates pause, drain, apply, warm up and resume the whole graph"
     bad.set["a"].set("gain", 500.0);
     CHECK(chain.instance->commit_config(bad).status().code() == fe::StatusCode::InvalidArgument);
   }
+}
+
+TEST_CASE("A Warm update keeps a run the user paused paused") {
+  Chain chain;
+  chain.start();
+  REQUIRE(chain.instance->pause().ok());
+  fe_test::require_state(*chain.instance, fe::RunState::Paused);
+  fe::ConfigTransaction txn;
+  txn.expected_epoch = 1;
+  txn.set["a"].set("mode", std::string("precise"));
+  txn.warm_timeout_ns = 30 * kSecond;
+  REQUIRE(chain.instance->commit_config(txn).ok());
+  CHECK(chain.instance->state() == fe::RunState::Paused);
+  CHECK(chain.probe.applies.load() == 1);
+  REQUIRE(chain.instance->resume().ok());
+  const std::size_t after = chain.probe.count();
+  REQUIRE(fe_test::wait_count(chain.probe, after + 10));
+  const std::vector<Seen> seen = chain.stop();
+  CHECK(seen.back().epoch == 2);
 }
 
 TEST_CASE("Side inputs may cross epochs, normal inputs never mix them") {
@@ -678,6 +698,8 @@ TEST_CASE("A Run applies deployment and run config layers to its phase graphs") 
 
   fe::RunRequest request;
   request.inputs[fe::PhaseKind::Main]["in"] = fe_test::seq_packets(3);
+  // Packets carried over from another instance get this instance's epoch at the input.
+  request.inputs[fe::PhaseKind::Main]["in"][1].header().config_epoch = 9;
   request.deployment.name = "line-1";
   request.deployment.params["a"].set("gain", 4.0);
   request.run_config["a"].set("label", std::string("scan-17"));
@@ -688,16 +710,24 @@ TEST_CASE("A Run applies deployment and run config layers to its phase graphs") 
   REQUIRE(seen.size() == 3);
   for (const Seen& s : seen) {
     CHECK(meta_double(s.metadata, "a.gain") == 4.0);
+    CHECK(meta_int(s.metadata, "a.in") == 1);
     CHECK(s.epoch == 1);
   }
 
   fe::RunRequest unknown;
   unknown.run_config["ghost"].set("gain", 1.0);
   CHECK(engine->start_run(*plan, unknown).status().code() == fe::StatusCode::NotFound);
+  // Schema checks happen before any phase runs; the semantic check when the phase starts.
   fe::RunRequest invalid;
   invalid.deployment.params["a"].set("gain", -5.0);
-  const auto failed = engine->run_plan(*plan, invalid);
+  CHECK(engine->start_run(*plan, invalid).status().code() == fe::StatusCode::OutOfRange);
+  fe::RunRequest typo;
+  typo.run_config["a"].set("gian", 1.0);
+  CHECK(engine->start_run(*plan, typo).status().code() == fe::StatusCode::NotFound);
+  fe::RunRequest semantic;
+  semantic.run_config["a"].set("mode", std::string("precise")).set("gain", 500.0);
+  const auto failed = engine->run_plan(*plan, semantic);
   REQUIRE(failed.ok());
   CHECK(failed->outcome == fe::RunOutcome::MainFailed);
-  CHECK(failed->status.code() == fe::StatusCode::OutOfRange);
+  CHECK(failed->status.code() == fe::StatusCode::InvalidArgument);
 }

@@ -3,9 +3,11 @@
 #include "flowengine/operation.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -27,6 +29,8 @@ struct Calls {
   std::atomic<int> clears{0};
   std::atomic<int> exports{0};
   fe_test::Gate release;
+  // The source stays active until opened (run tagging of audit records).
+  fe_test::Gate finish_run;
   std::string token;
   std::mutex mutex;
 };
@@ -69,7 +73,11 @@ class CacheNode final : public fe::Node {
   }
 
   fe::Status process(fe::ProcessContext& ctx) override {
-    ctx.source_done();
+    if (calls_->finish_run.is_open()) {
+      ctx.source_done();
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     return {};
   }
   fe::Status invoke(fe::OperationContext& ctx) override {
@@ -172,6 +180,9 @@ TEST_CASE("Operations are typed, permission-checked, audited and may run asynchr
   REQUIRE(first.ok());
   REQUIRE(second.ok());
   CHECK(first->id == second->id);
+  fe::OperationRequest reused = keyed;
+  reused.args.set("reason", std::string("something else"));
+  CHECK(instance->invoke_operation(reused).status().code() == fe::StatusCode::AlreadyExists);
   CHECK(calls.clears.load() == 2);
   CHECK(first->param_summary.find("token=secret:ops/token") != std::string::npos);
 
@@ -206,12 +217,23 @@ TEST_CASE("Operations are typed, permission-checked, audited and may run asynchr
   // During a run the record names the run.
   fe::RunOptions run = fe_test::stream_options(fe::RunMode::FiniteBatch);
   REQUIRE(instance->start(run).ok());
+  fe_test::require_state(*instance, fe::RunState::Running);
   const auto during = instance->invoke_operation(request);
-  (void)fe_test::wait_result(*instance);
+  calls.finish_run.open();
+  const fe::RunResult finished = fe_test::wait_result(*instance);
   REQUIRE(during.ok());
+  CHECK(during->run_id == finished.stats.run_id);
+  CHECK(during->run_id != 0);
+
+  // Many async invocations: finished threads are joined as new ones start.
+  for (int i = 0; i < 20; ++i) {
+    const auto quick = instance->invoke_operation(async);
+    REQUIRE(quick.ok());
+    REQUIRE(instance->watch_operation(quick->id).ok());
+  }
 
   const std::vector<fe::OperationRecord> audit = instance->operation_audit();
-  REQUIRE(audit.size() == 5);
+  REQUIRE(audit.size() == 25);
   CHECK(audit[0].id < audit[1].id);
   CHECK(audit[3].caller == "bob");
   CHECK(audit[3].state == fe::OperationState::Succeeded);

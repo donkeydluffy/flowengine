@@ -114,6 +114,9 @@ class ActivationState : public std::enable_shared_from_this<ActivationState> {
   bool overdue_counts = false;
 };
 
+// Timeout of an activation of `kind` (0 = none).
+std::int64_t activation_timeout(const NodeOptions& options, ActivationKind kind) noexcept;
+
 // Runs a dequeued activation on the calling worker.
 void execute_activation(const std::shared_ptr<ActivationState>& state);
 
@@ -312,6 +315,8 @@ struct NodeRuntime {
   std::map<std::string, std::uint64_t, std::less<>> runtime_epochs;
   std::shared_ptr<const ConfigSnapshot> config;
   std::deque<PendingConfig> pending_config;
+  // Captured for a checkpoint whose barrier it has not forwarded yet: no bundle is formed.
+  bool checkpoint_hold = false;
   // Restore: the records for initialize_state() and the Input Group state of the first run.
   RestoreView restore;
   std::vector<GroupSnapshot> restore_groups;
@@ -445,7 +450,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // nodes, resume.
   bool quiesce_locked(std::unique_lock<std::mutex>& lock, std::int64_t deadline);
   Status apply_warm(const ConfigPlan& plan);
-  void resume_after_warm_locked(bool drained);
+  enum class WarmResume : std::uint8_t { Running, Paused, Drained };
+  void resume_after_warm_locked(WarmResume resume);
   Result<ConfigCommit> commit_hot(const ConfigTransaction& transaction, ConfigPlan& plan);
   Result<ConfigCommit> commit_warm(const ConfigTransaction& transaction, ConfigPlan& plan);
   void abort_prepared(const ConfigPlan& plan, std::size_t prepared);
@@ -476,6 +482,7 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   Status load_node_restore(NodeRuntime& node, const ManifestNode& saved,
                            const std::vector<const StateMigrator*>& path);
   void join_operations() noexcept;
+  void reap_operations_locked();
   // The node index of an invocable operation: NotFound, PermissionDenied otherwise.
   Result<std::size_t> find_invocable(const OperationRequest& request,
                                      const OperationDescriptor*& spec) const;
@@ -742,8 +749,10 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // `txn_mutex_` (taken before the instance lock).
   std::mutex txn_mutex_;
   std::uint64_t config_epoch_ = 1;
-  // A Warm transaction owns the instance: no run may start.
+  // A Warm transaction owns the instance: no run may start; while nodes apply it, a run
+  // that ends waits before stopping its nodes.
   bool reconfiguring_ = false;
+  bool warm_applying_ = false;
 
   // Checkpoints in progress by barrier id, and the last checkpoint id.
   std::map<std::uint64_t, std::shared_ptr<CheckpointBuild>> checkpoints_;
@@ -754,7 +763,9 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   std::condition_variable op_cv_;
   std::map<std::uint64_t, OperationRecord> op_records_;
   std::map<std::string, std::uint64_t, std::less<>> op_keys_;
-  std::vector<std::thread> op_threads_;
+  // Async invocations by id, and the ids whose thread finished (joined on the next invoke).
+  std::vector<std::pair<std::uint64_t, std::thread>> op_threads_;
+  std::vector<std::uint64_t> op_finished_;
   std::uint64_t next_operation_ = 0;
   bool ops_closed_ = false;
 };

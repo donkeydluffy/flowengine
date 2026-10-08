@@ -186,13 +186,15 @@ Status get_manifest_node(ByteReader& in, ManifestNode& node) {
   n.records = static_cast<std::size_t>(records);
   for (std::uint64_t r = 0; r < records; ++r) {
     RecordKey record;
-    if (!in.get(record.stream_key) || !in.get_text(record.name) || !in.get_text(record.key)) {
+    if (!in.get(record.stream_key) || !in.get_text(record.name) || !in.get_text(record.key) ||
+        !validate_state_key(record.key).ok()) {
       return corrupt("record entry");
     }
     node.records.push_back(std::move(record));
   }
   std::uint64_t values = 0;
-  if (!in.get_text(node.groups_key) || !get_count(in, values)) {
+  if (!in.get_text(node.groups_key) || !get_count(in, values) ||
+      (!node.groups_key.empty() && !validate_state_key(node.groups_key).ok())) {
     return corrupt("node entry");
   }
   for (std::uint64_t v = 0; v < values; ++v) {
@@ -294,7 +296,7 @@ Status SnapshotWriter::write(std::string_view name, const StateBlob& data,
   StateNamespace ns = ns_;
   ns.stream_key = stream_key;
   FE_ASSIGN_OR_RETURN(std::string prefix, ns.path());
-  std::string key = prefix + "/checkpoint-" + std::to_string(build_->id) + "/" + std::string(name);
+  std::string key = prefix + "/checkpoint-" + build_->token + "/" + std::string(name);
   const std::scoped_lock lock(build_->mutex);
   if (build_->abandoned) {
     return {StatusCode::Aborted, "the checkpoint was abandoned"};
@@ -483,32 +485,48 @@ Result<std::vector<GroupSnapshot>> decode_groups(const StateBlob& data, const Bu
   return groups;
 }
 
+namespace {
+
+// Depth-first search (with backtracking) for a chain of migrators from `from` to `to`.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): from, then to.
+bool find_path(const NodeDescriptor& descriptor, std::uint32_t from, std::uint32_t to,
+               std::vector<const StateMigrator*>& path) {
+  const std::vector<StateMigrator>& migrators = descriptor.state_migrators;
+  // Per depth: the next migrator index to try.
+  std::vector<std::size_t> next{0};
+  std::uint32_t current = from;
+  while (current != to) {
+    std::size_t& i = next.back();
+    while (i < migrators.size() && (migrators[i].from_version != current ||
+                                    migrators[i].to_version > to || !migrators[i].migrate)) {
+      ++i;
+    }
+    if (i < migrators.size()) {
+      path.push_back(&migrators[i++]);
+      current = path.back()->to_version;
+      next.push_back(0);
+      continue;
+    }
+    if (path.empty()) {
+      return false;
+    }
+    next.pop_back();
+    current = path.back()->from_version;
+    path.pop_back();
+  }
+  return true;
+}
+
+}  // namespace
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): from, then to.
 Result<std::vector<const StateMigrator*>> migration_path(const NodeDescriptor& descriptor,
                                                          std::uint32_t from, std::uint32_t to) {
   std::vector<const StateMigrator*> path;
-  const auto fail = [&] {
+  if (from > to || !find_path(descriptor, from, to, path)) {
     return failed_precondition_error(
         "node type '" + descriptor.type_id + "': no state migration path from schema version " +
         std::to_string(from) + " to " + std::to_string(to) + "; the checkpoint cannot be restored");
-  };
-  if (from > to) {
-    return fail();
-  }
-  std::uint32_t current = from;
-  while (current < to) {
-    const StateMigrator* best = nullptr;
-    for (const StateMigrator& migrator : descriptor.state_migrators) {
-      if (migrator.from_version == current && migrator.to_version <= to && migrator.migrate &&
-          (best == nullptr || migrator.to_version > best->to_version)) {
-        best = &migrator;
-      }
-    }
-    if (best == nullptr) {
-      return fail();
-    }
-    path.push_back(best);
-    current = best->to_version;
   }
   return path;
 }

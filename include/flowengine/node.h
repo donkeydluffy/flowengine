@@ -583,8 +583,9 @@ class Node {
     return {};
   }
   // Runs a declared operation (flowengine/operation.h). Called on the invoking thread
-  // (Sync) or an engine thread (Async), possibly concurrently with process() and other
-  // invocations: must be thread-safe. A non-OK status fails the invocation only.
+  // (Sync) or an engine thread (Async), possibly concurrently with any other call of the
+  // node (process(), apply_update(), snapshot(), start()/stop(), other invocations) and
+  // also between runs: must be thread-safe. A non-OK status fails the invocation only.
   virtual Status invoke(OperationContext& ctx);
   // The run was cancelled or failed, or one of this node's calls or deferred activations
   // overran its timeout: abandon outstanding work quickly (still completing its handles).

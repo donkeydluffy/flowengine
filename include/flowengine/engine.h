@@ -586,7 +586,8 @@ class GraphInstance {
   // ---- Operations (flowengine/operation.h) ----
 
   // Invokes an operation: NotFound for an unknown node or operation, PermissionDenied when
-  // the caller lacks its permission, InvalidArgument / OutOfRange for bad arguments.
+  // the caller lacks its permission, InvalidArgument / OutOfRange for bad arguments,
+  // AlreadyExists for a reused idempotency key with other arguments.
   // Otherwise the invocation is recorded and its record returned: completed (Succeeded or
   // Failed with the node's status) for Sync operations, Running for Async ones.
   Result<OperationRecord> invoke_operation(const OperationRequest& request);
@@ -653,8 +654,9 @@ class Engine {
   // Starts a Run of `plan` (flowengine/run_plan.h) on a driver thread and returns at
   // once. InvalidArgument for request inputs naming an omitted phase, an unknown graph
   // input or one fed by a Packets binding; NotFound for a deployment / run config entry
-  // naming a node no phase graph has; FailedPrecondition once the engine is shutting
-  // down. Parameter values are checked when each phase is instantiated.
+  // naming a node no phase graph has (or a parameter it does not declare), the schema's
+  // status for a bad value; FailedPrecondition once the engine is shutting down. The
+  // semantic validator and secrets run when each phase is instantiated.
   Result<std::unique_ptr<Run>> start_run(const RunPlan& plan, RunRequest request);
   // start_run() + Run::wait().
   Result<PlanRunResult> run_plan(const RunPlan& plan, RunRequest request);

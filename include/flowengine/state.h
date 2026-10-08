@@ -11,7 +11,7 @@
 // Stores (FR-STATE-002). StateStore is the storage interface (databases and object stores
 // plug in through it); the engine ships an in-memory store and a file store whose writes
 // are atomic (temporary file + rename), so a reader sees a record completely or not at
-// all.
+// all. The file store does not fsync: records survive a process crash, not a power loss.
 //
 // Checkpoints (FR-STATE-003/010) are taken with GraphInstance::checkpoint() (see
 // flowengine/engine.h) and restored by creating a new instance with

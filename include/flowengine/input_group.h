@@ -118,7 +118,9 @@ namespace fe {
 // max_bytes = 0 (it never holds more than one packet per port). This is the input rule of
 // earlier releases: an activation takes the oldest packet of every connected required
 // port and of each connected optional port that has one (fan-in edges merged by arrival).
-// NodeOptions::input_groups may override it under this ID.
+// Since config transactions change the Config Epoch, heads of different epochs are never
+// paired (FR-MATCH-022; see the joins note in flowengine/config.h). NodeOptions::input_groups
+// may override it under this ID.
 inline constexpr std::string_view kDefaultInputGroup = "default";
 
 // Group index of activations that were not formed by an Input Group (sources, flush).

@@ -595,6 +595,7 @@ Status InstanceCore::begin_run_locked(RunMode mode,
     node->pending_watermark = kNoWatermark;
     node->forwarded_watermark = kNoWatermark;
     node->aligning_barrier = 0;
+    node->checkpoint_hold = false;
     node->barrier_packet.reset();
     node->aligned_edges = 0;
     node->barrier_group = 0;
@@ -641,6 +642,7 @@ RunResult InstanceCore::run_body() {
     result.stats.run_id = run_id_;
     pending_inputs_.clear();
     abort_barriers_locked("the run failed to start");
+    apply_all_config_locked();  // effect boundaries of the run that never ran
     set_state_locked(RunState::Failed);
     result.progress = progress_locked(monotonic_ns());
     return release_run_locked(std::move(result));
@@ -723,6 +725,8 @@ RunResult InstanceCore::end_run(std::unique_lock<std::mutex>& lock, std::int64_t
     final_state = RunState::Failed;
   }
   set_state_locked(RunState::Stopping);
+  // A Warm config update applying now runs node code: stop the nodes after it.
+  state_cv_.wait(lock, [this] { return !warm_applying_; });
   lock.unlock();
   const Status stop_status = stop_nodes(mode);
   lock.lock();
@@ -945,7 +949,7 @@ Status InstanceCore::stop(const StopRequest& request) {
     const std::int64_t now = monotonic_ns();
     if (!stopping_) {
       stopping_ = true;
-      paused_ = false;
+      paused_ = paused_ && reconfiguring_;  // a Warm update unpauses once nodes applied
       draining_ = false;
       escalate_to_ = request.escalate_to;
       if (state_ != RunState::Starting) {

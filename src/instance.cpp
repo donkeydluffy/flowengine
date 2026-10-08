@@ -89,6 +89,19 @@ void MatcherBudgetPool::release(const MatcherBudget& demand) noexcept {
   used_.max_bytes -= std::min(used_.max_bytes, demand.max_bytes);
 }
 
+std::int64_t activation_timeout(const NodeOptions& options, ActivationKind kind) noexcept {
+  switch (kind) {
+    case ActivationKind::Flush:
+      return options.lifecycle.flush_ns > 0 ? options.lifecycle.flush_ns
+                                            : options.activation_timeout_ns;
+    case ActivationKind::Snapshot:
+      return 0;  // bounded by CheckpointRequest::timeout_ns instead
+    case ActivationKind::Process:
+      break;
+  }
+  return options.activation_timeout_ns;
+}
+
 void execute_activation(const std::shared_ptr<ActivationState>& state) {
   const std::shared_ptr<InstanceCore> instance = state->instance;
   instance->execute(state);
@@ -645,7 +658,8 @@ void InstanceCore::schedule_locked(std::size_t n) {
     }
     const std::int64_t now = monotonic_ns();
     bool again = false;
-    if (node.phase != NodePhase::Active || node.in_flight >= node.slot_limit) {
+    if (node.phase != NodePhase::Active || node.in_flight >= node.slot_limit ||
+        node.checkpoint_hold) {
       again = settle_or_idle_locked(n, now);
     } else if (node.is_source) {
       again = schedule_source_locked(n, now);
@@ -891,10 +905,7 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
       return;
     }
     const NodeRuntime& runtime = *nodes_[state->node];
-    std::int64_t timeout = runtime.options.activation_timeout_ns;
-    if (state->kind == ActivationKind::Flush && runtime.options.lifecycle.flush_ns > 0) {
-      timeout = runtime.options.lifecycle.flush_ns;
-    }
+    const std::int64_t timeout = activation_timeout(runtime.options, state->kind);
     if (timeout > 0) {
       state->deadline = saturating_add(monotonic_ns(), timeout);
       timed_.insert({state->deadline, state.get()});
@@ -996,7 +1007,9 @@ Status InstanceCore::emit_checked_locked(ActivationState& state, std::size_t por
   }
   PacketRef packet;
   if (owned != nullptr) {
-    if (kind == ControlKind::None && owned->header().config_epoch == 0) {
+    // Packets entering through a graph input belong to this instance's configuration.
+    if (kind == ControlKind::None &&
+        (owned->header().config_epoch == 0 || node.role == NodeRole::GraphInput)) {
       owned->header().config_epoch = emit_epoch_locked(state);
     }
     packet = std::make_shared<const Packet>(std::move(*owned));

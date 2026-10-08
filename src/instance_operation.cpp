@@ -98,9 +98,17 @@ Result<OperationRecord> InstanceCore::invoke_operation(const OperationRequest& r
     if (!dedupe_key.empty()) {
       const auto it = op_keys_.find(dedupe_key);
       if (it != op_keys_.end()) {
-        return op_records_[it->second];
+        const OperationRecord& earlier = op_records_[it->second];
+        if (earlier.param_digest != param_digest(spec->params, request.args)) {
+          return Status(StatusCode::AlreadyExists,
+                        where + ": idempotency key '" + request.idempotency_key +
+                            "' was used with other arguments (invocation " +
+                            std::to_string(earlier.id) + ")");
+        }
+        return earlier;
       }
     }
+    reap_operations_locked();
     record.id = ++next_operation_;
     record.caller = request.caller;
     record.run_id = run_id;
@@ -156,7 +164,11 @@ Result<OperationRecord> InstanceCore::invoke_operation(const OperationRequest& r
     return entry;
   }
   // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
-  op_threads_.emplace_back([run] { (void)run(); });
+  op_threads_.emplace_back(id, std::thread([this, run, id] {
+                             (void)run();
+                             const std::scoped_lock done(op_mutex_);
+                             op_finished_.push_back(id);
+                           }));
   return record;
 }
 
@@ -187,15 +199,29 @@ std::vector<OperationRecord> InstanceCore::operation_audit() const {
   return records;
 }
 
+void InstanceCore::reap_operations_locked() {
+  // Threads that reported completion only return: joining them does not block for long.
+  for (const std::uint64_t id : op_finished_) {
+    const auto it = std::find_if(op_threads_.begin(), op_threads_.end(),
+                                 [id](const auto& entry) { return entry.first == id; });
+    if (it != op_threads_.end()) {
+      it->second.join();
+      op_threads_.erase(it);
+    }
+  }
+  op_finished_.clear();
+}
+
 void InstanceCore::join_operations() noexcept {
-  std::vector<std::thread> threads;
+  std::vector<std::pair<std::uint64_t, std::thread>> threads;
   {
     const std::scoped_lock lock(op_mutex_);
     ops_closed_ = true;
     threads = std::move(op_threads_);
+    op_finished_.clear();
   }
-  for (std::thread& thread : threads) {
-    thread.join();
+  for (auto& entry : threads) {
+    entry.second.join();
   }
 }
 

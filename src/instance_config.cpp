@@ -508,42 +508,52 @@ Result<ConfigCommit> InstanceCore::commit_hot(const ConfigTransaction& transacti
 }
 
 bool InstanceCore::quiesce_locked(std::unique_lock<std::mutex>& lock, std::int64_t deadline) {
-  const auto run_over = [this] { return !run_active_ || cancelled(); };
-  // Pause -> Drain: sources stop, the graph processes what was emitted, then dispatch
-  // stops entirely (pause) so no timer can start an activation while nodes apply.
-  paused_ = false;
-  draining_ = true;
-  if (state_ != RunState::Starting && state_ != RunState::Drained) {
-    set_state_locked(RunState::Draining);
+  const auto ending = [this] { return !run_active_ || cancelled(); };
+  // A run that ends meanwhile is waited for until it released the instance (its nodes were
+  // stopped): nodes never apply while activations or Stop calls are in flight.
+  const auto settled = [&](RunState target) { return !busy_ || (!ending() && state_ == target); };
+  if (busy_ && !ending()) {
+    // Drain -> Pause: sources stop, the graph processes what was emitted, then dispatch
+    // stops entirely so no timer can start an activation while nodes apply.
+    paused_ = false;
+    draining_ = true;
+    if (state_ != RunState::Starting && state_ != RunState::Drained) {
+      set_state_locked(RunState::Draining);
+    }
+    mark_all_dirty_locked();
+    drain_locked();
+    notify_controller_locked();
+    if (!wait_for(state_cv_, lock, deadline, [&] { return settled(RunState::Drained); })) {
+      return false;
+    }
   }
-  mark_all_dirty_locked();
-  drain_locked();
-  notify_controller_locked();
-  if (!wait_for(state_cv_, lock, deadline,
-                [&] { return run_over() || state_ == RunState::Drained; })) {
-    return false;
+  if (busy_ && !ending()) {
+    paused_ = true;
+    draining_ = false;
+    set_state_locked(RunState::Pausing);
+    notify_controller_locked();
   }
-  if (run_over()) {
-    return true;
-  }
-  paused_ = true;
-  draining_ = false;
-  set_state_locked(RunState::Pausing);
-  notify_controller_locked();
-  return wait_for(state_cv_, lock, deadline,
-                  [&] { return run_over() || state_ == RunState::Paused; });
+  return wait_for(state_cv_, lock, deadline, [&] { return settled(RunState::Paused); });
 }
 
-void InstanceCore::resume_after_warm_locked(bool drained) {
-  if (busy_ && run_active_ && !cancelled() && !stopping_) {
-    paused_ = false;
-    draining_ = drained;
-    set_state_locked(drained ? RunState::Draining : RunState::Running);
+void InstanceCore::resume_after_warm_locked(WarmResume resume) {
+  if (busy_ && run_active_ && !cancelled()) {
+    if (stopping_) {
+      paused_ = false;  // a graceful stop requested meanwhile proceeds now
+    } else if (resume == WarmResume::Paused) {
+      paused_ = true;
+      draining_ = false;
+    } else {
+      paused_ = false;
+      draining_ = resume == WarmResume::Drained;
+      set_state_locked(draining_ ? RunState::Draining : RunState::Running);
+    }
     mark_all_dirty_locked();
     drain_locked();
     notify_controller_locked();
   }
   reconfiguring_ = false;
+  warm_applying_ = false;
   state_cv_.notify_all();
 }
 
@@ -591,9 +601,15 @@ Result<ConfigCommit> InstanceCore::commit_warm(const ConfigTransaction& transact
     return refused;
   }
   reconfiguring_ = true;  // no new run may start meanwhile
-  const bool was_drained = draining_ && !paused_;
-  if (active && !quiesce_locked(lock, deadline_after(transaction.warm_timeout_ns))) {
-    resume_after_warm_locked(was_drained);
+  // The run continues in the mode it had (a user pause or drain is kept).
+  WarmResume resume = WarmResume::Running;
+  if (paused_) {
+    resume = WarmResume::Paused;
+  } else if (draining_) {
+    resume = WarmResume::Drained;
+  }
+  if (!quiesce_locked(lock, deadline_after(transaction.warm_timeout_ns))) {
+    resume_after_warm_locked(resume);
     lock.unlock();
     abort_prepared(plan, plan.entries.size());
     return Status(StatusCode::DeadlineExceeded,
@@ -601,14 +617,16 @@ Result<ConfigCommit> InstanceCore::commit_warm(const ConfigTransaction& transact
                       std::to_string(transaction.warm_timeout_ns) + " ns");
   }
   ConfigCommit commit = commit_locked(transaction, plan, 0, /*immediate=*/true);
+  // Apply -> Warmup, with the graph paused (or no run active). A run ending meanwhile does
+  // not stop its nodes before this window closed (end_run waits for warm_applying_).
+  warm_applying_ = true;
   lock.unlock();
-  // Apply -> Warmup, with the graph paused (or no run active).
   const Status failure = apply_warm(plan);
   lock.lock();
   if (!failure.ok() && run_active_) {
     fail_locked(failure);
   }
-  resume_after_warm_locked(was_drained);
+  resume_after_warm_locked(resume);
   lock.unlock();
   if (!failure.ok()) {
     return Status(failure.code(),
