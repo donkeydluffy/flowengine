@@ -53,8 +53,14 @@
 // Deployment document: { ..., "kind": "flowengine.deployment", "name": "lab",
 //   "params": {"<node>": {"<param>": <value>}},
 //   "executionDomains": [ {"name": "io", "workers": 2, "lowLatency": false,
-//                          "maxInflightPerNode": 0, "placement": "Automatic"} ],
+//                          "maxInflightPerNode": 0, "placement": "Restrict",
+//                          "cpus": {"logicalCpus": [2, 3], "physicalCores": 0,
+//                                   "coreClass": "Performance", "numaNode": 0,
+//                                   "avoidSmtSiblings": false, "preferSameLlc": false,
+//                                   "include": [], "exclude": []},
+//                          "onPlacementFailure": "DegradeToPrefer", "qos": "High"} ],
 //   "defaultDomainWorkers": 0 }
+//   Exact CPU numbers live only here (FR-CPU-006): graphs name domains, never CPUs.
 //
 // Run config document: { ..., "kind": "flowengine.runconfig",
 //   "params": {"<node>": {"<param>": <value>}},

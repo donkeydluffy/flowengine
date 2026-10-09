@@ -34,6 +34,15 @@ jobs:
         run: cmake --build build
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: CPU placement under a taskset restriction (Linux)
+        # The process may only use CPU 0 (runners have 2+ CPUs): Restrict requests outside
+        # that set must fail or degrade per policy, and the test fails if the restriction is
+        # not visible.
+        if: runner.os == 'Linux'
+        run: |
+          test "$(nproc --all)" -ge 2
+          FE_EXPECT_CPU_RESTRICTION=1 taskset -c 0 ./build/tests/cpu_placement_test
+          taskset -c 0 ./build/tools/cli/flowengine capabilities
       - name: Basic graph example (capability query)
         run: ./build/examples/fe_basic_graph
       - name: Core-only build (tests off)

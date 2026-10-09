@@ -195,8 +195,8 @@ TEST_CASE("acceptance #1: 2 sources -> join -> split -> 2 sinks runs to completi
       CHECK(metrics.activations > 0);
       CHECK(metrics.utilization >= 0.0);
       CHECK(metrics.utilization <= 1.0);
-      CHECK_FALSE(metrics.cpu.supported);
-      CHECK(metrics.cpu.current_cpu == -1);
+      CHECK(metrics.cpu.supported == fe::engine_capabilities().cpu_metrics);
+      CHECK((metrics.cpu.current_cpu >= 0) == metrics.cpu.supported);
       CHECK(metrics.placement == fe::PlacementMode::Automatic);
     }
   }
@@ -575,8 +575,12 @@ TEST_CASE("execution domains: validation, unknown references and blocking declar
     fe::EngineOptions restrict_options;
     restrict_options.domains.push_back(fe_test::domain("pinned", 1));
     restrict_options.domains.back().placement = fe::PlacementMode::Restrict;
-    CHECK(fe::Engine::create(std::move(restrict_options)).status().code() ==
-          fe::StatusCode::Unimplemented);
+    // Every allowed CPU, Fail policy: binds where the platform can, refused elsewhere.
+    const auto restricted = fe::Engine::create(std::move(restrict_options));
+    CHECK(restricted.ok() == fe::engine_capabilities().placement_restrict);
+    if (!restricted.ok()) {
+      CHECK(restricted.status().code() == fe::StatusCode::Unimplemented);
+    }
 
     fe::EngineOptions duplicate;
     duplicate.domains = {fe_test::domain("io", 1), fe_test::domain("io", 2)};
@@ -590,9 +594,8 @@ TEST_CASE("execution domains: validation, unknown references and blocking declar
     const auto engine = fe_test::make_engine();
     const fe::EngineCapabilities capabilities = engine->capabilities();
     CHECK(capabilities.placement_automatic);
-    CHECK_FALSE(capabilities.placement_prefer);
-    CHECK_FALSE(capabilities.placement_restrict);
-    CHECK_FALSE(capabilities.cpu_metrics);
+    CHECK(capabilities.placement_restrict == fe::engine_capabilities().placement_restrict);
+    CHECK(capabilities.cpu_metrics == fe::engine_capabilities().cpu_metrics);
   }
   SUBCASE("unknown domain on a DedicatedThread node") {
     fe_test::add_type(registry,
@@ -723,21 +726,26 @@ TEST_CASE("concurrent run_single_shot calls never overlap one run's Stop with th
 
 TEST_CASE("domain and placement checks are available before an engine exists") {
   CHECK(fe::engine_capabilities().placement_automatic);
-  CHECK_FALSE(fe::engine_capabilities().placement_restrict);
-  CHECK(fe::validate_execution_domain({"io", 2, false, 0, fe::PlacementMode::Automatic}).ok());
-  CHECK(fe::validate_execution_domain({"bad name", 1, false, 0, fe::PlacementMode::Automatic})
+  CHECK(fe::validate_execution_domain(
+            fe_test::domain_spec("io", 2, false, 0, fe::PlacementMode::Automatic))
+            .ok());
+  CHECK(fe::validate_execution_domain(
+            fe_test::domain_spec("bad name", 1, false, 0, fe::PlacementMode::Automatic))
             .code() == fe::StatusCode::InvalidArgument);
-  CHECK(fe::validate_execution_domain({"io", 0, false, 0, fe::PlacementMode::Automatic}).code() ==
-        fe::StatusCode::InvalidArgument);
-  CHECK(fe::validate_execution_domain({"io", 1, false, 0, fe::PlacementMode::Restrict}).code() ==
-        fe::StatusCode::Unimplemented);
+  CHECK(fe::validate_execution_domain(
+            fe_test::domain_spec("io", 0, false, 0, fe::PlacementMode::Automatic))
+            .code() == fe::StatusCode::InvalidArgument);
+  // Placement support is checked by Engine::create(), against the platform and machine.
+  CHECK(fe::validate_execution_domain(
+            fe_test::domain_spec("io", 1, false, 0, fe::PlacementMode::Restrict))
+            .ok());
   CHECK(fe::default_domain_workers(3) == 3);
   CHECK(fe::default_domain_workers(0) >= 2);
   CHECK(fe::default_domain_workers(0) <= 8);
 
   const std::vector<fe::ExecutionDomainOptions> domains = {
-      {"default", 2, false, 0, fe::PlacementMode::Automatic},
-      {"rt", 1, true, 0, fe::PlacementMode::Automatic}};
+      fe_test::domain_spec("default", 2, false, 0, fe::PlacementMode::Automatic),
+      fe_test::domain_spec("rt", 1, true, 0, fe::PlacementMode::Automatic)};
   fe::NodeDescriptor blocking = describe("t.blocking", {"in"}, {});
   blocking.may_block = true;
   fe::NodeOptions on_rt;

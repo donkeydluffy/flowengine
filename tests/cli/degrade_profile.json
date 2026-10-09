@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "kind": "flowengine.deployment",
+  "name": "degraded",
+  "executionDomains": [
+    {"name": "pinned", "workers": 1, "placement": "Restrict",
+     "cpus": {"coreClass": "Performance"}, "onPlacementFailure": "DegradeToPrefer"}
+  ]
+}

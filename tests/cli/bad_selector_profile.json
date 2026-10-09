@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "kind": "flowengine.deployment",
+  "name": "bad",
+  "executionDomains": [
+    {"name": "pinned", "workers": 1, "placement": "Restrict",
+     "cpus": {"logicalCpus": [1, 2], "exclude": [2]}}
+  ]
+}

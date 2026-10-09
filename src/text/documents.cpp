@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "flowengine/config.h"
+#include "flowengine/cpu.h"
 #include "flowengine/engine.h"
 #include "flowengine/graph.h"
 #include "flowengine/node.h"
@@ -436,6 +437,27 @@ void decode_plan_graph(Decoder& decoder, const JsonValue& item, const std::strin
 
 // ---- deployment ----
 
+JsonValue encode_cpu_ids(const std::vector<std::uint32_t>& ids) {
+  JsonValue array = JsonValue::array();
+  for (const std::uint32_t id : ids) {
+    array.push_back(JsonValue::unsigned_integer(id));
+  }
+  return array;
+}
+
+JsonValue encode_selector(const CpuSelector& s, bool all) {
+  ObjectWriter out(all);
+  out.put_if("logicalCpus", encode_cpu_ids(s.logical_cpus), !s.logical_cpus.empty());
+  out.put_if("physicalCores", JsonValue::unsigned_integer(s.physical_cores), s.physical_cores != 0);
+  out.put_if("coreClass", name_of(kCoreClasses, s.core_class), s.core_class != CoreClass::Any);
+  out.put_if("numaNode", JsonValue::integer(s.numa_node), s.numa_node != -1);
+  out.put_if("avoidSmtSiblings", JsonValue::boolean(s.avoid_smt_siblings), s.avoid_smt_siblings);
+  out.put_if("preferSameLlc", JsonValue::boolean(s.prefer_same_llc), s.prefer_same_llc);
+  out.put_if("include", encode_cpu_ids(s.include), !s.include.empty());
+  out.put_if("exclude", encode_cpu_ids(s.exclude), !s.exclude.empty());
+  return out.take();
+}
+
 JsonValue encode_domains(const std::vector<ExecutionDomainOptions>& domains, bool all) {
   const ExecutionDomainOptions base;
   JsonValue array = JsonValue::array();
@@ -448,6 +470,10 @@ JsonValue encode_domains(const std::vector<ExecutionDomainOptions>& domains, boo
                d.max_inflight_per_node != 0);
     out.put_if("placement", name_of(kPlacementModes, d.placement),
                d.placement != PlacementMode::Automatic);
+    out.put_if("cpus", encode_selector(d.cpus, all), !d.cpus.empty());
+    out.put_if("onPlacementFailure", name_of(kCpuFailurePolicies, d.on_placement_failure),
+               d.on_placement_failure != CpuFailurePolicy::Fail);
+    out.put_if("qos", name_of(kThreadQos, d.qos), d.qos != ThreadQos::Default);
     array.push_back(out.take());
   }
   return array;
@@ -609,6 +635,41 @@ JsonValue encode_plan(const PlanSpec& plan, bool all, Decoder& errors) {
   return out;
 }
 
+namespace {
+
+std::vector<std::uint32_t> decode_cpu_ids(ObjectReader& in, std::string_view key) {
+  std::vector<std::uint32_t> ids;
+  for_each_item(in, key, [&](const JsonValue& item, const std::string& at) {
+    if (!item.is_integer() || (item.type() == JsonType::Int && item.as_int() < 0) ||
+        item.as_uint() >= kMaxCpuId) {
+      in.decoder().fail(at,
+                        "expected a CPU ID in [0, " + std::to_string(kMaxCpuId) + "), found " +
+                            (item.is_integer() ? std::to_string(item.as_int()) : describe(item)));
+      return;
+    }
+    ids.push_back(static_cast<std::uint32_t>(item.as_uint()));
+  });
+  return ids;
+}
+
+CpuSelector decode_selector(Decoder& decoder, const JsonValue* value, const std::string& path) {
+  ObjectReader in(decoder, value, path);
+  CpuSelector s;
+  s.logical_cpus = decode_cpu_ids(in, "logicalCpus");
+  s.physical_cores = in.unsigned_value<std::uint32_t>("physicalCores", 0);
+  s.core_class = in.enumeration("coreClass", CoreClass::Any, kCoreClasses);
+  s.numa_node = static_cast<std::int32_t>(
+      in.int64("numaNode", -1, -1, std::numeric_limits<std::int32_t>::max()));
+  s.avoid_smt_siblings = in.boolean("avoidSmtSiblings", false);
+  s.prefer_same_llc = in.boolean("preferSameLlc", false);
+  s.include = decode_cpu_ids(in, "include");
+  s.exclude = decode_cpu_ids(in, "exclude");
+  in.finish();
+  return s;
+}
+
+}  // namespace
+
 void decode_deployment(Decoder& decoder, const JsonValue& document, DeploymentDocument& out) {
   ObjectReader in(decoder, &document, "$");
   expect_kind(decoder, in, DocumentKind::Deployment);
@@ -622,6 +683,10 @@ void decode_deployment(Decoder& decoder, const JsonValue& document, DeploymentDo
     domain.low_latency = d.boolean("lowLatency", false);
     domain.max_inflight_per_node = d.unsigned_value<std::uint32_t>("maxInflightPerNode", 0);
     domain.placement = d.enumeration("placement", PlacementMode::Automatic, kPlacementModes);
+    domain.cpus = decode_selector(decoder, d.get("cpus"), d.path_of("cpus"));
+    domain.on_placement_failure =
+        d.enumeration("onPlacementFailure", CpuFailurePolicy::Fail, kCpuFailurePolicies);
+    domain.qos = d.enumeration("qos", ThreadQos::Default, kThreadQos);
     d.finish();
     out.domains.push_back(std::move(domain));
   });

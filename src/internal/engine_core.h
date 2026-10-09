@@ -30,7 +30,8 @@ class EngineCore {
   const std::shared_ptr<CatalogCore>& catalog() const noexcept { return catalog_; }
   const std::string& artifact_directory() const noexcept { return artifact_directory_; }
 
-  void start();
+  // Starts the workers of every domain; a domain's placement failure (Domain::start()).
+  Status start();
   // `services` attaches the instance to a Run Plan phase attempt (may be null).
   Result<std::shared_ptr<InstanceCore>> instantiate(const GraphRevision& graph,
                                                     std::shared_ptr<PhaseServices> services,

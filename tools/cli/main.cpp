@@ -646,20 +646,43 @@ const char* support(bool supported) {
 
 int cmd_capabilities(const Args& args) {
   const fe::EngineCapabilities caps = fe::engine_capabilities();
+  const fe::CpuTopology topology = fe::cpu_topology();
   if (args.json()) {
     text::JsonValue out = text::JsonValue::object();
     out.set("platform", text::JsonValue::string(platform_name()));
     out.set("placementAutomatic", text::JsonValue::boolean(caps.placement_automatic));
     out.set("placementPrefer", text::JsonValue::boolean(caps.placement_prefer));
     out.set("placementRestrict", text::JsonValue::boolean(caps.placement_restrict));
+    out.set("restrictRevocable", text::JsonValue::boolean(caps.restrict_revocable));
     out.set("cpuMetrics", text::JsonValue::boolean(caps.cpu_metrics));
+    out.set("cpuTopology", text::JsonValue::boolean(caps.cpu_topology));
+    out.set("threadQos", text::JsonValue::boolean(caps.thread_qos));
+    text::JsonValue cpus = text::JsonValue::object();
+    cpus.set("source", text::JsonValue::string(topology.source));
+    cpus.set("logical", text::JsonValue::unsigned_integer(topology.cpus.size()));
+    cpus.set("cores", text::JsonValue::unsigned_integer(topology.physical_cores()));
+    cpus.set("allowed", text::JsonValue::string(fe::format_cpu_list(topology.allowed())));
+    text::JsonValue notes = text::JsonValue::array();
+    for (const std::string& note : topology.notes) {
+      notes.push_back(text::JsonValue::string(note));
+    }
+    cpus.set("notes", std::move(notes));
+    out.set("topology", std::move(cpus));
     print_json(out);
   } else {
     std::cout << "platform: " << platform_name() << "\n"
               << "placement: automatic=" << support(caps.placement_automatic)
               << " prefer=" << support(caps.placement_prefer)
-              << " restrict=" << support(caps.placement_restrict) << "\n"
-              << "cpu metrics: " << support(caps.cpu_metrics) << "\n";
+              << " restrict=" << support(caps.placement_restrict)
+              << (caps.restrict_revocable ? " (best effort, revocable)" : "") << "\n"
+              << "cpu metrics: " << support(caps.cpu_metrics) << "\n"
+              << "thread qos: " << support(caps.thread_qos) << "\n"
+              << "cpu topology (" << topology.source << "): " << topology.cpus.size()
+              << " logical CPUs, " << topology.physical_cores() << " cores, allowed "
+              << fe::format_cpu_list(topology.allowed()) << "\n";
+    for (const std::string& note : topology.notes) {
+      std::cout << "  note: " << note << "\n";
+    }
   }
   return kOk;
 }

@@ -125,8 +125,10 @@ int run() {
 
   // A Restrict placement request must be reported, never silently ignored (PRD §21.1).
   fe::EngineOptions restricted;
-  restricted.domains.push_back(
-      fe::ExecutionDomainOptions{"pinned", 1, false, 0, fe::PlacementMode::Restrict});
+  fe::ExecutionDomainOptions pinned;
+  pinned.name = "pinned";
+  pinned.placement = fe::PlacementMode::Restrict;  // every allowed CPU, Fail policy
+  restricted.domains.push_back(std::move(pinned));
   auto refused = fe::Engine::create(std::move(restricted));
   std::cout << "restrict placement request: "
             << (refused.ok() ? std::string("accepted") : refused.status().to_string()) << "\n";

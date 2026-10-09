@@ -152,7 +152,8 @@ Result<std::shared_ptr<InstanceCore>> InstanceCore::create(const GraphRevision& 
 void InstanceCore::start_dedicated_domains() {
   for (const auto& node : nodes_) {
     if (node->dedicated) {
-      node->domain->start();
+      // Automatic placement with the default QoS: starting cannot fail.
+      (void)node->domain->start();
     }
   }
 }
