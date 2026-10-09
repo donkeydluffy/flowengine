@@ -985,11 +985,23 @@ Status InstanceCore::stop(const StopRequest& request) {
 }
 
 void InstanceCore::cancel() noexcept {
-  const std::scoped_lock lock(mutex_);
-  if (run_active_ && !cancelled()) {
-    cancel_requested_ = true;
-    stop_mode_ = StopMode::Immediate;
-    fail_locked(Status(StatusCode::Cancelled, "graph '" + graph_.name() + "': run cancelled"));
+  Node* freezing = nullptr;
+  {
+    const std::scoped_lock lock(mutex_);
+    if (run_active_ && !cancelled()) {
+      cancel_requested_ = true;
+      stop_mode_ = StopMode::Immediate;
+      fail_locked(Status(StatusCode::Cancelled, "graph '" + graph_.name() + "': run cancelled"));
+    }
+    if (freezing_.has_value()) {
+      // A Finalize freeze call: the run already drained, the Run's cancel token ends the
+      // freeze once the call returns. Only Runs freeze, and a Run calls cancel() under its
+      // own lock, which the destruction of the instance waits for: the node outlives this.
+      freezing = nodes_[*freezing_]->node.get();
+    }
+  }
+  if (freezing != nullptr) {
+    freezing->on_cancel();
   }
 }
 

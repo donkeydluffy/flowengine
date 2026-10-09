@@ -844,6 +844,7 @@ RunCore::GraphRun RunCore::run_graph(PhaseKind kind, InstanceCore& instance,
   if (!result.ok() && result.status().code() == StatusCode::DeadlineExceeded) {
     services.request_cancel(CancelReason::Timeout);
     (void)instance.stop(StopRequest::abort());
+    instance.cancel();  // reaches a Finalize freeze, which no stop can
     result = instance.wait(kWaitForever);
   }
   if (!result.ok()) {

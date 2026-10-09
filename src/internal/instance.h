@@ -42,6 +42,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -484,14 +485,14 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   bool freeze_requested() const noexcept;
   Status freeze();
   // The Finalize Barrier, the participants and the State Snapshot build (lock held).
-  Status begin_freeze_locked(FreezeBuild& freeze);
+  Status begin_freeze_locked(FreezeBuild& pending);
   // One freeze call of a participant (Cancelled once the phase is canceled).
   Status freeze_call(std::size_t node, std::string_view step, const std::function<Status()>& call);
   // Phase 1: prepare_freeze() on every participant. Phase 2: snapshot() on every one and
   // the manifest; then export_artifact() on every one.
-  Status prepare_freeze_members(FreezeBuild& freeze);
-  Status write_freeze_snapshot(FreezeBuild& freeze);
-  Status export_freeze_members(FreezeBuild& freeze);
+  Status prepare_freeze_members(FreezeBuild& pending);
+  Status write_freeze_snapshot(FreezeBuild& pending);
+  Status export_freeze_members(FreezeBuild& pending);
   // Records a completed barrier `name` once the run drained (every node finished), with
   // the sources' final positions.
   const BarrierInfo& record_drained_barrier_locked(const std::string& name);
@@ -717,6 +718,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // A run owns the instance, from reservation until its nodes stopped.
   bool busy_ = false;
   bool shutdown_ = false;
+  // The node in a Finalize freeze call (cancel() calls its on_cancel()), if any.
+  std::optional<std::size_t> freezing_;
   std::atomic<bool> terminated_{false};
   bool cancel_notified_ = false;
   // The run ended because of a stop request, cancel() or engine shutdown (not a failure).

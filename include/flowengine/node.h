@@ -21,7 +21,8 @@
 //                     once all are ready, snapshot() writes the State Snapshot and
 //                     export_artifact() publishes the participant's artifacts; if any of
 //                     these fails (or the phase is canceled) abort_freeze() is called on the
-//                     participants whose prepare_freeze() succeeded.
+//                     participants whose prepare_freeze() succeeded. A cancel during a
+//                     freeze call reaches the node through on_cancel().
 //   Stop              stop(): called at the end of every run that was started.
 //   Destroy           the destructor, when the graph instance is destroyed.
 //
@@ -567,8 +568,11 @@ class Node {
   // Finalize freeze, phase 2 (after every participant is Ready and snapshot() ran):
   // publishes the node's artifacts (FR-FINAL-003). A failure aborts the freeze.
   virtual Status export_artifact(ArtifactContext& /*ctx*/) { return {}; }
-  // The freeze aborted after this node's prepare_freeze() succeeded: drop what was staged.
-  // Artifacts it published are discarded by the engine.
+  // The freeze aborted (a freeze call failed, or the phase was canceled or timed out
+  // during the freeze) after this node's prepare_freeze() succeeded: drop what was staged.
+  // Artifacts it published are discarded by the engine. Once the freeze completed, a later
+  // failure of the phase (e.g. its commit) is undone by the phase's rollback actions only
+  // (PhaseContext::register_rollback()).
   virtual void abort_freeze(FreezeContext& /*ctx*/) noexcept {}
   // A config transaction patches this node: check the new values against resources and
   // stage what apply needs; a non-OK status aborts the whole transaction. Called on the
@@ -587,8 +591,9 @@ class Node {
   // node (process(), apply_update(), snapshot(), start()/stop(), other invocations) and
   // also between runs: must be thread-safe. A non-OK status fails the invocation only.
   virtual Status invoke(OperationContext& ctx);
-  // The run was cancelled or failed, or one of this node's calls or deferred activations
-  // overran its timeout: abandon outstanding work quickly (still completing its handles).
+  // The run was cancelled or failed, one of this node's calls or deferred activations
+  // overran its timeout, or the phase was canceled (or timed out) during one of its
+  // Finalize freeze calls: abandon outstanding work quickly (still completing its handles).
   // Called without engine locks held, possibly concurrently with any other call of this
   // node; must be thread-safe.
   virtual void on_cancel() noexcept {}
