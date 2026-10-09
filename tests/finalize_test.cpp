@@ -289,6 +289,10 @@ TEST_CASE("finalize: Finalize's commit validates before anything becomes visible
 TEST_CASE("finalize: a cancel during the freeze aborts it") {
   Fixture f;
   f.script->block_prepare = "poses";
+  SUBCASE("the participant polls PhaseContext::cancelled()") {}
+  SUBCASE("the participant waits for on_cancel()") {
+    f.script->wait_on_cancel = true;
+  }
   const fe::RunPlan plan =
       fe_test::build_plan(fe_test::freeze_plan(f.registry, fe::RunMode::FiniteBatch));
   fe::Result<std::unique_ptr<fe::Run>> run = f.engine->start_run(plan, {});
@@ -314,6 +318,43 @@ TEST_CASE("finalize: a cancel during the freeze aborts it") {
     }
   }
   CHECK(aborted_by_cancel);
+}
+
+TEST_CASE("finalize: the phase timeout reaches a participant blocked in the freeze") {
+  for (const fe::RunMode mode : {fe::RunMode::FiniteBatch, fe::RunMode::SingleShot}) {
+    CAPTURE(fe::run_mode_name(mode));
+    Fixture f;
+    f.script->block_prepare = "poses";
+    f.script->wait_on_cancel = true;  // only on_cancel() releases it
+    const fe::RunPlan plan =
+        fe_test::build_plan(fe_test::freeze_plan(f.registry, mode, {}, 500 * fe_test::kMs));
+    const fe::PlanRunResult result = fe_test::run_to_end(*f.engine, plan);
+    CHECK(result.outcome == fe::RunOutcome::MainFailed);
+    CHECK(result.status.code() == fe::StatusCode::DeadlineExceeded);
+    CHECK(f.script->aborts.load() == 2);
+    CHECK(f.script->exports.load() == 0);
+    CHECK(f.engine->artifacts().size() == 0);
+    CHECK(f.store_keys().empty());
+  }
+}
+
+TEST_CASE("finalize: the State Snapshot restores the participants' state") {
+  Fixture f;
+  const fe::RunPlan plan =
+      fe_test::build_plan(fe_test::freeze_plan(f.registry, fe::RunMode::FiniteBatch));
+  const fe::PlanRunResult result = fe_test::run_to_end(*f.engine, plan);
+  REQUIRE(result.outcome == fe::RunOutcome::Succeeded);
+  fe::InstanceOptions options;
+  options.state_store = f.store;
+  options.restore_from = result.phase(fe::PhaseKind::Main)->freeze->snapshot_location;
+  fe::Result<std::unique_ptr<fe::GraphInstance>> restored =
+      f.engine->instantiate(fe_test::main_graph(f.registry), options);
+  INFO(restored.status().to_string());
+  REQUIRE(restored.ok());
+  const std::string sum = std::to_string(f.script->frames * (f.script->frames - 1) / 2);
+  for (const std::string& id : participant_ids()) {
+    CHECK(f.called(id + ":restored=" + sum));
+  }
 }
 
 TEST_CASE("finalize: Cleanup's failure does not mask a freeze abort") {

@@ -55,7 +55,10 @@ TEST_CASE("stress: async participants, stop and cancel racing the Finalize freez
     std::this_thread::sleep_for(delay);
     switch (scenario) {
       case 0:  // graceful end, then the freeze and Finalize run undisturbed
-        (void)(*run)->stop_phase();
+        // Refused until Main is entered; the stream never ends otherwise.
+        while (!(*run)->stop_phase().ok()) {
+          std::this_thread::yield();
+        }
         break;
       case 1:  // cancel while the stream runs
         (*run)->cancel();

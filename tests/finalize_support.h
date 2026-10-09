@@ -104,9 +104,13 @@ struct FreezeScript {
   // Node whose prepare_freeze / snapshot / export_artifact fails.
   std::string fail_prepare;
   std::string fail_export;
-  // Node whose prepare_freeze opens `blocked` and waits until the phase is canceled.
+  // Node whose prepare_freeze opens `blocked` and waits until the phase is canceled:
+  // polling PhaseContext::cancelled(), or (wait_on_cancel) until its on_cancel() opens
+  // `cancel_signal`.
   std::string block_prepare;
+  bool wait_on_cancel = false;
   Gate blocked;
+  Gate cancel_signal;
   // The Finalize node publishes its result, then fails.
   bool fail_finalize = false;
 
@@ -185,6 +189,15 @@ class FrozenNode final : public fe::Node {
     id_ = config.instance_id;
     return {};
   }
+  fe::Status initialize_state(fe::InitializeStateContext& ctx) override {
+    if (const fe::StateBlob* sum = ctx.record("sum")) {
+      std::uint64_t value = 0;
+      REQUIRE(sum->size() == sizeof(value));
+      std::memcpy(&value, sum->data(), sizeof(value));
+      script_->record(id_ + ":restored=" + std::to_string(value));
+    }
+    return {};
+  }
   fe::Status process(fe::ProcessContext& ctx) override {
     const std::uint64_t sequence = ctx.input(0)->header().sequence;
     if (script_->completer == nullptr) {
@@ -202,6 +215,9 @@ class FrozenNode final : public fe::Node {
     }
     if (id_ == script_->block_prepare) {
       script_->blocked.open();
+      if (script_->wait_on_cancel) {
+        script_->cancel_signal.wait();
+      }
       while (!ctx.phase().cancelled()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
@@ -231,6 +247,11 @@ class FrozenNode final : public fe::Node {
   void abort_freeze(fe::FreezeContext& /*ctx*/) noexcept override {
     script_->aborts.fetch_add(1);
     script_->record(id_ + ":abort_freeze");
+  }
+  void on_cancel() noexcept override {
+    if (id_ == script_->block_prepare) {
+      script_->cancel_signal.open();
+    }
   }
   fe::Status stop(fe::LifecycleContext& /*ctx*/, fe::StopMode /*mode*/) override {
     script_->record(id_ + ":stop");
@@ -349,9 +370,11 @@ inline fe::ArtifactDecl memory_decl(std::string name) {
 // Main (freeze, exporting the three participants' artifacts) -> Finalize (fuse), bound by
 // explicit artifact bindings; optionally a Cleanup phase running `cleanup_type`.
 inline fe::RunPlanBuilder freeze_plan(const fe::NodeRegistry& registry, fe::RunMode mode,
-                                      const std::string& cleanup_type = {}) {
+                                      const std::string& cleanup_type = {},
+                                      std::int64_t main_timeout_ns = 0) {
   fe::PhaseOptions main;
   main.mode = mode;
+  main.timeout_ns = main_timeout_ns;
   main.freeze = true;
   for (const std::string& id : participant_ids()) {
     main.artifacts.push_back(memory_decl(id));
