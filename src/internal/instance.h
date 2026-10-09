@@ -119,8 +119,9 @@ class ActivationState : public std::enable_shared_from_this<ActivationState> {
 // Timeout of an activation of `kind` (0 = none).
 std::int64_t activation_timeout(const NodeOptions& options, ActivationKind kind) noexcept;
 
-// Runs a dequeued activation on the calling worker.
-void execute_activation(const std::shared_ptr<ActivationState>& state);
+// Runs a dequeued activation on the calling worker, which started it at `started_ns`
+// (monotonic clock).
+void execute_activation(const std::shared_ptr<ActivationState>& state, std::int64_t started_ns);
 
 // Builds the private-constructor context objects.
 struct ContextAccess {
@@ -164,6 +165,8 @@ struct EngineEnvironment {
   std::shared_ptr<StateStore> state_store;
   // The event stream (never null in an engine).
   std::shared_ptr<EventBus> events;
+  // EngineOptions::node_latency_metrics.
+  bool node_latency = true;
 };
 
 // A committed config transaction a node has not switched to yet.
@@ -289,6 +292,13 @@ struct NodeRuntime {
 
   // Scheduling state, guarded by the instance lock.
   std::uint32_t in_flight = 0;
+  // Metrics (instance lock, NodeMetrics): process/flush activations ended and failed, data
+  // packets consumed and emitted, synchronous execution latency.
+  std::uint64_t activations = 0;
+  std::uint64_t errors = 0;
+  std::uint64_t inputs = 0;
+  std::uint64_t outputs = 0;
+  LatencyHistogram latency;
   std::vector<std::uint64_t> busy_keys;
   bool source_done = false;
   bool flush_pending = false;
@@ -392,9 +402,10 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   std::vector<EdgeMetrics> edge_metrics() const;
   std::vector<InputGroupMetrics> input_group_metrics() const;
   std::vector<DomainMetrics> dedicated_domain_metrics() const;
+  std::vector<NodeMetrics> node_metrics() const;
 
   // Activation callbacks (from contexts and workers).
-  void execute(const std::shared_ptr<ActivationState>& state);
+  void execute(const std::shared_ptr<ActivationState>& state, std::int64_t started_ns);
   Status emit(ActivationState& state, std::size_t port, const PacketRef& packet);
   // A fresh packet: its epoch is stamped before it becomes shared (no copy).
   Status emit(ActivationState& state, std::size_t port, Packet packet);
@@ -686,6 +697,11 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
   void set_deadline_locked(std::size_t node, std::int64_t deadline);
   void finalize_locked(ActivationState& state, const Status& status);
+  // Node execution latency: from the worker starting `state` until process()/flush()
+  // returned (`returned_ns` 0 = not measured; snapshot activations are not counted).
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): start, then end time.
+  void record_latency_locked(const ActivationState& state, std::int64_t started_ns,
+                             std::int64_t returned_ns);
   void fail_locked(Status status);
   void release_slot_locked(const ActivationState& state);
   // An activation that never ran (purged or dequeued after cancellation).

@@ -59,6 +59,7 @@
 #include "flowengine/graph.h"
 #include "flowengine/hooks.h"
 #include "flowengine/input_group.h"
+#include "flowengine/metrics.h"
 #include "flowengine/node.h"
 #include "flowengine/operation.h"
 #include "flowengine/packet.h"
@@ -120,6 +121,9 @@ struct EngineOptions {
   // Events (other than Alerts) the engine keeps for SubscribeOptions::replay
   // (flowengine/event.h); 0 = none.
   std::size_t event_history = 256;
+  // Per-node execution latency histograms (NodeMetrics::latency). On by default; turning
+  // them off saves one clock read per activation.
+  bool node_latency_metrics = true;
 };
 
 // Per-instance options of Engine::instantiate().
@@ -234,6 +238,29 @@ struct DomainMetrics {
   std::uint64_t total_exec_latency_ns = 0;
   std::uint64_t max_exec_latency_ns = 0;
   CpuMetrics cpu;
+};
+
+// Node instance metrics (FR-OBS-002). Counters are cumulative over the instance lifetime;
+// rates are the differences between two snapshots divided by their timestamps' difference.
+struct NodeMetrics {
+  std::string id;
+  std::string type_id;
+  // Execution domain (empty for a DedicatedThread node).
+  std::string domain;
+  // Process and flush activations that ended, and those that ended with an error.
+  std::uint64_t activations = 0;
+  std::uint64_t errors = 0;
+  // Data packets the node's activations consumed, and data packets it emitted.
+  std::uint64_t inputs = 0;
+  std::uint64_t outputs = 0;
+  // Activations queued or running now.
+  std::uint32_t in_flight = 0;
+  // Execution latency: from a worker starting the activation until process()/flush()
+  // returned (a deferred activation's asynchronous part is not included). Empty when
+  // EngineOptions::node_latency_metrics is off.
+  LatencySummary latency;
+  // Monotonic clock when the snapshot was taken, nanoseconds.
+  std::int64_t timestamp_ns = 0;
 };
 
 // Edge queue metrics (FR-QUEUE-006). Counters are cumulative over the instance lifetime.
@@ -620,6 +647,8 @@ class GraphInstance {
   std::vector<InputGroupMetrics> input_group_metrics() const;
   // Metrics of the private threads of DedicatedThread nodes.
   std::vector<DomainMetrics> dedicated_domain_metrics() const;
+  // Metrics of every user node, in graph order.
+  std::vector<NodeMetrics> node_metrics() const;
 
   // ---- Configuration (flowengine/config.h) ----
 

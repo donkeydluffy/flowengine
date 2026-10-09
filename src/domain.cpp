@@ -332,7 +332,7 @@ void Domain::run_worker(std::uint32_t index) {
       const std::scoped_lock lock(mutex_);
       bound = worker_modes_[index] == PlacementMode::Restrict;
     }
-    execute_activation(item.state);
+    execute_activation(item.state, started);
     item.state.reset();
     const auto elapsed =
         static_cast<std::uint64_t>(std::max<std::int64_t>(0, monotonic_ns() - started));

@@ -104,9 +104,9 @@ std::int64_t activation_timeout(const NodeOptions& options, ActivationKind kind)
   return options.activation_timeout_ns;
 }
 
-void execute_activation(const std::shared_ptr<ActivationState>& state) {
+void execute_activation(const std::shared_ptr<ActivationState>& state, std::int64_t started_ns) {
   const std::shared_ptr<InstanceCore> instance = state->instance;
-  instance->execute(state);
+  instance->execute(state, started_ns);
 }
 
 // ---- Construction ----
@@ -463,6 +463,39 @@ std::vector<InputGroupMetrics> InstanceCore::input_group_metrics() const {
       m.node = node->id;
       metrics.push_back(std::move(m));
     }
+  }
+  return metrics;
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): start, then end time.
+void InstanceCore::record_latency_locked(const ActivationState& state, std::int64_t started_ns,
+                                         std::int64_t returned_ns) {
+  if (returned_ns != 0 && state.kind != ActivationKind::Snapshot) {
+    nodes_[state.node]->latency.record(
+        static_cast<std::uint64_t>(std::max<std::int64_t>(0, returned_ns - started_ns)));
+  }
+}
+
+std::vector<NodeMetrics> InstanceCore::node_metrics() const {
+  std::vector<NodeMetrics> metrics;
+  const std::int64_t now = monotonic_ns();
+  const std::scoped_lock lock(mutex_);
+  for (const auto& node : nodes_) {
+    if (node->role != NodeRole::User) {
+      continue;
+    }
+    NodeMetrics m;
+    m.id = node->id;
+    m.type_id = node->descriptor.type_id;
+    m.domain = node->dedicated ? std::string() : node->domain->options().name;
+    m.activations = node->activations;
+    m.errors = node->errors;
+    m.inputs = node->inputs;
+    m.outputs = node->outputs;
+    m.in_flight = node->in_flight;
+    m.latency = node->latency.summary();
+    m.timestamp_ns = now;
+    metrics.push_back(std::move(m));
   }
   return metrics;
 }
@@ -881,6 +914,12 @@ void InstanceCore::finalize_locked(ActivationState& state, const Status& status)
     state_cv_.notify_all();
   } else {
     ++activations_;
+    NodeRuntime& node = *nodes_[state.node];
+    ++node.activations;
+    node.errors += status.ok() ? 0 : 1;
+    for (const std::vector<PacketRef>& port : state.inputs) {
+      node.inputs += port.size();
+    }
     if (!status.ok()) {
       fail_locked(annotate(state.node,
                            state.kind == ActivationKind::Flush ? "flush failed" : "process failed",
@@ -899,7 +938,7 @@ void InstanceCore::finalize_locked(ActivationState& state, const Status& status)
 
 // ---- Activation callbacks ----
 
-void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
+void InstanceCore::execute(const std::shared_ptr<ActivationState>& state, std::int64_t started_ns) {
   {
     const std::scoped_lock lock(mutex_);
     if (cancelled()) {
@@ -936,8 +975,11 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
     ProcessContext ctx = ContextAccess::process_context(state.get());
     status = state->kind == ActivationKind::Flush ? node.flush(ctx) : node.process(ctx);
   }
+  // One clock read on top of the domain's own (0 = not measured).
+  const std::int64_t returned_ns = environment_.node_latency ? monotonic_ns() : 0;
 
   const std::scoped_lock lock(mutex_);
+  record_latency_locked(*state, started_ns, returned_ns);
   state->process_returned = true;
   if (state->deferred) {
     if (!status.ok()) {
@@ -1024,6 +1066,7 @@ Status InstanceCore::emit_checked_locked(ActivationState& state, std::size_t por
     fail_locked(status);
     return status;
   }
+  node.outputs += kind == ControlKind::None ? 1 : 0;
   if (node.is_source) {
     config_after_emit_locked(state.node, *packet);
   }
