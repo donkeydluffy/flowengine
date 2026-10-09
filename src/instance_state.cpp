@@ -47,6 +47,25 @@ std::int64_t wall_ns() {
       .count();
 }
 
+// Whether a node's Input Group state needs a record: buffered packets or matcher state.
+bool has_group_state(const std::vector<GroupSnapshot>& groups) {
+  return std::any_of(groups.begin(), groups.end(), [](const GroupSnapshot& group) {
+    return !group.matcher_state.empty() ||
+           std::any_of(group.ports.begin(), group.ports.end(),
+                       [](const GroupSnapshot::Port& port) { return !port.packets.empty(); });
+  });
+}
+
+// The first group whose matcher could not save its state (OK if none).
+Status group_error(const std::vector<GroupSnapshot>& groups) {
+  for (const GroupSnapshot& group : groups) {
+    if (!group.error.ok()) {
+      return group.error;
+    }
+  }
+  return {};
+}
+
 std::size_t buffered(const std::vector<GroupSnapshot>& groups) {
   std::size_t count = 0;
   for (const GroupSnapshot& group : groups) {
@@ -114,6 +133,13 @@ bool InstanceCore::capture_checkpoint_locked(std::size_t n, std::uint64_t barrie
   const std::int64_t now = monotonic_ns();
   for (const auto& group : node.groups) {
     build.groups[n].push_back(group->snapshot(now));
+  }
+  const Status saved = group_error(build.groups[n]);
+  if (!saved.ok()) {
+    const std::scoped_lock lock(build.mutex);
+    if (build.error.ok()) {
+      build.error = {saved.code(), "node '" + node.id + "': " + saved.message()};
+    }
   }
   if (!snapshots_state(node.descriptor.state)) {
     return false;
@@ -248,7 +274,7 @@ Status InstanceCore::write_checkpoint(CheckpointBuild& build, const BarrierInfo&
     }
     entry.info.records = entry.records.size();
     info.guarantee = std::min(info.guarantee, node.descriptor.recovery);
-    if (entry.info.buffered_packets > 0) {
+    if (has_group_state(build.groups[n])) {
       FE_ASSIGN_OR_RETURN(const std::string ns, state_namespace(n, build.run_id).path());
       entry.groups_key = ns + "/checkpoint-" + build.token + ".groups";
       written.push_back(entry.groups_key);
@@ -380,6 +406,12 @@ Status InstanceCore::begin_freeze_locked(FreezeBuild& pending) {
   point.barrier_name = snapshot->name;
   point.sources = pending.barrier.sources;
   pending.snapshot = std::move(snapshot);
+  for (std::size_t n = 0; n < nodes_.size(); ++n) {
+    const Status saved = group_error(pending.snapshot->groups[n]);
+    if (!saved.ok()) {
+      return {saved.code(), "node '" + nodes_[n]->id + "': " + saved.message()};
+    }
+  }
   return {};
 }
 

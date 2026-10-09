@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/custom_matcher.h"
 #include "flowengine/graph.h"
 #include "flowengine/node.h"
 #include "flowengine/status.h"
@@ -38,6 +39,8 @@ std::string_view matcher_kind_name(MatcherKind kind) noexcept {
       return "AnyInput";
     case MatcherKind::BarrierAll:
       return "BarrierAll";
+    case MatcherKind::Custom:
+      return "Custom";
   }
   return "Unknown";
 }
@@ -227,6 +230,27 @@ InputGroupConfig InputGroupConfig::barrier_all() {
   config.watermark = WatermarkSource::None;
   config.epoch_rule = EpochRule::Ignore;
   return config;
+}
+
+InputGroupConfig InputGroupConfig::custom(std::string matcher_id) {
+  InputGroupConfig config;
+  config.matcher = MatcherKind::Custom;
+  config.custom_matcher = std::move(matcher_id);
+  config.watermark = WatermarkSource::None;
+  return config;
+}
+
+const MatchCandidate* CandidateView::find(std::uint64_t id) const noexcept {
+  for (const CandidatePort& port : ports) {
+    // Ids increase in admission order within a port.
+    const auto it = std::lower_bound(
+        port.candidates.begin(), port.candidates.end(), id,
+        [](const MatchCandidate& candidate, std::uint64_t value) { return candidate.id < value; });
+    if (it != port.candidates.end() && it->id == id) {
+      return &*it;
+    }
+  }
+  return nullptr;
 }
 
 namespace detail {
@@ -419,6 +443,57 @@ Status check_policies(const NodeDescriptor& descriptor, const InputGroupConfig& 
   return {};
 }
 
+// The selected custom matcher must be one the declared group provides.
+Status check_custom(const InputGroupDescriptor* declared, const InputGroupConfig& config) {
+  if (config.matcher != MatcherKind::Custom) {
+    if (!config.custom_matcher.empty() || !config.custom_params.empty()) {
+      return invalid_argument_error("custom_matcher and custom_params apply to Custom only");
+    }
+    return {};
+  }
+  if (declared == nullptr || declared->custom_matchers.empty()) {
+    return invalid_argument_error(
+        "matcher Custom needs a declared Input Group that provides custom matchers");
+  }
+  if (config.custom_matcher.empty()) {
+    return invalid_argument_error("matcher Custom needs custom_matcher");
+  }
+  const bool found =
+      std::any_of(declared->custom_matchers.begin(), declared->custom_matchers.end(),
+                  [&](const CustomMatcherType& type) { return type.id == config.custom_matcher; });
+  if (!found) {
+    return invalid_argument_error("custom matcher '" + config.custom_matcher +
+                                  "' is not provided by the node type for this group");
+  }
+  return {};
+}
+
+// Custom matchers a group declares: well-formed unique IDs with a factory.
+Status check_custom_declarations(const InputGroupDescriptor& group) {
+  for (std::size_t i = 0; i < group.custom_matchers.size(); ++i) {
+    const CustomMatcherType& type = group.custom_matchers[i];
+    if (!is_identifier(type.id)) {
+      return invalid_argument_error("custom matcher #" + std::to_string(i) + " has invalid id '" +
+                                    type.id + "'");
+    }
+    for (std::size_t j = 0; j < i; ++j) {
+      if (group.custom_matchers[j].id == type.id) {
+        return invalid_argument_error("custom matcher id '" + type.id + "' is not unique");
+      }
+    }
+    if (!type.factory) {
+      return invalid_argument_error("custom matcher '" + type.id + "' has no factory");
+    }
+  }
+  const bool allows_custom = std::find(group.matchers.begin(), group.matchers.end(),
+                                       MatcherKind::Custom) != group.matchers.end() ||
+                             group.defaults.matcher == MatcherKind::Custom;
+  if (allows_custom && group.custom_matchers.empty()) {
+    return invalid_argument_error("supports matcher Custom but declares no custom matcher");
+  }
+  return {};
+}
+
 Status check_defaults(const std::vector<std::string>& ports, const InputGroupConfig& config) {
   for (std::size_t i = 0; i < config.defaults.size(); ++i) {
     const std::string& port = config.defaults[i].port;
@@ -529,6 +604,10 @@ Status check_declared_group(const NodeDescriptor& descriptor, std::size_t g,
   for (const std::string& port : group.ports) {
     FE_RETURN_IF_ERROR(claim_port(descriptor, g, port, owner, group_where));
   }
+  const Status custom = check_custom_declarations(group);
+  if (!custom.ok()) {
+    return prefixed(custom, group_where);
+  }
   if (!group.matchers.empty() && !matcher_supported(group, group.defaults.matcher)) {
     return invalid_argument_error(group_where + "the default matcher " +
                                   std::string(matcher_kind_name(group.defaults.matcher)) +
@@ -573,6 +652,7 @@ Status validate_group_config(const NodeDescriptor& descriptor, const InputGroupD
   FE_RETURN_IF_ERROR(check_fields(config));
   FE_RETURN_IF_ERROR(check_window(ports, config, limits));
   FE_RETURN_IF_ERROR(check_policies(descriptor, config));
+  FE_RETURN_IF_ERROR(check_custom(declared, config));
   FE_RETURN_IF_ERROR(check_defaults(ports, config));
   return check_bounds(ports, config, limits);
 }

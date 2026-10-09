@@ -41,6 +41,7 @@ add_library(fe_core
   src/engine.cpp
   src/graph.cpp
   src/input_group.cpp
+  src/input_group_custom.cpp
   src/input_group_matchers.cpp
   src/input_group_runtime.cpp
   src/instance.cpp

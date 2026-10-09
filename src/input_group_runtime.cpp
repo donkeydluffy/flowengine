@@ -945,7 +945,8 @@ Status InputGroupRuntime::restore(const GroupSnapshot& snapshot, std::int64_t no
                                   std::string(matcher_kind_name(snapshot.matcher)) +
                                   ") does not match");
   }
-  // Validate every packet before changing anything.
+  // Validate every packet and the matcher state before changing anything.
+  FE_RETURN_IF_ERROR(check_matcher_state(snapshot));
   std::vector<std::vector<GroupPacket>> restored(ports_.size());
   for (std::size_t local = 0; local < ports_.size(); ++local) {
     const GroupSnapshot::Port& state = snapshot.ports[local];
@@ -973,8 +974,7 @@ Status InputGroupRuntime::restore(const GroupSnapshot& snapshot, std::int64_t no
     port.closed = state.closed;
     port.blocked = state.blocked;
   }
-  restore_matcher(snapshot);
-  return {};
+  return restore_matcher(snapshot);
 }
 
 }  // namespace fe::detail

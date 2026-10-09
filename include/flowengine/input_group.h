@@ -84,6 +84,10 @@
 //                     (The group's own alignment of Barrier-flagged packets, by
 //                     barrier_field, applies only to packets admitted directly, which the
 //                     engine never does: barriers cannot be emitted by nodes.)
+//   Custom            a matching rule supplied by the node type (FR-MATCH-017): it reads the
+//                     buffered candidates and decides which form a bundle, while the engine
+//                     keeps the buffer, bounds, policies, metrics and checkpoints. See
+//                     flowengine/custom_matcher.h.
 //
 // Watermarks: with WatermarkSource::EventTime, a port's watermark is the highest time
 // observed on it minus max_out_of_order_ns, or a higher explicit Watermark packet (with
@@ -102,12 +106,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "flowengine/packet.h"
+#include "flowengine/status.h"
 
 namespace fe {
 
@@ -135,6 +142,8 @@ enum class MatcherKind : std::uint8_t {
   WindowJoin = 5,
   AnyInput = 6,
   BarrierAll = 7,
+  // A matcher declared by the node type (InputGroupDescriptor::custom_matchers).
+  Custom = 8,
 };
 
 std::string_view matcher_kind_name(MatcherKind kind) noexcept;
@@ -345,13 +354,17 @@ struct InputGroupConfig {
   // Side inputs may come from an older epoch than the bundle (LatestBefore across epochs).
   bool side_inputs_cross_epoch = true;
   // Note: with EventTime, a packet more than max_out_of_order_ns behind the newest one on
-  // its port is late. ExactKey, LatestValue, ZipByOrder, AnyInput and BarrierAll factories
-  // default to None.
+  // its port is late. ExactKey, LatestValue, ZipByOrder, AnyInput, BarrierAll and Custom
+  // factories default to None.
   WatermarkSource watermark = WatermarkSource::EventTime;
   WindowSpec window;
   std::vector<DefaultInput> defaults;
   // LatePolicy::SideOutput: ID of the node output port that receives late packets.
   std::string late_output_port;
+  // Custom: ID of the custom matcher (InputGroupDescriptor::custom_matchers) and the
+  // parameters handed to its factory. Both must be empty for the other matchers.
+  std::string custom_matcher;
+  Metadata custom_params;
 
   // Role of `port` (Required when not listed).
   PortRole role_of(std::string_view port) const noexcept;
@@ -365,6 +378,7 @@ struct InputGroupConfig {
   static InputGroupConfig window_join(WindowSpec window);
   static InputGroupConfig any_input();
   static InputGroupConfig barrier_all();
+  static InputGroupConfig custom(std::string matcher_id);
 };
 
 inline constexpr std::int64_t kUnlimitedNs = std::numeric_limits<std::int64_t>::max();
@@ -382,6 +396,21 @@ struct InputGroupLimits {
   std::int64_t max_time_span_ns = kUnlimitedNs;
 };
 
+class CustomMatcher;  // flowengine/custom_matcher.h
+
+// Creates the matcher of one Input Group of one graph instance from the group's
+// configuration (custom_params carries the instance's parameters). An error fails the
+// instantiation. May be called concurrently for different instances.
+using CustomMatcherFactory =
+    std::function<Result<std::unique_ptr<CustomMatcher>>(const InputGroupConfig& config)>;
+
+// A custom matcher a node type provides for one of its groups.
+struct CustomMatcherType {
+  // Unique within the group; letters, digits, '_' and '-'.
+  std::string id;
+  CustomMatcherFactory factory;
+};
+
 // An Input Group declared by a node type. Every input port of a node type that declares
 // groups belongs to exactly one group.
 struct InputGroupDescriptor {
@@ -393,6 +422,9 @@ struct InputGroupDescriptor {
   std::vector<MatcherKind> matchers;
   InputGroupConfig defaults;
   InputGroupLimits limits;
+  // Custom matchers an instance may select with MatcherKind::Custom (which `matchers` must
+  // allow) and InputGroupConfig::custom_matcher.
+  std::vector<CustomMatcherType> custom_matchers;
 };
 
 // The effective group of a node in a graph revision (declared or implicit), with the

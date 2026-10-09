@@ -35,7 +35,7 @@ inline constexpr EnumTable<ActivationTimeoutPolicy, 2> kActivationTimeoutPolicie
     {ActivationTimeoutPolicy::Drop, "Drop"},
 }};
 
-inline constexpr EnumTable<MatcherKind, 8> kMatcherKinds{{
+inline constexpr EnumTable<MatcherKind, 9> kMatcherKinds{{
     {MatcherKind::ZipByOrder, "ZipByOrder"},
     {MatcherKind::ExactKey, "ExactKey"},
     {MatcherKind::NearestTimestamp, "NearestTimestamp"},
@@ -44,6 +44,7 @@ inline constexpr EnumTable<MatcherKind, 8> kMatcherKinds{{
     {MatcherKind::WindowJoin, "WindowJoin"},
     {MatcherKind::AnyInput, "AnyInput"},
     {MatcherKind::BarrierAll, "BarrierAll"},
+    {MatcherKind::Custom, "Custom"},
 }};
 
 inline constexpr EnumTable<PortRole, 4> kPortRoles{{
