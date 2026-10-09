@@ -167,7 +167,9 @@ TEST_CASE("finalize: a stream phase stopped with stop_phase() freezes at its dra
   fe::Result<std::unique_ptr<fe::Run>> run = f.engine->start_run(plan, {});
   REQUIRE(run.ok());
   REQUIRE((*run)->wait_for_phase_state(fe::PhaseKind::Main, fe::PhaseState::Running).ok());
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  while (f.script->emitted.load() < 3) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
   REQUIRE((*run)->stop_phase().ok());
   fe::Result<fe::PlanRunResult> result = (*run)->wait();
   REQUIRE(result.ok());
@@ -399,6 +401,21 @@ TEST_CASE("finalize: a freeze committed by a failing Main commit is removed agai
   CHECK(f.store_keys().empty());
   CHECK(fe_test::count_events(result.events, fe::RunEventKind::FreezeCommitted,
                               fe::PhaseKind::Main) == 0);
+  CHECK(fe_test::count_events(result.events, fe::RunEventKind::FreezeAborted,
+                              fe::PhaseKind::Main) == 1);
+}
+
+TEST_CASE("finalize: a participant's own Cancelled status is a failure, not a cancel") {
+  // Main may retry it: the Run was neither canceled nor stopped past its timeout.
+  Fixture f;
+  f.script->fail_prepare = "poses";
+  f.script->fail_code = fe::StatusCode::Cancelled;
+  const fe::RunPlan plan =
+      fe_test::build_plan(fe_test::freeze_plan(f.registry, fe::RunMode::FiniteBatch));
+  const fe::PlanRunResult result = fe_test::run_to_end(*f.engine, plan);
+  CHECK(result.outcome == fe::RunOutcome::MainFailed);
+  CHECK(fe_test::state_of(result, fe::PhaseKind::Main) == fe::PhaseState::Failed);
+  CHECK(result.phase(fe::PhaseKind::Main)->graph_state == fe::RunState::Failed);
 }
 
 TEST_CASE("finalize: freeze applies to the Main phase only") {

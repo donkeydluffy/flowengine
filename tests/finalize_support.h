@@ -103,6 +103,7 @@ struct FreezeScript {
   Completer* completer = nullptr;
   // Node whose prepare_freeze / snapshot / export_artifact fails.
   std::string fail_prepare;
+  fe::StatusCode fail_code = fe::StatusCode::Unavailable;
   std::string fail_export;
   // Node whose prepare_freeze opens `blocked` and waits until the phase is canceled:
   // polling PhaseContext::cancelled(), or (wait_on_cancel) until its on_cancel() opens
@@ -114,6 +115,7 @@ struct FreezeScript {
   // The Finalize node publishes its result, then fails.
   bool fail_finalize = false;
 
+  std::atomic<std::uint64_t> emitted{0};
   std::atomic<int> aborts{0};
   std::atomic<int> exports{0};
 
@@ -164,6 +166,7 @@ class FrameSource final : public fe::Node {
     }
     FE_RETURN_IF_ERROR(ctx.emit(0, seq_packet(next_)));
     ++next_;
+    script_->emitted.fetch_add(1);
     fe::SourcePosition position;
     position.range_end = next_;
     position.total = script_->frames;
@@ -223,7 +226,7 @@ class FrozenNode final : public fe::Node {
       }
     }
     if (id_ == script_->fail_prepare) {
-      return {fe::StatusCode::Unavailable, "device lost"};
+      return {script_->fail_code, "device lost"};
     }
     return {};
   }
