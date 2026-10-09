@@ -24,6 +24,7 @@
 #include "internal/clock.h"
 #include "internal/cpu_placement.h"
 #include "internal/domain.h"
+#include "internal/engine_access.h"
 #include "internal/engine_core.h"
 #include "internal/event_bus.h"
 #include "internal/identifiers.h"
@@ -296,6 +297,14 @@ Engine::Engine(std::shared_ptr<detail::EngineCore> core) noexcept : core_(std::m
 Engine::~Engine() {
   core_->shutdown();
 }
+
+namespace detail {
+
+std::shared_ptr<EventBus> EngineAccess::events(const Engine& engine) {
+  return engine.core_->environment().events;
+}
+
+}  // namespace detail
 
 Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
   detail::EngineEnvironment environment;

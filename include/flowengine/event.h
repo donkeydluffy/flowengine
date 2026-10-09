@@ -4,8 +4,8 @@
 // follow: graph run state changes, the Run Plan audit trail (phase states, retries,
 // Prepare commit, rollback, Finalize freeze), alerts, config transaction commits and
 // rejections (Epoch Conflict included), Operations, CPU placement degradations,
-// checkpoints and disk pressure. Each occurrence is published once, as its typed kind when
-// it has one; Warn/Error log records without one are published as Alerts. Every event is
+// checkpoints, disk pressure and recording state. Each occurrence is published once, as its typed
+// kind when it has one; Warn/Error log records without one are published as Alerts. Every event is
 // still written to the log sink as before.
 //
 // Delivery is pull-based: Engine::subscribe() returns an EventSubscription with its own
@@ -68,9 +68,14 @@ enum class EventKind : std::uint8_t {
   // A spill file or state store write failed (Event::error; Event::component is "spill"
   // or "state_store").
   DiskPressure = 9,
+  // A recording (flowengine/recording/) changed state: started, triggered, degraded its
+  // level or dropped records because its writer fell behind, stopped (Event::component is
+  // "recording"; Event::error says why for a degradation or stop). Disk-full and write
+  // failures of a recording are DiskPressure events with component "recording".
+  Recording = 10,
 };
 
-inline constexpr std::size_t kEventKindCount = 10;
+inline constexpr std::size_t kEventKindCount = 11;
 
 std::string_view event_kind_name(EventKind kind) noexcept;
 

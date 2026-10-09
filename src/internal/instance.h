@@ -58,6 +58,7 @@
 #include "flowengine/node.h"
 #include "flowengine/node_registry.h"
 #include "flowengine/operation.h"
+#include "flowengine/packet_tap.h"
 #include "flowengine/state.h"
 #include "flowengine/status.h"
 
@@ -550,6 +551,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   Status reserve_matcher_budget();
   // Creates the queues of the graph's edges and of its input/output bindings.
   void wire_edges(const GraphData& data);
+  // Asks the engine's packet tap (if any) which edges it observes.
+  void setup_taps();
   // Source flags, Input Groups and domains of every node, once edges are wired.
   Status finish_nodes(const GraphData& data);
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): private, called with named indices.
@@ -727,6 +730,10 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   std::vector<std::size_t> exempt_edges_;
   // Consumer input port of each edge.
   std::vector<std::size_t> edge_consumer_port_;
+  // The engine's packet tap and its token per edge (kNoTap = not observed); `tap_` is null
+  // when the tap wants no edge of this instance.
+  PacketTap* tap_ = nullptr;
+  std::vector<TapToken> edge_tap_;
   // Execution order for lifecycle calls and flush: graph inputs, graph topological
   // order, graph outputs.
   std::vector<std::size_t> order_;

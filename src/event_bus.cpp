@@ -453,6 +453,8 @@ std::string_view event_kind_name(EventKind kind) noexcept {
       return "Checkpoint";
     case EventKind::DiskPressure:
       return "DiskPressure";
+    case EventKind::Recording:
+      return "Recording";
   }
   return "Unknown";
 }

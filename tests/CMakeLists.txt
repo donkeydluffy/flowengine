@@ -72,6 +72,7 @@ fe_add_test(log_context_test)
 fe_add_test(event_stream_test)
 fe_add_test(node_metrics_test)
 fe_add_test(observability_overhead_test)
+fe_add_test(packet_tap_test)
 
 if(TARGET fe_reference_nodes)
   fe_add_test(reference_nodes_test fe_reference_nodes)
