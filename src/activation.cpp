@@ -12,6 +12,7 @@
 #include "flowengine/status.h"
 
 #include "internal/instance.h"
+#include "internal/log_context.h"
 #include "internal/phase_services.h"
 
 namespace fe {
@@ -59,7 +60,15 @@ void ProcessContext::log(LogLevel level, std::string_view message) const noexcep
   record.level = level;
   record.component = instance_id();
   record.message = message;
-  hooks().log_sink_or_default().write(record);
+  detail::LogContext context = state_->instance->log_context(state_->node, state_->run_id);
+  context.config_epoch = config_epoch();
+  for (const std::vector<PacketRef>& port : state_->inputs) {
+    if (!port.empty() && port.front() != nullptr) {
+      context.packet = port.front().get();
+      break;
+    }
+  }
+  state_->instance->report(record, context);
 }
 
 const ConfigSnapshot& ProcessContext::config() const noexcept {

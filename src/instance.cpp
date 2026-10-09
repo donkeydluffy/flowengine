@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "flowengine/engine.h"
+#include "flowengine/event.h"
 #include "flowengine/graph.h"
 #include "flowengine/node.h"
 #include "flowengine/node_registry.h"
@@ -22,6 +23,7 @@
 #include "internal/clock.h"
 #include "internal/domain.h"
 #include "internal/edge_queue.h"
+#include "internal/event_bus.h"
 #include "internal/graph_data.h"
 #include "internal/graph_io_nodes.h"
 #include "internal/input_group.h"
@@ -102,9 +104,9 @@ std::int64_t activation_timeout(const NodeOptions& options, ActivationKind kind)
   return options.activation_timeout_ns;
 }
 
-void execute_activation(const std::shared_ptr<ActivationState>& state) {
+void execute_activation(const std::shared_ptr<ActivationState>& state, std::int64_t started_ns) {
   const std::shared_ptr<InstanceCore> instance = state->instance;
-  instance->execute(state);
+  instance->execute(state, started_ns);
 }
 
 // ---- Construction ----
@@ -114,7 +116,9 @@ InstanceCore::InstanceCore(GraphRevision graph, EngineEnvironment environment,
     : graph_(std::move(graph)),
       environment_(std::move(environment)),
       options_(std::move(options)),
-      store_(options_.state_store != nullptr ? options_.state_store : environment_.state_store),
+      store_(report_store_errors(
+          options_.state_store != nullptr ? options_.state_store : environment_.state_store,
+          environment_.events, graph_.name())),
       services_(std::move(services)),
       serial_(next_instance_serial()),
       end_of_stream_(std::make_shared<const Packet>(make_end_of_stream())) {}
@@ -349,7 +353,7 @@ void InstanceCore::add_edge(std::string id, std::size_t from, std::size_t from_p
   const std::size_t index = edges_.size();
   SpillEnvironment spill{
       environment_.spill_prefix + "-i" + std::to_string(serial_) + "-e" + std::to_string(index),
-      environment_.spill_pool};
+      environment_.spill_pool, environment_.events, graph_.name()};
   edges_.push_back(std::make_unique<EdgeQueue>(std::move(id), options, std::move(spill),
                                                nodes_[to]->arrival_counter));
   edge_producer_.push_back(from);
@@ -402,6 +406,7 @@ Status InstanceCore::run_lifecycle_setup() {
   FE_RETURN_IF_ERROR(each("prepare", [this](std::size_t n, NodeRuntime& node) {
     return call_node(n, "prepare", node.options.lifecycle.prepare_ns, [this, &node] {
       LifecycleContext ctx(node.id, environment_.hooks, services_.get(), node.config);
+      ContextAccess::attach(ctx, this);
       return node.node->prepare(ctx);
     });
   }));
@@ -410,6 +415,7 @@ Status InstanceCore::run_lifecycle_setup() {
                      [this, &node] {
                        InitializeStateContext ctx(node.id, environment_.hooks, services_.get(),
                                                   node.config, &node.restore);
+                       ContextAccess::attach(ctx, this);
                        return node.node->initialize_state(ctx);
                      });
   }));
@@ -420,6 +426,7 @@ Status InstanceCore::run_lifecycle_setup() {
   return each("warmup", [this](std::size_t n, NodeRuntime& node) {
     return call_node(n, "warmup", node.options.lifecycle.warmup_ns, [this, &node] {
       LifecycleContext ctx(node.id, environment_.hooks, services_.get(), node.config);
+      ContextAccess::attach(ctx, this);
       return node.node->warmup(ctx);
     });
   });
@@ -456,6 +463,39 @@ std::vector<InputGroupMetrics> InstanceCore::input_group_metrics() const {
       m.node = node->id;
       metrics.push_back(std::move(m));
     }
+  }
+  return metrics;
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): start, then end time.
+void InstanceCore::record_latency_locked(const ActivationState& state, std::int64_t started_ns,
+                                         std::int64_t returned_ns) {
+  if (returned_ns != 0 && state.kind != ActivationKind::Snapshot) {
+    nodes_[state.node]->latency.record(
+        static_cast<std::uint64_t>(std::max<std::int64_t>(0, returned_ns - started_ns)));
+  }
+}
+
+std::vector<NodeMetrics> InstanceCore::node_metrics() const {
+  std::vector<NodeMetrics> metrics;
+  const std::int64_t now = monotonic_ns();
+  const std::scoped_lock lock(mutex_);
+  for (const auto& node : nodes_) {
+    if (node->role != NodeRole::User) {
+      continue;
+    }
+    NodeMetrics m;
+    m.id = node->id;
+    m.type_id = node->descriptor.type_id;
+    m.domain = node->dedicated ? std::string() : node->domain->options().name;
+    m.activations = node->activations;
+    m.errors = node->errors;
+    m.inputs = node->inputs;
+    m.outputs = node->outputs;
+    m.in_flight = node->in_flight;
+    m.latency = node->latency.summary();
+    m.timestamp_ns = now;
+    metrics.push_back(std::move(m));
   }
   return metrics;
 }
@@ -874,6 +914,14 @@ void InstanceCore::finalize_locked(ActivationState& state, const Status& status)
     state_cv_.notify_all();
   } else {
     ++activations_;
+    NodeRuntime& node = *nodes_[state.node];
+    ++node.activations;
+    const bool node_error = !status.ok() && !state.error_counted &&
+                            !state.engine_finished.load(std::memory_order_relaxed);
+    node.errors += node_error ? 1 : 0;
+    for (const std::vector<PacketRef>& port : state.inputs) {
+      node.inputs += port.size();
+    }
     if (!status.ok()) {
       fail_locked(annotate(state.node,
                            state.kind == ActivationKind::Flush ? "flush failed" : "process failed",
@@ -892,7 +940,7 @@ void InstanceCore::finalize_locked(ActivationState& state, const Status& status)
 
 // ---- Activation callbacks ----
 
-void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
+void InstanceCore::execute(const std::shared_ptr<ActivationState>& state, std::int64_t started_ns) {
   {
     const std::scoped_lock lock(mutex_);
     if (cancelled()) {
@@ -922,17 +970,23 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
       SnapshotWriter writer(state->checkpoint, state->node, store_,
                             state_namespace(state->node, state->run_id));
       SnapshotContext ctx(runtime.id, environment_.hooks, services_.get(), state->config, &writer);
+      ContextAccess::attach(ctx, this);
       status = node.snapshot(ctx);
     }
   } else {
     ProcessContext ctx = ContextAccess::process_context(state.get());
     status = state->kind == ActivationKind::Flush ? node.flush(ctx) : node.process(ctx);
   }
+  // One clock read on top of the domain's own (0 = not measured).
+  const std::int64_t returned_ns = environment_.node_latency ? monotonic_ns() : 0;
 
   const std::scoped_lock lock(mutex_);
+  record_latency_locked(*state, started_ns, returned_ns);
   state->process_returned = true;
   if (state->deferred) {
     if (!status.ok()) {
+      ++nodes_[state->node]->errors;
+      state->error_counted = true;
       fail_locked(annotate(state->node, "process failed", status));
     }
     if (!state->completed && aborting_locked()) {
@@ -1016,6 +1070,7 @@ Status InstanceCore::emit_checked_locked(ActivationState& state, std::size_t por
     fail_locked(status);
     return status;
   }
+  node.outputs += kind == ControlKind::None ? 1 : 0;
   if (node.is_source) {
     config_after_emit_locked(state.node, *packet);
   }

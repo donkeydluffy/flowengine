@@ -11,7 +11,11 @@
 #include "flowengine/status.h"
 
 #include "internal/identifiers.h"
+#include "internal/input_group.h"
 #include "internal/input_group_config.h"
+#include "internal/instance.h"
+#include "internal/log_context.h"
+#include "internal/phase_services.h"
 
 namespace fe {
 namespace {
@@ -192,7 +196,22 @@ void LifecycleContext::log(LogLevel level, std::string_view message) const noexc
   record.level = level;
   record.component = instance_id_;
   record.message = message;
-  hooks_->log_sink_or_default().write(record);
+  detail::LogContext context;
+  if (instance_ != nullptr) {
+    context = instance_->log_context(detail::kNoIndex, 0);
+  }
+  context.node = instance_id_;
+  if (phase_ != nullptr) {
+    context.plan_run_id = phase_->run_id();
+    context.phase = phase_->phase();
+  }
+  context.config_epoch = config_ != nullptr ? config_->epoch : 0;
+  if (instance_ != nullptr) {
+    instance_->report(record, context);
+  } else {
+    context.apply(record);
+    hooks_->log_sink_or_default().write(record);
+  }
 }
 
 }  // namespace fe

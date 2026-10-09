@@ -24,6 +24,7 @@
 namespace fe::detail {
 
 class ActivationState;
+class EventBus;
 
 // One queued activation.
 struct ReadyItem {
@@ -43,9 +44,9 @@ struct ReadyItem {
 class Domain {
  public:
   // `plan` is the domain's placement (plan_placement()); `log` receives degradations (null =
-  // the default sink).
+  // the default sink), which are also published as CpuDegraded on `events` (may be null).
   Domain(ExecutionDomainOptions options, bool dedicated, PlacementPlan plan = {},
-         LogSink* log = nullptr);
+         LogSink* log = nullptr, std::shared_ptr<EventBus> events = nullptr);
   Domain(const Domain&) = delete;
   Domain& operator=(const Domain&) = delete;
   Domain(Domain&&) = delete;
@@ -107,6 +108,7 @@ class Domain {
   PlacementPlan plan_;
   platform::CpuSupport support_;
   LogSink* log_;
+  std::shared_ptr<EventBus> events_;
 
   mutable std::mutex mutex_;
   std::condition_variable ready_;

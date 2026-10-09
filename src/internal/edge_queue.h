@@ -25,6 +25,8 @@
 
 namespace fe::detail {
 
+class EventBus;
+
 struct QueuedPacket {
   PacketRef packet;
   std::size_t bytes = 0;
@@ -47,6 +49,10 @@ struct SpillEnvironment {
   // Path prefix of this edge's spill files.
   std::string file_prefix;
   BufferPool restore_pool;
+  // Receives DiskPressure events for spill write / restore failures (may be null), and
+  // the graph they name.
+  std::shared_ptr<EventBus> events;
+  std::string graph;
 };
 
 // Sum of the payload view lengths of `packet`.
@@ -89,6 +95,9 @@ class EdgeQueue {
   EdgeMetrics metrics(std::int64_t now_ns) const;
 
  private:
+  // Publishes a spill failure as DiskPressure and returns it.
+  Status spill_failed(Status status) const;
+
   struct StagedPacket {
     PacketRef packet;
     std::size_t bytes = 0;

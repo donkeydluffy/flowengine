@@ -9,9 +9,11 @@
 #include "flowengine/cpu.h"             // IWYU pragma: export
 #include "flowengine/custom_matcher.h"  // IWYU pragma: export
 #include "flowengine/engine.h"          // IWYU pragma: export
+#include "flowengine/event.h"           // IWYU pragma: export
 #include "flowengine/graph.h"           // IWYU pragma: export
 #include "flowengine/hooks.h"           // IWYU pragma: export
 #include "flowengine/log.h"             // IWYU pragma: export
+#include "flowengine/metrics.h"         // IWYU pragma: export
 #include "flowengine/node.h"            // IWYU pragma: export
 #include "flowengine/node_registry.h"   // IWYU pragma: export
 #include "flowengine/packet.h"          // IWYU pragma: export

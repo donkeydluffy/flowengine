@@ -27,6 +27,26 @@ struct LogRecord {
   std::string_view message;
   // Error code associated with the event, Ok when not an error.
   StatusCode code = StatusCode::Ok;
+
+  // Context (FR-OBS-010), filled by the engine where known; 0 / empty otherwise.
+  // Graph run (one run of a graph instance) and Run Plan Run.
+  std::uint64_t run_id = 0;
+  std::uint64_t plan_run_id = 0;
+  // Run Plan phase ("Prepare", "Main", "Finalize", "Cleanup").
+  std::string_view phase;
+  std::string_view graph;
+  // Node ID within the graph.
+  std::string_view node;
+  // Config Epoch in effect (epochs start at 1).
+  std::uint64_t config_epoch = 0;
+  // The packet being processed (the activation's first input), when there is one: its
+  // header packet_id and sequence, and trace id (flowengine/packet.h TraceContext; both
+  // halves 0 when it carries none).
+  bool has_packet = false;
+  std::uint64_t packet_id = 0;
+  std::uint64_t packet_sequence = 0;
+  std::uint64_t trace_id_high = 0;
+  std::uint64_t trace_id_low = 0;
 };
 
 // Receives log records. Implementations must be thread-safe and must not throw.

@@ -64,7 +64,9 @@
 #include "internal/config_resolve.h"
 #include "internal/domain.h"
 #include "internal/edge_queue.h"
+#include "internal/event_bus.h"
 #include "internal/input_group.h"
+#include "internal/log_context.h"
 #include "internal/state_services.h"
 
 namespace fe::detail {
@@ -112,13 +114,16 @@ class ActivationState : public std::enable_shared_from_this<ActivationState> {
   // engine as soon as process() returns (counted then when `overdue_counts`).
   bool overdue = false;
   bool overdue_counts = false;
+  // The node's error was counted (NodeMetrics::errors) when process() failed.
+  bool error_counted = false;
 };
 
 // Timeout of an activation of `kind` (0 = none).
 std::int64_t activation_timeout(const NodeOptions& options, ActivationKind kind) noexcept;
 
-// Runs a dequeued activation on the calling worker.
-void execute_activation(const std::shared_ptr<ActivationState>& state);
+// Runs a dequeued activation on the calling worker, which started it at `started_ns`
+// (monotonic clock).
+void execute_activation(const std::shared_ptr<ActivationState>& state, std::int64_t started_ns);
 
 // Builds the private-constructor context objects.
 struct ContextAccess {
@@ -127,6 +132,10 @@ struct ContextAccess {
   }
   static AsyncCompletion completion(std::shared_ptr<ActivationState> state) noexcept {
     return AsyncCompletion(std::move(state));
+  }
+  // Gives a lifecycle context the log context of the instance making the call.
+  static void attach(LifecycleContext& ctx, const InstanceCore* instance) noexcept {
+    ctx.instance_ = instance;
   }
 };
 
@@ -156,6 +165,10 @@ struct EngineEnvironment {
   std::shared_ptr<MatcherBudgetPool> matcher_budget;
   SecretResolver secret_resolver;
   std::shared_ptr<StateStore> state_store;
+  // The event stream (never null in an engine).
+  std::shared_ptr<EventBus> events;
+  // EngineOptions::node_latency_metrics.
+  bool node_latency = true;
 };
 
 // A committed config transaction a node has not switched to yet.
@@ -195,6 +208,11 @@ class OperationCall {
   std::shared_ptr<const ConfigSnapshot> config;
   const RuntimeHooks* hooks = nullptr;
   ParamSet result;
+  // Log context: the invoking instance (which joins its operation threads before it is
+  // destroyed), the node and the graph run active at the invocation (0 when none).
+  const InstanceCore* instance = nullptr;
+  std::size_t node = 0;
+  std::uint64_t run_id = 0;
 };
 
 struct OperationAccess {
@@ -276,6 +294,13 @@ struct NodeRuntime {
 
   // Scheduling state, guarded by the instance lock.
   std::uint32_t in_flight = 0;
+  // Metrics (instance lock, NodeMetrics): process/flush activations ended and failed, data
+  // packets consumed and emitted, synchronous execution latency.
+  std::uint64_t activations = 0;
+  std::uint64_t errors = 0;
+  std::uint64_t inputs = 0;
+  std::uint64_t outputs = 0;
+  LatencyHistogram latency;
   std::vector<std::uint64_t> busy_keys;
   bool source_done = false;
   bool flush_pending = false;
@@ -379,9 +404,10 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   std::vector<EdgeMetrics> edge_metrics() const;
   std::vector<InputGroupMetrics> input_group_metrics() const;
   std::vector<DomainMetrics> dedicated_domain_metrics() const;
+  std::vector<NodeMetrics> node_metrics() const;
 
   // Activation callbacks (from contexts and workers).
-  void execute(const std::shared_ptr<ActivationState>& state);
+  void execute(const std::shared_ptr<ActivationState>& state, std::int64_t started_ns);
   Status emit(ActivationState& state, std::size_t port, const PacketRef& packet);
   // A fresh packet: its epoch is stamped before it becomes shared (no copy).
   Status emit(ActivationState& state, std::size_t port, Packet packet);
@@ -398,6 +424,16 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   bool aborting_locked() const noexcept { return cancelled() && abort_deferred_; }
   const RuntimeHooks& hooks() const noexcept { return environment_.hooks; }
   PhaseServices* phase_services() const noexcept { return services_.get(); }
+  // The instance's log context (graph, and Run Plan Run and phase when it executes one),
+  // plus node `node` (kNoIndex = none) and graph run `run_id`.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then run id.
+  LogContext log_context(std::size_t node, std::uint64_t run_id) const noexcept;
+  // Writes `record` with `context` to the engine's log sink and publishes it: as `typed`
+  // when given, else as an Alert when it is Warn or above (internal/event_bus.h report()).
+  void report(const LogRecord& record, const LogContext& context,
+              Event* typed = nullptr) const noexcept;
+  // Publishes an event that has no log line, with `context`.
+  void publish(Event event, const LogContext& context) const;
   std::string_view instance_id(std::size_t node) const noexcept { return nodes_[node]->id; }
 
  private:
@@ -437,6 +473,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Stamps the emitting activation's epoch on a data packet whose epoch is unset.
   PacketRef stamp_locked(const ActivationState& state, const PacketRef& packet);
   std::uint64_t emit_epoch_locked(const ActivationState& state) const;
+  // Validates, prepares and commits a transaction (commit_config() without its event).
+  Result<ConfigCommit> commit_transaction(const ConfigTransaction& transaction);
   // Commit steps of a transaction (instance_config.cpp).
   Result<ConfigPlan> plan_config(const ConfigTransaction& transaction);
   // Plan steps: the patched nodes and their layers (lock held), one node's new values, and
@@ -525,7 +563,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   Status call_node(std::size_t node, std::string_view step, std::int64_t timeout_ns,
                    const std::function<Status()>& call);
   void destroy_nodes_reverse() noexcept;
-  void log(LogLevel level, std::string_view component, std::string_view message) const noexcept;
+  void log(LogLevel level, std::string_view component, std::string_view message,
+           const LogContext& context, Event* typed = nullptr) const noexcept;
 
   // Run control.
   // Validates graph input names and reserves the instance for a run (lock held).
@@ -552,7 +591,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   RunResult release_run_locked(RunResult result);
   Status start_nodes();
   Status stop_nodes(StopMode mode);
-  void set_state_locked(RunState state);
+  // Also publishes RunStateChanged; `error` is why a run ended (terminal states).
+  void set_state_locked(RunState state, const Status& error = {});
   // Wakes the control thread.
   void notify_controller_locked();
   // Earliest Input Group deadline of any node.
@@ -659,6 +699,11 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
   void set_deadline_locked(std::size_t node, std::int64_t deadline);
   void finalize_locked(ActivationState& state, const Status& status);
+  // Node execution latency: from the worker starting `state` until process()/flush()
+  // returned (`returned_ns` 0 = not measured; snapshot activations are not counted).
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): start, then end time.
+  void record_latency_locked(const ActivationState& state, std::int64_t started_ns,
+                             std::int64_t returned_ns);
   void fail_locked(Status status);
   void release_slot_locked(const ActivationState& state);
   // An activation that never ran (purged or dequeued after cancellation).
