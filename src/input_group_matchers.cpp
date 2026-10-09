@@ -1,5 +1,6 @@
 // Built-in matchers (FR-MATCH-010..016). Semantics are documented in
-// flowengine/input_group.h; shared machinery lives in input_group_runtime.cpp.
+// flowengine/input_group.h; shared machinery lives in input_group_runtime.cpp and custom
+// matchers in input_group_custom.cpp.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -848,7 +849,10 @@ class WindowJoinGroup final : public InputGroupRuntime {
 
   void reset_matcher() override { fired_.clear(); }
   void snapshot_matcher(GroupSnapshot& snapshot) const override { snapshot.fired_end = fired_; }
-  void restore_matcher(const GroupSnapshot& snapshot) override { fired_ = snapshot.fired_end; }
+  Status restore_matcher(const GroupSnapshot& snapshot) override {
+    fired_ = snapshot.fired_end;
+    return {};
+  }
 
  private:
   using EpochKey = std::pair<std::uint64_t, std::uint64_t>;
@@ -1164,12 +1168,13 @@ class BarrierAllGroup final : public InputGroupRuntime {
     snapshot.has_completed = has_completed_;
     snapshot.last_completed_id = last_completed_;
   }
-  void restore_matcher(const GroupSnapshot& snapshot) override {
+  Status restore_matcher(const GroupSnapshot& snapshot) override {
     aligning_ = snapshot.aligning;
     aligning_id_ = snapshot.aligning_id;
     aligning_since_ns_ = snapshot.aligning_since_ns;
     has_completed_ = snapshot.has_completed;
     last_completed_ = snapshot.last_completed_id;
+    return {};
   }
 
  private:
@@ -1253,6 +1258,8 @@ Result<std::unique_ptr<InputGroupRuntime>> InputGroupRuntime::create(
     case MatcherKind::BarrierAll:
       group = std::make_unique<BarrierAllGroup>(descriptor, index, spec);
       break;
+    case MatcherKind::Custom:
+      return create_custom_group(descriptor, index, spec);
   }
   if (group == nullptr) {
     return internal_error("unknown matcher");

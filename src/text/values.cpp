@@ -789,6 +789,8 @@ InputGroupConfig base_group_config(MatcherKind matcher) {
       return InputGroupConfig::any_input();
     case MatcherKind::BarrierAll:
       return InputGroupConfig::barrier_all();
+    case MatcherKind::Custom:
+      return InputGroupConfig::custom({});
   }
   return {};
 }
@@ -798,6 +800,9 @@ JsonValue encode_group_config(const InputGroupConfig& config, bool all, Decoder&
   const InputGroupConfig base = base_group_config(config.matcher);
   ObjectWriter out(all);
   out.put("matcher", name_of(kMatcherKinds, config.matcher));
+  out.put_if("customMatcher", JsonValue::string(config.custom_matcher),
+             !config.custom_matcher.empty());
+  out.put_if("customParams", encode_metadata(config.custom_params), !config.custom_params.empty());
   out.put_if("roles", encode_roles(config.roles), !config.roles.empty());
   encode_group_rules(out, config, base);
   encode_group_bounds(out, config, base);
@@ -812,6 +817,9 @@ InputGroupConfig decode_group_config(Decoder& decoder, const JsonValue& value,
   ObjectReader in(decoder, &value, path);
   const MatcherKind matcher = in.enumeration("matcher", MatcherKind::ZipByOrder, kMatcherKinds);
   InputGroupConfig config = base_group_config(matcher);
+  config.custom_matcher = in.string("customMatcher", config.custom_matcher);
+  decode_metadata(decoder, in.get("customParams"), in.path_of("customParams"),
+                  config.custom_params);
   config.roles = decode_roles(decoder, in.get("roles"), in.path_of("roles"));
   decode_group_rules(in, config);
   decode_group_bounds(in, config);

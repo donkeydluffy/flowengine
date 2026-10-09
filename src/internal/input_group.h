@@ -88,7 +88,8 @@ enum class PollResult : std::uint8_t {
 // reference (no payload copy) with their admission order and age; counters and reopened
 // late windows are not part of the state. The serialized form (packets with their payload
 // bytes) is encode_groups() in internal/state_services.h; `matcher_state` is an opaque
-// per-matcher section (empty for the built-in matchers, reserved for CustomMatcher).
+// per-matcher section (empty for the built-in matchers; the custom matcher's ID and
+// decision state for MatcherKind::Custom).
 struct GroupSnapshot {
   struct Port {
     std::vector<PacketRef> packets;
@@ -112,6 +113,8 @@ struct GroupSnapshot {
   bool has_completed = false;
   std::uint64_t last_completed_id = 0;
   std::vector<std::uint8_t> matcher_state;
+  // Not OK when the matcher could not save its state: the checkpoint fails with it.
+  Status error;
 };
 
 class InputGroupRuntime {
@@ -165,7 +168,8 @@ class InputGroupRuntime {
   InputGroupMetrics metrics() const;
   GroupSnapshot snapshot(std::int64_t now) const;
   // Replaces the run state; InvalidArgument when the snapshot belongs to another group
-  // layout. Packets are re-admitted at `now` without late/duplicate/overflow checks.
+  // layout (or custom matcher). Packets are re-admitted at `now` without
+  // late/duplicate/overflow checks.
   Status restore(const GroupSnapshot& snapshot, std::int64_t now);
 
  protected:
@@ -221,7 +225,9 @@ class InputGroupRuntime {
   virtual bool reopen(std::size_t local, const GroupPacket& packet, ReopenedWindow& window) const;
   virtual void reset_matcher() {}
   virtual void snapshot_matcher(GroupSnapshot& /*snapshot*/) const {}
-  virtual void restore_matcher(const GroupSnapshot& /*snapshot*/) {}
+  // Checked before restore() changes anything.
+  virtual Status check_matcher_state(const GroupSnapshot& /*snapshot*/) const { return {}; }
+  virtual Status restore_matcher(const GroupSnapshot& /*snapshot*/) { return {}; }
 
   // ---- Helpers for matchers ----
   std::vector<Port>& ports() noexcept { return ports_; }
@@ -311,6 +317,9 @@ class InputGroupRuntime {
   bool poll_event(std::int64_t now, MatchBundle& out);
   bool poll_reopened(std::int64_t now, MatchBundle& out);
   void record_bundle(const MatchBundle& out, std::int64_t oldest_ingest, std::int64_t now);
+  // Checks a snapshot before restore() changes anything: admission order and matcher
+  // state.
+  Status check_snapshot(const GroupSnapshot& snapshot) const;
   Status fail_incomplete(const std::vector<std::size_t>& missing, MatchReason reason) const;
 
   std::uint64_t next_seq_ = 0;
@@ -341,5 +350,11 @@ class InputGroupRuntime {
   std::size_t peak_packets_ = 0;
   std::size_t peak_bytes_ = 0;
 };
+
+// The group of MatcherKind::Custom (input_group_custom.cpp): creates the node type's
+// custom matcher selected by `spec`.
+Result<std::unique_ptr<InputGroupRuntime>> create_custom_group(const NodeDescriptor& descriptor,
+                                                               std::size_t index,
+                                                               const InputGroupSpec& spec);
 
 }  // namespace fe::detail

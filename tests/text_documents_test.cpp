@@ -13,6 +13,7 @@
 #include "flowengine/buffer.h"
 #include "flowengine/buffer_view.h"
 #include "flowengine/config.h"
+#include "flowengine/custom_matcher.h"
 #include "flowengine/engine.h"
 #include "flowengine/graph.h"
 #include "flowengine/input_group.h"
@@ -217,6 +218,55 @@ TEST_CASE("a graph survives save -> load -> save unchanged") {
   CHECK(text.find("\"token\": {\n          \"secretRef\": \"db-token\"") != std::string::npos);
   CHECK(text.find("\"da\": {\n          \"type\": \"DoubleArray\"") != std::string::npos);
   CHECK(text.find("\"d\": 2.0") != std::string::npos);
+}
+
+TEST_CASE("a Custom matcher selection survives save -> load -> save") {
+  fe::NodeRegistry registry;
+  fe::NodeDescriptor pair = describe("t.pair", {"left", "right"}, {});
+  fe::InputGroupDescriptor group;
+  group.id = "pair";
+  group.ports = {"left", "right"};
+  group.matchers = {fe::MatcherKind::Custom, fe::MatcherKind::ZipByOrder};
+  group.defaults = fe::InputGroupConfig::zip_by_order();
+  fe::CustomMatcherType type;
+  type.id = "by-key";
+  type.factory = [](const fe::InputGroupConfig&) -> fe::Result<std::unique_ptr<fe::CustomMatcher>> {
+    return fe::Status(fe::StatusCode::Unimplemented, "not instantiated in this test");
+  };
+  group.custom_matchers = {type};
+  pair.input_groups = {group};
+  fe_test::add_type(registry, pair, {});
+
+  fe::NodeOptions options;
+  fe::InputGroupConfig custom = fe::InputGroupConfig::custom("by-key");
+  REQUIRE(custom.custom_params.set_string("field", "frame_id").ok());
+  custom.max_packets = 16;
+  options.input_groups["pair"] = custom;
+  fe::GraphBuilder builder("custom", registry);
+  builder.add_node("p", "t.pair", options)
+      .add_input("l", {"p", "left"})
+      .add_input("r", {"p", "right"});
+  const fe::GraphRevision graph = fe_test::build(builder);
+  const std::string text = saved(graph);
+  CHECK(text.find("\"matcher\": \"Custom\"") != std::string::npos);
+  CHECK(text.find("\"customMatcher\": \"by-key\"") != std::string::npos);
+
+  fe::Result<fe::GraphRevision> loaded = fe::text::load_graph(text, with(registry));
+  INFO(loaded.status().to_string());
+  REQUIRE(loaded.ok());
+  CHECK(saved(*loaded) == text);
+  const fe::InputGroupConfig& config = loaded->find_node("p")->input_groups[0].config;
+  CHECK(config.matcher == fe::MatcherKind::Custom);
+  CHECK(config.custom_matcher == "by-key");
+  CHECK(*config.custom_params.get<std::string>("field") == "frame_id");
+  CHECK(config.max_packets == 16);
+
+  std::string unknown = text;
+  unknown.replace(unknown.find("by-key"), 6, "by-tag");
+  const fe::Status status = fe::text::load_graph(unknown, with(registry)).status();
+  CHECK(status.code() == fe::StatusCode::InvalidArgument);
+  CHECK(status.message().find("custom matcher 'by-tag' is not provided by the node type") !=
+        std::string::npos);
 }
 
 TEST_CASE("parameter values cover every ParamValue alternative") {

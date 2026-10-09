@@ -259,7 +259,8 @@ struct NodeDescriptor {
 // Checks a descriptor for registration: well-formed type ID, well-formed port IDs unique
 // per direction, non-empty data types, FanIn::Single on outputs, concurrency limits >= 1
 // where they apply, and Input Groups (unique IDs, every input port in exactly one group,
-// default configurations valid and within the declared limits), the parameter schema
+// default configurations valid and within the declared limits, custom matchers with
+// unique IDs and a factory), the parameter schema
 // (validate_param_specs) and operation IDs, a state schema version >= 1 and migrators that
 // step forward (from < to <= state_schema_version). Port and group IDs use letters,
 // digits, '_' and '-'.
