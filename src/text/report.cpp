@@ -224,6 +224,21 @@ class GraphReporter {
       report.domain_conflicts.push_back("node '" + node.id + "' may block on low-latency domain '" +
                                         name + "' (allowed by allowBlockingOnLowLatency)");
     }
+    if (defined != nullptr &&
+        node.descriptor.concurrency.model != ConcurrencyModel::DedicatedThread) {
+      const EngineCapabilities& caps = options_->capabilities;
+      const bool supported =
+          defined->placement == PlacementMode::Automatic ||
+          (defined->placement == PlacementMode::Prefer && caps.placement_prefer) ||
+          (defined->placement == PlacementMode::Restrict && caps.placement_restrict);
+      if (!supported) {
+        report.domain_conflicts.push_back(
+            "node '" + node.id + "' runs on domain '" + name + "', whose " +
+            std::string(placement_mode_name(defined->placement)) +
+            " placement the target platform does not support (" +
+            std::string(cpu_failure_policy_name(defined->on_placement_failure)) + ")");
+      }
+    }
   }
 
   const GraphRevision* graph_;
@@ -307,8 +322,7 @@ void format_graph(const GraphReport& g, std::string& out) {
     out += "    " + printable(b.node) + " on " + printable(b.domain) + ": " + printable(b.reason) +
            "\n";
   }
-  out += "  domain / CPU conflicts:" +
-         std::string(g.domain_conflicts.empty() ? " none (Automatic CPU placement)\n" : "\n");
+  out += "  domain / CPU conflicts:" + std::string(g.domain_conflicts.empty() ? " none\n" : "\n");
   for (const std::string& c : g.domain_conflicts) {
     out += "    " + printable(c) + "\n";
   }

@@ -165,6 +165,25 @@ inline constexpr EnumTable<PlacementMode, 3> kPlacementModes{{
     {PlacementMode::Restrict, "Restrict"},
 }};
 
+inline constexpr EnumTable<CoreClass, 3> kCoreClasses{{
+    {CoreClass::Any, "Any"},
+    {CoreClass::Performance, "Performance"},
+    {CoreClass::Efficiency, "Efficiency"},
+}};
+
+inline constexpr EnumTable<CpuFailurePolicy, 3> kCpuFailurePolicies{{
+    {CpuFailurePolicy::Fail, "Fail"},
+    {CpuFailurePolicy::DegradeToPrefer, "DegradeToPrefer"},
+    {CpuFailurePolicy::IgnoreWithWarning, "IgnoreWithWarning"},
+}};
+
+inline constexpr EnumTable<ThreadQos, 4> kThreadQos{{
+    {ThreadQos::Default, "Default"},
+    {ThreadQos::Background, "Background"},
+    {ThreadQos::Low, "Low"},
+    {ThreadQos::High, "High"},
+}};
+
 inline constexpr EnumTable<ParamType, 8> kParamTypes{{
     {ParamType::Bool, "Bool"},
     {ParamType::Int, "Int"},

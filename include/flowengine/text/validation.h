@@ -14,10 +14,12 @@
 //                        params.secret-unknown
 //   input groups         graph.input-group
 //   platform/capability  graph.node-type (type not available in this build),
-//                        platform.placement-unsupported (Prefer/Restrict requested where the
-//                        target supports Automatic only: reported, never silently ignored,
-//                        PRD §21.1), platform.gpu-queue (info: GpuQueueBound runs as
-//                        InstanceSerial in this release)
+//                        platform.placement-unsupported (Prefer/Restrict the target cannot
+//                        honour, under onPlacementFailure Fail: Engine::create() refuses it),
+//                        platform.placement-degraded (warning: the same under DegradeToPrefer
+//                        or IgnoreWithWarning; reported, never silently ignored, PRD §21.1),
+//                        platform.qos-unsupported (warning), platform.gpu-queue (info:
+//                        GpuQueueBound runs as InstanceSerial in this release)
 //   cycles               graph.cycle
 //   state and artifacts  plan.binding (artifact type / schema version / storage contracts
 //                        between phases); state schema versions and migrators of node types

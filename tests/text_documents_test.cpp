@@ -416,6 +416,27 @@ TEST_CASE("content text cannot represent is refused when saving") {
         "$.inputs.Main.in[0]: packet payloads cannot be represented in text");
 }
 
+TEST_CASE("deployment placement fields are checked when loading") {
+  const auto load = [](const std::string& domain) {
+    return fe::text::load_deployment(
+        R"({"schemaVersion": 1, "kind": "flowengine.deployment", "executionDomains": [)" + domain +
+        "]}");
+  };
+  CHECK(load(R"({"name": "rt", "placement": "Restrict", "cpus": {"logicalCpus": [0, 1]}})").ok());
+  CHECK(load(R"({"name": "rt", "cpus": {"logicalCpus": [-1]}})").status().message() ==
+        "$.executionDomains[0].cpus.logicalCpus[0]: expected a CPU ID in [0, 65536), found -1");
+  CHECK(load(R"({"name": "rt", "cpus": {"coreClass": "Big"}})").status().message() ==
+        "$.executionDomains[0].cpus.coreClass: expected one of Any, Performance, Efficiency");
+  CHECK(load(R"({"name": "rt", "cpus": {"cores": 2}})").status().message() ==
+        "$.executionDomains[0].cpus.cores: unknown field \"cores\"");
+  CHECK(load(R"({"name": "rt", "onPlacementFailure": "Retry"})").status().code() ==
+        fe::StatusCode::InvalidArgument);
+  CHECK(load(R"({"name": "rt", "qos": "Realtime"})").status().message() ==
+        "$.executionDomains[0].qos: expected one of Default, Background, Low, High");
+  CHECK(load(R"({"name": "rt", "cpus": {"numaNode": -2}})").status().code() ==
+        fe::StatusCode::InvalidArgument);
+}
+
 TEST_CASE("deployment and run-config documents round-trip") {
   fe::text::DeploymentDocument deployment;
   deployment.profile.name = "lab";
@@ -424,6 +445,17 @@ TEST_CASE("deployment and run-config documents round-trip") {
   deployment.domains.push_back(
       fe_test::domain_spec("io", 2, false, 0, fe::PlacementMode::Automatic));
   deployment.domains.push_back(fe_test::domain_spec("rt", 1, true, 4, fe::PlacementMode::Restrict));
+  fe::CpuSelector& cpus = deployment.domains.back().cpus;
+  cpus.logical_cpus = {2, 3};
+  cpus.physical_cores = 1;
+  cpus.core_class = fe::CoreClass::Performance;
+  cpus.numa_node = 0;
+  cpus.avoid_smt_siblings = true;
+  cpus.prefer_same_llc = true;
+  cpus.include = {6};
+  cpus.exclude = {7};
+  deployment.domains.back().on_placement_failure = fe::CpuFailurePolicy::DegradeToPrefer;
+  deployment.domains.back().qos = fe::ThreadQos::High;
   deployment.default_domain_workers = 3;
   fe::Result<std::string> text = fe::text::save_deployment(deployment);
   REQUIRE(text.ok());
@@ -436,6 +468,18 @@ TEST_CASE("deployment and run-config documents round-trip") {
   CHECK(back->domains[1].low_latency);
   CHECK(back->domains[1].max_inflight_per_node == 4);
   CHECK(back->domains[1].placement == fe::PlacementMode::Restrict);
+  const fe::CpuSelector& read = back->domains[1].cpus;
+  CHECK(read.logical_cpus == cpus.logical_cpus);
+  CHECK(read.physical_cores == 1);
+  CHECK(read.core_class == fe::CoreClass::Performance);
+  CHECK(read.numa_node == 0);
+  CHECK(read.avoid_smt_siblings);
+  CHECK(read.prefer_same_llc);
+  CHECK(read.include == cpus.include);
+  CHECK(read.exclude == cpus.exclude);
+  CHECK(back->domains[1].on_placement_failure == fe::CpuFailurePolicy::DegradeToPrefer);
+  CHECK(back->domains[1].qos == fe::ThreadQos::High);
+  CHECK(back->domains[0].cpus.empty());
   CHECK(back->default_domain_workers == 3);
   CHECK(*fe::text::save_deployment(*back) == *text);
 

@@ -151,34 +151,47 @@ class Checker {
     }
   }
 
-  // Each domain as Engine::create() checks it, except the placement, which is checked
-  // against the target's capabilities (PRD §21.1: reported, never silently ignored).
+  // Each domain as validate_execution_domain() checks it; the placement mode is checked
+  // against the target's capabilities (PRD §21.1: reported, never silently ignored): an
+  // error under the Fail policy, as Engine::create() refuses it, a warning when it will
+  // degrade. Whether the target machine can satisfy a selector is only known on it.
   void check_domains(const DeploymentDocument& deployment, std::string_view document) {
     std::set<std::string, std::less<>> names;
     for (std::size_t i = 0; i < deployment.domains.size(); ++i) {
       const ExecutionDomainOptions& domain = deployment.domains[i];
       const std::string path = detail::index_path("$.executionDomains", i);
-      ExecutionDomainOptions automatic = domain;
-      automatic.placement = PlacementMode::Automatic;
-      const Status valid = validate_execution_domain(automatic);
+      const Status valid = validate_execution_domain(domain);
       if (!valid.ok()) {
         error("domain.invalid", path, valid.message(), document);
       } else if (!names.insert(domain.name).second) {
         error("domain.invalid", member_path(path, "name"),
               "duplicate execution domain '" + domain.name + "'", document);
       }
+      const EngineCapabilities& caps = options_->capabilities;
       const bool supported =
           domain.placement == PlacementMode::Automatic ||
-          (domain.placement == PlacementMode::Prefer && options_->capabilities.placement_prefer) ||
-          (domain.placement == PlacementMode::Restrict &&
-           options_->capabilities.placement_restrict);
+          (domain.placement == PlacementMode::Prefer && caps.placement_prefer) ||
+          (domain.placement == PlacementMode::Restrict && caps.placement_restrict);
       if (!supported) {
-        error("platform.placement-unsupported", member_path(path, "placement"),
-              "execution domain '" + domain.name + "' requests " +
-                  std::string(detail::enum_name(detail::kPlacementModes, domain.placement)) +
-                  " CPU placement, which this platform does not support (Automatic only); "
-                  "Engine::create() rejects it",
+        const std::string mode(detail::enum_name(detail::kPlacementModes, domain.placement));
+        std::string message = "execution domain '" + domain.name + "' requests " + mode +
+                              " CPU placement, which the target platform does not support";
+        if (domain.on_placement_failure == CpuFailurePolicy::Fail) {
+          error("platform.placement-unsupported", member_path(path, "placement"),
+                message + "; Engine::create() rejects it (onPlacementFailure is Fail)", document);
+        } else {
+          add(Severity::Warning, "platform.placement-degraded", member_path(path, "placement"),
+              message + "; the domain will run degraded (" +
+                  std::string(cpu_failure_policy_name(domain.on_placement_failure)) + ")",
               document);
+        }
+      }
+      if (domain.qos != ThreadQos::Default && !caps.thread_qos) {
+        add(Severity::Warning, "platform.qos-unsupported", member_path(path, "qos"),
+            "execution domain '" + domain.name + "' requests QoS " +
+                std::string(thread_qos_name(domain.qos)) +
+                ", which the target platform does not apply; workers keep the default",
+            document);
       }
     }
     // The built-in default domain Engine::create() adds when none is named "default".

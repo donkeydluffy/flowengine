@@ -324,6 +324,53 @@ TEST_CASE("platform capabilities and execution domains") {
   expect(report, "platform.placement-unsupported", "$.executionDomains[1].placement");
 }
 
+TEST_CASE("CPU placement in deployments: degradation warnings, QoS and selector checks") {
+  Fixture f;
+  fe::text::DeploymentDocument deployment;
+  fe::ExecutionDomainOptions degraded =
+      fe_test::domain_spec("rt", 1, false, 0, fe::PlacementMode::Restrict);
+  degraded.cpus.core_class = fe::CoreClass::Performance;
+  degraded.on_placement_failure = fe::CpuFailurePolicy::DegradeToPrefer;
+  degraded.qos = fe::ThreadQos::High;
+  fe::ExecutionDomainOptions bad =
+      fe_test::domain_spec("bad", 1, false, 0, fe::PlacementMode::Prefer);
+  bad.cpus.logical_cpus = {1, 2};
+  bad.cpus.exclude = {2};
+  fe::ExecutionDomainOptions selector_on_automatic =
+      fe_test::domain_spec("auto", 1, false, 0, fe::PlacementMode::Automatic);
+  selector_on_automatic.cpus.physical_cores = 2;
+  fe::ExecutionDomainOptions shared =
+      fe_test::domain_spec("default", 2, false, 0, fe::PlacementMode::Restrict);
+  deployment.domains = {degraded, bad, selector_on_automatic, shared};
+  f.options.capabilities = fe::EngineCapabilities{};  // Automatic only, no QoS
+
+  fe::text::ValidationReport report = f.validate(*fe::text::save_deployment(deployment));
+  expect(report, "platform.placement-degraded", "$.executionDomains[0].placement",
+         Severity::Warning);
+  expect(report, "platform.qos-unsupported", "$.executionDomains[0].qos", Severity::Warning);
+  CHECK(find(report, "platform.placement-degraded")->message.find("DegradeToPrefer") !=
+        std::string::npos);
+  std::vector<std::string> invalid;
+  for (const Diagnostic& d : report.diagnostics) {
+    if (d.code == "domain.invalid") {
+      invalid.push_back(d.path + ": " + d.message);
+    }
+  }
+  INFO(dump(report));
+  REQUIRE(invalid.size() == 3);
+  CHECK(invalid[0].find("$.executionDomains[1]: execution domain 'bad': CPU 2 is both") == 0);
+  CHECK(invalid[1].find("a CPU selector needs Prefer or Restrict") != std::string::npos);
+  CHECK(invalid[2].find("NFR-PERF-005") != std::string::npos);
+
+  // A target that binds and applies QoS: no platform diagnostics.
+  f.options.capabilities.placement_prefer = true;
+  f.options.capabilities.placement_restrict = true;
+  f.options.capabilities.thread_qos = true;
+  report = f.validate(*fe::text::save_deployment(deployment));
+  CHECK(find(report, "platform.placement-degraded") == nullptr);
+  CHECK(find(report, "platform.qos-unsupported") == nullptr);
+}
+
 TEST_CASE("Run Plans: graph references, phases, bindings and inputs") {
   Fixture f;
   const std::string graph_a = graph_doc(kValidNodes, kValidEdges);

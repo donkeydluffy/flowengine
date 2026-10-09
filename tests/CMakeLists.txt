@@ -128,13 +128,19 @@ if(TARGET fe_cli)
                     "validate|${fe_examples}/basic_graph.json|--profile|restrict_profile.json"
                     EXPECT "valid flowengine\\.graph" REJECT "placement-unsupported")
     fe_add_cli_test(capabilities 0 "capabilities"
-                    EXPECT "automatic=supported|prefer=supported|restrict=supported")
+                    EXPECT "automatic=supported|prefer=supported|restrict=supported|cpu topology")
   else()
     fe_add_cli_test(validate_restrict_placement 1
                     "validate|${fe_examples}/basic_graph.json|--profile|restrict_profile.json"
                     EXPECT "error platform\\.placement-unsupported restrict_profile\\.json:\\$\\.executionDomains\\[0\\]\\.placement")
+    fe_add_cli_test(validate_degraded_placement 0
+                    "validate|${fe_examples}/basic_graph.json|--profile|degrade_profile.json"
+                    EXPECT "warning platform\\.placement-degraded degrade_profile\\.json:\\$\\.executionDomains\\[0\\]\\.placement")
     fe_add_cli_test(capabilities 0 "capabilities" EXPECT "automatic=supported|restrict=unsupported")
   endif()
+  fe_add_cli_test(validate_bad_selector 1
+                  "validate|${fe_examples}/basic_graph.json|--profile|bad_selector_profile.json"
+                  EXPECT "error domain\\.invalid bad_selector_profile\\.json:\\$\\.executionDomains\\[0\\]: execution domain 'pinned': CPU 2 is both requested and excluded")
   fe_add_cli_test(usage_missing_document 2 "validate" EXPECT "takes 1 document")
   fe_add_cli_test(usage_unknown_command 2 "frobnicate" EXPECT "unknown command")
   fe_add_cli_test(usage_bad_format 2 "validate|bad_graph.json|--format|xml" EXPECT "--format")
