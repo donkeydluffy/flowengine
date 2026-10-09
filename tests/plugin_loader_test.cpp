@@ -162,6 +162,8 @@ TEST_CASE("Every compatibility check refuses its plugin before the plugin runs")
        "a stateful node type needs extension fe.node.state.v1"},
       {FE_BAD_ASYNC_PATH, fe::StatusCode::Unimplemented, "ExternalAsync"},
       {FE_BAD_NO_ENTRY_PATH, fe::StatusCode::NotFound, "exports no fe_plugin_entry"},
+      {FE_BAD_NULL_VALIDATOR_PATH, fe::StatusCode::InvalidArgument,
+       "fe.node.param-validator.v1 has no validate function"},
   };
   for (const Rejection& rejection : rejections) {
     CAPTURE(rejection.path);
@@ -193,6 +195,22 @@ TEST_CASE("Every compatibility check refuses its plugin before the plugin runs")
     fe::PluginLoader loader(registry, options);
     CHECK(loader.load(FE_BAD_BUILD_PATH).ok());
   }
+}
+
+TEST_CASE("A library serves one loader at a time") {
+  fe::NodeRegistry first_registry;
+  fe::NodeRegistry second_registry;
+  fe::PluginLoader first(first_registry);
+  fe::PluginLoader second(second_registry);
+  load_test_plugin(first);
+  // Both loads would share the library's statics: the second loader is refused.
+  const auto refused = second.load(FE_TEST_PLUGIN_PATH);
+  CHECK(refused.status().code() == fe::StatusCode::AlreadyExists);
+  CHECK(contains(refused.status().message(), "another PluginLoader"));
+  CHECK(second_registry.type_ids().empty());
+  REQUIRE(first.unload("fe.test").ok());
+  // Released by the unload.
+  CHECK(load_test_plugin(second).name == "fe.test");
 }
 
 TEST_CASE("Safe mode disables dynamic loading") {

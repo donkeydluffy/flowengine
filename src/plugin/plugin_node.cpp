@@ -146,6 +146,8 @@ class PluginNode final : public Node {
     return check(entry_->operations->invoke(instance(), &c, &error), error);
   }
 
+  // The engine never calls on_cancel() on a node being destroyed (fe::Node contract), so
+  // the instance cannot be destroyed between the load and the call.
   void on_cancel() noexcept override {
     void* instance = instance_.load();
     if (instance != nullptr && type_->on_cancel != nullptr) {

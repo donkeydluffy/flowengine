@@ -10,7 +10,10 @@
 //   FE_BAD_STATEFUL             a Checkpointable node type without the state extension
 //   FE_BAD_ASYNC                an ExternalAsync node type
 //   FE_BAD_NO_ENTRY             exports no fe_plugin_entry
+//   FE_BAD_NULL_VALIDATOR       offers the parameter-validator extension without a function
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "flowengine/plugin/abi.h"
 #include "flowengine/plugin_sdk.h"
@@ -59,6 +62,22 @@ std::uint32_t failing_init(const fe_host_api* /*api*/, fe_host* /*host*/, fe_err
 const char* const kRequired[] = {"fe.test.no-such-extension"};
 #endif
 
+#ifdef FE_BAD_NULL_VALIDATOR
+const void* null_validator(const char* id) noexcept {
+  static const fe_node_param_validator_ext kExt = {sizeof(fe_node_param_validator_ext), 0, nullptr};
+  return std::strcmp(id, FE_NODE_EXT_PARAM_VALIDATOR) == 0 ? &kExt : nullptr;
+}
+
+const fe_plugin_node_type* patched_type(std::size_t index) noexcept {
+  static const fe_plugin_node_type kType = [] {
+    fe_plugin_node_type type = *sdk::node_type<Trivial>();
+    type.get_extension = &null_validator;
+    return type;
+  }();
+  return index == 0 ? &kType : nullptr;
+}
+#endif
+
 const fe_plugin_manifest* bad_manifest() {
   static fe_plugin_manifest manifest = [] {
     fe_plugin_manifest m = *sdk::manifest<Trivial>("fe.bad." FE_BAD_VARIANT, "0.1.0", "tests");
@@ -87,6 +106,9 @@ const fe_plugin_manifest* bad_manifest() {
 #endif
 #ifdef FE_BAD_INIT
     m.init = &failing_init;
+#endif
+#ifdef FE_BAD_NULL_VALIDATOR
+    m.node_type = &patched_type;
 #endif
     return m;
   }();

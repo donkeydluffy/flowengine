@@ -80,6 +80,11 @@ runs (`plugin_loader.h` lists the status code of each):
 4. `init()`, then every node type's descriptor, which is validated exactly like a local
    node type's.
 
+The library is hashed and then opened by path, so the allowlist holds only while nobody
+less trusted than the process can write the plugin directory. A library serves one
+`PluginLoader` at a time: a second loader in the same process refuses it with
+`AlreadyExists`, because every load of a library shares its static state.
+
 The library's static initializers run when the OS loader opens it, before step 3. Dynamic
 libraries are trusted in-process code (FR-SEC-006). Run untrusted plugins in a separate
 process.
@@ -116,3 +121,6 @@ Version 1 is the first ABI, so there is no previous version yet.
   `abort_freeze` are supported.
 - State migrators for older state schema versions.
 - Code signing beyond the SHA-256 allowlist.
+- An explicit calling convention: the ABI uses the platform's default C convention, so on
+  32-bit Windows neither side may change it (`/Gz`, `/Gr`). x64 and ARM64 have only one
+  convention.

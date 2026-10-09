@@ -110,6 +110,12 @@ struct fe_descriptor_builder {
 
 namespace fe::plugin_host {
 
+// Smallest struct_size accepted for each plugin-provided struct: its ABI version 1 layout.
+// These never grow. Members appended in later versions are read only when struct_size
+// covers them, so plugins built against an older header keep loading.
+template <typename T>
+inline constexpr std::size_t kAbiV1Size = sizeof(T);
+
 // The host function table handed to every plugin.
 const fe_host_api& host_api() noexcept;
 

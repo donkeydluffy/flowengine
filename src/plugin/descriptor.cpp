@@ -71,7 +71,7 @@ bool in_range(std::uint32_t value, std::uint32_t max, const char* field, std::st
 }
 
 std::optional<ParamSpec> convert_param(const fe_param_desc& c, std::string& problem) {
-  if (c.struct_size < sizeof(fe_param_desc)) {
+  if (c.struct_size < kAbiV1Size<fe_param_desc>) {
     problem = "fe_param_desc.struct_size too small";
     return std::nullopt;
   }
@@ -189,24 +189,32 @@ Result<const void*> query_extension(const fe_plugin_node_type* type, const char*
 
 Status negotiate_extensions(const fe_plugin_node_type* type, const std::string& where,
                             NodeTypeEntry& entry) {
-  FE_ASSIGN_OR_RETURN(const void* state,
-                      query_extension(type, FE_NODE_EXT_STATE, sizeof(fe_node_state_ext), where));
-  FE_ASSIGN_OR_RETURN(const void* freeze,
-                      query_extension(type, FE_NODE_EXT_FREEZE, sizeof(fe_node_freeze_ext), where));
-  FE_ASSIGN_OR_RETURN(
-      const void* update,
-      query_extension(type, FE_NODE_EXT_CONFIG_UPDATE, sizeof(fe_node_config_update_ext), where));
+  FE_ASSIGN_OR_RETURN(const void* state, query_extension(type, FE_NODE_EXT_STATE,
+                                                         kAbiV1Size<fe_node_state_ext>, where));
+  FE_ASSIGN_OR_RETURN(const void* freeze, query_extension(type, FE_NODE_EXT_FREEZE,
+                                                          kAbiV1Size<fe_node_freeze_ext>, where));
+  FE_ASSIGN_OR_RETURN(const void* update,
+                      query_extension(type, FE_NODE_EXT_CONFIG_UPDATE,
+                                      kAbiV1Size<fe_node_config_update_ext>, where));
   FE_ASSIGN_OR_RETURN(
       const void* operations,
-      query_extension(type, FE_NODE_EXT_OPERATIONS, sizeof(fe_node_operations_ext), where));
+      query_extension(type, FE_NODE_EXT_OPERATIONS, kAbiV1Size<fe_node_operations_ext>, where));
   FE_ASSIGN_OR_RETURN(const void* validator,
                       query_extension(type, FE_NODE_EXT_PARAM_VALIDATOR,
-                                      sizeof(fe_node_param_validator_ext), where));
+                                      kAbiV1Size<fe_node_param_validator_ext>, where));
   entry.state = static_cast<const fe_node_state_ext*>(state);
   entry.freeze = static_cast<const fe_node_freeze_ext*>(freeze);
   entry.update = static_cast<const fe_node_config_update_ext*>(update);
   entry.operations = static_cast<const fe_node_operations_ext*>(operations);
   entry.validator = static_cast<const fe_node_param_validator_ext*>(validator);
+  if (entry.validator != nullptr && entry.validator->validate == nullptr) {
+    return invalid_argument_error(where + "extension " FE_NODE_EXT_PARAM_VALIDATOR
+                                          " has no validate function");
+  }
+  if (entry.operations != nullptr && entry.operations->invoke == nullptr) {
+    return invalid_argument_error(where + "extension " FE_NODE_EXT_OPERATIONS
+                                          " has no invoke function");
+  }
   return {};
 }
 
@@ -222,7 +230,7 @@ std::uint32_t require_info(const fe_descriptor_builder* builder, fe_error* error
 std::uint32_t desc_set_info(fe_descriptor_builder* builder, const fe_node_info* info,
                             fe_error* error) noexcept {
   if (require_info(builder, error) != FE_STATUS_OK || info == nullptr ||
-      info->struct_size < sizeof(fe_node_info)) {
+      info->struct_size < kAbiV1Size<fe_node_info>) {
     return fail(error, "desc_set_info: null or truncated fe_node_info");
   }
   std::string problem;
@@ -253,7 +261,7 @@ std::uint32_t desc_set_info(fe_descriptor_builder* builder, const fe_node_info* 
 std::uint32_t desc_add_port(fe_descriptor_builder* builder, std::uint32_t direction,
                             const fe_port_desc* port, fe_error* error) noexcept {
   if (require_info(builder, error) != FE_STATUS_OK || port == nullptr ||
-      port->struct_size < sizeof(fe_port_desc)) {
+      port->struct_size < kAbiV1Size<fe_port_desc>) {
     return fail(error, "desc_add_port: null or truncated fe_port_desc");
   }
   if (direction != FE_PORT_INPUT && direction != FE_PORT_OUTPUT) {
@@ -297,7 +305,7 @@ std::uint32_t desc_add_param(fe_descriptor_builder* builder, const fe_param_desc
 std::uint32_t desc_add_operation(fe_descriptor_builder* builder, const fe_operation_desc* operation,
                                  fe_error* error) noexcept {
   if (require_info(builder, error) != FE_STATUS_OK || operation == nullptr ||
-      operation->struct_size < sizeof(fe_operation_desc) ||
+      operation->struct_size < kAbiV1Size<fe_operation_desc> ||
       (operation->params == nullptr && operation->param_count != 0)) {
     return fail(error, "desc_add_operation: null or truncated fe_operation_desc");
   }
@@ -327,7 +335,7 @@ std::uint32_t desc_add_operation(fe_descriptor_builder* builder, const fe_operat
 std::uint32_t desc_add_input_group(fe_descriptor_builder* builder, const fe_input_group_desc* group,
                                    fe_error* error) noexcept {
   if (require_info(builder, error) != FE_STATUS_OK || group == nullptr ||
-      group->struct_size < sizeof(fe_input_group_desc) ||
+      group->struct_size < kAbiV1Size<fe_input_group_desc> ||
       (group->ports == nullptr && group->port_count != 0) ||
       (group->matchers == nullptr && group->matcher_count != 0) ||
       (group->roles == nullptr && group->role_count != 0) ||
@@ -378,7 +386,7 @@ std::uint32_t desc_add_input_group(fe_descriptor_builder* builder, const fe_inpu
 }
 
 Result<NodeTypeEntry> describe_node_type(const fe_plugin_node_type* type) {
-  if (type == nullptr || type->struct_size < sizeof(fe_plugin_node_type)) {
+  if (type == nullptr || type->struct_size < kAbiV1Size<fe_plugin_node_type>) {
     return invalid_argument_error("null or truncated fe_plugin_node_type");
   }
   if (type->describe == nullptr || type->create == nullptr || type->destroy == nullptr ||

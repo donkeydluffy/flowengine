@@ -12,6 +12,11 @@
 
 namespace fe::plugin_host {
 
+// Claims a mapped library (by its manifest) for one loader; false when another loader in
+// this process holds it. Module's destructor releases the claim.
+bool claim_library(const fe_plugin_manifest* manifest);
+void release_library(const fe_plugin_manifest* manifest) noexcept;
+
 // Shared by the loader, every registry entry, graph revision and node instance of the
 // plugin (they hold std::shared_ptr<Module>): the library stays loaded while any exists.
 class Module {
@@ -33,6 +38,9 @@ class Module {
 
   // Marks init() as succeeded: deinit() is due on destruction.
   void set_initialized() noexcept { initialized_ = true; }
+  // Whether the module's node types are in the loader's registry (guarded by the loader).
+  bool registered() const noexcept { return registered_; }
+  void set_registered(bool registered) noexcept { registered_ = registered; }
   PluginInfo& info() noexcept { return info_; }
   const PluginInfo& info() const noexcept { return info_; }
   // Stable addresses (registry closures point at the entries).
@@ -41,6 +49,7 @@ class Module {
 
  private:
   bool initialized_ = false;
+  bool registered_ = false;
   PluginInfo info_;
   std::vector<std::unique_ptr<NodeTypeEntry>> types_;
   platform::DynamicLibrary library_;

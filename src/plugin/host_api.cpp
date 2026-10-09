@@ -350,10 +350,12 @@ fe_packet* builder_finish(fe_packet_builder* builder) noexcept {
   if (builder == nullptr) {
     return nullptr;
   }
-  const fe_host* host = builder->host;
-  PacketRef ref = std::make_shared<const Packet>(std::move(builder->packet));
+  // The packet is counted before the builder is released, so the plugin's handle count
+  // never reads zero in between (unload checks it from another thread).
+  fe_packet* packet =
+      new_packet(std::make_shared<const Packet>(std::move(builder->packet)), builder->host);
   builder_destroy(builder);
-  return new_packet(std::move(ref), host);
+  return packet;
 }
 
 // ---- Buffers ----
@@ -389,7 +391,7 @@ void buffer_info(const fe_buffer* buffer, fe_buffer_info* out) noexcept {
 fe_pool* pool_create(fe_lifecycle_ctx* ctx, const fe_pool_options* options,
                      fe_error* error) noexcept {
   if (ctx == nullptr || ctx->base == nullptr || options == nullptr ||
-      options->struct_size < sizeof(fe_pool_options) ||
+      options->struct_size < kAbiV1Size<fe_pool_options> ||
       (options->classes == nullptr && options->class_count != 0)) {
     invalid(error, "pool_create: null context or malformed options");
     return nullptr;
@@ -474,10 +476,10 @@ fe_buffer* lease_publish(fe_lease* lease) noexcept {
   if (lease == nullptr) {
     return nullptr;
   }
-  const fe_host* host = lease->host;
-  BufferHandle handle = std::move(lease->lease).publish();
+  // Counted before the lease is released, as in builder_finish.
+  fe_buffer* buffer = new_buffer(std::move(lease->lease).publish(), lease->host);
   lease_release(lease);
-  return new_buffer(std::move(handle), host);
+  return buffer;
 }
 
 // ---- Parameters ----

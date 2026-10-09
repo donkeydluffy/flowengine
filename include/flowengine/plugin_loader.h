@@ -24,11 +24,15 @@
 //                              a capability this host does not offer to plugins
 //                              (ExternalAsync)                           Unimplemented
 //                              a type ID already registered              AlreadyExists
+//   one loader per library     the plugin name is loaded by this loader, or the library by
+//                              another loader in the process             AlreadyExists
 // The digest is computed before the library is opened, so a library that is not allowed
-// never runs any code. The other checks read the library's manifest after it was opened
-// but before any of its functions is called; a library's static initializers do run when it
-// is opened (dynamic libraries are trusted in-process code, FR-SEC-006; untrusted plugins
-// belong in a separate process).
+// never runs any code, provided the file does not change between the hash and the open:
+// the library is hashed and then opened by path, so the plugin directory must not be
+// writable by anyone less trusted than the process. The other checks read the library's manifest
+// after it was opened but before any of its functions is called; a library's static initializers do
+// run when it is opened (dynamic libraries are trusted in-process code, FR-SEC-006; untrusted
+// plugins belong in a separate process).
 //
 // unload() (FR-PLUGIN-013) refuses with FailedPrecondition while anything from the plugin
 // is alive: node instances, graph revisions or other copies of its node factories, or

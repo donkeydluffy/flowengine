@@ -10,6 +10,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -23,6 +24,7 @@
 #include "flowengine/status.h"
 
 #include "internal/capabilities.h"
+#include "internal/immortal.h"
 #include "platform/dynamic_library.h"
 #include "platform/sha256.h"
 #include "plugin/host.h"
@@ -35,6 +37,36 @@ static_assert(kPluginAbiVersion == FE_PLUGIN_ABI_VERSION,
 static_assert(kOldestPluginAbiVersion <= kPluginAbiVersion);
 
 namespace plugin_host {
+
+namespace {
+
+// Libraries initialized by some loader in this process, by manifest address (one per mapped
+// library). Every dlopen of a library shares its statics, so one library serves one loader
+// at a time: a second loader would re-run init over the first one's state.
+struct ActiveLibraries {
+  std::mutex mutex;
+  std::set<const fe_plugin_manifest*> manifests;
+};
+
+ActiveLibraries& active_libraries() noexcept {
+  // Never destroyed: modules held by static objects may be released during shutdown.
+  static detail::Immortal<ActiveLibraries> instance;
+  return instance.get();
+}
+
+}  // namespace
+
+bool claim_library(const fe_plugin_manifest* manifest) {
+  ActiveLibraries& active = active_libraries();
+  const std::scoped_lock lock(active.mutex);
+  return active.manifests.insert(manifest).second;
+}
+
+void release_library(const fe_plugin_manifest* manifest) noexcept {
+  ActiveLibraries& active = active_libraries();
+  const std::scoped_lock lock(active.mutex);
+  active.manifests.erase(manifest);
+}
 
 Module::Module(platform::DynamicLibrary library, const fe_plugin_manifest* manifest,
                std::unique_ptr<fe_host> host) noexcept
@@ -62,6 +94,7 @@ Module::~Module() {
     manifest_->deinit();
   }
   types_.clear();
+  release_library(manifest_);
   library_.close();
 }
 
@@ -167,7 +200,7 @@ Status check_manifest(const fe_plugin_manifest& m, const std::string& path,
                                   std::to_string(kOldestPluginAbiVersion) + " to " +
                                   std::to_string(kPluginAbiVersion) + ")");
   }
-  if (m.struct_size < sizeof(fe_plugin_manifest)) {
+  if (m.struct_size < plugin_host::kAbiV1Size<fe_plugin_manifest>) {
     return invalid_argument_error("plugin '" + path + "' manifest is truncated");
   }
   if (m.os != FE_PLUGIN_OS_CURRENT) {
@@ -254,6 +287,32 @@ Result<std::string> sha256_file(const std::string& path) {
   return hex(digest);
 }
 
+namespace {
+
+// The file's SHA-256 when an allowlist is configured ("" otherwise); PermissionDenied when
+// the digest is not listed, the hashing error when it cannot be computed (FR-SEC-005).
+Result<std::string> check_allowlist(const std::string& resolved,
+                                    const PluginLoaderOptions& options) {
+  if (!options.sha256_allowlist.has_value()) {
+    return std::string();
+  }
+  Result<std::string> digest = sha256_file(resolved);
+  if (!digest.ok()) {
+    return Status(digest.status().code(),
+                  "cannot check plugin '" + resolved +
+                      "' against the SHA-256 allowlist: " + digest.status().message());
+  }
+  const auto& allowlist = *options.sha256_allowlist;
+  if (std::none_of(allowlist.begin(), allowlist.end(),
+                   [&](const std::string& entry) { return lowercase(entry) == *digest; })) {
+    return Status(StatusCode::PermissionDenied,
+                  "plugin '" + resolved + "' (sha256 " + *digest + ") is not in the allowlist");
+  }
+  return digest;
+}
+
+}  // namespace
+
 struct PluginLoader::Impl {
   Impl(NodeRegistry& r, PluginLoaderOptions o) : registry(r), options(std::move(o)) {}
 
@@ -264,6 +323,9 @@ struct PluginLoader::Impl {
 
   // Registers every node type of `module`; on failure nothing stays registered.
   Status register_types(const std::shared_ptr<Module>& module) {
+    if (module->registered()) {
+      return {};
+    }
     std::size_t registered = 0;
     for (const auto& entry : module->types()) {
       const Status status =
@@ -277,13 +339,20 @@ struct PluginLoader::Impl {
       }
       ++registered;
     }
+    module->set_registered(true);
     return {};
   }
 
-  void unregister_types(const Module& module) {
+  // Only the entries this loader registered are removed (never another owner's type that
+  // took the same ID after a failed re-registration).
+  void unregister_types(Module& module) {
+    if (!module.registered()) {
+      return;
+    }
     for (const auto& entry : module.types()) {
       static_cast<void>(registry.unregister_node(entry->descriptor.type_id));
     }
+    module.set_registered(false);
   }
 
   // References besides the loader's own (and, while registered, the registry's).
@@ -351,24 +420,7 @@ Result<PluginInfo> PluginLoader::load(const std::string& path) {
 
   // The allowlist is checked before the library is opened: a library that is not allowed
   // never runs any code (FR-SEC-005).
-  std::string digest;
-  if (impl_->options.sha256_allowlist.has_value()) {
-    Result<std::string> computed = sha256_file(resolved);
-    if (!computed.ok()) {
-      return Status(computed.status().code(),
-                    "cannot check plugin '" + resolved +
-                        "' against the SHA-256 allowlist: " + computed.status().message());
-    }
-    digest = std::move(computed).value();
-    bool allowed = false;
-    for (const std::string& entry : *impl_->options.sha256_allowlist) {
-      allowed = allowed || lowercase(entry) == digest;
-    }
-    if (!allowed) {
-      return Status(StatusCode::PermissionDenied,
-                    "plugin '" + resolved + "' (sha256 " + digest + ") is not in the allowlist");
-    }
-  }
+  FE_ASSIGN_OR_RETURN(const std::string digest, check_allowlist(resolved, impl_->options));
 
   const std::scoped_lock lock(impl_->mutex);
   FE_ASSIGN_OR_RETURN(platform::DynamicLibrary library, platform::DynamicLibrary::open(resolved));
@@ -390,8 +442,14 @@ Result<PluginInfo> PluginLoader::load(const std::string& path) {
     return Status(StatusCode::AlreadyExists, "a plugin named '" + name + "' is already loaded");
   }
 
+  if (!plugin_host::claim_library(manifest)) {
+    return Status(StatusCode::AlreadyExists,
+                  "library '" + resolved + "' (plugin '" + name +
+                      "') is already loaded by another PluginLoader in this process");
+  }
   auto host = std::make_unique<fe_host>();
   host->name = "plugin:" + name;
+  // From here the module owns the claim (released when it is destroyed).
   auto module = std::make_shared<Module>(std::move(library), manifest, std::move(host));
   module->info().name = name;
   module->info().version = text(manifest->version);
@@ -471,8 +529,9 @@ Result<PluginReferences> PluginLoader::references(std::string_view name) const {
   if (module == nullptr) {
     return not_found_error("no plugin named '" + std::string(name) + "' is loaded");
   }
-  // Holders while registered: the loader's list, `module`, and the registry entries.
-  return Impl::references_of(module, Impl::registered_holders(*module) + 1);
+  // Holders: the loader's list, `module`, and the registry entries while registered.
+  return Impl::references_of(module,
+                             module->registered() ? Impl::registered_holders(*module) + 1 : 2);
 }
 
 }  // namespace fe
