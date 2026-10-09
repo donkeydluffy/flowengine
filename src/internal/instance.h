@@ -42,7 +42,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -718,8 +717,10 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // A run owns the instance, from reservation until its nodes stopped.
   bool busy_ = false;
   bool shutdown_ = false;
-  // The node in a Finalize freeze call (cancel() calls its on_cancel()), if any.
-  std::optional<std::size_t> freezing_;
+  // A Finalize freeze call is executing, and cancel() asked its watcher to call the
+  // node's on_cancel().
+  bool freezing_ = false;
+  bool freeze_cancel_ = false;
   std::atomic<bool> terminated_{false};
   bool cancel_notified_ = false;
   // The run ended because of a stop request, cancel() or engine shutdown (not a failure).

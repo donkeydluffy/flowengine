@@ -21,6 +21,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -386,10 +387,21 @@ Status InstanceCore::freeze_call(std::size_t n, std::string_view step,
                                  const std::function<Status()>& call) {
   {
     // Registered before the token is checked: a cancel() that misses the registration
-    // set the token first, and one that sees it calls on_cancel().
+    // set the token first, and one that sees it wakes the watcher below.
     const std::scoped_lock lock(mutex_);
-    freezing_ = n;
+    freezing_ = true;
+    freeze_cancel_ = false;
   }
+  // Delivers cancel() to the node as on_cancel(), with no lock held, while the call runs.
+  bool done = false;
+  std::thread watcher([this, n, &done] {
+    std::unique_lock lock(mutex_);
+    state_cv_.wait(lock, [this, &done] { return done || freeze_cancel_; });
+    if (!done) {
+      lock.unlock();
+      nodes_[n]->node->on_cancel();
+    }
+  });
   Status status;
   if (services_->cancel_requested()) {
     status = Status(StatusCode::Cancelled, "graph '" + graph_.name() + "': canceled before node '" +
@@ -400,8 +412,13 @@ Status InstanceCore::freeze_call(std::size_t n, std::string_view step,
       status = lifecycle_error(n, step, status);
     }
   }
-  const std::scoped_lock lock(mutex_);
-  freezing_.reset();
+  {
+    const std::scoped_lock lock(mutex_);
+    done = true;
+    freezing_ = false;
+  }
+  state_cv_.notify_all();
+  watcher.join();
   return status;
 }
 

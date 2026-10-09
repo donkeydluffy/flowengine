@@ -315,7 +315,8 @@ enum class RunEventKind : std::uint8_t {
   FreezePrepared = 11,
   // The freeze's exports committed with Main (artifacts: the exported ones).
   FreezeCommitted = 12,
-  // The freeze was aborted (error: why); nothing was exported.
+  // The freeze was aborted, or completed but Main did not commit it (error: why); nothing
+  // was exported.
   FreezeAborted = 13,
 };
 

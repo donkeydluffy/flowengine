@@ -761,6 +761,18 @@ RunCore::Attempt RunCore::run_attempt(PhaseKind kind, std::uint32_t attempt) {
   if (status.ok()) {
     return {};
   }
+  if (services->freeze_record().frozen) {
+    // The freeze completed but the attempt did not commit: its exports and State Snapshot
+    // are rolled back with it.
+    RunEvent event = make_event(RunEventKind::FreezeAborted, kind);
+    event.state = phase_state(kind);
+    event.attempt = attempt;
+    event.trigger =
+        services->cancel_requested() ? trigger_of(services->cancel_reason()) : "failure";
+    event.error = status;
+    event.detail = "the phase did not commit the freeze";
+    emit(std::move(event));
+  }
   rollback(kind, attempt, *services);
   return classify(kind, status, *services, stop_requested, graph);
 }
