@@ -30,6 +30,10 @@
 #include "flowengine/text/json.h"
 #include "flowengine/text/validation.h"
 
+#ifdef FE_CLI_WITH_PLUGINS
+#include "flowengine/plugin_loader.h"
+#endif
+
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #endif
@@ -64,6 +68,8 @@ options:
   --secrets <name,name,...>       secrets the target resolves (validate, report)
   --queue-budget <bytes>          bound on the edge queue bytes of one graph (validate)
   --format text|json              output format (default text)
+  --plugin <library>              loads a dynamic plugin's node types first (repeatable;
+                                  validate, report, diff, run, types)
 
 exit codes: 0 success, 1 errors / differences / Run not succeeded, 2 usage or input error.
 run resolves SecretRef <name> from the environment variable FLOWENGINE_SECRET_<NAME>.
@@ -73,6 +79,8 @@ struct Args {
   std::string command;
   std::vector<std::string> positional;
   std::map<std::string, std::string, std::less<>> options;
+  // --plugin libraries, in order.
+  std::vector<std::string> plugins;
 
   bool json() const {
     const auto it = options.find("--format");
@@ -108,8 +116,8 @@ std::optional<Args> parse_args(int argc, char** argv, std::string& error) {
       args.positional.push_back(word);
       continue;
     }
-    static const std::vector<std::string> kValued = {"--profile", "--run-config", "--format",
-                                                     "--secrets", "--queue-budget"};
+    static const std::vector<std::string> kValued = {"--profile", "--run-config",   "--format",
+                                                     "--secrets", "--queue-budget", "--plugin"};
     if (std::find(kValued.begin(), kValued.end(), word) == kValued.end()) {
       error = "unknown option '" + word + "'";
       return std::nullopt;
@@ -117,6 +125,10 @@ std::optional<Args> parse_args(int argc, char** argv, std::string& error) {
     if (i + 1 >= words.size()) {
       error = "option '" + word + "' needs a value";
       return std::nullopt;
+    }
+    if (word == "--plugin") {
+      args.plugins.push_back(words[++i]);
+      continue;
     }
     args.options[word] = words[++i];
   }
@@ -657,6 +669,7 @@ int cmd_capabilities(const Args& args) {
     out.set("cpuMetrics", text::JsonValue::boolean(caps.cpu_metrics));
     out.set("cpuTopology", text::JsonValue::boolean(caps.cpu_topology));
     out.set("threadQos", text::JsonValue::boolean(caps.thread_qos));
+    out.set("dynamicPlugins", text::JsonValue::boolean(caps.dynamic_plugins));
     text::JsonValue cpus = text::JsonValue::object();
     cpus.set("source", text::JsonValue::string(topology.source));
     cpus.set("logical", text::JsonValue::unsigned_integer(topology.cpus.size()));
@@ -677,6 +690,7 @@ int cmd_capabilities(const Args& args) {
               << (caps.restrict_revocable ? " (best effort, revocable)" : "") << "\n"
               << "cpu metrics: " << support(caps.cpu_metrics) << "\n"
               << "thread qos: " << support(caps.thread_qos) << "\n"
+              << "dynamic plugins: " << support(caps.dynamic_plugins) << "\n"
               << "cpu topology (" << topology.source << "): " << topology.cpus.size()
               << " logical CPUs, " << topology.physical_cores() << " cores, allowed "
               << fe::format_cpu_list(topology.allowed()) << "\n";
@@ -710,6 +724,20 @@ int run(int argc, char** argv) {
     std::cerr << "flowengine: " << registered.to_string() << "\n";
     return kFailed;
   }
+#ifdef FE_CLI_WITH_PLUGINS
+  // Declared after the registry: unloaded (and unregistered) before it goes away.
+  fe::PluginLoader loader(registry);
+  for (const std::string& path : args->plugins) {
+    const fe::Result<fe::PluginInfo> plugin = loader.load(path);
+    if (!plugin.ok()) {
+      return input_error(plugin.status().to_string());
+    }
+  }
+#else
+  if (!args->plugins.empty()) {
+    return usage_error("--plugin: this build has no dynamic plugin support (FE_WITH_PLUGINS=OFF)");
+  }
+#endif
   if (command == "validate") {
     return cmd_validate(*args, registry);
   }

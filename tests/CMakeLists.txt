@@ -191,4 +191,22 @@ if(TARGET fe_cli)
                   "validate|bad_graph.json|--queue-budget|99999999999999999999999999"
                   EXPECT "--queue-budget must be a number")
   fe_add_cli_test(types 0 "types" EXPECT "fe\\.ref\\.counter_source|fe\\.ref\\.file_sink")
+
+  if(TARGET fe_plugins AND FE_BUILD_EXAMPLES)
+    set(fe_plugin_args "--plugin|$<TARGET_FILE:fe_example_plugin>")
+    set(fe_plugin_plan ${PROJECT_SOURCE_DIR}/examples/plugin/checksum_plan.json)
+    fe_add_cli_test(plugin_types 0 "types|${fe_plugin_args}"
+                    EXPECT "example\\.checksum 1\\.0\\.0  in: in  out: out|fe\\.ref\\.counter_source")
+    fe_add_cli_test(plugin_validate 0 "validate|${fe_plugin_plan}|${fe_plugin_args}"
+                    EXPECT "valid flowengine\\.runplan")
+    fe_add_cli_test(plugin_run 0 "run|${fe_plugin_plan}|${fe_plugin_args}"
+                    EXPECT "outcome: Succeeded|output checked: 5 packets|\"example\\.checksum\":|\"example\\.label\":\"demo\"")
+    # Without the plugin the node type is unknown.
+    fe_add_cli_test(plugin_missing 1 "validate|${fe_plugin_plan}" EXPECT "error graph\\.node-type")
+    fe_add_cli_test(plugin_bad_library 2 "types|--plugin|no_such_plugin.so"
+                    EXPECT "NotFound: plugin library 'no_such_plugin\\.so' does not exist")
+    fe_add_cli_test(capabilities_plugins 0 "capabilities" EXPECT "dynamic plugins: supported")
+  elseif(NOT TARGET fe_plugins)
+    fe_add_cli_test(capabilities_plugins 0 "capabilities" EXPECT "dynamic plugins: unsupported")
+  endif()
 endif()

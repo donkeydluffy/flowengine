@@ -17,7 +17,9 @@ Milestone A (this release) covers:
 - typed parameters with Hot/Warm/Cold updates, config transactions with a Config Epoch,
   operations, state stores and checkpoints;
 - the optional `fe_text` module: JSON documents, static validation, compile report and
-  semantic diff, and the `flowengine` CLI.
+  semantic diff, and the `flowengine` CLI;
+- the optional `fe_plugins` module: dynamic library plugins through a versioned pure-C ABI
+  (Windows, macOS, Linux; see [docs/plugin-sdk.md](docs/plugin-sdk.md)).
 
 Out of scope for milestone A: dynamic plugins, process/remote nodes, recording/replay, the
 web studio, CPU Restrict/Prefer placement (only Automatic; the capability query reports the
@@ -30,9 +32,11 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 |---|---|
 | `include/flowengine/` | public C++ API (`flowengine.h` is the core umbrella header) |
 | `include/flowengine/text/` | `fe_text` API: `json.h`, `documents.h`, `validation.h`, `diff.h` |
-| `src/` | `fe_core` implementation; `src/text/` is `fe_text`, `src/reference/` the reference nodes |
+| `include/flowengine/plugin/` | the plugin C ABI (`abi.h`); `plugin_loader.h` and `plugin_sdk.h` are the host and plugin-author C++ sides |
+| `src/` | `fe_core` implementation; `src/text/` is `fe_text`, `src/plugin/` is `fe_plugins`, `src/reference/` the reference nodes |
 | `tools/cli/` | the `flowengine` command-line tool |
 | `examples/basic_graph/` | per-platform minimal example (C++) and its JSON documents |
+| `examples/plugin/` | example dynamic plugin and a run plan that uses it |
 | `tests/` | doctest unit tests and CLI tests |
 | `tools/ci/` | CI helper scripts (public header check, emulator/simulator smoke runs) |
 
@@ -44,12 +48,13 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 | `FE_BUILD_EXAMPLES` | ON when top level | `examples/` and the `fe_reference_nodes` library |
 | `FE_WITH_TEXT` | ON | optional `fe_text` module; `fe_core` never depends on it |
 | `FE_BUILD_CLI` | ON when top level and `FE_WITH_TEXT` | the `flowengine` CLI (needs `fe_text`, links the reference nodes) |
+| `FE_WITH_PLUGINS` | ON on Windows, macOS, Linux; OFF on Android, iOS | optional `fe_plugins` module (dynamic library plugins); `fe_core` never depends on it |
 | `FE_SANITIZE` | empty | `address`, `undefined` or `thread` for all targets |
 | `FE_DEBUG_BUFFER_TRACKING` | OFF | buffer allocation/reference tracking and leak reports |
 | `FE_NO_EXCEPTIONS` | OFF | build the libraries with exceptions disabled |
 
 `fe_core` needs only a C++17 toolchain, CMake 3.20+ and threads; it has no third-party
-dependencies. With every optional module off (`-DFE_WITH_TEXT=OFF`) the core, the
+dependencies. With every optional module off (`-DFE_WITH_TEXT=OFF -DFE_WITH_PLUGINS=OFF`) the core, the
 reference nodes and the basic example still build and run (FR-DEP-001).
 
 ## Building and testing
@@ -71,7 +76,7 @@ cmake -S . -B build-tsan -G Ninja -DFE_BUILD_TESTS=ON -DFE_SANITIZE=thread -DFE_
 # exceptions disabled
 cmake -S . -B build-noexc -G Ninja -DFE_BUILD_TESTS=ON -DFE_NO_EXCEPTIONS=ON
 # optional modules off
-cmake -S . -B build-min -G Ninja -DFE_BUILD_TESTS=ON -DFE_WITH_TEXT=OFF
+cmake -S . -B build-min -G Ninja -DFE_BUILD_TESTS=ON -DFE_WITH_TEXT=OFF -DFE_WITH_PLUGINS=OFF
 ```
 
 Android (NDK cross-compile; `arm64-v8a` and `x86_64` are built in CI):

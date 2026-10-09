@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "kind": "flowengine.runplan",
+  "name": "checksum_plan",
+  "graphs": [
+    {"file": "checksum_graph.json"}
+  ],
+  "phases": [
+    {"kind": "Main", "graph": "checksum_graph", "options": {"mode": "FiniteBatch"}}
+  ]
+}

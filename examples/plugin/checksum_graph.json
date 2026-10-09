@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "kind": "flowengine.graph",
+  "name": "checksum_graph",
+  "nodes": [
+    {
+      "id": "source",
+      "type": "fe.ref.counter_source",
+      "config": {"count": 5, "start": 1, "payload_bytes": 4096}
+    },
+    {"id": "checksum", "type": "example.checksum", "config": {"label": "demo"}},
+    {"id": "sink", "type": "fe.ref.null_sink"}
+  ],
+  "edges": [
+    {"from": "source.out", "to": "checksum.in"},
+    {"from": "checksum.out", "to": "sink.in"}
+  ],
+  "outputs": [
+    {"name": "checked", "from": "checksum.out"}
+  ]
+}
