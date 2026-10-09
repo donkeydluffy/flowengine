@@ -78,6 +78,14 @@ if(TARGET fe_reference_nodes)
   fe_add_test(reference_nodes_test fe_reference_nodes)
 endif()
 
+# fe_recording tests (optional module).
+if(TARGET fe_recording)
+  fe_add_test(recording_test fe_recording)
+  fe_add_test(recording_stress_test fe_recording)
+  fe_add_test(recording_format_test fe_recording)
+  target_include_directories(recording_format_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+endif()
+
 # fe_text tests (optional module).
 if(TARGET fe_text)
   function(fe_add_text_test name)

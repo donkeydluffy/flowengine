@@ -1,0 +1,707 @@
+// Recording (FR-REC-001..006): points, levels, filters, the pre-record ring and trigger
+// windows, timeline and artifact manifests, consistency metadata, and the reader.
+#include "flowengine/recording/recording.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "flowengine/artifact.h"
+#include "flowengine/buffer.h"
+#include "flowengine/copy_stats.h"
+#include "flowengine/engine.h"
+#include "flowengine/event.h"
+#include "flowengine/graph.h"
+#include "flowengine/log.h"
+#include "flowengine/node.h"
+#include "flowengine/node_registry.h"
+#include "flowengine/packet.h"
+#include "flowengine/recording/reader.h"
+#include "flowengine/run_plan.h"
+#include "flowengine/status.h"
+
+#include "config_support.h"
+#include "doctest/doctest.h"
+#include "engine_support.h"
+#include "recording_support.h"
+#include "run_support.h"
+#include "stream_support.h"
+#include "test_support.h"
+
+namespace {
+
+namespace rec = fe::recording;
+using rec::EntryKind;
+using rec::PointKind;
+using rec::RecordLevel;
+
+fe::SingleShotRequest packets_request(const fe::BufferPool& pool, std::uint64_t first,
+                                      std::uint64_t count, std::size_t bytes = 0) {
+  fe::SingleShotRequest request;
+  for (std::uint64_t i = first; i < first + count; ++i) {
+    request.inputs["in"].push_back(fe_test::data_packet(pool, i, bytes, i % 2));
+  }
+  return request;
+}
+
+std::vector<std::uint64_t> frames(const std::vector<rec::RecordedPacket>& packets) {
+  std::vector<std::uint64_t> result;
+  for (const rec::RecordedPacket& packet : packets) {
+    result.push_back(packet.packet->header().sequence);
+  }
+  return result;
+}
+
+std::size_t count_kind(const std::vector<rec::RecordingEntry>& entries, EntryKind kind) {
+  return static_cast<std::size_t>(std::count_if(
+      entries.begin(), entries.end(), [kind](const auto& entry) { return entry.kind == kind; }));
+}
+
+// Test-only chunk transform (not a real codec): XOR with a constant.
+class XorCodec final : public rec::RecordingCodec {
+ public:
+  std::uint32_t id() const noexcept override { return 2000; }
+  std::string_view name() const noexcept override { return "test-xor"; }
+  fe::Status encode(const std::vector<std::uint8_t>& input,
+                    std::vector<std::uint8_t>& output) override {
+    output = input;
+    for (std::uint8_t& byte : output) {
+      byte ^= 0x5AU;
+    }
+    return {};
+  }
+  fe::Status decode(const std::vector<std::uint8_t>& input,
+                    std::vector<std::uint8_t>& output) override {
+    return encode(input, output);
+  }
+};
+
+class CountingSink final : public fe::LogSink {
+ public:
+  void write(const fe::LogRecord& /*record*/) noexcept override { ++count; }
+  std::atomic<int> count{0};
+};
+
+}  // namespace
+
+TEST_CASE("each packet level and point kind records what it should, without copies") {
+  fe::NodeRegistry registry;
+  const fe::GraphRevision graph = fe_test::fan_graph(registry);
+  fe_test::ScratchDir dir;
+  fe::CopyStats copies;
+  const fe::BufferPool pool = fe_test::make_pool(4096, 16, &copies);
+
+  rec::RecordingPolicy policy;
+  policy.directory = dir.path() + "/rec";
+  rec::RecordingPoint out = fe_test::point(PointKind::OutputPort, RecordLevel::HeaderOnly);
+  out.node = "pass";
+  out.port = "out";
+  rec::RecordingPoint in = fe_test::point(PointKind::InputPort, RecordLevel::HeaderMetadata);
+  in.node = "b";
+  in.port = "in";
+  rec::RecordingPoint edge = fe_test::point(PointKind::Edge, RecordLevel::FullPayload);
+  edge.edge = "input:in->pass.in";
+  rec::RecordingPoint run = fe_test::point(PointKind::Run, RecordLevel::HeaderMetadata);
+  run.graph = "fan";
+  rec::RecordingPoint other = fe_test::point(PointKind::Run, RecordLevel::HeaderOnly);
+  other.graph = "another-graph";
+  policy.points = {out, in, edge, run, other};
+  policy.redact_metadata_keys = {"secret"};
+  auto recorder = fe_test::make_recorder(policy);
+  {
+    fe::EngineOptions options;
+    options.hooks.packet_tap = recorder->tap();
+    options.hooks.copy_stats = &copies;
+    const auto engine = fe_test::make_engine(std::move(options));
+    REQUIRE(engine->run_single_shot(graph, packets_request(pool, 0, 3, 100)).ok());
+  }
+  REQUIRE(recorder->stop().ok());
+  CHECK(copies.snapshot().copies == 0);  // FR-REC-007: the tap shares, never copies
+
+  const auto reader = fe_test::open_recording(policy.directory);
+  const rec::RecordingInfo& info = reader->info();
+  const std::vector<rec::RecordingEntry> entries = fe_test::read_entries(*reader);
+  REQUIRE(info.channels.size() == 5);  // out, in, edge, run x 2 output ports
+
+  const std::uint32_t out_channel = fe_test::channel_of(info, 0);
+  REQUIRE(out_channel != 0);
+  CHECK(info.channel(out_channel)->edge == "pass.out->a.in");  // once per packet, not per edge
+  const auto out_packets = fe_test::data_packets(entries, out_channel);
+  REQUIRE(out_packets.size() == 3);
+  for (const rec::RecordedPacket& packet : out_packets) {
+    CHECK(packet.level == RecordLevel::HeaderOnly);
+    CHECK(packet.packet->metadata().empty());
+    CHECK(packet.packet->payload_count() == 0);
+    CHECK(packet.payload_count == 1);
+    CHECK(packet.payload_bytes == 100);
+  }
+  CHECK(frames(out_packets) == std::vector<std::uint64_t>{0, 1, 2});
+
+  const std::uint32_t in_channel = fe_test::channel_of(info, 1);
+  CHECK(info.channel(in_channel)->edge == "pass.out->b.in");
+  CHECK(info.channel(in_channel)->to_node == "b");
+  const auto in_packets = fe_test::data_packets(entries, in_channel);
+  REQUIRE(in_packets.size() == 3);
+  for (const rec::RecordedPacket& packet : in_packets) {
+    CHECK(packet.level == RecordLevel::HeaderMetadata);
+    CHECK(*packet.packet->metadata().get<std::string>("device") == "cam0");
+    CHECK(*packet.packet->metadata().get<std::string>("secret") == "<redacted>");
+    CHECK(packet.packet->payload_count() == 0);
+  }
+
+  const auto edge_packets = fe_test::data_packets(entries, fe_test::channel_of(info, 2));
+  REQUIRE(edge_packets.size() == 3);
+  for (const rec::RecordedPacket& packet : edge_packets) {
+    CHECK(packet.level == RecordLevel::FullPayload);
+    REQUIRE(packet.packet->payload_count() == 1);
+    const fe::BufferView& view = packet.packet->payload(0);
+    REQUIRE(view.length() == 100);
+    for (std::size_t i = 0; i < view.length(); ++i) {
+      REQUIRE(view.data()[i] == static_cast<std::byte>(i % 251));
+    }
+  }
+
+  // Run: every output port once (the graph input and pass.out).
+  std::vector<std::string> run_edges;
+  for (const rec::RecordedChannel& channel : info.channels) {
+    if (channel.point == 3) {
+      run_edges.push_back(channel.edge);
+      CHECK(fe_test::data_packets(entries, channel.id).size() == 3);
+    }
+  }
+  std::sort(run_edges.begin(), run_edges.end());
+  CHECK(run_edges == std::vector<std::string>{"input:in->pass.in", "pass.out->a.in"});
+  CHECK(fe_test::channel_of(info, 4) == 0);  // another graph
+
+  // Control packets: one End-of-Stream per channel.
+  std::size_t control = 0;
+  for (const rec::RecordingEntry& entry : entries) {
+    control += entry.kind == EntryKind::Packet && entry.packet.control ? 1 : 0;
+  }
+  CHECK(control == 5);
+  // Entries come in sequence order.
+  for (std::size_t i = 1; i < entries.size(); ++i) {
+    CHECK(entries[i - 1].sequence < entries[i].sequence);
+  }
+  const rec::RecorderStats stats = recorder->stats();
+  CHECK(stats.packets_recorded == 20);
+  CHECK(stats.packets_dropped == 0);
+  CHECK(stats.state == rec::RecorderState::Stopped);
+}
+
+TEST_CASE("filters: stream key, device, frame range, event time and sampling") {
+  fe::NodeRegistry registry;
+  const fe::GraphRevision graph = fe_test::fan_graph(registry);
+  const fe::BufferPool pool = fe_test::make_pool(64, 4);
+  struct Case {
+    const char* name;
+    rec::RecordFilter filter;
+    std::vector<std::uint64_t> expected;
+  };
+  std::vector<Case> cases(5);
+  cases[0].name = "stream key";
+  cases[0].filter.stream_keys = {1};
+  cases[0].expected = {1, 3, 5, 7, 9};
+  cases[1].name = "frame range";
+  cases[1].filter.min_frame = 3;
+  cases[1].filter.max_frame = 5;
+  cases[1].expected = {3, 4, 5};
+  cases[2].name = "event time";
+  cases[2].filter.min_event_time_ns = 7000;
+  cases[2].expected = {7, 8, 9};
+  cases[3].name = "sampling";
+  cases[3].filter.sample_every = 4;
+  cases[3].expected = {0, 4, 8};
+  cases[4].name = "device";
+  cases[4].filter.devices = {"cam1"};
+  cases[4].expected = {6};
+  for (const Case& c : cases) {
+    INFO(c.name);
+    fe_test::ScratchDir dir;
+    rec::RecordingPolicy policy;
+    policy.directory = dir.path();
+    rec::RecordingPoint edge = fe_test::point(PointKind::Edge, RecordLevel::HeaderOnly);
+    edge.edge = "input:in->pass.in";
+    policy.points = {edge};
+    policy.filter = c.filter;
+    auto recorder = fe_test::make_recorder(policy);
+    {
+      fe::EngineOptions options;
+      options.hooks.packet_tap = recorder->tap();
+      const auto engine = fe_test::make_engine(std::move(options));
+      fe::SingleShotRequest request = packets_request(pool, 0, 10);
+      REQUIRE(request.inputs["in"][6].metadata().set_string("device", "cam1").ok());
+      REQUIRE(engine->run_single_shot(graph, std::move(request)).ok());
+    }
+    REQUIRE(recorder->stop().ok());
+    const auto reader = fe_test::open_recording(policy.directory);
+    CHECK(frames(fe_test::data_packets(fe_test::read_entries(*reader))) == c.expected);
+    const rec::RecorderStats stats = recorder->stats();
+    CHECK(stats.packets_filtered + stats.packets_sampled_out == 10 - c.expected.size());
+  }
+}
+
+TEST_CASE("a trigger writes the pre-window ring and records the post-window (FR-REC-004)") {
+  fe::NodeRegistry registry;
+  const fe::GraphRevision graph = fe_test::fan_graph(registry);
+  // The ring keeps the payloads of the packets it holds.
+  const fe::BufferPool pool = fe_test::make_pool(64, 32);
+  fe_test::ScratchDir dir;
+  fe_test::FakeClock clock;
+  rec::RecordingPolicy policy;
+  policy.directory = dir.path();
+  rec::RecordingPoint edge = fe_test::point(PointKind::Edge, RecordLevel::FullPayload);
+  edge.edge = "input:in->pass.in";
+  policy.points = {edge};
+  policy.mode = rec::RecordMode::Triggered;
+  policy.trigger.pre_window_ns = 300;
+  policy.trigger.post_window_ns = 200;
+  policy.record_control = false;
+  rec::RecorderOptions options;
+  options.clock = clock.function();
+  auto recorder = fe_test::make_recorder(policy, options);
+  constexpr std::int64_t kBase = 1'000'000;
+  {
+    fe::EngineOptions engine_options;
+    engine_options.hooks.packet_tap = recorder->tap();
+    const auto engine = fe_test::make_engine(std::move(engine_options));
+    for (std::uint64_t t = 0; t < 20; ++t) {
+      clock.set(kBase + static_cast<std::int64_t>(t) * 100);
+      REQUIRE(engine->run_single_shot(graph, packets_request(pool, t, 1, 16)).ok());
+      if (t == 9) {
+        clock.set(kBase + 950);
+        REQUIRE(recorder->trigger("manual").ok());
+      }
+    }
+  }
+  const rec::RecorderStats stats = recorder->stats();
+  CHECK(stats.triggers == 1);
+  CHECK(stats.ring_packets > 0);  // packets after the post-window wait in the ring
+  REQUIRE(recorder->stop().ok());
+  CHECK(recorder->trigger("late").code() == fe::StatusCode::FailedPrecondition);
+
+  const auto reader = fe_test::open_recording(policy.directory);
+  const std::vector<rec::RecordingEntry> entries = fe_test::read_entries(*reader);
+  // Pre-window [650, 950]: frames 7, 8, 9; post-window (950, 1150]: frames 10, 11.
+  CHECK(frames(fe_test::data_packets(entries)) == std::vector<std::uint64_t>{7, 8, 9, 10, 11});
+  REQUIRE(count_kind(entries, EntryKind::Trigger) == 1);
+  for (const rec::RecordingEntry& entry : entries) {
+    if (entry.kind == EntryKind::Trigger) {
+      CHECK(entry.trigger.reason == "manual");
+      CHECK(entry.trigger.window_from_ns == kBase + 650);
+      CHECK(entry.trigger.window_to_ns == kBase + 1150);
+    } else if (entry.kind == EntryKind::Packet) {
+      CHECK(entry.time_ns ==
+            kBase + static_cast<std::int64_t>(entry.packet.packet->header().sequence) * 100);
+      CHECK(entry.packet.packet->payload_count() == 1);
+    }
+  }
+}
+
+TEST_CASE("an error event of the engine triggers the recording (anomaly trigger)") {
+  fe::NodeRegistry registry;
+  fe_test::NodeHooks fail;
+  fail.process = [](fe::ProcessContext& ctx) {
+    if (ctx.input(0)->header().sequence == 5) {
+      return fe::Status(fe::StatusCode::DataLoss, "frame 5 is broken");
+    }
+    return fe::Status();
+  };
+  fe_test::add_type(registry, fe_test::describe("t.check", {"in"}, {}), fail);
+  fe::GraphBuilder builder("checked", registry);
+  builder.add_node("check", "t.check").add_input("in", {"check", "in"});
+  const fe::GraphRevision graph = fe_test::build(builder);
+  const fe::BufferPool pool = fe_test::make_pool(64, 4);
+  fe_test::ScratchDir dir;
+  fe_test::FakeClock clock;
+  rec::RecordingPolicy policy;
+  policy.directory = dir.path();
+  rec::RecordingPoint edge = fe_test::point(PointKind::Edge, RecordLevel::HeaderOnly);
+  edge.edge = "input:in->check.in";
+  policy.points = {edge};
+  policy.mode = rec::RecordMode::Triggered;
+  policy.trigger.pre_window_ns = 300;
+  policy.trigger.post_window_ns = 200;
+  policy.trigger.error_codes = {fe::StatusCode::DataLoss};
+  policy.record_control = false;
+  rec::RecorderOptions options;
+  options.clock = clock.function();
+  auto recorder = fe_test::make_recorder(policy, options);
+  constexpr std::int64_t kBase = 1'000'000;
+  {
+    fe::EngineOptions engine_options;
+    engine_options.hooks.packet_tap = recorder->tap();
+    const auto engine = fe_test::make_engine(std::move(engine_options));
+    REQUIRE(recorder->attach(*engine).ok());
+    CHECK(recorder->attach(*engine).code() == fe::StatusCode::FailedPrecondition);
+    for (std::uint64_t t = 0; t < 10; ++t) {
+      clock.set(kBase + static_cast<std::int64_t>(t) * 100);
+      const bool ok = engine->run_single_shot(graph, packets_request(pool, t, 1)).ok();
+      CHECK(ok == (t != 5));
+      if (t == 5) {
+        REQUIRE(fe_test::eventually([&] { return recorder->stats().triggers >= 1; }));
+        // Let the pump settle every event of the failure before the clock moves on.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+    }
+  }
+  REQUIRE(recorder->stop().ok());
+  const auto reader = fe_test::open_recording(policy.directory);
+  const std::vector<rec::RecordingEntry> entries = fe_test::read_entries(*reader);
+  // Pre-window [200, 500]: frames 2..5; post-window (500, 700]: frames 6, 7.
+  CHECK(frames(fe_test::data_packets(entries)) == std::vector<std::uint64_t>{2, 3, 4, 5, 6, 7});
+  bool found = false;
+  for (const rec::RecordingEntry& entry : entries) {
+    if (entry.kind == EntryKind::Trigger) {
+      found = true;
+      CHECK(entry.trigger.reason.find("frame 5 is broken") != std::string::npos);
+    }
+  }
+  CHECK(found);
+}
+
+TEST_CASE("timeline, config epoch timeline, artifact manifests and phase points of a Run Plan") {
+  fe::NodeRegistry registry;
+  fe_test::ScratchDir dir;
+  const fe::BufferPool pool = fe_test::make_pool(256, 8);
+  fe_test::add_emitter_type(registry, "t.emit", [&pool](fe::ProcessContext& ctx) {
+    FE_RETURN_IF_ERROR(
+        ctx.phase().publish_artifact("blob", fe::BufferView(fe_test::make_filled(pool, 64))));
+    FE_RETURN_IF_ERROR(ctx.emit(0, fe_test::seq_packet(1)));
+    return ctx.emit(0, fe_test::seq_packet(2));
+  });
+  fe::PhaseOptions main;
+  main.artifacts = {{"blob", "test.blob", 1, fe::StorageDomain::Memory, true}};
+  fe::RunPlanBuilder builder("plan");
+  builder.set_phase(fe::PhaseKind::Main, fe_test::emitter_graph(registry, "main", "t.emit"), main);
+  const fe::RunPlan plan = fe_test::build_plan(builder);
+
+  rec::RecordingPolicy policy;
+  policy.directory = dir.path() + "/rec";
+  rec::RecordingPoint phase_packets = fe_test::point(PointKind::Phase, RecordLevel::HeaderOnly);
+  rec::RecordingPoint finalize_packets = phase_packets;
+  finalize_packets.phase = fe::PhaseKind::Finalize;
+  rec::RecordingPoint manifest = fe_test::point(PointKind::Phase, RecordLevel::ArtifactManifest);
+  rec::RecordingPoint timeline = fe_test::point(PointKind::Run, RecordLevel::Timeline);
+  policy.points = {phase_packets, finalize_packets, manifest, timeline};
+  policy.user_metadata = {{"random_seed", "42"}};
+  CountingSink forwarded;
+  rec::RecorderOptions options;
+  options.forward_log_sink = &forwarded;
+  auto recorder = fe_test::make_recorder(policy, options);
+  REQUIRE(recorder->describe(plan).ok());
+  {
+    fe::EngineOptions engine_options = fe_test::artifact_engine(dir);
+    engine_options.hooks.packet_tap = recorder->tap();
+    engine_options.hooks.log_sink = recorder->log_sink();
+    const auto engine = fe_test::make_engine(std::move(engine_options));
+    REQUIRE(recorder->attach(*engine).ok());
+    CHECK(fe_test::run_to_end(*engine, plan).outcome == fe::RunOutcome::Succeeded);
+
+    // A config commit is recorded with or without a Timeline point.
+    fe_test::ConfigProbe probe;
+    fe::NodeRegistry config_registry;
+    fe_test::register_config_types(config_registry, probe);
+    auto instance = fe_test::instantiate(*engine, fe_test::chain_graph(config_registry));
+    REQUIRE(instance->commit_config(fe_test::gains(1, 2, 3, fe::EffectBoundary::NextPacket)).ok());
+
+    fe::LogRecord record;
+    record.level = fe::LogLevel::Warn;
+    record.component = "test";
+    record.message = "custom log line";
+    record.graph = "main";
+    recorder->log_sink()->write(record);
+    REQUIRE(fe_test::eventually([&] { return recorder->stats().timeline_recorded >= 4; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  REQUIRE(recorder->stop().ok());
+  CHECK(forwarded.count.load() >= 1);
+
+  const auto reader = fe_test::open_recording(policy.directory);
+  const rec::RecordingInfo& info = reader->info();
+  const std::vector<rec::RecordingEntry> entries = fe_test::read_entries(*reader);
+
+  // Phase point: the Main phase's packets.
+  const std::uint32_t phase_channel = fe_test::channel_of(info, 0);
+  REQUIRE(phase_channel != 0);
+  REQUIRE(info.channel(phase_channel)->phase.has_value());
+  CHECK(*info.channel(phase_channel)->phase == fe::PhaseKind::Main);
+  CHECK(info.channel(phase_channel)->plan_run_id != 0);
+  CHECK(frames(fe_test::data_packets(entries, phase_channel)) == std::vector<std::uint64_t>{1, 2});
+  CHECK(fe_test::channel_of(info, 1) == 0);  // no Finalize phase
+
+  // Artifact manifest.
+  REQUIRE(count_kind(entries, EntryKind::Artifact) == 1);
+  for (const rec::RecordingEntry& entry : entries) {
+    if (entry.kind == EntryKind::Artifact) {
+      CHECK(entry.artifact.name == "blob");
+      CHECK(entry.artifact.phase == fe::PhaseKind::Main);
+      CHECK(entry.artifact.size == 64);
+      CHECK(entry.artifact.producer_node == "emit");
+    }
+  }
+
+  // Timeline: Run Plan audit, run states, the config commit and the log line.
+  bool run_finished = false;
+  bool committed = false;
+  bool logged = false;
+  bool run_state = false;
+  for (const rec::RecordingEntry& entry : entries) {
+    if (entry.kind != EntryKind::Timeline) {
+      continue;
+    }
+    const rec::TimelineEntry& item = entry.timeline;
+    for (const auto& [key, value] : item.details) {
+      run_finished = run_finished || (key == "run_event" && value == "RunFinished");
+      committed = committed || (key == "config.epoch" && value == "2");
+    }
+    run_state = run_state || item.event.kind == fe::EventKind::RunStateChanged;
+    logged = logged || (item.log && item.event.message == "custom log line" &&
+                        item.event.severity == fe::LogLevel::Warn);
+  }
+  CHECK(run_finished);
+  CHECK(committed);
+  CHECK(logged);
+  CHECK(run_state);
+
+  // Consistency metadata (FR-REC-006, NFR-DET-001).
+  CHECK(info.format_major == rec::kFormatMajor);
+  CHECK(!info.metadata_value("fe.engine.version").empty());
+  CHECK(!info.metadata_value("fe.platform").empty());
+  CHECK(!info.metadata_value("fe.arch").empty());
+  CHECK(!info.metadata_value("fe.compiler").empty());
+  CHECK(!info.metadata_value("fe.recording.id").empty());
+  CHECK(info.metadata_value("fe.policy.point.3") == "Run Timeline");
+  CHECK(info.metadata_value("random_seed") == "42");
+  REQUIRE(info.plans.size() == 1);
+  CHECK(info.plans[0].name == "plan");
+  CHECK(info.plans[0].revision == plan.revision());
+  REQUIRE(info.plans[0].phases.size() == 1);
+  CHECK(info.plans[0].phases[0].graph == "main");
+  const auto main_graph = std::find_if(info.graphs.begin(), info.graphs.end(),
+                                       [](const auto& g) { return g.name == "main"; });
+  REQUIRE(main_graph != info.graphs.end());
+  REQUIRE(main_graph->nodes.size() == 1);
+  CHECK(main_graph->nodes[0].type_id == "t.emit");
+  CHECK(main_graph->nodes[0].version == fe::SemVer{1, 0, 0});
+  CHECK(main_graph->nodes[0].implementation_version == "test");
+  REQUIRE(main_graph->nodes[0].outputs.size() == 1);
+  CHECK(main_graph->nodes[0].outputs[0].data_type == "test.frame");
+  CHECK(main_graph->edges.size() == 1);
+  CHECK(!info.clock_syncs.empty());
+  REQUIRE(info.segments.size() == 1);
+  CHECK(info.segments[0].complete);
+  CHECK(!info.truncated);
+  CHECK(info.statistic("artifacts_recorded") == 1);
+}
+
+TEST_CASE("the reader seeks by time and sequence and reads one channel") {
+  fe::NodeRegistry registry;
+  const fe::GraphRevision graph = fe_test::fan_graph(registry);
+  const fe::BufferPool pool = fe_test::make_pool(64, 4);
+  fe_test::ScratchDir dir;
+  fe_test::FakeClock clock;
+  rec::RecordingPolicy policy;
+  policy.directory = dir.path();
+  rec::RecordingPoint a = fe_test::point(PointKind::Edge, RecordLevel::HeaderOnly);
+  a.edge = "pass.out->a.in";
+  rec::RecordingPoint b = a;
+  b.edge = "pass.out->b.in";
+  policy.points = {a, b};
+  policy.record_control = false;
+  policy.limits.chunk_bytes = 400;  // many chunks
+  rec::RecorderOptions options;
+  options.clock = clock.function();
+  auto recorder = fe_test::make_recorder(policy, options);
+  {
+    fe::EngineOptions engine_options;
+    engine_options.hooks.packet_tap = recorder->tap();
+    const auto engine = fe_test::make_engine(std::move(engine_options));
+    for (std::uint64_t t = 0; t < 40; ++t) {
+      clock.set(static_cast<std::int64_t>(t) * 10);
+      REQUIRE(engine->run_single_shot(graph, packets_request(pool, t, 1)).ok());
+    }
+  }
+  REQUIRE(recorder->stop().ok());
+  const auto reader = fe_test::open_recording(policy.directory);
+  const rec::RecordingInfo& info = reader->info();
+  CHECK(info.chunks.size() > 5);
+  CHECK(info.packets == 80);
+  const std::uint32_t channel_b = fe_test::channel_of(info, 1);
+
+  rec::ReadQuery only_b;
+  only_b.channels = {channel_b};
+  const auto b_entries = fe_test::read_entries(*reader, only_b);
+  CHECK(b_entries.size() == 40);
+
+  rec::RecordingCursor cursor = reader->cursor(only_b);
+  cursor.seek_time(250);
+  rec::RecordingEntry entry;
+  REQUIRE(cursor.next(entry).value());
+  CHECK(entry.time_ns == 250);
+  CHECK(entry.packet.packet->header().sequence == 25);
+  CHECK(entry.packet.channel == channel_b);
+
+  const std::uint64_t target = b_entries[30].sequence;
+  cursor.seek_sequence(target);
+  REQUIRE(cursor.next(entry).value());
+  CHECK(entry.sequence == target);
+  CHECK(entry.packet.packet->header().sequence == 30);
+  std::size_t rest = 1;
+  while (cursor.next(entry).value()) {
+    ++rest;
+  }
+  CHECK(rest == 10);
+
+  rec::ReadQuery window;
+  window.from_time_ns = 100;
+  window.to_time_ns = 190;
+  CHECK(fe_test::read_entries(*reader, window).size() == 20);  // 10 frames x 2 channels
+}
+
+TEST_CASE("a recording cut off mid-write is readable up to the last complete chunk") {
+  fe::NodeRegistry registry;
+  const fe::GraphRevision graph = fe_test::fan_graph(registry);
+  const fe::BufferPool pool = fe_test::make_pool(256, 64);
+  fe_test::ScratchDir dir;
+  rec::RecordingPolicy policy;
+  policy.directory = dir.path() + "/rec";
+  rec::RecordingPoint edge = fe_test::point(PointKind::Edge, RecordLevel::FullPayload);
+  edge.edge = "input:in->pass.in";
+  policy.points = {edge};
+  policy.limits.chunk_bytes = 1024;
+  auto recorder = fe_test::make_recorder(policy);
+  {
+    fe::EngineOptions options;
+    options.hooks.packet_tap = recorder->tap();
+    const auto engine = fe_test::make_engine(std::move(options));
+    for (std::uint64_t i = 0; i < 6; ++i) {
+      REQUIRE(engine->run_single_shot(graph, packets_request(pool, i * 10, 10, 200)).ok());
+    }
+  }
+  REQUIRE(recorder->stop().ok());
+  const auto full = fe_test::open_recording(policy.directory);
+  REQUIRE(full->info().segments.size() == 1);
+  const std::string segment = full->info().segments[0].path;
+  const std::vector<rec::ChunkInfo> chunks = full->info().chunks;
+  REQUIRE(chunks.size() > 6);
+  const std::string bytes = fe_test::read_file(segment);
+
+  const auto packets_before = [&](std::size_t chunk) {
+    std::uint64_t packets = 0;
+    for (std::size_t i = 0; i < chunk; ++i) {
+      packets += chunks[i].packets;
+    }
+    return packets;
+  };
+  struct Cut {
+    const char* name;
+    std::string content;
+    std::size_t complete_chunks;
+  };
+  std::vector<Cut> cuts;
+  cuts.push_back({"inside chunk 5", bytes.substr(0, chunks[5].offset + 40), 5});
+  cuts.push_back({"at chunk 5", bytes.substr(0, chunks[5].offset), 5});
+  cuts.push_back({"inside the footer", bytes.substr(0, bytes.size() - 10), chunks.size()});
+  std::string corrupted = bytes;
+  corrupted[chunks[3].offset + 60] = static_cast<char>(corrupted[chunks[3].offset + 60] ^ 0x1);
+  // A crash leaves no footer: the scan stops at the damaged chunk.
+  cuts.push_back({"corrupt chunk 3", corrupted.substr(0, bytes.size() - 10), 3});
+  for (const Cut& cut : cuts) {
+    INFO(cut.name);
+    const std::string path = dir.path() + "/cut.ferec";
+    fe_test::write_file(path, cut.content);
+    const auto reader = fe_test::open_recording(path);
+    const rec::RecordingInfo& info = reader->info();
+    CHECK(info.truncated);
+    CHECK(!info.segments[0].complete);
+    CHECK(!info.segments[0].truncation.empty());
+    CHECK(info.chunks.size() == cut.complete_chunks);
+    CHECK(info.channels.size() == 1);
+    CHECK(info.graphs.size() == 1);
+    const auto entries = fe_test::read_entries(*reader);
+    std::uint64_t packets = 0;
+    for (const rec::RecordingEntry& e : entries) {
+      packets += e.kind == EntryKind::Packet ? 1 : 0;
+    }
+    CHECK(packets == packets_before(cut.complete_chunks));
+  }
+  // A closed segment is read through its index: the damage shows when the chunk is read.
+  const std::string damaged = dir.path() + "/damaged.ferec";
+  fe_test::write_file(damaged, corrupted);
+  const auto closed = fe_test::open_recording(damaged);
+  CHECK(!closed->info().truncated);
+  CHECK(closed->read_all().status().code() == fe::StatusCode::DataLoss);
+  // Not a recording / unsupported version.
+  const std::string junk = dir.path() + "/junk.ferec";
+  fe_test::write_file(junk, "definitely not a recording");
+  CHECK(rec::RecordingReader::open(junk).status().code() == fe::StatusCode::InvalidArgument);
+  std::string future = bytes;
+  future[8] = 9;  // major version 9
+  fe_test::write_file(junk, future);
+  CHECK(rec::RecordingReader::open(junk).status().code() == fe::StatusCode::FailedPrecondition);
+  CHECK(rec::RecordingReader::open(dir.path() + "/missing").status().code() ==
+        fe::StatusCode::NotFound);
+}
+
+TEST_CASE("chunk codecs are pluggable and required for reading") {
+  fe::NodeRegistry registry;
+  const fe::GraphRevision graph = fe_test::fan_graph(registry);
+  const fe::BufferPool pool = fe_test::make_pool(64, 4);
+  fe_test::ScratchDir dir;
+  auto codec = std::make_shared<XorCodec>();
+  rec::RecordingPolicy policy;
+  policy.directory = dir.path();
+  rec::RecordingPoint edge = fe_test::point(PointKind::Edge, RecordLevel::FullPayload);
+  edge.edge = "input:in->pass.in";
+  policy.points = {edge};
+  policy.compression = codec;
+  auto recorder = fe_test::make_recorder(policy);
+  {
+    fe::EngineOptions options;
+    options.hooks.packet_tap = recorder->tap();
+    const auto engine = fe_test::make_engine(std::move(options));
+    REQUIRE(engine->run_single_shot(graph, packets_request(pool, 0, 4, 32)).ok());
+  }
+  REQUIRE(recorder->stop().ok());
+  const auto plain = fe_test::open_recording(dir.path());
+  CHECK(plain->info().metadata_value("fe.policy.compression") == "test-xor");
+  REQUIRE(!plain->info().chunks.empty());
+  CHECK(plain->info().chunks[0].compression == 2000);
+  CHECK(plain->read_all().status().code() == fe::StatusCode::FailedPrecondition);
+  rec::ReaderOptions options;
+  options.codecs = {codec};
+  const auto decoded = fe_test::open_recording(dir.path(), options);
+  CHECK(fe_test::data_packets(fe_test::read_entries(*decoded)).size() == 4);
+}
+
+TEST_CASE("policy validation") {
+  rec::RecordingPolicy policy;
+  CHECK(rec::validate_policy(policy).code() == fe::StatusCode::InvalidArgument);  // directory
+  policy.directory = "somewhere";
+  CHECK(rec::validate_policy(policy).code() == fe::StatusCode::InvalidArgument);  // no point
+  policy.points = {fe_test::point(PointKind::Edge, RecordLevel::Timeline)};
+  CHECK(rec::validate_policy(policy).message().find("Phase or Run") != std::string::npos);
+  policy.points = {fe_test::point(PointKind::OutputPort, RecordLevel::HeaderOnly)};
+  CHECK(rec::validate_policy(policy).message().find("node and a port") != std::string::npos);
+  policy.points = {fe_test::point(PointKind::Run, RecordLevel::HeaderOnly)};
+  CHECK(rec::validate_policy(policy).ok());
+  policy.filter.sample_every = 0;
+  CHECK(!rec::validate_policy(policy).ok());
+  policy.filter.sample_every = 1;
+  policy.limits.segment_bytes = 100;
+  CHECK(!rec::validate_policy(policy).ok());
+  policy.limits.segment_bytes = 1 << 20;
+  policy.user_metadata = {{"fe.engine.version", "spoofed"}};
+  CHECK(!rec::validate_policy(policy).ok());
+  policy.user_metadata.clear();
+  policy.trigger.pre_window_ns = -1;
+  CHECK(!rec::validate_policy(policy).ok());
+}

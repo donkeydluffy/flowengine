@@ -3,8 +3,12 @@
 #pragma once
 
 #include <memory>
+#include <string>
 
+#include "flowengine/buffer.h"
 #include "flowengine/engine.h"
+#include "flowengine/hooks.h"
+#include "flowengine/status.h"
 
 namespace fe::detail {
 
@@ -15,5 +19,9 @@ struct EngineAccess {
   // outlives the engine while a holder keeps it, discarding events once the engine is gone).
   static std::shared_ptr<EventBus> events(const Engine& engine);
 };
+
+// A pool for payloads restored from files (spilled packets, recordings): size classes up
+// to 256 MiB per payload, blocks allocated lazily.
+Result<BufferPool> restore_pool(std::string name, const RuntimeHooks& hooks);
 
 }  // namespace fe::detail
