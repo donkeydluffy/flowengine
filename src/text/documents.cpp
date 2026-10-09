@@ -102,6 +102,7 @@ LifecycleTimeouts decode_lifecycle(Decoder& decoder, const JsonValue* value,
   t.start_ns = in.int64("startNs", 0);
   t.flush_ns = in.int64("flushNs", 0);
   t.stop_ns = in.int64("stopNs", 0);
+  t.freeze_ns = in.int64("freezeNs", 0);
   t.action = in.enumeration("action", TimeoutAction::Fail, kTimeoutActions);
   in.finish();
   return t;
@@ -117,6 +118,7 @@ JsonValue encode_lifecycle(const LifecycleTimeouts& t, bool all) {
   out.put_if("startNs", JsonValue::integer(t.start_ns), t.start_ns != 0);
   out.put_if("flushNs", JsonValue::integer(t.flush_ns), t.flush_ns != 0);
   out.put_if("stopNs", JsonValue::integer(t.stop_ns), t.stop_ns != 0);
+  out.put_if("freezeNs", JsonValue::integer(t.freeze_ns), t.freeze_ns != 0);
   out.put_if("action", name_of(kTimeoutActions, t.action), t.action != TimeoutAction::Fail);
   return out.take();
 }
@@ -306,6 +308,7 @@ JsonValue encode_phase_options(const PhaseOptions& o, bool all) {
   out.put_if("skipIf", encode_conditions(o.skip_if, all), !o.skip_if.empty());
   out.put_if("cleanupTrigger", name_of(kCleanupTriggers, o.cleanup_trigger),
              o.cleanup_trigger != base.cleanup_trigger);
+  out.put_if("freeze", JsonValue::boolean(o.freeze), o.freeze != base.freeze);
   return out.take();
 }
 
@@ -361,6 +364,7 @@ PhaseOptions decode_phase_options(Decoder& decoder, const JsonValue* value,
   o.repeatable = in.boolean("repeatable", o.repeatable);
   decode_declarations(in, o);
   o.cleanup_trigger = in.enumeration("cleanupTrigger", o.cleanup_trigger, kCleanupTriggers);
+  o.freeze = in.boolean("freeze", o.freeze);
   in.finish();
   return o;
 }
