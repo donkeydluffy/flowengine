@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Fail if a public header under include/ includes anything other than C++ standard
-library headers or other flowengine/ headers (PRD §19, NFR-MAINT-001).
+library headers or other flowengine/ headers (PRD §19, NFR-MAINT-001), or if a core header
+(include/flowengine/*.h) includes a header of an optional module (flowengine/<module>/...):
+the core must build without them (FR-DEP-001).
 
 Usage: check_public_headers.py [include_dir]   (default: <repo>/include)
 Requires only the Python 3 standard library.
@@ -47,6 +49,15 @@ def check_file(path: pathlib.Path, include_root: pathlib.Path) -> list[str]:
         if system_header is not None:
             if system_header not in STANDARD_HEADERS:
                 errors.append(f"{rel}:{lineno}: <{system_header}> is not a C++ standard header")
+            continue
+        if (
+            path.parent.resolve() == flowengine_root
+            and quoted_header.startswith("flowengine/")
+            and quoted_header.count("/") > 1
+        ):
+            errors.append(
+                f'{rel}:{lineno}: core header includes optional module header "{quoted_header}"'
+            )
             continue
         target = (include_root / quoted_header).resolve()
         if not quoted_header.startswith("flowengine/") or not target.is_relative_to(
