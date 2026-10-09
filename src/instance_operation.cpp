@@ -2,6 +2,7 @@
 // (flowengine/operation.h, FR-OP-001..003).
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -19,6 +20,7 @@
 #include "internal/clock.h"
 #include "internal/config_resolve.h"
 #include "internal/instance.h"
+#include "internal/log_context.h"
 
 namespace fe {
 namespace detail {
@@ -85,6 +87,9 @@ Result<OperationRecord> InstanceCore::invoke_operation(const OperationRequest& r
     call->config = node.config;
     run_id = run_active_ ? run_id_ : 0;
   }
+  call->instance = this;
+  call->node = index;
+  call->run_id = run_id;
 
   OperationRecord record;
   const std::string dedupe_key = request.idempotency_key.empty()
@@ -126,7 +131,8 @@ Result<OperationRecord> InstanceCore::invoke_operation(const OperationRequest& r
   log(LogLevel::Info, "operation",
       "#" + std::to_string(record.id) + " " + node.id + "." + spec->id + " invoked by '" +
           request.caller + "' run " + std::to_string(run_id) + " args{" + record.param_summary +
-          "} digest " + record.param_digest);
+          "} digest " + record.param_digest,
+      log_context(index, run_id));
 
   const std::uint64_t id = record.id;
   Node* target = node.node.get();
@@ -148,7 +154,8 @@ Result<OperationRecord> InstanceCore::invoke_operation(const OperationRequest& r
     log(status.ok() ? LogLevel::Info : LogLevel::Warn, "operation",
         "#" + std::to_string(id) + " " + done.node + "." + done.operation + " " +
             std::string(operation_state_name(done.state)) +
-            (status.ok() ? std::string() : ": " + done.status.message()));
+            (status.ok() ? std::string() : ": " + done.status.message()),
+        log_context(call->node, call->run_id));
     return done;
   };
   if (spec->mode == OperationMode::Sync) {
@@ -274,7 +281,14 @@ void OperationContext::log(LogLevel level, std::string_view message) const noexc
   record.level = level;
   record.component = call_->instance_id;
   record.message = message;
-  call_->hooks->log_sink_or_default().write(record);
+  if (call_->instance == nullptr) {
+    call_->hooks->log_sink_or_default().write(record);
+    return;
+  }
+  detail::LogContext context = call_->instance->log_context(call_->node, call_->run_id);
+  context.config_epoch = call_->config != nullptr ? call_->config->epoch : 0;
+  context.apply(record);
+  call_->instance->write_log(record);
 }
 
 Status Node::invoke(OperationContext& ctx) {

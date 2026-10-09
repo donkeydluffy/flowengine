@@ -338,10 +338,13 @@ Result<CheckpointInfo> InstanceCore::checkpoint(const CheckpointRequest& request
     return Status(status.code(), "graph '" + graph_.name() + "': checkpoint '" + name +
                                      "' could not be written: " + status.message());
   }
+  LogContext context = log_context(kNoIndex, info.run_id);
+  context.config_epoch = info.config_epoch;
   log(LogLevel::Info, graph_.name(),
       "checkpoint '" + name + "' #" + std::to_string(info.id) + " committed at '" + info.location +
           "' (barrier " + std::to_string(info.barrier_id) + ", config epoch " +
-          std::to_string(info.config_epoch) + ")");
+          std::to_string(info.config_epoch) + ")",
+      context);
   return info;
 }
 
@@ -459,6 +462,7 @@ Status InstanceCore::prepare_freeze_members(FreezeBuild& pending) {
     NodeRuntime& node = *nodes_[n];
     FE_RETURN_IF_ERROR(freeze_call(n, "prepare_freeze", [&] {
       FreezeContext ctx(node.id, environment_.hooks, services_.get(), node.config, &pending.point);
+      ContextAccess::attach(ctx, this);
       return node.node->prepare_freeze(ctx);
     }));
     pending.ready.push_back(n);
@@ -473,6 +477,7 @@ Status InstanceCore::write_freeze_snapshot(FreezeBuild& pending) {
     FE_RETURN_IF_ERROR(freeze_call(n, "snapshot", [&] {
       SnapshotWriter writer(pending.snapshot, n, store_, state_namespace(n, snapshot.run_id));
       SnapshotContext ctx(node.id, environment_.hooks, services_.get(), node.config, &writer);
+      ContextAccess::attach(ctx, this);
       return node.node->snapshot(ctx);
     }));
   }
@@ -511,6 +516,7 @@ Status InstanceCore::export_freeze_members(FreezeBuild& pending) {
     FE_RETURN_IF_ERROR(freeze_call(n, "export_artifact", [&] {
       ArtifactContext ctx(node.id, environment_.hooks, services_.get(), node.config,
                           &pending.point);
+      ContextAccess::attach(ctx, this);
       return node.node->export_artifact(ctx);
     }));
   }
@@ -540,10 +546,13 @@ Status InstanceCore::freeze() {
   }
   if (status.ok()) {
     services.end_freeze(status);
+    LogContext context = log_context(kNoIndex, 0);
+    context.config_epoch = pending.point.config_epoch;
     log(LogLevel::Info, graph_.name(),
         "Finalize freeze at barrier " + std::to_string(pending.point.barrier_id) + ": " +
             std::to_string(pending.members.size()) + " participant(s) frozen, State Snapshot at '" +
-            pending.point.snapshot_location + "'");
+            pending.point.snapshot_location + "'",
+        context);
     return status;
   }
   // Abort: the Ready participants roll back and the snapshot records go; the exports are
@@ -551,6 +560,7 @@ Status InstanceCore::freeze() {
   for (auto it = pending.ready.rbegin(); it != pending.ready.rend(); ++it) {
     NodeRuntime& node = *nodes_[*it];
     FreezeContext ctx(node.id, environment_.hooks, services_.get(), node.config, &pending.point);
+    ContextAccess::attach(ctx, this);
     node.node->abort_freeze(ctx);
   }
   if (pending.snapshot != nullptr) {

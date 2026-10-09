@@ -279,8 +279,10 @@ struct NodeConfig {
 };
 
 namespace detail {
+class InstanceCore;
 class RestoreView;
 class SnapshotWriter;
+struct ContextAccess;
 }  // namespace detail
 
 // Context for lifecycle calls other than process/flush.
@@ -296,7 +298,8 @@ class LifecycleContext {
   std::string_view instance_id() const noexcept { return instance_id_; }
   // Engine services; use hooks().allocator etc. when creating pools in prepare().
   const RuntimeHooks& hooks() const noexcept { return *hooks_; }
-  // Writes to the engine's log sink with the instance ID as component.
+  // Writes to the engine's log sink with the instance ID as component, and the graph,
+  // node, Run, phase and Config Epoch as context (LogRecord).
   void log(LogLevel level, std::string_view message) const noexcept;
   // The Run Plan phase this graph instance executes (invalid outside of a Run).
   PhaseContext phase() const noexcept;
@@ -304,10 +307,15 @@ class LifecycleContext {
   const ConfigSnapshot& config() const noexcept;
 
  private:
+  friend struct detail::ContextAccess;
+
   std::string_view instance_id_;
   const RuntimeHooks* hooks_;
   detail::PhaseServices* phase_;
   std::shared_ptr<const ConfigSnapshot> config_;
+  // The graph instance that made the call (set by the engine; null for a context built
+  // elsewhere, e.g. by a node test harness).
+  const detail::InstanceCore* instance_ = nullptr;
 };
 
 // Passed to initialize_state: an empty start, or the restore of a checkpoint
@@ -386,7 +394,6 @@ class ArtifactContext : public FreezeContext {
 
 namespace detail {
 class ActivationState;
-struct ContextAccess;
 }  // namespace detail
 
 class AsyncCompletion;

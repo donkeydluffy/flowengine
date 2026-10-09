@@ -28,6 +28,7 @@
 #include "internal/config_resolve.h"
 #include "internal/engine_core.h"
 #include "internal/instance.h"
+#include "internal/log_context.h"
 #include "internal/phase_services.h"
 #include "internal/run_core.h"
 
@@ -350,6 +351,15 @@ void RunCore::flush_deferred() {
     record.component = "run";
     record.message = message;
     record.code = event.error.code();
+    LogContext context;
+    context.plan_run_id = event.run_id;
+    context.phase = event.phase;
+    if (event.phase.has_value()) {
+      if (const PhasePlan* phase = plan_.phase(*event.phase)) {
+        context.graph = phase->graph.name();
+      }
+    }
+    context.apply(record);
     engine_->environment().hooks.log_sink_or_default().write(record);
     if (request_.on_event) {
       request_.on_event(event);

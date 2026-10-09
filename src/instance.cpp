@@ -402,6 +402,7 @@ Status InstanceCore::run_lifecycle_setup() {
   FE_RETURN_IF_ERROR(each("prepare", [this](std::size_t n, NodeRuntime& node) {
     return call_node(n, "prepare", node.options.lifecycle.prepare_ns, [this, &node] {
       LifecycleContext ctx(node.id, environment_.hooks, services_.get(), node.config);
+      ContextAccess::attach(ctx, this);
       return node.node->prepare(ctx);
     });
   }));
@@ -410,6 +411,7 @@ Status InstanceCore::run_lifecycle_setup() {
                      [this, &node] {
                        InitializeStateContext ctx(node.id, environment_.hooks, services_.get(),
                                                   node.config, &node.restore);
+                       ContextAccess::attach(ctx, this);
                        return node.node->initialize_state(ctx);
                      });
   }));
@@ -420,6 +422,7 @@ Status InstanceCore::run_lifecycle_setup() {
   return each("warmup", [this](std::size_t n, NodeRuntime& node) {
     return call_node(n, "warmup", node.options.lifecycle.warmup_ns, [this, &node] {
       LifecycleContext ctx(node.id, environment_.hooks, services_.get(), node.config);
+      ContextAccess::attach(ctx, this);
       return node.node->warmup(ctx);
     });
   });
@@ -922,6 +925,7 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state) {
       SnapshotWriter writer(state->checkpoint, state->node, store_,
                             state_namespace(state->node, state->run_id));
       SnapshotContext ctx(runtime.id, environment_.hooks, services_.get(), state->config, &writer);
+      ContextAccess::attach(ctx, this);
       status = node.snapshot(ctx);
     }
   } else {

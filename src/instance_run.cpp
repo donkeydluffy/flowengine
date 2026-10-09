@@ -75,13 +75,33 @@ constexpr std::size_t kMaxBarrierRecords = 256;
 
 // ---- Lifecycle calls ----
 
-void InstanceCore::log(LogLevel level, std::string_view component,
-                       std::string_view message) const noexcept {
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then run id.
+LogContext InstanceCore::log_context(std::size_t node, std::uint64_t run_id) const noexcept {
+  LogContext context;
+  context.graph = graph_.name();
+  context.run_id = run_id;
+  if (services_ != nullptr) {
+    context.plan_run_id = services_->run_id();
+    context.phase = services_->phase();
+  }
+  if (node != kNoIndex) {
+    context.node = nodes_[node]->id;
+  }
+  return context;
+}
+
+void InstanceCore::write_log(const LogRecord& record) const noexcept {
+  environment_.hooks.log_sink_or_default().write(record);
+}
+
+void InstanceCore::log(LogLevel level, std::string_view component, std::string_view message,
+                       const LogContext& context) const noexcept {
   LogRecord record;
   record.level = level;
   record.component = component;
   record.message = message;
-  environment_.hooks.log_sink_or_default().write(record);
+  context.apply(record);
+  write_log(record);
 }
 
 Status InstanceCore::call_node(std::size_t n, std::string_view step, std::int64_t timeout_ns,
@@ -119,7 +139,7 @@ Status InstanceCore::call_node(std::size_t n, std::string_view step, std::int64_
   std::string message = std::string(step) + " took " + milliseconds(elapsed) +
                         ", exceeding its timeout of " + milliseconds(timeout_ns);
   if (nodes_[n]->options.lifecycle.action == TimeoutAction::Warn) {
-    log(LogLevel::Warn, nodes_[n]->id, message);
+    log(LogLevel::Warn, nodes_[n]->id, message, log_context(n, 0));
     return status;
   }
   if (!status.ok()) {
@@ -164,6 +184,7 @@ Status InstanceCore::start_nodes() {
     const Status status =
         call_node(n, "start", node.options.lifecycle.start_ns, [this, &node, &returned] {
           LifecycleContext ctx(node.id, environment_.hooks, services_.get());
+          ContextAccess::attach(ctx, this);
           returned = node.node->start(ctx);
           return returned;
         });
@@ -188,6 +209,7 @@ Status InstanceCore::stop_nodes(StopMode mode) {
     node.started = false;
     const Status status = call_node(n, "stop", node.options.lifecycle.stop_ns, [this, &node, mode] {
       LifecycleContext ctx(node.id, environment_.hooks, services_.get());
+      ContextAccess::attach(ctx, this);
       return node.node->stop(ctx, mode);
     });
     if (!status.ok() && first.ok()) {
@@ -435,9 +457,10 @@ bool InstanceCore::apply_timeouts(std::unique_lock<std::mutex>& lock, std::int64
   if (cancel.empty() && warnings.empty()) {
     return false;
   }
+  const LogContext context = log_context(kNoIndex, run_id_);
   lock.unlock();
   for (const std::string& warning : warnings) {
-    log(LogLevel::Warn, graph_.name(), warning);
+    log(LogLevel::Warn, graph_.name(), warning, context);
   }
   for (const std::size_t n : cancel) {
     nodes_[n]->node->on_cancel();

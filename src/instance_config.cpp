@@ -568,12 +568,14 @@ Status InstanceCore::apply_warm(const ConfigPlan& plan) {
     const std::shared_ptr<const ConfigSnapshot> config = config_of(entry.node);
     Status status = call_node(entry.node, "apply_update", 0, [this, &node, &entry, &config] {
       LifecycleContext ctx(node.id, environment_.hooks, services_.get(), config);
+      ContextAccess::attach(ctx, this);
       return node.node->apply_update(ctx, entry.update);
     });
     if (status.ok()) {
       status =
           call_node(entry.node, "warmup", node.options.lifecycle.warmup_ns, [this, &node, &config] {
             LifecycleContext ctx(node.id, environment_.hooks, services_.get(), config);
+            ContextAccess::attach(ctx, this);
             return node.node->warmup(ctx);
           });
     }
@@ -688,7 +690,9 @@ Result<ConfigCommit> InstanceCore::commit_config(const ConfigTransaction& transa
       }
       text += "}";
     }
-    log(LogLevel::Info, graph_.name(), text);
+    LogContext context = log_context(kNoIndex, 0);
+    context.config_epoch = commit->epoch;
+    log(LogLevel::Info, graph_.name(), text, context);
   }
   return commit;
 }

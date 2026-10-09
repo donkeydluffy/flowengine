@@ -65,6 +65,7 @@
 #include "internal/domain.h"
 #include "internal/edge_queue.h"
 #include "internal/input_group.h"
+#include "internal/log_context.h"
 #include "internal/state_services.h"
 
 namespace fe::detail {
@@ -127,6 +128,10 @@ struct ContextAccess {
   }
   static AsyncCompletion completion(std::shared_ptr<ActivationState> state) noexcept {
     return AsyncCompletion(std::move(state));
+  }
+  // Gives a lifecycle context the log context of the instance making the call.
+  static void attach(LifecycleContext& ctx, const InstanceCore* instance) noexcept {
+    ctx.instance_ = instance;
   }
 };
 
@@ -195,6 +200,11 @@ class OperationCall {
   std::shared_ptr<const ConfigSnapshot> config;
   const RuntimeHooks* hooks = nullptr;
   ParamSet result;
+  // Log context: the invoking instance (which joins its operation threads before it is
+  // destroyed), the node and the graph run active at the invocation (0 when none).
+  const InstanceCore* instance = nullptr;
+  std::size_t node = 0;
+  std::uint64_t run_id = 0;
 };
 
 struct OperationAccess {
@@ -398,6 +408,12 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   bool aborting_locked() const noexcept { return cancelled() && abort_deferred_; }
   const RuntimeHooks& hooks() const noexcept { return environment_.hooks; }
   PhaseServices* phase_services() const noexcept { return services_.get(); }
+  // The instance's log context (graph, and Run Plan Run and phase when it executes one),
+  // plus node `node` (kNoIndex = none) and graph run `run_id`.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then run id.
+  LogContext log_context(std::size_t node, std::uint64_t run_id) const noexcept;
+  // Writes a record to the engine's log sink.
+  void write_log(const LogRecord& record) const noexcept;
   std::string_view instance_id(std::size_t node) const noexcept { return nodes_[node]->id; }
 
  private:
@@ -525,7 +541,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   Status call_node(std::size_t node, std::string_view step, std::int64_t timeout_ns,
                    const std::function<Status()>& call);
   void destroy_nodes_reverse() noexcept;
-  void log(LogLevel level, std::string_view component, std::string_view message) const noexcept;
+  void log(LogLevel level, std::string_view component, std::string_view message,
+           const LogContext& context) const noexcept;
 
   // Run control.
   // Validates graph input names and reserves the instance for a run (lock held).
