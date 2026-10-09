@@ -155,7 +155,8 @@ class Validator {
     const LifecycleTimeouts& timeouts = node.options.lifecycle;
     if (node.options.activation_timeout_ns < 0 || timeouts.configure_ns < 0 ||
         timeouts.prepare_ns < 0 || timeouts.initialize_state_ns < 0 || timeouts.warmup_ns < 0 ||
-        timeouts.start_ns < 0 || timeouts.flush_ns < 0 || timeouts.stop_ns < 0) {
+        timeouts.start_ns < 0 || timeouts.flush_ns < 0 || timeouts.stop_ns < 0 ||
+        timeouts.freeze_ns < 0) {
       return reject_node(node.id, index, GraphCheck::NodeOptions,
                          invalid_argument_error(where + "timeouts must not be negative"));
     }

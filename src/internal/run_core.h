@@ -160,6 +160,8 @@ class RunCore {
   Status deploy_next(PhaseKind next, const PhaseResult& candidate,
                      const std::shared_ptr<const PreparedRunContext>& prepared);
   void rollback(PhaseKind kind, std::uint32_t attempt, PhaseServices& services);
+  // Audit records of the attempt's Finalize freeze (prepared, aborted), if it froze.
+  void report_freeze(PhaseKind kind, std::uint32_t attempt, const PhaseServices& services);
   void discard_deployed();
   // Whether a skip condition of `kind` holds; `why` describes it.
   bool skip_condition_locked(PhaseKind kind, const Overrides* overrides, std::string& why) const;

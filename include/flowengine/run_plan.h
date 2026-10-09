@@ -1,5 +1,5 @@
 // Run Plans and Runs (PRD §7, FR-RUN-001..005, FR-PREP-001..004/006, FR-MAIN-002,
-// FR-FINAL-006, FR-CLEAN-001..003, FR-BIND-001/002).
+// FR-FINAL-001..003/006/007, FR-CLEAN-001..003, FR-BIND-001/002).
 //
 // A RunPlan is a versioned, immutable set of up to four phases, executed in this order:
 //   Prepare   preparation graph; its outputs are validated and committed as an immutable
@@ -48,6 +48,25 @@
 // rolls the attempt back: uncommitted artifacts are dropped, temporary and staged files
 // deleted and registered rollback actions run (reverse order). Prepare is an ordinary
 // graph: its nodes get the normal lifecycle and no nested Prepare is started.
+//
+// Finalize freeze (FR-FINAL-001/002/003, PhaseOptions::freeze on Main): once Main's graph
+// run drained (sources ended or stop_phase(), every node flushed) and before its nodes
+// are stopped, the engine establishes the Finalize Barrier and freezes the participants
+// (the stateful nodes: Checkpointable, Persistent, Keyed, FinalizeCache) at one
+// FreezePoint (barrier, graph revision, Config Epoch, Source Range):
+//   1. PrepareFreeze  Node::prepare_freeze() on every participant, in graph order.
+//   2. Freeze/Commit  once all are Ready: Node::snapshot() on every participant writes the
+//                     State Snapshot (a checkpoint of the participants in the instance's
+//                     state store, restorable with InstanceOptions::restore_from), then
+//                     Node::export_artifact() publishes the participants' typed artifacts.
+// Any failure, a cancel or the phase timeout aborts the freeze: Node::abort_freeze() runs
+// on the participants that were Ready, the State Snapshot is removed, and the Main attempt
+// fails (outcome MainFailed, or Canceled) so its artifacts are discarded: nothing is
+// exported. The exported artifacts commit with Main and reach Finalize only through
+// explicit Artifact bindings; nodes never access each other's objects. Commits publish
+// atomically for every phase (FR-FINAL-007): outputs are candidates in a temporary area,
+// validated, then registered in the catalog in one step, so readers of the catalog or the
+// Run's results never see a partial result.
 //
 // Isolation (FR-MAIN-002): every Run instantiates its own graph instances, so node state,
 // collected outputs, context values, artifacts (file paths embed the Run ID) and
@@ -168,6 +187,9 @@ struct PhaseOptions {
   std::vector<PhaseCondition> skip_if;
   // Cleanup phase only.
   CleanupTrigger cleanup_trigger = CleanupTrigger::OnFailure;
+  // Main phase only: freeze the stateful nodes for Finalize once the graph run drained
+  // (see "Finalize freeze" above). A graph run that did not complete is not frozen.
+  bool freeze = false;
 };
 
 enum class BindingKind : std::uint8_t {
@@ -243,7 +265,8 @@ class RunPlan {
 };
 
 // Builds a RunPlan. build() validates the plan as a whole and reports the first problem:
-//   InvalidArgument  empty name, no phase other than Cleanup, bad options or declarations,
+//   InvalidArgument  empty name, no phase other than Cleanup, bad options or declarations
+//                    (e.g. freeze on a phase other than Main),
 //                    a condition or binding whose producer does not run before the
 //                    consumer, a contract that differs from the producer's declaration, a
 //                    required binding to an optional declaration, a required binding into
@@ -288,6 +311,12 @@ enum class RunEventKind : std::uint8_t {
   // A failed or canceled attempt was rolled back (artifacts, files, rollback actions).
   RolledBack = 9,
   RunFinished = 10,
+  // Every participant of the Finalize freeze is Ready (detail: barrier and participants).
+  FreezePrepared = 11,
+  // The freeze's exports committed with Main (artifacts: the exported ones).
+  FreezeCommitted = 12,
+  // The freeze was aborted (error: why); nothing was exported.
+  FreezeAborted = 13,
 };
 
 std::string_view run_event_kind_name(RunEventKind kind) noexcept;
@@ -371,6 +400,8 @@ struct PhaseResult {
   std::map<std::string, std::vector<PacketRef>> outputs;
   ContextValues values;
   std::map<std::string, Artifact, std::less<>> artifacts;
+  // Main with PhaseOptions::freeze: the point its committed freeze froze the participants at.
+  std::optional<FreezePoint> freeze;
   // Monotonic clock, nanoseconds (0 when not entered).
   std::int64_t started_ns = 0;
   std::int64_t ended_ns = 0;

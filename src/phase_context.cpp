@@ -142,8 +142,8 @@ Status PhaseServices::publish_artifact(std::string_view node, std::string_view n
   if (memory_.find(name) != memory_.end()) {
     return {StatusCode::AlreadyExists, "artifact '" + std::string(name) + "' is already published"};
   }
-  memory_.emplace(std::string(name),
-                  MemoryCandidate{std::string(node), std::move(data), checksum, config_epoch});
+  memory_.emplace(std::string(name), MemoryCandidate{std::string(node), std::move(data), checksum,
+                                                     config_epoch, exporting_});
   return {};
 }
 
@@ -181,7 +181,7 @@ Result<std::string> PhaseServices::create_file_artifact(std::string_view node,
                            "-" + std::string(name) + ".tmp";
   std::string path = (staging / file).string();
   files_.emplace(std::string(name),
-                 FileCandidate{std::string(node), path, false, 0, 0, config_epoch});
+                 FileCandidate{std::string(node), path, false, 0, 0, config_epoch, false});
   return path;
 }
 
@@ -209,6 +209,7 @@ Status PhaseServices::publish_file_artifact(std::string_view name) {
     return {StatusCode::AlreadyExists, "artifact '" + std::string(name) + "' is already published"};
   }
   candidate.published = true;
+  candidate.exported = exporting_;
   candidate.size = digest.size;
   candidate.checksum = digest.checksum;
   return {};
@@ -254,6 +255,36 @@ void PhaseServices::request_cancel(CancelReason reason) noexcept {
   (void)cancel_.compare_exchange_strong(expected, reason, std::memory_order_acq_rel);
 }
 
+void PhaseServices::begin_freeze(const FreezePoint& point) {
+  const std::scoped_lock lock(mutex_);
+  freeze_ = FreezeRecord{};
+  freeze_.attempted = true;
+  freeze_.point = point;
+}
+
+void PhaseServices::freeze_prepared() {
+  const std::scoped_lock lock(mutex_);
+  freeze_.prepared = true;
+}
+
+void PhaseServices::begin_export(const FreezePoint& point) {
+  const std::scoped_lock lock(mutex_);
+  freeze_.point = point;
+  exporting_ = true;
+}
+
+void PhaseServices::end_freeze(const Status& status) {
+  const std::scoped_lock lock(mutex_);
+  exporting_ = false;
+  freeze_.frozen = status.ok();
+  freeze_.error = status;
+}
+
+FreezeRecord PhaseServices::freeze_record() const {
+  const std::scoped_lock lock(mutex_);
+  return freeze_;
+}
+
 void PhaseServices::close() noexcept {
   const std::scoped_lock lock(mutex_);
   closed_ = true;
@@ -287,8 +318,9 @@ Status PhaseServices::validate() {
   return {};
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): declaration, producer, epoch, export.
 ArtifactInfo PhaseServices::base_info(const ArtifactDecl& decl, const std::string& node,
-                                      std::uint64_t config_epoch) const {
+                                      std::uint64_t config_epoch, bool exported) const {
   ArtifactInfo info;
   info.name = decl.name;
   info.type = decl.type;
@@ -299,6 +331,9 @@ ArtifactInfo PhaseServices::base_info(const ArtifactDecl& decl, const std::strin
   info.producer_node = node;
   info.storage = decl.storage;
   info.config_epoch = config_epoch;
+  if (exported && freeze_.frozen) {
+    info.freeze = freeze_.point;
+  }
   return info;
 }
 
@@ -308,8 +343,8 @@ Result<StagedOutputs> PhaseServices::stage(CatalogCore& catalog) {
   staged.values = values_;
   for (const auto& entry : memory_) {
     auto data = std::make_shared<ArtifactData>();
-    data->info =
-        base_info(*find_artifact_decl(entry.first), entry.second.node, entry.second.config_epoch);
+    data->info = base_info(*find_artifact_decl(entry.first), entry.second.node,
+                           entry.second.config_epoch, entry.second.exported);
     data->info.id = catalog.reserve_id();
     data->info.uri = "memory://run-" + std::to_string(setup_.run_id) + "/" +
                      phase_dir_name(setup_.phase) + "/" + entry.first;
@@ -345,8 +380,8 @@ Result<StagedOutputs> PhaseServices::stage(CatalogCore& catalog) {
       }
       staged_files_.push_back(final_path);
       auto data = std::make_shared<ArtifactData>();
-      data->info =
-          base_info(*find_artifact_decl(entry.first), entry.second.node, entry.second.config_epoch);
+      data->info = base_info(*find_artifact_decl(entry.first), entry.second.node,
+                             entry.second.config_epoch, entry.second.exported);
       data->info.id = catalog.reserve_id();
       data->info.uri = final_path;
       data->info.size = digest.size;
@@ -519,6 +554,11 @@ Status PhaseContext::set_output_location(std::string location) {
 
 PhaseContext LifecycleContext::phase() const noexcept {
   return detail::PhaseAccess::make(phase_, instance_id_, config().epoch);
+}
+
+const FreezePoint& FreezeContext::point() const noexcept {
+  static const FreezePoint kNone;
+  return point_ != nullptr ? *point_ : kNone;
 }
 
 }  // namespace fe

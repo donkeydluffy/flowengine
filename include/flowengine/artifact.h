@@ -18,11 +18,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "flowengine/buffer_view.h"
+#include "flowengine/source.h"
 #include "flowengine/status.h"
 
 namespace fe {
@@ -49,6 +51,30 @@ enum class StorageDomain : std::uint8_t {
 
 std::string_view storage_domain_name(StorageDomain storage) noexcept;
 
+// The consistency point a Finalize freeze froze its participants at (FR-FINAL-001): every
+// participant of the freeze sees the same point, and it is recorded in the State Snapshot
+// and in every artifact the participants export (see PhaseOptions::freeze in
+// flowengine/run_plan.h). Membership Epochs are not modelled yet.
+struct FreezePoint {
+  // The Run (not the graph run).
+  std::uint64_t run_id = 0;
+  // The Finalize Barrier, established once the Main graph run drained; its id follows the
+  // ids of the barriers injected during that graph run.
+  std::uint64_t barrier_id = 0;
+  std::string barrier_name;
+  std::string graph;
+  std::uint64_t graph_revision = 0;
+  // The Config Epoch every participant was at.
+  std::uint64_t config_epoch = 0;
+  // Source Range: the position of every source at the barrier, in graph order.
+  std::vector<SourceCheckpoint> sources;
+  // Participating node instances, in graph order.
+  std::vector<std::string> participants;
+  // Location (CheckpointInfo::location) of the State Snapshot in the graph instance's
+  // state store; empty until the participants' state was frozen.
+  std::string snapshot_location;
+};
+
 // Metadata of an artifact (FR-ART-001).
 struct ArtifactInfo {
   // Engine-unique catalog id (assigned when the producing phase commits).
@@ -72,6 +98,8 @@ struct ArtifactInfo {
   // Config Epoch of the producing graph instance when the artifact was published
   // (FR-CONFIG-022).
   std::uint64_t config_epoch = 0;
+  // Set for artifacts exported by a Finalize freeze (Node::export_artifact()).
+  std::optional<FreezePoint> freeze;
 };
 
 namespace detail {

@@ -15,5 +15,6 @@
 #include "flowengine/packet.h"         // IWYU pragma: export
 #include "flowengine/phase_context.h"  // IWYU pragma: export
 #include "flowengine/run_plan.h"       // IWYU pragma: export
+#include "flowengine/source.h"         // IWYU pragma: export
 #include "flowengine/status.h"         // IWYU pragma: export
 #include "flowengine/version.h"        // IWYU pragma: export

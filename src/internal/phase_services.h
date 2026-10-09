@@ -49,6 +49,19 @@ struct StagedOutputs {
   std::vector<std::shared_ptr<const ArtifactData>> catalog_entries;
 };
 
+// What the Finalize freeze of an attempt did (Main with PhaseOptions::freeze), for the
+// Run's audit trail and results.
+struct FreezeRecord {
+  bool attempted = false;
+  // Every participant was Ready.
+  bool prepared = false;
+  // The State Snapshot was written and every participant exported its artifacts.
+  bool frozen = false;
+  FreezePoint point;
+  // Why the freeze aborted.
+  Status error;
+};
+
 struct RollbackReport {
   // Artifacts and files discarded.
   std::vector<std::string> discarded;
@@ -93,6 +106,17 @@ class PhaseServices {
   }
   CancelReason cancel_reason() const noexcept { return cancel_.load(std::memory_order_acquire); }
 
+  // ---- Finalize freeze (driven by the graph instance) ----
+  bool freeze_requested() const noexcept {
+    return setup_.phase == PhaseKind::Main && setup_.options != nullptr && setup_.options->freeze;
+  }
+  void begin_freeze(const FreezePoint& point);
+  void freeze_prepared();
+  // Artifacts published from now on are exports of the freeze at `point`.
+  void begin_export(const FreezePoint& point);
+  void end_freeze(const Status& status);
+  FreezeRecord freeze_record() const;
+
   // ---- Driver ----
   // No more outputs are accepted.
   void close() noexcept;
@@ -117,12 +141,15 @@ class PhaseServices {
     std::uint64_t size = 0;
     std::uint64_t checksum = 0;
     std::uint64_t config_epoch = 0;
+    // Published by Node::export_artifact() during a freeze.
+    bool exported = false;
   };
   struct MemoryCandidate {
     std::string node;
     BufferView data;
     std::uint64_t checksum = 0;
     std::uint64_t config_epoch = 0;
+    bool exported = false;
   };
   struct Rollback {
     std::string description;
@@ -132,8 +159,9 @@ class PhaseServices {
   const ArtifactDecl* find_artifact_decl(std::string_view name) const noexcept;
   Status writable_locked() const;
   Status prepare_only_locked() const;
+  // `exported`: recorded with the freeze point (ArtifactInfo::freeze).
   ArtifactInfo base_info(const ArtifactDecl& decl, const std::string& node,
-                         std::uint64_t config_epoch) const;
+                         std::uint64_t config_epoch, bool exported) const;
 
   PhaseSetup setup_;
   std::atomic<CancelReason> cancel_{CancelReason::None};
@@ -151,6 +179,8 @@ class PhaseServices {
   std::vector<std::string> devices_;
   std::map<PreparedSection, ContextValues> sections_;
   std::string output_location_;
+  FreezeRecord freeze_;
+  bool exporting_ = false;
 };
 
 struct PhaseAccess {

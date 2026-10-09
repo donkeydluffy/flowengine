@@ -476,6 +476,25 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   Status write_checkpoint(CheckpointBuild& build, const BarrierInfo& barrier, CheckpointInfo& info,
                           std::vector<std::string>& written);
   NodeCheckpoint node_checkpoint(std::size_t node, const CheckpointBuild& build) const;
+  // State-store key prefix of the checkpoint named by `token`.
+  Result<std::string> checkpoint_location(const std::string& token) const;
+  // Finalize freeze (instance_state.cpp, PhaseOptions::freeze): whether the drained graph
+  // run is frozen, and the protocol itself, run by end_run() before the nodes are stopped
+  // (no lock held).
+  bool freeze_requested() const noexcept;
+  Status freeze();
+  // The Finalize Barrier, the participants and the State Snapshot build (lock held).
+  Status begin_freeze_locked(FreezeBuild& freeze);
+  // One freeze call of a participant (Cancelled once the phase is canceled).
+  Status freeze_call(std::size_t node, std::string_view step, const std::function<Status()>& call);
+  // Phase 1: prepare_freeze() on every participant. Phase 2: snapshot() on every one and
+  // the manifest; then export_artifact() on every one.
+  Status prepare_freeze_members(FreezeBuild& freeze);
+  Status write_freeze_snapshot(FreezeBuild& freeze);
+  Status export_freeze_members(FreezeBuild& freeze);
+  // Records a completed barrier `name` once the run drained (every node finished), with
+  // the sources' final positions.
+  const BarrierInfo& record_drained_barrier_locked(const std::string& name);
   // Restore steps.
   Status validate_restore(const Manifest& manifest,
                           std::vector<std::vector<const StateMigrator*>>& paths) const;
