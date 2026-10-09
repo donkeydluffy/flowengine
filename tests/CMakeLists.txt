@@ -182,4 +182,32 @@ if(TARGET fe_cli)
                   "validate|bad_graph.json|--queue-budget|99999999999999999999999999"
                   EXPECT "--queue-budget must be a number")
   fe_add_cli_test(types 0 "types" EXPECT "fe\\.ref\\.counter_source|fe\\.ref\\.file_sink")
+
+  if(TARGET fe_recording)
+    set(fe_cli_recording ${CMAKE_CURRENT_BINARY_DIR}/cli_recording)
+    # A recorder never overwrites a recording: start from an empty directory.
+    add_test(NAME cli_recording_clean
+             COMMAND ${CMAKE_COMMAND} -E rm -rf ${fe_cli_recording} ${fe_cli_recording}-x)
+    set_tests_properties(cli_recording_clean PROPERTIES FIXTURES_SETUP cli_recording_clean)
+    fe_add_cli_test(run_record 0
+                    "run|${fe_examples}/basic_plan.json|${basic_inputs}|--record|${fe_cli_recording}|--record-level|payload"
+                    EXPECT "outcome: Succeeded|recording: .*\\(30 packets, [0-9]+ timeline entries, 0 dropped")
+    set_tests_properties(cli_run_record PROPERTIES FIXTURES_SETUP cli_recording
+                                                   FIXTURES_REQUIRED cli_recording_clean)
+    fe_add_cli_test(recording_info 0 "recording|info|${fe_cli_recording}"
+                    EXPECT "format: 1\\.0|segments: 1 \\(1 complete\\)|fe\\.engine\\.version = |basic_graph@[0-9]+: 5 nodes|fe\\.ref\\.counter_source 1\\.0\\.0|plan: basic_plan@|Run FullPayload basic_graph@[0-9]+ Main edge source\\.out->fanout\\.in|index: [0-9]+ chunks|packets_recorded = 30")
+    fe_add_cli_test(recording_info_json 0 "recording|info|${fe_cli_recording}|--format|json"
+                    EXPECT "\"truncated\": false|\"packets\": 30|\"kind\": \"Run\"")
+    set_tests_properties(cli_recording_info cli_recording_info_json
+                         PROPERTIES FIXTURES_REQUIRED cli_recording)
+    fe_add_cli_test(recording_info_missing 2 "recording|info|no_such_recording"
+                    EXPECT "does not exist")
+    fe_add_cli_test(usage_recording 2 "recording|list" EXPECT "recording info <path>")
+    fe_add_cli_test(usage_record_level 2
+                    "run|${fe_examples}/basic_plan.json|--record|${fe_cli_recording}-x|--record-level|full"
+                    EXPECT "--record-level must be")
+  else()
+    fe_add_cli_test(run_record_unavailable 2 "run|${fe_examples}/basic_plan.json|--record|x"
+                    EXPECT "without recording")
+  endif()
 endif()
