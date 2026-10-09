@@ -146,8 +146,8 @@ struct RecordingInfo {
   std::vector<RecordedPlan> plans;
   std::vector<RecordedChannel> channels;
   std::vector<ClockSync> clock_syncs;
-  // Counters the writer stored when it closed each segment ("packets_dropped", ...),
-  // summed over the complete segments.
+  // The recorder's cumulative counters ("packets_dropped", ...) as stored when the last
+  // complete segment was closed (empty when no segment is complete).
   std::vector<std::pair<std::string, std::uint64_t>> statistics;
   std::vector<SegmentInfo> segments;
   std::vector<ChunkInfo> chunks;

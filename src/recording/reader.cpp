@@ -90,17 +90,10 @@ void add_unique(std::vector<T>& items, T item) {
   }
 }
 
-void add_statistics(RecordingInfo& info,
-                    const std::vector<std::pair<std::string, std::uint64_t>>& statistics) {
-  for (const auto& statistic : statistics) {
-    auto found = std::find_if(info.statistics.begin(), info.statistics.end(),
-                              [&](const auto& entry) { return entry.first == statistic.first; });
-    if (found == info.statistics.end()) {
-      info.statistics.push_back(statistic);
-    } else {
-      found->second += statistic.second;
-    }
-  }
+// Counters are cumulative: a later segment's replace an earlier one's.
+void set_statistics(RecordingInfo& info,
+                    std::vector<std::pair<std::string, std::uint64_t>> statistics) {
+  info.statistics = std::move(statistics);
 }
 
 // Collects the records of one segment into `info`.
@@ -129,14 +122,36 @@ class SegmentScanner {
     }
     std::uint64_t summary = 0;
     if (read_footer(summary) && summary >= offset) {
-      FE_RETURN_IF_ERROR(read_summary(summary));
-      segment.complete = true;
-      return {};
+      // A damaged summary falls back to scanning the records (the chunks may be intact).
+      const Mark mark = this->mark();
+      if (read_summary(summary).ok()) {
+        segment.complete = true;
+        return {};
+      }
+      rollback(mark);
     }
     return scan_records(offset);
   }
 
  private:
+  // What the info held before a summary was read (rolled back if it is damaged).
+  struct Mark {
+    std::size_t graphs, plans, channels, clock_syncs, chunks;
+    std::vector<std::pair<std::string, std::uint64_t>> statistics;
+  };
+  Mark mark() const {
+    return {info_->graphs.size(),      info_->plans.size(),  info_->channels.size(),
+            info_->clock_syncs.size(), info_->chunks.size(), info_->statistics};
+  }
+  void rollback(const Mark& mark) {
+    info_->graphs.resize(mark.graphs);
+    info_->plans.resize(mark.plans);
+    info_->channels.resize(mark.channels);
+    info_->clock_syncs.resize(mark.clock_syncs);
+    info_->chunks.resize(mark.chunks);
+    info_->statistics = mark.statistics;
+  }
+
   // Complete segment: the summary repeats every header record and holds the index.
   Status read_summary(std::uint64_t offset) {
     RawRecord record;
@@ -269,7 +284,7 @@ class SegmentScanner {
         if (!detail::decode_statistics(body, statistics)) {
           return false;
         }
-        add_statistics(*info_, statistics);
+        set_statistics(*info_, std::move(statistics));
         return true;
       }
       case Op::Index:
@@ -447,7 +462,10 @@ Result<std::unique_ptr<RecordingReader>> RecordingReader::open(const std::string
         files.push_back(entry.path().string());
       }
     }
-    std::sort(files.begin(), files.end());
+    // Segment numbers in name order; longer names (beyond 999999) come later.
+    std::sort(files.begin(), files.end(), [](const std::string& a, const std::string& b) {
+      return a.size() != b.size() ? a.size() < b.size() : a < b;
+    });
     if (files.empty()) {
       return not_found_error("no recording segment in '" + path + "'");
     }

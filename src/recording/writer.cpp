@@ -81,10 +81,14 @@ Status SegmentWriter::open_segment() {
   bytes.insert(bytes.end(), headers.begin(), headers.end());
   append_record(bytes, Op::ClockSync, encode_clock(clock_sync()));
   last_sync_ns_ = fe::detail::monotonic_ns();
-  return write(bytes);
+  const Status status = write(bytes);
+  if (!status.ok()) {
+    abandon_segment();
+  }
+  return status;
 }
 
-Status SegmentWriter::close_segment() {
+Status SegmentWriter::close_segment(bool final) {
   if (file_ == nullptr) {
     return {};
   }
@@ -103,23 +107,29 @@ Status SegmentWriter::close_segment() {
   const Status closed = file_->close();
   file_.reset();
   current_.closed_ns = config_.clock();
+  current_.chunks = index_.size();
   closed_.push_back(current_);
-  apply_retention();
+  apply_retention(final);
   return status.ok() ? closed : status;
 }
 
 Status SegmentWriter::close() {
   WriteFailure failure = WriteFailure::None;
   Status status = flush_chunk(failure);
-  const Status closed = close_segment();
+  if (file_ == nullptr) {
+    apply_retention(true);  // the last segment was closed by a roll
+  }
+  const Status closed = close_segment(true);
   return status.ok() ? closed : status;
 }
 
-void SegmentWriter::apply_retention() {
+void SegmentWriter::apply_retention(bool final) {
   const RecordingLimits& limits = config_.limits;
   const std::int64_t now = config_.clock();
+  // Until the recording ends, a segment is open (or about to be) besides the closed ones.
+  const std::size_t open = final ? 0 : 1;
   while (!closed_.empty()) {
-    const bool too_many = limits.max_segments > 0 && closed_.size() + 1 > limits.max_segments;
+    const bool too_many = limits.max_segments > 0 && closed_.size() + open > limits.max_segments;
     const bool too_old =
         limits.retention_ns > 0 && closed_.front().closed_ns < now - limits.retention_ns;
     if (!too_many && !too_old) {
@@ -205,6 +215,7 @@ void SegmentWriter::abandon_segment() noexcept {
   (void)file_->close();
   file_.reset();
   current_.closed_ns = config_.clock();
+  current_.chunks = index_.size();
   closed_.push_back(current_);
 }
 
@@ -269,10 +280,11 @@ Status SegmentWriter::check_capacity(std::size_t record_bytes) const {
 
 Status SegmentWriter::write_with_policy(const std::vector<std::uint8_t>& record) {
   while (true) {
-    if (file_ == nullptr) {
-      FE_RETURN_IF_ERROR(open_segment());
+    // A segment is opened lazily; opening it on a full disk falls under the policy too.
+    Status status = file_ == nullptr ? open_segment() : Status();
+    if (status.ok()) {
+      status = check_capacity(record.size());
     }
-    Status status = check_capacity(record.size());
     if (status.ok()) {
       status = write_chunk(record);
     }
@@ -291,19 +303,27 @@ Status SegmentWriter::write_with_policy(const std::vector<std::uint8_t>& record)
 }
 
 Result<bool> SegmentWriter::make_room() {
-  if (drop_oldest()) {
-    return true;
+  // Only a segment holding chunks frees room: segments abandoned before their first chunk
+  // (e.g. reopened on a full disk) are deleted without counting, so a disk that stays full
+  // ends in a failure instead of an endless open/delete loop.
+  while (!closed_.empty()) {
+    const bool data = closed_.front().chunks > 0;
+    (void)drop_oldest();
+    if (data) {
+      return true;
+    }
   }
   if (file_ == nullptr || index_.empty()) {
     return false;  // nothing left to drop
   }
   // Nothing older is left: close the open segment and drop it.
-  FE_RETURN_IF_ERROR(close_segment());
+  FE_RETURN_IF_ERROR(close_segment(false));
   return drop_oldest();
 }
 
 Status SegmentWriter::flush_chunk(WriteFailure& failure) {
   failure = WriteFailure::None;
+  last_chunk_lost_ = false;
   if (open_.entries == 0) {
     return {};
   }
@@ -315,11 +335,10 @@ Status SegmentWriter::flush_chunk(WriteFailure& failure) {
   chunk_ = ByteWriter();
   open_ = ChunkInfo();
   open_channels_.clear();
+  last_chunk_lost_ = !status.ok();
   if (status.ok() && current_.bytes >= config_.limits.segment_bytes) {
-    status = close_segment();
-    if (status.ok()) {
-      status = open_segment();
-    }
+    // The next segment is opened with the next chunk (under the disk-full policy).
+    status = close_segment(false);
     failure = status.ok() ? WriteFailure::None : WriteFailure::Stop;
     return status;
   }

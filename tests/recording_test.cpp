@@ -633,6 +633,18 @@ TEST_CASE("a recording cut off mid-write is readable up to the last complete chu
     }
     CHECK(packets == packets_before(cut.complete_chunks));
   }
+  // A damaged summary (footer intact) falls back to scanning: every chunk stays readable.
+  std::string summary_damaged = bytes;
+  const std::size_t last_chunk_end = bytes.size() - 200;
+  summary_damaged[last_chunk_end] = static_cast<char>(summary_damaged[last_chunk_end] ^ 0x1);
+  fe_test::write_file(dir.path() + "/summary.ferec", summary_damaged);
+  {
+    const auto reader = fe_test::open_recording(dir.path() + "/summary.ferec");
+    CHECK(reader->info().truncated);
+    CHECK(reader->info().chunks.size() == chunks.size());
+    CHECK(reader->info().channels.size() == 1);
+    CHECK(fe_test::read_entries(*reader).size() == full->info().entries);
+  }
   // A closed segment is read through its index: the damage shows when the chunk is read.
   const std::string damaged = dir.path() + "/damaged.ferec";
   fe_test::write_file(damaged, corrupted);

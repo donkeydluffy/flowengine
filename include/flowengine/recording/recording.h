@@ -188,8 +188,9 @@ struct RecordingLimits {
   std::size_t queue_records = 4096;
   std::size_t queue_bytes = std::size_t{64} << 20U;
   OverflowPolicy overflow = OverflowPolicy::DegradeLevel;
-  // A chunk is written once it holds `chunk_bytes` or is `chunk_interval_ns` old, so a crash
-  // loses at most that much (>= 1 each).
+  // A chunk is written once it holds `chunk_bytes` or is `chunk_interval_ns` old (steady
+  // clock, whatever RecorderOptions::clock is), so a crash loses at most that much (>= 1
+  // each).
   std::size_t chunk_bytes = std::size_t{1} << 20U;
   std::int64_t chunk_interval_ns = 100'000'000;
   // A new segment file is started once the current one exceeds `segment_bytes` (>= 4096).
@@ -198,7 +199,8 @@ struct RecordingLimits {
   std::uint64_t max_total_bytes = 0;
   DiskFullPolicy disk_full = DiskFullPolicy::StopRecording;
   // Retention: complete segments beyond the newest `max_segments` (0 = no limit) or closed
-  // more than `retention_ns` ago (0 = kept) are deleted when a segment is closed.
+  // more than `retention_ns` ago (recorder clock; 0 = kept) are deleted when a segment is
+  // closed.
   std::uint32_t max_segments = 0;
   std::int64_t retention_ns = 0;
   // Write bandwidth (0 = unlimited); the writer thread waits, the tap never does.
@@ -292,7 +294,7 @@ Status validate_policy(const RecordingPolicy& policy);
 struct RecorderOptions {
   // Null = local_storage().
   std::shared_ptr<RecordingStorage> storage;
-  // Time base of record times, windows and chunk intervals, nanoseconds; null = the steady
+  // Time base of record times, trigger windows and retention, nanoseconds; null = the steady
   // clock (the engine's monotonic clock, Event::time_ns). Called with the recorder's lock
   // held, from any thread.
   std::function<std::int64_t()> clock;

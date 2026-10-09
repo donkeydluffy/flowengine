@@ -92,6 +92,8 @@ class SegmentWriter {
   Status close();
 
   const WriterStats& stats() const noexcept { return stats_; }
+  // The last flush_chunk() discarded its chunk (it was not written).
+  bool last_chunk_lost() const noexcept { return last_chunk_lost_; }
 
  private:
   struct Segment {
@@ -99,10 +101,13 @@ class SegmentWriter {
     std::string path;
     std::uint64_t bytes = 0;
     std::int64_t closed_ns = 0;
+    // Chunks written into it.
+    std::size_t chunks = 0;
   };
 
   Status open_segment();
-  Status close_segment();
+  // `final`: the recording ends (no segment follows; retention counts this one).
+  Status close_segment(bool final);
   // After a failed write: closes the open file without a summary and continues in a new
   // segment on the next write.
   void abandon_segment() noexcept;
@@ -111,7 +116,7 @@ class SegmentWriter {
   // Writes `bytes` to the open file under the bandwidth limit; counts them.
   Status write(const std::vector<std::uint8_t>& bytes);
   // Applies retention after a segment was closed.
-  void apply_retention();
+  void apply_retention(bool final);
   // Deletes the oldest closed segment; false when there is none.
   bool drop_oldest();
   std::uint64_t total_bytes() const noexcept;
@@ -141,6 +146,7 @@ class SegmentWriter {
   ChunkInfo open_;
   std::set<std::uint32_t> open_channels_;
   bool degraded_ = false;
+  bool last_chunk_lost_ = false;
   // Steady-clock time of the last ClockSync record.
   std::int64_t last_sync_ns_ = 0;
   // Bandwidth limit: the steady-clock time the next write may start.

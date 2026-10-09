@@ -389,26 +389,59 @@ TEST_CASE("retention keeps the newest segments") {
   fe::NodeRegistry registry;
   const fe::BufferPool pool = fe_test::make_pool(kPayload, 256);
   const fe::GraphRevision graph = source_graph(registry, pool, 100);
+  for (const std::uint32_t keep : {1U, 2U}) {
+    INFO("max_segments " << keep);
+    fe_test::ScratchDir dir;
+    rec::RecordingPolicy policy = payload_policy(dir.path());
+    policy.limits.queue_records = 100000;
+    policy.limits.queue_bytes = std::size_t{64} << 20U;
+    policy.limits.segment_bytes = std::uint64_t{128} << 10U;
+    policy.limits.max_segments = keep;
+    auto recorder = fe_test::make_recorder(policy);
+    {
+      fe::EngineOptions engine_options;
+      engine_options.hooks.packet_tap = recorder->tap();
+      const auto engine = fe_test::make_engine(std::move(engine_options));
+      run_batch(*engine, graph);
+    }
+    REQUIRE(recorder->stop().ok());
+    const rec::RecorderStats stats = recorder->stats();
+    CHECK(stats.segments_deleted > 0);
+    CHECK(dir.files().size() == keep);  // exactly the newest `keep`, after the final close
+    const auto reader = fe_test::open_recording(dir.path());
+    CHECK(reader->info().segments.size() == keep);
+    CHECK(!reader->info().truncated);
+    // Statistics are the recorder's cumulative counters, not a sum over segments.
+    CHECK(reader->info().statistic("packets_recorded") == stats.packets_recorded);
+    CHECK(fe_test::data_packets(fe_test::read_entries(*reader)).back().packet->header().sequence ==
+          99);
+  }
+}
+
+TEST_CASE("a disk that stays full ends DropOldestSegment instead of looping") {
+  fe::NodeRegistry registry;
+  const fe::BufferPool pool = fe_test::make_pool(kPayload, 256);
+  const fe::GraphRevision graph = source_graph(registry, pool, 60);
   fe_test::ScratchDir dir;
   rec::RecordingPolicy policy = payload_policy(dir.path());
   policy.limits.queue_records = 100000;
   policy.limits.queue_bytes = std::size_t{64} << 20U;
-  policy.limits.segment_bytes = std::uint64_t{128} << 10U;
-  policy.limits.max_segments = 2;
-  auto recorder = fe_test::make_recorder(policy);
+  policy.limits.chunk_bytes = std::size_t{128} << 10U;  // larger than the disk
+  policy.limits.disk_full = rec::DiskFullPolicy::DropOldestSegment;
+  rec::RecorderOptions options;
+  options.storage = std::make_shared<fe_test::TestStorage>(std::chrono::microseconds(0),
+                                                           std::uint64_t{64} << 10U);
+  auto recorder = fe_test::make_recorder(policy, options);
   {
     fe::EngineOptions engine_options;
     engine_options.hooks.packet_tap = recorder->tap();
     const auto engine = fe_test::make_engine(std::move(engine_options));
     run_batch(*engine, graph);
   }
-  REQUIRE(recorder->stop().ok());
-  CHECK(recorder->stats().segments_deleted > 0);
-  CHECK(dir.files().size() <= 2);
-  const auto reader = fe_test::open_recording(dir.path());
-  CHECK(reader->info().segments.size() == dir.files().size());
-  CHECK(fe_test::data_packets(fe_test::read_entries(*reader)).back().packet->header().sequence ==
-        99);
+  REQUIRE(
+      fe_test::eventually([&] { return recorder->stats().state == rec::RecorderState::Stopped; }));
+  CHECK(recorder->stop().code() == fe::StatusCode::ResourceExhausted);
+  CHECK(recorder->stats().segments_written < 50);
 }
 
 TEST_CASE("fan-out, triggers and cancel while recording (stress)") {

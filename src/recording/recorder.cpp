@@ -399,7 +399,8 @@ class RecorderCore final : public PacketTap, public LogSink {
   std::thread pump_;
 
   std::unique_ptr<SegmentWriter> writer_;
-  // The writer cannot continue (stopped by a write failure): records are discarded.
+  // The writer cannot continue (stopped by a write failure): records are discarded. Written
+  // under the lock by the writer thread, which alone may read it without the lock.
   bool broken_ = false;
   std::thread writer_thread_;
 };
@@ -655,6 +656,9 @@ double RecorderCore::fill_locked() const noexcept {
 
 void RecorderCore::change_level_locked(RecordLevel level, const std::string& reason,
                                        std::vector<Notice>& notices) {
+  if (broken_) {
+    return;  // nothing more is written
+  }
   stats_.level_cap = std::min(level, disk_cap_);
   Item change;
   change.type = ItemType::LevelChange;
@@ -728,6 +732,8 @@ void RecorderCore::note_loss_locked(std::uint32_t channel, std::uint64_t count, 
 bool RecorderCore::enqueue_locked(Item item, std::vector<Notice>& notices) {
   const bool packet = item.type == ItemType::Packet;
   if (state_ != RecorderState::Recording) {
+    // Stopped by the overflow policy while this record was on its way.
+    ++(packet ? stats_.packets_dropped : stats_.timeline_dropped);
     return false;
   }
   update_cap_locked(notices);
@@ -906,6 +912,8 @@ void RecorderCore::trigger_locked(std::string reason, std::int64_t now,
     for (Item& item : state.ring) {
       if (item.time_ns >= record->window_from_ns) {
         window.push_back(std::move(item));
+      } else {
+        ++stats_.ring_evicted;
       }
     }
     stats_.ring_bytes -= state.ring_bytes;
@@ -937,7 +945,7 @@ Status RecorderCore::trigger(std::string reason) {
 bool RecorderCore::is_anomaly(const Event& event) const {
   const TriggerOptions& trigger = policy_.trigger;
   if (!trigger.on_error_events || event.kind == EventKind::Recording ||
-      event.kind == EventKind::Gap) {
+      event.kind == EventKind::Gap || event.component == kComponent) {
     return false;
   }
   const StatusCode code = event.error.code();
@@ -1048,6 +1056,8 @@ Status RecorderCore::attach(Engine& engine) {
   options.capacity = kEventSubscriptionCapacity;
   options.replay = true;
   {
+    // Held throughout so stop() sees either no subscription or a running pump (lock order
+    // recorder -> event bus, as for publishing).
     const std::scoped_lock lock(mutex_);
     if (state_ != RecorderState::Recording || stop_called_) {
       return failed_precondition_error("the recording is stopped");
@@ -1055,16 +1065,16 @@ Status RecorderCore::attach(Engine& engine) {
     if (attached_) {
       return failed_precondition_error("the recorder is already attached to an engine");
     }
+    Result<std::unique_ptr<EventSubscription>> subscription = engine.subscribe(options);
+    if (!subscription.ok()) {
+      return subscription.status();
+    }
     attached_ = true;
     bus_ = fe::detail::EngineAccess::events(engine);
+    subscription_ = std::move(subscription).value();
+    catalog_ = engine.artifacts();
+    pump_ = std::thread([this] { pump_events(); });
   }
-  Result<std::unique_ptr<EventSubscription>> subscription = engine.subscribe(options);
-  if (!subscription.ok()) {
-    return subscription.status();
-  }
-  subscription_ = std::move(subscription).value();
-  catalog_ = engine.artifacts();
-  pump_ = std::thread([this] { pump_events(); });
   std::vector<Notice> notices{
       {EventKind::Recording, LogLevel::Info, "recording to '" + policy_.directory + "'", Status()}};
   publish(notices);
@@ -1179,8 +1189,12 @@ Status RecorderCore::process(const Item& item, WriteFailure& failure) {
     case ItemType::Graph:
     case ItemType::Plan:
     case ItemType::Channel: {
-      // Header records go between chunks.
-      FE_RETURN_IF_ERROR(writer_->flush_chunk(failure));
+      // Header records go between chunks. They are kept even when the chunk was dropped
+      // (Degrade), so later segments and summaries still describe every channel.
+      Status flushed = writer_->flush_chunk(failure);
+      if (failure == WriteFailure::Stop) {
+        return flushed;
+      }
       Status status;
       if (item.type == ItemType::Graph) {
         status = writer_->add_graph(*item.graph);
@@ -1191,8 +1205,9 @@ Status RecorderCore::process(const Item& item, WriteFailure& failure) {
       }
       if (!status.ok()) {
         failure = WriteFailure::Stop;
+        return status;
       }
-      return status;
+      return flushed;
     }
     case ItemType::Packet: {
       PacketFields fields;
@@ -1257,10 +1272,12 @@ RecorderCore::Lost RecorderCore::at_risk(const Item* item) const {
 }
 
 void RecorderCore::handle_failure_locked(const Status& status, WriteFailure failure,
-                                         const Lost& lost, std::vector<Notice>& notices) {
+                                         const Lost& at_risk_lost, std::vector<Notice>& notices) {
   if (failure == WriteFailure::None) {
     return;
   }
+  // Only a discarded chunk loses packets (a failed segment roll or header record does not).
+  const Lost lost = writer_->last_chunk_lost() ? at_risk_lost : Lost{};
   stats_.packets_recorded -= std::min<std::uint64_t>(stats_.packets_recorded, lost.packets);
   stats_.packets_dropped += lost.packets;
   if (failure == WriteFailure::Degrade) {
