@@ -77,6 +77,24 @@ if(TARGET fe_reference_nodes)
   fe_add_test(reference_nodes_test fe_reference_nodes)
 endif()
 
+# Plugin tests (optional module fe_plugins): the test plugins are shared libraries whose
+# paths are compiled into the tests as <TARGET>_PATH.
+if(TARGET fe_plugins)
+  add_subdirectory(plugins)
+  function(fe_add_plugin_test name)
+    fe_add_test(${name} fe_plugins)
+    add_dependencies(${name} ${FE_TEST_PLUGINS})
+    foreach(plugin ${FE_TEST_PLUGINS})
+      string(TOUPPER ${plugin} upper)
+      target_compile_definitions(${name} PRIVATE ${upper}_PATH="$<TARGET_FILE:${plugin}>")
+    endforeach()
+  endfunction()
+
+  fe_add_plugin_test(plugin_loader_test)
+  fe_add_plugin_test(plugin_node_test)
+  fe_add_plugin_test(plugin_stress_test)
+endif()
+
 # fe_text tests (optional module).
 if(TARGET fe_text)
   function(fe_add_text_test name)
