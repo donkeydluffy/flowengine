@@ -18,8 +18,9 @@
 // bundle (`take`), candidates to discard (`drop`), or neither (wait). The engine checks
 // every decision before applying it and fails the run with InvalidArgument when it names
 // an unknown candidate or one candidate twice, mixes epochs in a bundle (unless the epoch
-// rule is Ignore), names a trigger port out of range, uses a reason other than Complete,
-// Timeout, Watermark, EndOfInput or EpochChange, or calls a bundle Complete that misses a
+// rule is Ignore), names a trigger port out of range, sets time_ns before the earliest
+// taken packet (time-based groups), uses a reason other than Complete, Timeout,
+// Watermark, EndOfInput or EpochChange, or calls a bundle Complete that misses a
 // Required port. An error returned by decide() fails the run with its code. A bundle that
 // misses a Required port (with another reason) is an incomplete match and the missing
 // policy applies: DropIncomplete and Wait drop its packets (the matcher declared it cannot
@@ -109,9 +110,6 @@ struct CandidateView {
   bool input_ended = false;
   // Monotonic clock of the decision.
   std::int64_t now_ns = 0;
-
-  // The candidate with `id`, or nullptr.
-  const MatchCandidate* find(std::uint64_t id) const noexcept;
 };
 
 // A custom matcher's answer. Leaving `take` and `drop` empty waits.
@@ -126,7 +124,8 @@ struct MatchDecision {
   // Index into CandidateView::ports; kNoCandidatePort: the port of the latest taken packet.
   std::size_t trigger_port = kNoCandidatePort;
   // Reference time (MatchInfo::time_ns; Side values at or before it are attached in
-  // time-based groups); default: the earliest taken time.
+  // time-based groups); default: the earliest taken time, which is also its lower bound
+  // in time-based groups.
   std::optional<std::int64_t> time_ns;
   // Concurrency key (MatchInfo::key); default: the stream_key of the first packet.
   std::optional<std::uint64_t> key;

@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "flowengine/custom_matcher.h"
 #include "flowengine/graph.h"
 #include "flowengine/node.h"
 #include "flowengine/status.h"
@@ -238,19 +237,6 @@ InputGroupConfig InputGroupConfig::custom(std::string matcher_id) {
   config.custom_matcher = std::move(matcher_id);
   config.watermark = WatermarkSource::None;
   return config;
-}
-
-const MatchCandidate* CandidateView::find(std::uint64_t id) const noexcept {
-  for (const CandidatePort& port : ports) {
-    // Ids increase in admission order within a port.
-    const auto it = std::lower_bound(
-        port.candidates.begin(), port.candidates.end(), id,
-        [](const MatchCandidate& candidate, std::uint64_t value) { return candidate.id < value; });
-    if (it != port.candidates.end() && it->id == id) {
-      return &*it;
-    }
-  }
-  return nullptr;
 }
 
 namespace detail {

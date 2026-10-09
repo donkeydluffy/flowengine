@@ -42,6 +42,8 @@ enum class MatcherFault : int {
   BadReason,
   // Pairs, but names trigger port 7.
   BadTrigger,
+  // Pairs, but sets time_ns -1.
+  EarlyTime,
   // Never decides anything.
   Never,
   // snapshot() / restore() fail.
@@ -131,6 +133,8 @@ class PairMatcher final : public fe::CustomMatcher {
             decision.reason = fe::MatchReason::Event;
           } else if (fault == MatcherFault::BadTrigger) {
             decision.trigger_port = 7;
+          } else if (fault == MatcherFault::EarlyTime) {
+            decision.time_ns = -1;
           } else {
             paired_.insert(key);
           }

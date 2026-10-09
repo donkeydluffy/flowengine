@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -50,6 +51,22 @@ Result<std::uint64_t> read_header(const Packet& packet, PacketField::Source sour
       break;
   }
   return internal_error("not a header field");
+}
+
+// Admission order must increase within a port and be unique in the group (custom
+// matchers locate candidates by it). Empty when it does, else what is wrong.
+std::string_view admission_order_error(const GroupSnapshot& snapshot) {
+  std::vector<std::uint64_t> seqs;
+  for (const GroupSnapshot::Port& port : snapshot.ports) {
+    for (std::size_t i = 1; i < port.seq.size(); ++i) {
+      if (port.seq[i] <= port.seq[i - 1]) {
+        return "not increasing";
+      }
+    }
+    seqs.insert(seqs.end(), port.seq.begin(), port.seq.end());
+  }
+  std::sort(seqs.begin(), seqs.end());
+  return std::adjacent_find(seqs.begin(), seqs.end()) != seqs.end() ? "not unique" : "";
 }
 
 }  // namespace
@@ -938,6 +955,15 @@ GroupSnapshot InputGroupRuntime::snapshot(std::int64_t now) const {
   return snapshot;
 }
 
+Status InputGroupRuntime::check_snapshot(const GroupSnapshot& snapshot) const {
+  const std::string_view order = admission_order_error(snapshot);
+  if (!order.empty()) {
+    return invalid_argument_error(describe() + ": snapshot admission order is " +
+                                  std::string(order));
+  }
+  return check_matcher_state(snapshot);
+}
+
 Status InputGroupRuntime::restore(const GroupSnapshot& snapshot, std::int64_t now) {
   if (snapshot.group != id_ || snapshot.matcher != config_.matcher ||
       snapshot.ports.size() != ports_.size()) {
@@ -946,7 +972,7 @@ Status InputGroupRuntime::restore(const GroupSnapshot& snapshot, std::int64_t no
                                   ") does not match");
   }
   // Validate every packet and the matcher state before changing anything.
-  FE_RETURN_IF_ERROR(check_matcher_state(snapshot));
+  FE_RETURN_IF_ERROR(check_snapshot(snapshot));
   std::vector<std::vector<GroupPacket>> restored(ports_.size());
   for (std::size_t local = 0; local < ports_.size(); ++local) {
     const GroupSnapshot::Port& state = snapshot.ports[local];

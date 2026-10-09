@@ -407,6 +407,26 @@ TEST_CASE("a misbehaving custom matcher fails with a clear status") {
     CHECK(status.message().find(c.message) != std::string::npos);
     CHECK(h.metrics().buffered_packets == 2);  // nothing applied
   }
+  SUBCASE("a reference time before the taken packets is rejected in time-based groups") {
+    InputGroupConfig timed = pair_config();
+    timed.watermark = fe::WatermarkSource::EventTime;
+    Harness h(timed);
+    h.control().set(MatcherFault::EarlyTime);
+    h.push("left", keyed(1, 1, 10));
+    h.push("right", keyed(2, 1, 20));
+    const fe::Status status = h.poll_error();
+    CHECK(status.code() == fe::StatusCode::InvalidArgument);
+    CHECK(status.message().find("invalid decision: time_ns -1 is before the earliest taken "
+                                "packet") != std::string::npos);
+    // Without event time the reference time is informational.
+    Harness untimed(pair_config());
+    untimed.control().set(MatcherFault::EarlyTime);
+    untimed.push("left", keyed(1, 1));
+    untimed.push("right", keyed(2, 1));
+    const std::optional<MatchBundle> bundle = untimed.poll();
+    REQUIRE(bundle.has_value());
+    CHECK(bundle->info.time_ns == -1);
+  }
   SUBCASE("a bundle mixing epochs is rejected unless the epoch rule ignores them") {
     Harness h(pair_config());
     h.control().set(MatcherFault::AnyPair);
@@ -518,6 +538,20 @@ TEST_CASE("snapshot and restore of a custom group reproduce the same decisions")
     CHECK(target.group().buffered_packets() == 1);
     other.matcher_state.resize(2);
     CHECK(target.group().restore(other, 0).code() == fe::StatusCode::InvalidArgument);
+  }
+  SUBCASE("a snapshot with a broken admission order is rejected") {
+    fe::detail::GroupSnapshot unordered = snapshot;
+    std::swap(unordered.ports[0].seq[0], unordered.ports[0].seq[1]);
+    Harness target(pair_config());
+    CHECK(target.group().restore(unordered, 0).code() == fe::StatusCode::InvalidArgument);
+    fe::detail::GroupSnapshot repeated = snapshot;
+    repeated.ports[1].packets.push_back(repeated.ports[0].packets[0]);
+    repeated.ports[1].used.push_back(false);
+    repeated.ports[1].seq.push_back(repeated.ports[0].seq[0]);
+    repeated.ports[1].age_ns.push_back(0);
+    const fe::Status status = target.group().restore(repeated, 0);
+    CHECK(status.code() == fe::StatusCode::InvalidArgument);
+    CHECK(status.message().find("admission order is not unique") != std::string::npos);
   }
   SUBCASE("clearing the run state resets the matcher") {
     (void)original.group().clear();

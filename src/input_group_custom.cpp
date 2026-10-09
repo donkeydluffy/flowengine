@@ -252,6 +252,11 @@ class CustomGroup final : public InputGroupRuntime {
         }
       }
     }
+    // Side values older than the earliest buffered time may already be pruned.
+    if (uses_time() && decision.time_ns.has_value() && *decision.time_ns < earliest_time(picks)) {
+      return invalid("time_ns " + std::to_string(*decision.time_ns) +
+                     " is before the earliest taken packet");
+    }
     if (decision.reason == MatchReason::Complete && !missing_required(picks).empty()) {
       return invalid("a Complete bundle misses Required port '" +
                      ports()[missing_required(picks).front()].id + "'");

@@ -317,6 +317,9 @@ class InputGroupRuntime {
   bool poll_event(std::int64_t now, MatchBundle& out);
   bool poll_reopened(std::int64_t now, MatchBundle& out);
   void record_bundle(const MatchBundle& out, std::int64_t oldest_ingest, std::int64_t now);
+  // Checks a snapshot before restore() changes anything: admission order and matcher
+  // state.
+  Status check_snapshot(const GroupSnapshot& snapshot) const;
   Status fail_incomplete(const std::vector<std::size_t>& missing, MatchReason reason) const;
 
   std::uint64_t next_seq_ = 0;
