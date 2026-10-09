@@ -2,6 +2,11 @@
 """Fail if a public header under include/ includes anything other than C++ standard
 library headers or other flowengine/ headers (PRD §19, NFR-MAINT-001).
 
+Headers under include/flowengine/plugin/ form the dynamic plugin C ABI (FR-PLUGIN-010):
+they may include only the C headers in C_ABI_HEADERS and other flowengine/plugin/
+headers, never a C++ header. (Whether they compile as C is checked by building the C test
+plugin, tests/plugins/c_plugin.c.)
+
 Usage: check_public_headers.py [include_dir]   (default: <repo>/include)
 Requires only the Python 3 standard library.
 """
@@ -25,6 +30,9 @@ STANDARD_HEADERS = frozenset(
     """.split()
 )
 
+# C standard headers allowed in the plugin C ABI: fixed-width integers and size_t only.
+C_ABI_HEADERS = frozenset({"stddef.h", "stdint.h"})
+
 # The only accepted include form: one literal header per line, optional trailing comment.
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*(<([^<>"]+)>|"([^<>"]+)")\s*(//.*)?$')
 # Anything that looks like an include directive (including #include_next, macro includes,
@@ -36,6 +44,8 @@ def check_file(path: pathlib.Path, include_root: pathlib.Path) -> list[str]:
     errors = []
     rel = path.relative_to(include_root.parent)
     flowengine_root = (include_root / "flowengine").resolve()
+    c_abi_root = (flowengine_root / "plugin").resolve()
+    c_abi = path.resolve().is_relative_to(c_abi_root)
     for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not INCLUDE_LIKE_RE.search(line):
             continue
@@ -45,7 +55,11 @@ def check_file(path: pathlib.Path, include_root: pathlib.Path) -> list[str]:
             continue
         _, system_header, quoted_header = match.groups()[:3]
         if system_header is not None:
-            if system_header not in STANDARD_HEADERS:
+            if c_abi:
+                if system_header not in C_ABI_HEADERS:
+                    errors.append(f"{rel}:{lineno}: <{system_header}> is not allowed in the "
+                                  f"plugin C ABI (allowed: {', '.join(sorted(C_ABI_HEADERS))})")
+            elif system_header not in STANDARD_HEADERS:
                 errors.append(f"{rel}:{lineno}: <{system_header}> is not a C++ standard header")
             continue
         target = (include_root / quoted_header).resolve()
@@ -55,6 +69,9 @@ def check_file(path: pathlib.Path, include_root: pathlib.Path) -> list[str]:
             errors.append(f'{rel}:{lineno}: "{quoted_header}" is not a "flowengine/..." header')
         elif not target.is_file():
             errors.append(f'{rel}:{lineno}: missing flowengine header "{quoted_header}"')
+        elif c_abi and not target.is_relative_to(c_abi_root):
+            errors.append(f'{rel}:{lineno}: the plugin C ABI may only include '
+                          f'"flowengine/plugin/..." headers, not "{quoted_header}"')
     return errors
 
 
