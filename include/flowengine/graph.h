@@ -122,6 +122,7 @@ enum class TimeoutAction : std::uint8_t {
 // beginning and end of every run. Flush is the flush activation and is timed like one
 // (activation_timeout_ns applies when flush_ns is 0): with TimeoutAction::Fail the run
 // fails at the deadline (as ActivationTimeoutPolicy::FailRun), with Warn it is logged.
+// Freeze bounds each call of a Finalize freeze (prepare_freeze, snapshot, export_artifact).
 struct LifecycleTimeouts {
   std::int64_t configure_ns = 0;
   std::int64_t prepare_ns = 0;
@@ -131,6 +132,8 @@ struct LifecycleTimeouts {
   std::int64_t flush_ns = 0;
   std::int64_t stop_ns = 0;
   TimeoutAction action = TimeoutAction::Fail;
+  // After `action`, so aggregate initializers of the fields above keep their meaning.
+  std::int64_t freeze_ns = 0;
 };
 
 // What happens to an activation that exceeds NodeOptions::activation_timeout_ns

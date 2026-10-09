@@ -728,6 +728,16 @@ RunResult InstanceCore::end_run(std::unique_lock<std::mutex>& lock, std::int64_t
   // A Warm config update applying now runs node code: stop the nodes after it.
   state_cv_.wait(lock, [this] { return !warm_applying_; });
   lock.unlock();
+  if (status.ok() && freeze_requested()) {
+    // The run drained: freeze the stateful nodes for Finalize before they are stopped.
+    status = freeze();
+    if (!status.ok()) {
+      // As above: why the freeze ended, not the status code (a node may return Cancelled).
+      const bool cancelled = services_->cancel_requested();
+      mode = cancelled ? StopMode::Immediate : StopMode::Abort;
+      final_state = cancelled ? RunState::Cancelled : RunState::Failed;
+    }
+  }
   const Status stop_status = stop_nodes(mode);
   lock.lock();
   if (status.ok() && !stop_status.ok()) {
@@ -982,6 +992,11 @@ void InstanceCore::cancel() noexcept {
     stop_mode_ = StopMode::Immediate;
     fail_locked(Status(StatusCode::Cancelled, "graph '" + graph_.name() + "': run cancelled"));
   }
+  if (freezing_) {
+    // A Finalize freeze call (the run already drained): its watcher calls on_cancel().
+    freeze_cancel_ = true;
+    state_cv_.notify_all();
+  }
 }
 
 void InstanceCore::shutdown_for_engine() noexcept {
@@ -1178,6 +1193,36 @@ Result<std::uint64_t> InstanceCore::inject_barrier_locked(const std::string& nam
   // The caller drains the worklist once it registered what depends on the barrier.
   notify_controller_locked();
   return id;
+}
+
+const BarrierInfo& InstanceCore::record_drained_barrier_locked(const std::string& name) {
+  for (auto it = barriers_.begin();
+       barriers_.size() >= kMaxBarrierRecords && it != barriers_.end();) {
+    it = it->second.info.state == BarrierState::Pending ? std::next(it) : barriers_.erase(it);
+  }
+  const std::uint64_t id = ++next_barrier_;
+  BarrierRecord& record = barriers_[id];
+  record.info.id = id;
+  record.info.name = name;
+  record.info.state = BarrierState::Completed;
+  record.info.run_id = run_id_;
+  record.info.injected_ns = monotonic_ns();
+  record.info.completed_ns = record.info.injected_ns;
+  // Nothing is in flight: the barrier is aligned everywhere as soon as it exists.
+  record.info.sinks_total = sinks_;
+  record.info.sinks_reached = sinks_;
+  record.reached.assign(nodes_.size(), true);
+  for (const std::size_t n : sources_) {
+    const NodeRuntime& node = *nodes_[n];
+    SourceCheckpoint checkpoint;
+    checkpoint.node = node.id;
+    checkpoint.recovery = node.descriptor.source_recovery;
+    checkpoint.has_position = node.has_position;
+    checkpoint.position = node.position;
+    record.info.sources.push_back(std::move(checkpoint));
+  }
+  state_cv_.notify_all();
+  return record.info;
 }
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): id, then timeout.

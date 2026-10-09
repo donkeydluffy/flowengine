@@ -61,6 +61,8 @@ fe_add_test(config_test)
 fe_add_test(config_stress_test)
 fe_add_test(operation_test)
 fe_add_test(state_test)
+fe_add_test(finalize_test)
+fe_add_test(finalize_stress_test)
 
 if(TARGET fe_reference_nodes)
   fe_add_test(reference_nodes_test fe_reference_nodes)

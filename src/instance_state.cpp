@@ -16,12 +16,16 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "flowengine/artifact.h"
 #include "flowengine/engine.h"
 #include "flowengine/node.h"
 #include "flowengine/state.h"
@@ -150,14 +154,8 @@ Result<std::shared_ptr<CheckpointBuild>> InstanceCore::begin_checkpoint_locked(
   build->node_epoch.assign(nodes_.size(), 0);
   build->groups.resize(nodes_.size());
   build->records.resize(nodes_.size());
-  StateNamespace location = state_namespace(0, run_id_);
-  location.node = "fe.checkpoints";
-  location.schema_version = 1;
-  FE_ASSIGN_OR_RETURN(std::string prefix, location.path());
-  // ".../<phase>/fe.checkpoints/v1/key-0" -> ".../<phase>/fe.checkpoints/<id>"
-  prefix.resize(prefix.rfind("/v1/key-0"));
   build->token = std::to_string(build->id) + "-" + std::to_string(wall_ns());
-  build->location = prefix + "/" + build->token;
+  FE_ASSIGN_OR_RETURN(build->location, checkpoint_location(build->token));
   FE_ASSIGN_OR_RETURN(build->barrier, inject_barrier_locked(name));
   ++next_checkpoint_;
   checkpoints_[build->barrier] = build;
@@ -171,6 +169,16 @@ Result<std::shared_ptr<CheckpointBuild>> InstanceCore::begin_checkpoint_locked(
   }
   drain_locked();  // only now may the sources insert the barrier
   return build;
+}
+
+Result<std::string> InstanceCore::checkpoint_location(const std::string& token) const {
+  StateNamespace location = state_namespace(0, run_id_);
+  location.node = "fe.checkpoints";
+  location.schema_version = 1;
+  FE_ASSIGN_OR_RETURN(std::string prefix, location.path());
+  // ".../<phase>/fe.checkpoints/v1/key-0" -> ".../<phase>/fe.checkpoints/<token>"
+  prefix.resize(prefix.rfind("/v1/key-0"));
+  return prefix + "/" + token;
 }
 
 Status InstanceCore::await_checkpoint(std::unique_lock<std::mutex>& lock, CheckpointBuild& build,
@@ -309,6 +317,216 @@ Result<CheckpointInfo> InstanceCore::checkpoint(const CheckpointRequest& request
           "' (barrier " + std::to_string(info.barrier_id) + ", config epoch " +
           std::to_string(info.config_epoch) + ")");
   return info;
+}
+
+// ---- Finalize freeze ----
+//
+// Runs on the thread that ends a drained graph run of a Main phase (PhaseOptions::freeze),
+// after every node finished and before any is stopped: nothing is in flight and nothing
+// will be, so the participants are called directly, one at a time, in graph order. The
+// instance of a Run phase is private to the Run, so no config transaction commits
+// meanwhile: the Config Epoch checked when the barrier is established stays in force.
+
+bool InstanceCore::freeze_requested() const noexcept {
+  return services_ != nullptr && services_->freeze_requested();
+}
+
+Status InstanceCore::begin_freeze_locked(FreezeBuild& pending) {
+  if (store_ == nullptr) {
+    return failed_precondition_error("graph '" + graph_.name() + "': no state store");
+  }
+  FreezePoint& point = pending.point;
+  point.run_id = services_->run_id();
+  point.graph = graph_.name();
+  point.graph_revision = graph_.revision();
+  point.config_epoch = config_epoch_;
+  for (const std::size_t n : order_) {
+    const NodeRuntime& node = *nodes_[n];
+    if (node.role != NodeRole::User || !snapshots_state(node.descriptor.state)) {
+      continue;
+    }
+    if (node.config->epoch != config_epoch_) {
+      return failed_precondition_error(
+          "graph '" + graph_.name() + "': node '" + node.id + "' is at Config Epoch " +
+          std::to_string(node.config->epoch) + ", not " + std::to_string(config_epoch_));
+    }
+    pending.members.push_back(n);
+    point.participants.push_back(node.id);
+  }
+  auto snapshot = std::make_shared<CheckpointBuild>();
+  snapshot->id = next_checkpoint_ + 1;
+  snapshot->name = "fe.finalize";
+  snapshot->run_id = run_id_;
+  snapshot->config_epoch = config_epoch_;
+  snapshot->token = std::to_string(snapshot->id) + "-" + std::to_string(wall_ns());
+  FE_ASSIGN_OR_RETURN(snapshot->location, checkpoint_location(snapshot->token));
+  ++next_checkpoint_;
+  pending.barrier = record_drained_barrier_locked(snapshot->name);
+  snapshot->barrier = pending.barrier.id;
+  snapshot->captured.assign(nodes_.size(), true);
+  snapshot->groups.resize(nodes_.size());
+  snapshot->records.resize(nodes_.size());
+  const std::int64_t now = monotonic_ns();
+  for (std::size_t n = 0; n < nodes_.size(); ++n) {
+    const NodeRuntime& node = *nodes_[n];
+    snapshot->node_epoch.push_back(node.config->epoch);
+    snapshot->runtime.push_back(node.layers.runtime);
+    snapshot->runtime_epochs.emplace_back(node.runtime_epochs.begin(), node.runtime_epochs.end());
+    for (const auto& group : node.groups) {
+      snapshot->groups[n].push_back(group->snapshot(now));
+    }
+  }
+  point.barrier_id = snapshot->barrier;
+  point.barrier_name = snapshot->name;
+  point.sources = pending.barrier.sources;
+  pending.snapshot = std::move(snapshot);
+  return {};
+}
+
+Status InstanceCore::freeze_call(std::size_t n, std::string_view step,
+                                 const std::function<Status()>& call) {
+  {
+    // Registered before the token is checked: a cancel() that misses the registration
+    // set the token first, and one that sees it wakes the watcher below.
+    const std::scoped_lock lock(mutex_);
+    freezing_ = true;
+    freeze_cancel_ = false;
+  }
+  // Delivers cancel() to the node as on_cancel(), with no lock held, while the call runs.
+  bool done = false;
+  std::thread watcher([this, n, &done] {
+    std::unique_lock lock(mutex_);
+    state_cv_.wait(lock, [this, &done] { return done || freeze_cancel_; });
+    if (!done) {
+      lock.unlock();
+      nodes_[n]->node->on_cancel();
+    }
+  });
+  Status status;
+  if (services_->cancel_requested()) {
+    status = Status(StatusCode::Cancelled, "graph '" + graph_.name() + "': canceled before node '" +
+                                               nodes_[n]->id + "' " + std::string(step));
+  } else {
+    status = call_node(n, step, nodes_[n]->options.lifecycle.freeze_ns, call);
+    if (!status.ok()) {
+      status = lifecycle_error(n, step, status);
+    }
+  }
+  {
+    const std::scoped_lock lock(mutex_);
+    done = true;
+    freezing_ = false;
+  }
+  state_cv_.notify_all();
+  watcher.join();
+  return status;
+}
+
+Status InstanceCore::prepare_freeze_members(FreezeBuild& pending) {
+  for (const std::size_t n : pending.members) {
+    NodeRuntime& node = *nodes_[n];
+    FE_RETURN_IF_ERROR(freeze_call(n, "prepare_freeze", [&] {
+      FreezeContext ctx(node.id, environment_.hooks, services_.get(), node.config, &pending.point);
+      return node.node->prepare_freeze(ctx);
+    }));
+    pending.ready.push_back(n);
+  }
+  return {};
+}
+
+Status InstanceCore::write_freeze_snapshot(FreezeBuild& pending) {
+  CheckpointBuild& snapshot = *pending.snapshot;
+  for (const std::size_t n : pending.members) {
+    NodeRuntime& node = *nodes_[n];
+    FE_RETURN_IF_ERROR(freeze_call(n, "snapshot", [&] {
+      SnapshotWriter writer(pending.snapshot, n, store_, state_namespace(n, snapshot.run_id));
+      SnapshotContext ctx(node.id, environment_.hooks, services_.get(), node.config, &writer);
+      return node.node->snapshot(ctx);
+    }));
+  }
+  CheckpointInfo info;
+  const Status written = write_checkpoint(snapshot, pending.barrier, info, pending.written);
+  pending.written.push_back(snapshot.location + "/manifest");
+  if (!written.ok()) {
+    return {written.code(), "graph '" + graph_.name() +
+                                "': the State Snapshot could not be written: " + written.message()};
+  }
+  pending.point.snapshot_location = info.location;
+  // A later failure of the attempt (its commit) removes the State Snapshot again.
+  std::vector<std::string> keys = pending.written;
+  for (const auto& node : snapshot.records) {
+    for (const RecordKey& record : node) {
+      keys.push_back(record.key);
+    }
+  }
+  return services_->register_rollback("remove the State Snapshot of the Finalize freeze",
+                                      [store = store_, keys = std::move(keys)] {
+                                        Status first;
+                                        for (const std::string& key : keys) {
+                                          const Status removed = store->remove(key);
+                                          if (!removed.ok() && first.ok()) {
+                                            first = removed;
+                                          }
+                                        }
+                                        return first;
+                                      });
+}
+
+Status InstanceCore::export_freeze_members(FreezeBuild& pending) {
+  services_->begin_export(pending.point);
+  for (const std::size_t n : pending.members) {
+    NodeRuntime& node = *nodes_[n];
+    FE_RETURN_IF_ERROR(freeze_call(n, "export_artifact", [&] {
+      ArtifactContext ctx(node.id, environment_.hooks, services_.get(), node.config,
+                          &pending.point);
+      return node.node->export_artifact(ctx);
+    }));
+  }
+  return {};
+}
+
+Status InstanceCore::freeze() {
+  PhaseServices& services = *services_;
+  FreezeBuild pending;
+  Status status;
+  {
+    const std::scoped_lock lock(mutex_);
+    status = begin_freeze_locked(pending);
+  }
+  services.begin_freeze(pending.point);
+  // Phase 1: PrepareFreeze on every participant; all must be Ready.
+  if (status.ok()) {
+    status = prepare_freeze_members(pending);
+  }
+  // Phase 2: Freeze/Commit: the State Snapshot, then the exports.
+  if (status.ok()) {
+    services.freeze_prepared();
+    status = write_freeze_snapshot(pending);
+  }
+  if (status.ok()) {
+    status = export_freeze_members(pending);
+  }
+  if (status.ok()) {
+    services.end_freeze(status);
+    log(LogLevel::Info, graph_.name(),
+        "Finalize freeze at barrier " + std::to_string(pending.point.barrier_id) + ": " +
+            std::to_string(pending.members.size()) + " participant(s) frozen, State Snapshot at '" +
+            pending.point.snapshot_location + "'");
+    return status;
+  }
+  // Abort: the Ready participants roll back and the snapshot records go; the exports are
+  // discarded with the failed attempt.
+  for (auto it = pending.ready.rbegin(); it != pending.ready.rend(); ++it) {
+    NodeRuntime& node = *nodes_[*it];
+    FreezeContext ctx(node.id, environment_.hooks, services_.get(), node.config, &pending.point);
+    node.node->abort_freeze(ctx);
+  }
+  if (pending.snapshot != nullptr) {
+    remove_records(*store_, *pending.snapshot, pending.written);
+  }
+  const Status error(status.code(), "Finalize freeze aborted: " + status.message());
+  services.end_freeze(error);
+  return error;
 }
 
 // ---- Restore ----

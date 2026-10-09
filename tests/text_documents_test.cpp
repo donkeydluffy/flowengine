@@ -90,6 +90,7 @@ fe::GraphRevision rich_graph(const fe::NodeRegistry& registry) {
   all.activation_timeout_ns = 5'000'000;
   all.activation_timeout_policy = fe::ActivationTimeoutPolicy::Drop;
   all.lifecycle.prepare_ns = 7;
+  all.lifecycle.freeze_ns = 11;
   all.lifecycle.action = fe::TimeoutAction::Warn;
   all.matcher_budget = {8, 1 << 20};
   REQUIRE(all.params.set_string("label", "café \"quoted\"").ok());
@@ -178,6 +179,7 @@ TEST_CASE("a graph survives save -> load -> save unchanged") {
     CHECK(a.options.config == b.options.config);
     CHECK(a.options.domain == b.options.domain);
     CHECK(a.options.priority == b.options.priority);
+    CHECK(a.options.lifecycle.freeze_ns == b.options.lifecycle.freeze_ns);
     CHECK(a.options.params.entries() == b.options.params.entries());
     CHECK(a.input_groups.size() == b.input_groups.size());
   }
@@ -447,6 +449,7 @@ TEST_CASE("a Run Plan survives save -> load -> save and keeps its semantics") {
   prep_options.retry_delay_ns = 10;
   fe::PhaseOptions main_options;
   main_options.timeout_ns = 1'000'000'000;
+  main_options.freeze = true;
   main_options.skip_if.push_back(
       fe::PhaseCondition::value_equals(fe::PhaseKind::Prepare, "scan.id", std::string("skip")));
   main_options.skip_if.push_back(
@@ -492,6 +495,8 @@ TEST_CASE("a Run Plan survives save -> load -> save and keeps its semantics") {
         loaded->phase(fe::PhaseKind::Cleanup)->graph.revision());
   CHECK(fe::text::parse_json(*text)->find("graphs")->size() == 2);
   const fe::PhasePlan* m = loaded->phase(fe::PhaseKind::Main);
+  CHECK(m->options.freeze);
+  CHECK_FALSE(p->options.freeze);
   REQUIRE(m->options.skip_if.size() == 2);
   CHECK(std::get<std::string>(m->options.skip_if[0].value) == "skip");
   CHECK(m->options.skip_if[1].state == fe::PhaseState::Skipped);

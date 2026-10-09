@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/artifact.h"
 #include "flowengine/buffer.h"
 #include "flowengine/config.h"
 #include "flowengine/engine.h"
@@ -59,6 +60,20 @@ struct CheckpointBuild {
   Status error;
   // Per node: records written.
   std::vector<std::vector<RecordKey>> records;
+};
+
+// A Finalize freeze in progress (instance_state.cpp). Owned by the freezing thread.
+struct FreezeBuild {
+  FreezePoint point;
+  // Participants (instance node indices, graph order), and those whose prepare_freeze()
+  // succeeded.
+  std::vector<std::size_t> members;
+  std::vector<std::size_t> ready;
+  // The State Snapshot: a checkpoint of the drained instance at the Finalize Barrier.
+  std::shared_ptr<CheckpointBuild> snapshot;
+  BarrierInfo barrier;
+  // Store keys written besides the node records (Input Group records, the manifest).
+  std::vector<std::string> written;
 };
 
 // Behind SnapshotContext: writes one node's records of one checkpoint.

@@ -15,7 +15,14 @@
 //                     source_done()); the engine then sends End-of-Stream downstream.
 //   Snapshot          snapshot(): write the node's state records when a checkpoint
 //                     barrier aligned at the node (GraphInstance::checkpoint()).
-//   Export            export_artifact(): declared here, driven by Finalize (milestone B).
+//   Freeze            Main phases with PhaseOptions::freeze (flowengine/run_plan.h), once
+//                     the graph run drained and before Stop, on the participants (the
+//                     stateful nodes, see StateKind): prepare_freeze() on every participant;
+//                     once all are ready, snapshot() writes the State Snapshot and
+//                     export_artifact() publishes the participant's artifacts; if any of
+//                     these fails (or the phase is canceled) abort_freeze() is called on the
+//                     participants whose prepare_freeze() succeeded. A cancel during a
+//                     freeze call reaches the node through on_cancel().
 //   Stop              stop(): called at the end of every run that was started.
 //   Destroy           the destructor, when the graph instance is destroyed.
 //
@@ -56,6 +63,7 @@
 #include "flowengine/operation.h"
 #include "flowengine/packet.h"
 #include "flowengine/phase_context.h"
+#include "flowengine/source.h"
 #include "flowengine/state.h"
 #include "flowengine/status.h"
 
@@ -189,46 +197,10 @@ enum class ThreadModel : std::uint8_t {
   ExternalRuntime = 2,
 };
 
-// Whether a source can resume from a recorded position (FR-MAIN-003).
-enum class SourceRecovery : std::uint8_t {
-  // The source cannot reposition (e.g. a live camera): a restored or retried run continues
-  // from wherever the device is, so data between the recorded position and the restart is
-  // lost, and data may be duplicated downstream. Reported positions are informational.
-  NotRecoverable = 0,
-  // The source can seek to a reported SourcePosition::offset (records or bytes consumed).
-  Offset = 1,
-  // The source can re-read a reported frame range [range_begin, range_end).
-  FrameRange = 2,
-};
-
-std::string_view source_recovery_name(SourceRecovery recovery) noexcept;
-
-// Position of a source in its dataset, reported with ProcessContext::report_position().
-// The engine records the latest report per source for progress, run results and barriers
-// (where it becomes the checkpointable Source Offset / Frame Range).
-struct SourcePosition {
-  // Offset sources: the position to resume from (records or bytes consumed so far).
-  std::uint64_t offset = 0;
-  // FrameRange sources: frames emitted so far, [range_begin, range_end).
-  std::uint64_t range_begin = 0;
-  std::uint64_t range_end = 0;
-  // Size of the dataset in the unit of `offset` (or frames), 0 when unknown. Used for
-  // progress: offset (or range_end - range_begin) / total.
-  std::uint64_t total = 0;
-};
-
-// Position of a source when a barrier was inserted after its output (the checkpointable
-// Source Offset / Frame Range, FR-MAIN-003), stored with checkpoints (FR-STATE-003).
-struct SourceCheckpoint {
-  std::string node;
-  SourceRecovery recovery = SourceRecovery::NotRecoverable;
-  bool has_position = false;
-  SourcePosition position;
-};
-
 // State classification (FR-NODE-020). Checkpoints call snapshot() on Checkpointable,
 // Persistent, Keyed and FinalizeCache nodes; Stateless and RunScoped nodes keep nothing
-// across a restore (RunScoped state is discarded when a run ends).
+// across a restore (RunScoped state is discarded when a run ends). The same four kinds
+// are the participants of a Finalize freeze.
 enum class StateKind : std::uint8_t {
   Stateless = 0,
   RunScoped = 1,
@@ -385,10 +357,30 @@ class SnapshotContext : public LifecycleContext {
   detail::SnapshotWriter* writer_;
 };
 
-// Passed to export_artifact (driven from A6).
-class ArtifactContext : public LifecycleContext {
+// Passed to prepare_freeze and abort_freeze: the consistency point of the Finalize freeze
+// (FR-FINAL-001), shared by every participant.
+class FreezeContext : public LifecycleContext {
  public:
-  using LifecycleContext::LifecycleContext;
+  FreezeContext(std::string_view instance_id, const RuntimeHooks& hooks,
+                detail::PhaseServices* phase = nullptr,
+                std::shared_ptr<const ConfigSnapshot> config = nullptr,
+                const FreezePoint* point = nullptr) noexcept
+      : LifecycleContext(instance_id, hooks, phase, std::move(config)), point_(point) {}
+
+  // An empty point outside of a freeze.
+  const FreezePoint& point() const noexcept;
+
+ private:
+  const FreezePoint* point_;
+};
+
+// Passed to export_artifact, the Freeze/Commit step of a Finalize freeze: publish the
+// node's typed artifacts through phase() (PhaseContext::publish_artifact() or a file
+// artifact); they are recorded with point() (ArtifactInfo::freeze) and committed with the
+// phase. point().snapshot_location names the State Snapshot written just before.
+class ArtifactContext : public FreezeContext {
+ public:
+  using FreezeContext::FreezeContext;
 };
 
 namespace detail {
@@ -569,7 +561,19 @@ class Node {
   // Writes the node's state into a checkpoint (Checkpointable, Persistent, Keyed and
   // FinalizeCache nodes). A failure fails the checkpoint, not the run.
   virtual Status snapshot(SnapshotContext& /*ctx*/) { return {}; }
+  // Finalize freeze, phase 1 (FR-FINAL-002): check that the node's state is complete and
+  // stage what the export needs, without visible effects; OK means Ready. A failure aborts
+  // the freeze for every participant.
+  virtual Status prepare_freeze(FreezeContext& /*ctx*/) { return {}; }
+  // Finalize freeze, phase 2 (after every participant is Ready and snapshot() ran):
+  // publishes the node's artifacts (FR-FINAL-003). A failure aborts the freeze.
   virtual Status export_artifact(ArtifactContext& /*ctx*/) { return {}; }
+  // The freeze aborted (a freeze call failed, or the phase was canceled or timed out
+  // during the freeze) after this node's prepare_freeze() succeeded: drop what was staged.
+  // Artifacts it published are discarded by the engine. Once the freeze completed, a later
+  // failure of the phase (e.g. its commit) is undone by the phase's rollback actions only
+  // (PhaseContext::register_rollback()).
+  virtual void abort_freeze(FreezeContext& /*ctx*/) noexcept {}
   // A config transaction patches this node: check the new values against resources and
   // stage what apply needs; a non-OK status aborts the whole transaction. Called on the
   // committing thread, possibly concurrently with process() (must be thread-safe).
@@ -587,8 +591,9 @@ class Node {
   // node (process(), apply_update(), snapshot(), start()/stop(), other invocations) and
   // also between runs: must be thread-safe. A non-OK status fails the invocation only.
   virtual Status invoke(OperationContext& ctx);
-  // The run was cancelled or failed, or one of this node's calls or deferred activations
-  // overran its timeout: abandon outstanding work quickly (still completing its handles).
+  // The run was cancelled or failed, one of this node's calls or deferred activations
+  // overran its timeout, or the phase was canceled (or timed out) during one of its
+  // Finalize freeze calls: abandon outstanding work quickly (still completing its handles).
   // Called without engine locks held, possibly concurrently with any other call of this
   // node; must be thread-safe.
   virtual void on_cancel() noexcept {}

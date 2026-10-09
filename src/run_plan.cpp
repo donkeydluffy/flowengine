@@ -81,6 +81,12 @@ std::string_view run_event_kind_name(RunEventKind kind) noexcept {
       return "RolledBack";
     case RunEventKind::RunFinished:
       return "RunFinished";
+    case RunEventKind::FreezePrepared:
+      return "FreezePrepared";
+    case RunEventKind::FreezeCommitted:
+      return "FreezeCommitted";
+    case RunEventKind::FreezeAborted:
+      return "FreezeAborted";
   }
   return "Unknown";
 }
@@ -271,6 +277,9 @@ Status validate_options(const PhasePlan& phase) {
   }
   if (phase.kind != PhaseKind::Cleanup && options.cleanup_trigger != CleanupTrigger::OnFailure) {
     return invalid_argument_error(where + ": cleanup_trigger applies to the Cleanup phase only");
+  }
+  if (phase.kind != PhaseKind::Main && options.freeze) {
+    return invalid_argument_error(where + ": freeze applies to the Main phase only");
   }
   std::set<std::string, std::less<>> keys;
   for (const ValueDecl& decl : options.values) {

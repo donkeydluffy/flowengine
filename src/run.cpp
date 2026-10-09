@@ -1,5 +1,6 @@
-// Runs of a Run Plan: the phase driver, Prepare commit/rollback, Cleanup and the audit
-// trail (PRD §7, FR-RUN-002..005, FR-PREP-001..004, FR-CLEAN-001..003, FR-BIND-001).
+// Runs of a Run Plan: the phase driver, Prepare commit/rollback, the Finalize freeze's
+// audit and results, Cleanup and the audit trail (PRD §7, FR-RUN-002..005,
+// FR-PREP-001..004, FR-FINAL-001..003, FR-CLEAN-001..003, FR-BIND-001).
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -745,6 +746,7 @@ RunCore::Attempt RunCore::run_attempt(PhaseKind kind, std::uint32_t attempt) {
     result.stop_mode = graph.stop_mode;
     result.stats = graph.stats;
   }
+  report_freeze(kind, attempt, *services);
   Status status = graph.status;
   if (status.ok() && services->cancel_requested()) {
     status = Status(StatusCode::Cancelled, "canceled after the graph run");
@@ -758,6 +760,18 @@ RunCore::Attempt RunCore::run_attempt(PhaseKind kind, std::uint32_t attempt) {
   destroy();
   if (status.ok()) {
     return {};
+  }
+  if (services->freeze_record().frozen) {
+    // The freeze completed but the attempt did not commit: its exports and State Snapshot
+    // are rolled back with it.
+    RunEvent event = make_event(RunEventKind::FreezeAborted, kind);
+    event.state = phase_state(kind);
+    event.attempt = attempt;
+    event.trigger =
+        services->cancel_requested() ? trigger_of(services->cancel_reason()) : "failure";
+    event.error = status;
+    event.detail = "the phase did not commit the freeze";
+    emit(std::move(event));
   }
   rollback(kind, attempt, *services);
   return classify(kind, status, *services, stop_requested, graph);
@@ -842,6 +856,7 @@ RunCore::GraphRun RunCore::run_graph(PhaseKind kind, InstanceCore& instance,
   if (!result.ok() && result.status().code() == StatusCode::DeadlineExceeded) {
     services.request_cancel(CancelReason::Timeout);
     (void)instance.stop(StopRequest::abort());
+    instance.cancel();  // reaches a Finalize freeze, which no stop can
     result = instance.wait(kWaitForever);
   }
   if (!result.ok()) {
@@ -987,6 +1002,24 @@ Status RunCore::commit(PhaseKind kind, PhaseServices& services, GraphRun& graph)
     }
   }
   retain_artifacts(kind, staged.artifacts);
+  const FreezeRecord freeze = services.freeze_record();
+  if (freeze.frozen) {
+    {
+      const std::scoped_lock lock(mutex_);
+      results_[phase_index(kind)].freeze = freeze.point;
+    }
+    RunEvent event = make_event(RunEventKind::FreezeCommitted, kind);
+    event.state = PhaseState::Draining;
+    event.attempt = services.attempt();
+    event.trigger = "plan";
+    for (const auto& entry : staged.artifacts) {
+      if (entry.second.info().freeze.has_value()) {
+        event.artifacts.push_back(entry.first + "#" + std::to_string(entry.second.info().id));
+      }
+    }
+    event.detail = "State Snapshot at '" + freeze.point.snapshot_location + "'";
+    emit(std::move(event));
+  }
   if (kind == PhaseKind::Prepare) {
     RunEvent event = make_event(RunEventKind::PrepareCommitted, kind);
     event.state = PhaseState::Draining;
@@ -1001,6 +1034,37 @@ Status RunCore::commit(PhaseKind kind, PhaseServices& services, GraphRun& graph)
     emit(std::move(event));
   }
   return {};
+}
+
+void RunCore::report_freeze(PhaseKind kind, std::uint32_t attempt, const PhaseServices& services) {
+  const FreezeRecord freeze = services.freeze_record();
+  if (!freeze.attempted) {
+    return;
+  }
+  const FreezePoint& point = freeze.point;
+  std::string where = "barrier " + std::to_string(point.barrier_id) + " of graph " + point.graph +
+                      "@" + std::to_string(point.graph_revision) + ", config epoch " +
+                      std::to_string(point.config_epoch) + "; participants:";
+  for (const std::string& participant : point.participants) {
+    where += " " + participant;
+  }
+  if (freeze.prepared) {
+    RunEvent event = make_event(RunEventKind::FreezePrepared, kind);
+    event.state = phase_state(kind);
+    event.attempt = attempt;
+    event.trigger = "plan";
+    event.detail = where;
+    emit(std::move(event));
+  }
+  if (!freeze.frozen) {
+    RunEvent event = make_event(RunEventKind::FreezeAborted, kind);
+    event.state = phase_state(kind);
+    event.attempt = attempt;
+    event.trigger = services.cancel_requested() ? trigger_of(services.cancel_reason()) : "failure";
+    event.error = freeze.error;
+    event.detail = where;
+    emit(std::move(event));
+  }
 }
 
 Status RunCore::deploy_next(PhaseKind next, const PhaseResult& candidate,
