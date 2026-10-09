@@ -6,6 +6,7 @@
 #include "flowengine/buffer.h"          // IWYU pragma: export
 #include "flowengine/buffer_view.h"     // IWYU pragma: export
 #include "flowengine/copy_stats.h"      // IWYU pragma: export
+#include "flowengine/cpu.h"             // IWYU pragma: export
 #include "flowengine/custom_matcher.h"  // IWYU pragma: export
 #include "flowengine/engine.h"          // IWYU pragma: export
 #include "flowengine/graph.h"           // IWYU pragma: export

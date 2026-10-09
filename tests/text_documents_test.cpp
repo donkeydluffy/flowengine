@@ -29,6 +29,7 @@
 
 #include "doctest/doctest.h"
 #include "engine_support.h"
+#include "test_support.h"
 #include "text/tables.h"
 
 namespace {
@@ -420,8 +421,9 @@ TEST_CASE("deployment and run-config documents round-trip") {
   deployment.profile.name = "lab";
   deployment.profile.params["cam"].set("exposure", fe::ParamValue{1.5});
   deployment.profile.params["db"].set("password", fe::ParamValue{fe::SecretRef{"db"}});
-  deployment.domains.push_back({"io", 2, false, 0, fe::PlacementMode::Automatic});
-  deployment.domains.push_back({"rt", 1, true, 4, fe::PlacementMode::Restrict});
+  deployment.domains.push_back(
+      fe_test::domain_spec("io", 2, false, 0, fe::PlacementMode::Automatic));
+  deployment.domains.push_back(fe_test::domain_spec("rt", 1, true, 4, fe::PlacementMode::Restrict));
   deployment.default_domain_workers = 3;
   fe::Result<std::string> text = fe::text::save_deployment(deployment);
   REQUIRE(text.ok());

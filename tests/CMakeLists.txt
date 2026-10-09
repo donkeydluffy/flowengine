@@ -119,9 +119,19 @@ if(TARGET fe_cli)
                   EXPECT "error graph\\.node-type \\$\\.nodes\\[1\\]\\.type|error graph\\.params \\$\\.nodes\\[0\\]\\.config|error graph\\.required-input \\$\\.nodes\\[3\\]|error params\\.missing-required|warning domain\\.unknown|4 errors, 1 warning")
   fe_add_cli_test(validate_json 1 "validate|bad_graph.json|--format|json"
                   EXPECT "\"code\": \"graph\\.node-type\"|\"path\": \"\\$\\.nodes\\[1\\]\\.type\"|\"errors\": 4")
-  fe_add_cli_test(validate_restrict_placement 1
-                  "validate|${fe_examples}/basic_graph.json|--profile|restrict_profile.json"
-                  EXPECT "error platform\\.placement-unsupported restrict_profile\\.json:\\$\\.executionDomains\\[0\\]\\.placement")
+  # Restrict binds on Linux and Windows; elsewhere it is refused (Fail) or degraded.
+  if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows|Android)$")
+    fe_add_cli_test(validate_restrict_placement 0
+                    "validate|${fe_examples}/basic_graph.json|--profile|restrict_profile.json"
+                    EXPECT "valid flowengine\\.graph" REJECT "placement-unsupported")
+    fe_add_cli_test(capabilities 0 "capabilities"
+                    EXPECT "automatic=supported|prefer=supported|restrict=supported")
+  else()
+    fe_add_cli_test(validate_restrict_placement 1
+                    "validate|${fe_examples}/basic_graph.json|--profile|restrict_profile.json"
+                    EXPECT "error platform\\.placement-unsupported restrict_profile\\.json:\\$\\.executionDomains\\[0\\]\\.placement")
+    fe_add_cli_test(capabilities 0 "capabilities" EXPECT "automatic=supported|restrict=unsupported")
+  endif()
   fe_add_cli_test(usage_missing_document 2 "validate" EXPECT "takes 1 document")
   fe_add_cli_test(usage_unknown_command 2 "frobnicate" EXPECT "unknown command")
   fe_add_cli_test(usage_bad_format 2 "validate|bad_graph.json|--format|xml" EXPECT "--format")
@@ -149,6 +159,5 @@ if(TARGET fe_cli)
   fe_add_cli_test(usage_queue_budget_overflow 2
                   "validate|bad_graph.json|--queue-budget|99999999999999999999999999"
                   EXPECT "--queue-budget must be a number")
-  fe_add_cli_test(capabilities 0 "capabilities" EXPECT "automatic=supported|restrict=unsupported")
   fe_add_cli_test(types 0 "types" EXPECT "fe\\.ref\\.counter_source|fe\\.ref\\.file_sink")
 endif()

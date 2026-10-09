@@ -36,6 +36,7 @@ add_library(fe_core
   src/buffer_view.cpp
   src/config.cpp
   src/copy_stats.cpp
+  src/cpu.cpp
   src/domain.cpp
   src/edge_queue.cpp
   src/engine.cpp
@@ -63,8 +64,20 @@ add_library(fe_core
   src/state_services.cpp
   src/status.cpp
   src/platform/aligned_alloc.cpp
+  src/platform/linux_topology.cpp
 )
 add_library(flowengine::core ALIAS fe_core)
+
+# CPU topology, affinity and QoS: one implementation per platform (src/platform/cpu.h).
+if(WIN32)
+  target_sources(fe_core PRIVATE src/platform/cpu_windows.cpp)
+elseif(APPLE)
+  target_sources(fe_core PRIVATE src/platform/cpu_darwin.cpp)
+elseif(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android)$")
+  target_sources(fe_core PRIVATE src/platform/cpu_linux.cpp)
+else()
+  target_sources(fe_core PRIVATE src/platform/cpu_generic.cpp)
+endif()
 
 target_include_directories(fe_core
   PUBLIC

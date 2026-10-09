@@ -12,6 +12,8 @@
 #include "flowengine/allocator.h"
 #include "flowengine/buffer.h"
 #include "flowengine/copy_stats.h"
+#include "flowengine/cpu.h"
+#include "flowengine/engine.h"
 #include "flowengine/log.h"
 
 #include "doctest/doctest.h"
@@ -85,5 +87,18 @@ class CapturingLogSink final : public fe::LogSink {
   mutable std::mutex mutex_;
   std::vector<std::string> messages_;
 };
+
+// An execution domain from its A-era fields (placement selector and QoS left default).
+inline fe::ExecutionDomainOptions domain_spec(std::string name, std::uint32_t workers,
+                                              bool low_latency, std::uint32_t max_inflight,
+                                              fe::PlacementMode placement) {
+  fe::ExecutionDomainOptions options;
+  options.name = std::move(name);
+  options.workers = workers;
+  options.low_latency = low_latency;
+  options.max_inflight_per_node = max_inflight;
+  options.placement = placement;
+  return options;
+}
 
 }  // namespace fe_test

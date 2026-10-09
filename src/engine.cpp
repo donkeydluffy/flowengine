@@ -15,17 +15,20 @@
 
 #include "flowengine/artifact.h"
 #include "flowengine/buffer.h"
+#include "flowengine/cpu.h"
 #include "flowengine/graph.h"
 #include "flowengine/log.h"
 #include "flowengine/status.h"
 
 #include "internal/clock.h"
+#include "internal/cpu_placement.h"
 #include "internal/domain.h"
 #include "internal/engine_core.h"
 #include "internal/identifiers.h"
 #include "internal/instance.h"
 #include "internal/phase_services.h"
 #include "internal/run_core.h"
+#include "platform/cpu.h"
 
 namespace fe {
 namespace detail {
@@ -39,10 +42,11 @@ EngineCore::~EngineCore() {
   shutdown();
 }
 
-void EngineCore::start() {
+Status EngineCore::start() {
   for (const auto& entry : environment_.domains) {
-    entry.second->start();
+    FE_RETURN_IF_ERROR(entry.second->start());
   }
+  return {};
 }
 
 Result<std::shared_ptr<InstanceCore>> EngineCore::instantiate(
@@ -152,6 +156,54 @@ std::string engine_path(const std::string& directory, const std::string& stem,
   return (base / (stem + "-" + std::to_string(stamp) + "-" + std::to_string(serial))).string();
 }
 
+// Validates and plans the engine's domains (EngineOptions::domains plus the built-in
+// default one) and creates them, not started yet.
+Status create_domains(EngineOptions& options, EngineEnvironment& environment) {
+  bool has_default = false;
+  bool placed = false;
+  for (const ExecutionDomainOptions& domain : options.domains) {
+    FE_RETURN_IF_ERROR(validate_execution_domain(domain));
+    if (std::count_if(
+            options.domains.begin(), options.domains.end(),
+            [&domain](const ExecutionDomainOptions& d) { return d.name == domain.name; }) > 1) {
+      return invalid_argument_error("duplicate execution domain '" + domain.name + "'");
+    }
+    has_default = has_default || domain.name == kDefaultDomain;
+    placed = placed || domain.placement != PlacementMode::Automatic;
+  }
+  if (!has_default) {
+    ExecutionDomainOptions domain;
+    domain.name = std::string(kDefaultDomain);
+    domain.workers = default_domain_workers(options.default_domain_workers);
+    FE_RETURN_IF_ERROR(validate_execution_domain(domain));
+    options.domains.push_back(std::move(domain));
+  }
+  // Placement (flowengine/cpu.h): the topology is discovered once, only when needed.
+  const CpuTopology topology = placed ? cpu_topology() : CpuTopology{};
+  const platform::CpuSupport support = platform::cpu_support();
+  LogSink& log = options.hooks.log_sink_or_default();
+  for (ExecutionDomainOptions& domain : options.domains) {
+    FE_ASSIGN_OR_RETURN(detail::PlacementPlan plan,
+                        detail::plan_placement(domain, topology, support));
+    if (plan.degradations != 0) {
+      std::string message = "execution domain '" + domain.name + "':";
+      for (const std::string& reason : plan.reasons) {
+        message += " " + reason + ".";
+      }
+      LogRecord record;
+      record.level = LogLevel::Warn;
+      record.component = "cpu";
+      record.message = message;
+      log.write(record);
+    }
+    std::string name = domain.name;
+    environment.domains.emplace(
+        std::move(name),
+        std::make_shared<detail::Domain>(std::move(domain), false, std::move(plan), &log));
+  }
+  return {};
+}
+
 Result<BufferPool> default_spill_pool(const RuntimeHooks& hooks) {
   BufferPoolOptions options;
   options.name = "spill_restore";
@@ -241,22 +293,7 @@ Engine::~Engine() {
 Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
   detail::EngineEnvironment environment;
   environment.hooks = options.hooks;
-  bool has_default = false;
-  for (const ExecutionDomainOptions& domain : options.domains) {
-    FE_RETURN_IF_ERROR(validate_execution_domain(domain));
-    if (environment.domains.find(domain.name) != environment.domains.end()) {
-      return invalid_argument_error("duplicate execution domain '" + domain.name + "'");
-    }
-    has_default = has_default || domain.name == kDefaultDomain;
-    environment.domains.emplace(domain.name, std::make_shared<detail::Domain>(domain, false));
-  }
-  if (!has_default) {
-    ExecutionDomainOptions domain;
-    domain.name = std::string(kDefaultDomain);
-    domain.workers = default_domain_workers(options.default_domain_workers);
-    FE_RETURN_IF_ERROR(validate_execution_domain(domain));
-    environment.domains.emplace(domain.name, std::make_shared<detail::Domain>(domain, false));
-  }
+  FE_RETURN_IF_ERROR(detail::create_domains(options, environment));
   environment.spill_prefix =
       detail::engine_path(options.spill_directory, "fe-spill", options.hooks);
   environment.matcher_budget = std::make_shared<detail::MatcherBudgetPool>(options.matcher_budget);
@@ -273,7 +310,8 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
                                        : std::move(options.artifact_directory);
   auto core =
       std::make_shared<detail::EngineCore>(std::move(environment), std::move(artifact_directory));
-  core->start();
+  // On failure the core's destruction stops the workers already started.
+  FE_RETURN_IF_ERROR(core->start());
   return std::unique_ptr<Engine>(new Engine(std::move(core)));
 }
 
@@ -312,7 +350,15 @@ EngineCapabilities Engine::capabilities() const noexcept {
 }
 
 EngineCapabilities engine_capabilities() noexcept {
-  return {};
+  const platform::CpuSupport support = platform::cpu_support();
+  EngineCapabilities capabilities;
+  capabilities.placement_prefer = support.cpu_hints || support.class_hints;
+  capabilities.placement_restrict = support.exact_binding;
+  capabilities.restrict_revocable = support.revocable;
+  capabilities.cpu_metrics = support.current_cpu;
+  capabilities.cpu_topology = std::string_view(support.name) != "generic";
+  capabilities.thread_qos = support.qos;
+  return capabilities;
 }
 
 Status validate_execution_domain(const ExecutionDomainOptions& options) {
@@ -324,10 +370,22 @@ Status validate_execution_domain(const ExecutionDomainOptions& options) {
                                   "': workers must be in [1, " +
                                   std::to_string(detail::kMaxWorkers) + "]");
   }
-  if (options.placement != PlacementMode::Automatic) {
-    return {StatusCode::Unimplemented,
-            "execution domain '" + options.name +
-                "': only Automatic CPU placement is supported in this release"};
+  if (options.placement == PlacementMode::Automatic) {
+    if (!options.cpus.empty()) {
+      return invalid_argument_error("execution domain '" + options.name +
+                                    "': a CPU selector needs Prefer or Restrict placement");
+    }
+    return {};
+  }
+  if (options.placement == PlacementMode::Restrict && options.name == kDefaultDomain) {
+    return invalid_argument_error(
+        "execution domain 'default' cannot use Restrict placement: it is the shared domain "
+        "graph inputs/outputs and unplaced nodes run on (NFR-PERF-005); restrict a named "
+        "domain instead");
+  }
+  const Status selector = validate_cpu_selector(options.cpus);
+  if (!selector.ok()) {
+    return invalid_argument_error("execution domain '" + options.name + "': " + selector.message());
   }
   return {};
 }

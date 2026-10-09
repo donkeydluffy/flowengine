@@ -55,6 +55,7 @@
 #include "flowengine/artifact.h"
 #include "flowengine/buffer.h"
 #include "flowengine/config.h"
+#include "flowengine/cpu.h"
 #include "flowengine/graph.h"
 #include "flowengine/hooks.h"
 #include "flowengine/input_group.h"
@@ -68,14 +69,8 @@ namespace fe {
 
 inline constexpr std::string_view kDefaultDomain = "default";
 
-// CPU placement mode (FR-CPU-002). Milestone A supports Automatic only; the others are
-// rejected with Unimplemented and reported as unsupported by Engine::capabilities().
-enum class PlacementMode : std::uint8_t {
-  Automatic = 0,
-  Prefer = 1,
-  Restrict = 2,
-};
-
+// An execution domain of the deployment (FR-EXEC-001..003). CPU placement and QoS
+// (flowengine/cpu.h) are fixed for the engine's lifetime.
 struct ExecutionDomainOptions {
   // Letters, digits, '_' and '-'.
   std::string name;
@@ -86,6 +81,10 @@ struct ExecutionDomainOptions {
   // Cap on queued + running activations per Reentrant/KeySerial node; 0 = `workers`.
   std::uint32_t max_inflight_per_node = 0;
   PlacementMode placement = PlacementMode::Automatic;
+  // CPUs for Prefer/Restrict; must be empty for Automatic.
+  CpuSelector cpus;
+  CpuFailurePolicy on_placement_failure = CpuFailurePolicy::Fail;
+  ThreadQos qos = ThreadQos::Default;
 };
 
 struct EngineOptions {
@@ -138,20 +137,35 @@ struct InstanceOptions {
   std::string restore_from;
 };
 
+// What this platform's engines support (PRD §12.5, §21). Restrict on Android is best effort:
+// the OS may revoke a binding at run time, which is detected and reported as a degradation.
 struct EngineCapabilities {
   bool placement_automatic = true;
+  // Prefer hints: CPU-level on Linux/Android/Windows, core class only (via QoS) on
+  // macOS/iOS.
   bool placement_prefer = false;
+  // Exact binding with an effective-set query (Linux, Android, Windows).
   bool placement_restrict = false;
-  // Per-domain current CPU / migration / affinity metrics.
+  // Bindings may be revoked by the OS at run time (Android).
+  bool restrict_revocable = false;
+  // Per-domain current CPU and migration metrics (CpuMetrics::supported).
   bool cpu_metrics = false;
+  // cpu_topology() reports cores, SMT, caches (and NUMA, core classes where exposed) rather
+  // than a bare CPU count.
+  bool cpu_topology = false;
+  // ThreadQos classes are applied to workers.
+  bool thread_qos = false;
 };
 
 // What engines support on this platform (Engine::capabilities() of every engine), for
 // checks made before an engine exists (PRD §21.1).
 EngineCapabilities engine_capabilities() noexcept;
 
-// Checks one execution domain as Engine::create() does: InvalidArgument for a bad name or a
-// worker count outside [1, 256], Unimplemented for a placement other than Automatic.
+// Checks one execution domain without a topology: InvalidArgument for a bad name, a worker
+// count outside [1, 256], a selector on an Automatic domain, a bad selector
+// (validate_cpu_selector()) or Restrict on the "default" domain, which is the shared domain
+// graph inputs/outputs and unplaced nodes run on (NFR-PERF-005). Whether the platform and
+// the machine can honour the placement is checked by Engine::create().
 Status validate_execution_domain(const ExecutionDomainOptions& options);
 
 // Workers of the built-in default domain for EngineOptions::default_domain_workers =
@@ -166,20 +180,37 @@ std::uint32_t default_domain_workers(std::uint32_t requested) noexcept;
 Status check_node_placement(const NodeDescriptor& descriptor, const NodeOptions& options,
                             const std::vector<ExecutionDomainOptions>& domains);
 
-// CPU-related domain metrics. Unsupported in this release: `supported` is false and the
-// fields keep their defaults.
+// CPU placement of a domain (FR-CPU-005, FR-EXEC-005; see flowengine/cpu.h).
 struct CpuMetrics {
+  // `current_cpu` and `migrations` are measured (EngineCapabilities::cpu_metrics).
   bool supported = false;
+  // CPU the last activation started on (-1 = unknown), and how often a worker started an
+  // activation on another CPU than its previous one.
   std::int32_t current_cpu = -1;
   std::uint64_t migrations = 0;
+  // Placement or QoS requests that could not be honoured (at creation or, for revoked
+  // bindings, at run time), and worker bindings that failed or were revoked.
   std::uint64_t degradations = 0;
   std::uint64_t affinity_failures = 0;
+  // The mode in effect after the failure policy (DomainMetrics::placement is the
+  // requested one).
+  PlacementMode effective_placement = PlacementMode::Automatic;
+  // Requested / Resolved / Effective CPU sets, increasing IDs. Effective is empty when the
+  // platform cannot query it (macOS/iOS) and for Automatic domains.
+  std::vector<std::uint32_t> requested;
+  std::vector<std::uint32_t> resolved;
+  std::vector<std::uint32_t> effective;
+  ThreadQos effective_qos = ThreadQos::Default;
+  // Why the sets or the QoS differ from the request, and every degradation.
+  std::vector<std::string> reasons;
 };
 
 // Execution domain metrics (FR-EXEC-005).
 struct DomainMetrics {
   std::string name;
+  // Requested placement and QoS (CpuMetrics holds what is in effect).
   PlacementMode placement = PlacementMode::Automatic;
+  ThreadQos qos = ThreadQos::Default;
   std::uint32_t workers = 0;
   bool low_latency = false;
   // True for the private thread of a DedicatedThread node.
@@ -649,8 +680,10 @@ class Engine {
   Engine& operator=(Engine&&) = delete;
   ~Engine();
 
-  // InvalidArgument for bad domain options or duplicate names, Unimplemented for a
-  // placement other than Automatic, ResourceExhausted if the spill pool cannot be created.
+  // InvalidArgument for bad domain options or duplicate names, ResourceExhausted if the
+  // spill pool cannot be created; for a CPU placement that cannot be honoured under
+  // CpuFailurePolicy::Fail, Unimplemented (the platform cannot express it) or
+  // FailedPrecondition (the selector is not satisfied or binding failed).
   static Result<std::unique_ptr<Engine>> create(EngineOptions options = {});
 
   // Creates the graph's nodes and runs Configure, Prepare, InitializeState and Warmup.

@@ -20,6 +20,7 @@
 
 #include "doctest/doctest.h"
 #include "engine_support.h"
+#include "test_support.h"
 
 namespace {
 
@@ -263,10 +264,14 @@ TEST_CASE("input groups, cycles and budgets") {
 TEST_CASE("platform capabilities and execution domains") {
   Fixture f;
   fe::text::DeploymentDocument deployment;
-  deployment.domains.push_back({"rt", 2, true, 0, fe::PlacementMode::Automatic});
-  deployment.domains.push_back({"pinned", 1, false, 0, fe::PlacementMode::Restrict});
-  deployment.domains.push_back({"bad name", 0, false, 0, fe::PlacementMode::Prefer});
-  deployment.domains.push_back({"rt", 1, false, 0, fe::PlacementMode::Automatic});
+  deployment.domains.push_back(
+      fe_test::domain_spec("rt", 2, true, 0, fe::PlacementMode::Automatic));
+  deployment.domains.push_back(
+      fe_test::domain_spec("pinned", 1, false, 0, fe::PlacementMode::Restrict));
+  deployment.domains.push_back(
+      fe_test::domain_spec("bad name", 0, false, 0, fe::PlacementMode::Prefer));
+  deployment.domains.push_back(
+      fe_test::domain_spec("rt", 1, false, 0, fe::PlacementMode::Automatic));
   const std::string nodes =
       R"({"id": "a", "type": "t.source", "domain": "io"}, {"id": "b", "type": "t.blocking", "domain": "rt"},
          {"id": "d", "type": "t.dedicated", "domain": "rt"}, {"id": "g", "type": "t.gpu"},
@@ -282,6 +287,9 @@ TEST_CASE("platform capabilities and execution domains") {
   expect(report, "domain.dedicated-thread", "$.nodes[2].domain", Severity::Info);
 
   f.options.deployment = &deployment;
+  // A target that supports Automatic placement only.
+  f.options.capabilities.placement_prefer = false;
+  f.options.capabilities.placement_restrict = false;
   report = f.validate(graph_doc(nodes, edges));
   expect(report, "domain.unknown", "$.nodes[0].domain");
   expect(report, "domain.blocking-on-low-latency", "$.nodes[1].domain");
@@ -306,9 +314,10 @@ TEST_CASE("platform capabilities and execution domains") {
   report = f.validate(graph_doc(kValidNodes, kValidEdges));
   CHECK(find(report, "platform.placement-unsupported") == nullptr);
 
-  // A deployment document validated on its own.
+  // A deployment document validated on its own (for an Automatic-only target).
   f.options = {};
   f.options.registry = &f.registry;
+  f.options.capabilities = fe::EngineCapabilities{};
   report = f.validate(*fe::text::save_deployment(deployment));
   REQUIRE(report.kind.has_value());
   CHECK(*report.kind == fe::text::DocumentKind::Deployment);
@@ -435,7 +444,8 @@ TEST_CASE("diagnostics render as text and JSON") {
 TEST_CASE("the compile report covers boundaries, copies, budgets, bottlenecks and params") {
   Fixture f;
   fe::text::DeploymentDocument deployment;
-  deployment.domains.push_back({"rt", 4, true, 0, fe::PlacementMode::Automatic});
+  deployment.domains.push_back(
+      fe_test::domain_spec("rt", 4, true, 0, fe::PlacementMode::Automatic));
   f.options.deployment = &deployment;
   const std::string text = graph_doc(
       R"({"id": "a", "type": "t.source"}, {"id": "p", "type": "t.pass"},
@@ -578,7 +588,7 @@ TEST_CASE("semantic diff of plans and deployments") {
 
   fe::text::DeploymentDocument before;
   before.profile.params["n"].set("p", fe::ParamValue{1.0});
-  before.domains.push_back({"io", 2, false, 0, fe::PlacementMode::Automatic});
+  before.domains.push_back(fe_test::domain_spec("io", 2, false, 0, fe::PlacementMode::Automatic));
   fe::text::DeploymentDocument after = before;
   after.profile.params["n"].set("p", fe::ParamValue{2.0});
   after.domains[0].workers = 4;
@@ -639,7 +649,8 @@ TEST_CASE("the built-in default domain and nested kinds are checked as the engin
   f.options.deployment = &deployment;
   fe::text::ValidationReport report = f.validate(graph_doc(kValidNodes, kValidEdges));
   expect(report, "domain.invalid", "$.defaultDomainWorkers", Severity::Error, "deployment");
-  deployment.domains.push_back({"default", 2, false, 0, fe::PlacementMode::Automatic});
+  deployment.domains.push_back(
+      fe_test::domain_spec("default", 2, false, 0, fe::PlacementMode::Automatic));
   report = f.validate(graph_doc(kValidNodes, kValidEdges));  // the named domain replaces it
   INFO(dump(report));
   CHECK(report.ok());
@@ -659,7 +670,8 @@ TEST_CASE("an invalid domain named default replaces the built-in one") {
   Fixture f;
   fe::text::DeploymentDocument deployment;
   deployment.default_domain_workers = 1000;  // unused: a domain named "default" exists
-  deployment.domains.push_back({"default", 0, false, 0, fe::PlacementMode::Automatic});
+  deployment.domains.push_back(
+      fe_test::domain_spec("default", 0, false, 0, fe::PlacementMode::Automatic));
   f.options.deployment = &deployment;
   const fe::text::ValidationReport report = f.validate(graph_doc(kValidNodes, kValidEdges));
   expect(report, "domain.invalid", "$.executionDomains[0]", Severity::Error, "deployment");
