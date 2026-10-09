@@ -27,6 +27,7 @@
 #include "internal/clock.h"
 #include "internal/config_resolve.h"
 #include "internal/engine_core.h"
+#include "internal/event_bus.h"
 #include "internal/instance.h"
 #include "internal/log_context.h"
 #include "internal/phase_services.h"
@@ -359,8 +360,15 @@ void RunCore::flush_deferred() {
         context.graph = phase->graph.name();
       }
     }
-    context.apply(record);
-    engine_->environment().hooks.log_sink_or_default().write(record);
+    Event published;
+    published.kind = EventKind::RunPlan;
+    published.component = "run";
+    published.error = event.error;
+    published.run_event = event;
+    published.time_ns = event.time_ns;
+    published.wall_time_ns = event.wall_time_ns;
+    report(engine_->environment().hooks.log_sink_or_default(), engine_->environment().events.get(),
+           record, context, &published);
     if (request_.on_event) {
       request_.on_event(event);
     }

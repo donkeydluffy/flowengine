@@ -206,10 +206,10 @@ void LifecycleContext::log(LogLevel level, std::string_view message) const noexc
     context.phase = phase_->phase();
   }
   context.config_epoch = config_ != nullptr ? config_->epoch : 0;
-  context.apply(record);
   if (instance_ != nullptr) {
-    instance_->write_log(record);
+    instance_->report(record, context);
   } else {
+    context.apply(record);
     hooks_->log_sink_or_default().write(record);
   }
 }

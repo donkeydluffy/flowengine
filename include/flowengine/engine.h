@@ -117,6 +117,9 @@ struct EngineOptions {
   // Default state store of graph instances (checkpoints); null = one in-memory store per
   // engine.
   std::shared_ptr<StateStore> state_store;
+  // Events (other than Alerts) the engine keeps for SubscribeOptions::replay
+  // (flowengine/event.h); 0 = none.
+  std::size_t event_history = 256;
 };
 
 // Per-instance options of Engine::instantiate().
@@ -537,6 +540,9 @@ class RunPlan;
 class Run;
 struct RunRequest;
 struct PlanRunResult;
+// Event stream (flowengine/event.h).
+class EventSubscription;
+struct SubscribeOptions;
 
 // A graph revision instantiated on an engine: nodes created, configured, prepared, state
 // initialized and warmed up. Runs execute one at a time: starting a run while another is
@@ -715,6 +721,12 @@ class Engine {
   Result<PlanRunResult> run_plan(const RunPlan& plan, RunRequest request);
   // The engine's Artifact Catalog (FR-ART-004).
   ArtifactCatalog artifacts() const;
+
+  // Subscribes to the engine's event stream (flowengine/event.h; all kinds, default
+  // options). InvalidArgument for bad options, FailedPrecondition once the engine is
+  // shutting down.
+  Result<std::unique_ptr<EventSubscription>> subscribe();
+  Result<std::unique_ptr<EventSubscription>> subscribe(SubscribeOptions options);
 
   std::vector<DomainMetrics> domain_metrics() const;
   EngineCapabilities capabilities() const noexcept;

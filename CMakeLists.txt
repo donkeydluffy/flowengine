@@ -40,6 +40,7 @@ add_library(fe_core
   src/domain.cpp
   src/edge_queue.cpp
   src/engine.cpp
+  src/event_bus.cpp
   src/graph.cpp
   src/input_group.cpp
   src/input_group_custom.cpp

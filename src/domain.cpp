@@ -11,11 +11,13 @@
 
 #include "flowengine/cpu.h"
 #include "flowengine/engine.h"
+#include "flowengine/event.h"
 #include "flowengine/log.h"
 #include "flowengine/status.h"
 
 #include "internal/clock.h"
 #include "internal/cpu_placement.h"
+#include "internal/event_bus.h"
 #include "internal/instance.h"
 #include "platform/cpu.h"
 
@@ -41,13 +43,15 @@ std::vector<std::uint32_t> union_of(const std::vector<std::vector<std::uint32_t>
 
 }  // namespace
 
-Domain::Domain(ExecutionDomainOptions options, bool dedicated, PlacementPlan plan, LogSink* log)
+Domain::Domain(ExecutionDomainOptions options, bool dedicated, PlacementPlan plan, LogSink* log,
+               std::shared_ptr<EventBus> events)
     : options_(std::move(options)),
       dedicated_(dedicated),
       created_ns_(monotonic_ns()),
       plan_(std::move(plan)),
       support_(platform::cpu_support()),
       log_(log),
+      events_(std::move(events)),
       effective_qos_(plan_.qos),
       reasons_(plan_.reasons),
       degradations_(plan_.degradations) {}
@@ -144,12 +148,16 @@ void Domain::add_reason_locked(std::string reason) {
   }
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
 void Domain::warn(const std::string& message) const noexcept {
   LogRecord record;
   record.level = LogLevel::Warn;
   record.component = "cpu";
   record.message = message;
-  (log_ != nullptr ? *log_ : default_log_sink()).write(record);
+  Event event;
+  event.kind = EventKind::CpuDegraded;
+  event.domain = options_.name;
+  report(log_ != nullptr ? *log_ : default_log_sink(), events_.get(), record, LogContext{}, &event);
 }
 
 void Domain::handle_revocation(std::uint32_t index, std::int32_t cpu) {

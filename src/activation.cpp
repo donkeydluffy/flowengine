@@ -68,8 +68,7 @@ void ProcessContext::log(LogLevel level, std::string_view message) const noexcep
       break;
     }
   }
-  context.apply(record);
-  state_->instance->write_log(record);
+  state_->instance->report(record, context);
 }
 
 const ConfigSnapshot& ProcessContext::config() const noexcept {

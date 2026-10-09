@@ -16,6 +16,7 @@
 #include "flowengine/artifact.h"
 #include "flowengine/buffer.h"
 #include "flowengine/cpu.h"
+#include "flowengine/event.h"
 #include "flowengine/graph.h"
 #include "flowengine/log.h"
 #include "flowengine/status.h"
@@ -24,6 +25,7 @@
 #include "internal/cpu_placement.h"
 #include "internal/domain.h"
 #include "internal/engine_core.h"
+#include "internal/event_bus.h"
 #include "internal/identifiers.h"
 #include "internal/instance.h"
 #include "internal/phase_services.h"
@@ -120,6 +122,8 @@ void EngineCore::shutdown() noexcept {
   for (const auto& entry : environment_.domains) {
     entry.second->stop();
   }
+  // Last: the Runs and graph runs ended above have published their final events.
+  environment_.events->close();
 }
 
 namespace {
@@ -133,9 +137,9 @@ std::uint64_t next_engine_serial() noexcept {
 
 // "<directory or system temp>/<stem>-<stamp>-<serial>": unique per engine within the
 // process, and very likely across processes.
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): directory, stem, then hooks.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): directory, stem, then services.
 std::string engine_path(const std::string& directory, const std::string& stem,
-                        const RuntimeHooks& hooks) {
+                        const EngineEnvironment& environment) {
   std::filesystem::path base(directory);
   if (directory.empty()) {
     std::error_code error;
@@ -147,7 +151,7 @@ std::string engine_path(const std::string& directory, const std::string& stem,
       record.level = LogLevel::Warn;
       record.component = "engine";
       record.message = message;
-      hooks.log_sink_or_default().write(record);
+      report(environment.hooks.log_sink_or_default(), environment.events.get(), record, {});
       base = ".";
     }
   }
@@ -194,12 +198,15 @@ Status create_domains(EngineOptions& options, EngineEnvironment& environment) {
       record.level = LogLevel::Warn;
       record.component = "cpu";
       record.message = message;
-      log.write(record);
+      Event event;
+      event.kind = EventKind::CpuDegraded;
+      event.domain = domain.name;
+      report(log, environment.events.get(), record, {}, &event);
     }
     std::string name = domain.name;
     environment.domains.emplace(
-        std::move(name),
-        std::make_shared<detail::Domain>(std::move(domain), false, std::move(plan), &log));
+        std::move(name), std::make_shared<detail::Domain>(std::move(domain), false, std::move(plan),
+                                                          &log, environment.events));
   }
   return {};
 }
@@ -293,9 +300,9 @@ Engine::~Engine() {
 Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
   detail::EngineEnvironment environment;
   environment.hooks = options.hooks;
+  environment.events = std::make_shared<detail::EventBus>(options.event_history);
   FE_RETURN_IF_ERROR(detail::create_domains(options, environment));
-  environment.spill_prefix =
-      detail::engine_path(options.spill_directory, "fe-spill", options.hooks);
+  environment.spill_prefix = detail::engine_path(options.spill_directory, "fe-spill", environment);
   environment.matcher_budget = std::make_shared<detail::MatcherBudgetPool>(options.matcher_budget);
   environment.secret_resolver = std::move(options.secret_resolver);
   environment.state_store =
@@ -306,7 +313,7 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
     FE_ASSIGN_OR_RETURN(environment.spill_pool, detail::default_spill_pool(options.hooks));
   }
   std::string artifact_directory = options.artifact_directory.empty()
-                                       ? detail::engine_path({}, "fe-artifacts", options.hooks)
+                                       ? detail::engine_path({}, "fe-artifacts", environment)
                                        : std::move(options.artifact_directory);
   auto core =
       std::make_shared<detail::EngineCore>(std::move(environment), std::move(artifact_directory));
@@ -334,6 +341,16 @@ Result<SingleShotResult> Engine::run_single_shot(const GraphRevision& graph,
 
 ArtifactCatalog Engine::artifacts() const {
   return detail::ArtifactAccess::catalog(core_->catalog());
+}
+
+Result<std::unique_ptr<EventSubscription>> Engine::subscribe() {
+  return subscribe(SubscribeOptions{});
+}
+
+Result<std::unique_ptr<EventSubscription>> Engine::subscribe(SubscribeOptions options) {
+  FE_ASSIGN_OR_RETURN(std::shared_ptr<detail::EventSubscriber> subscriber,
+                      core_->environment().events->subscribe(std::move(options)));
+  return std::unique_ptr<EventSubscription>(new EventSubscription(std::move(subscriber)));
 }
 
 std::vector<DomainMetrics> Engine::domain_metrics() const {

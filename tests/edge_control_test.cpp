@@ -80,8 +80,8 @@ std::vector<Item> run(const fe::EdgeOptions& options) {
   std::uint64_t arrivals = 0;
   const std::string prefix =
       (std::filesystem::temp_directory_path() / "fe-edge-control-test").string();
-  fe::detail::EdgeQueue edge("e", options, fe::detail::SpillEnvironment{prefix, restore_pool()},
-                             arrivals);
+  fe::detail::EdgeQueue edge(
+      "e", options, fe::detail::SpillEnvironment{prefix, restore_pool(), nullptr, {}}, arrivals);
   for (const fe::PacketRef& packet : input_sequence()) {
     const fe::Result<fe::detail::PushOutcome> outcome = edge.push(packet, 0);
     if (fe::is_control(*packet)) {
@@ -176,7 +176,8 @@ TEST_CASE("control packets survive every queue-full policy in order") {
 TEST_CASE("back-to-back watermarks merge into the latest") {
   std::uint64_t arrivals = 0;
   fe::detail::EdgeQueue edge("e", fe::EdgeOptions::with_policy(QueueFullPolicy::Block, 1),
-                             fe::detail::SpillEnvironment{"unused", restore_pool()}, arrivals);
+                             fe::detail::SpillEnvironment{"unused", restore_pool(), nullptr, {}},
+                             arrivals);
   REQUIRE(edge.push(data(0), 0).ok());
   for (std::int64_t time = 1; time <= 100; ++time) {
     REQUIRE(edge.push(watermark(time), 0).ok());
@@ -218,7 +219,8 @@ TEST_CASE("watermarks around dropped data never pile up") {
     CAPTURE(fe::queue_full_policy_name(policy));
     std::uint64_t arrivals = 0;
     fe::detail::EdgeQueue edge("e", fe::EdgeOptions::with_policy(policy, 1),
-                               fe::detail::SpillEnvironment{"unused", restore_pool()}, arrivals);
+                               fe::detail::SpillEnvironment{"unused", restore_pool(), nullptr, {}},
+                               arrivals);
     // A producer emitting data then a watermark, with a consumer that never takes.
     for (std::int64_t i = 0; i < 1000; ++i) {
       REQUIRE(edge.push(data(static_cast<std::uint64_t>(i)), 0).ok());

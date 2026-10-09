@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "flowengine/engine.h"
+#include "flowengine/event.h"
 #include "flowengine/graph.h"
 #include "flowengine/node.h"
 #include "flowengine/node_registry.h"
@@ -22,6 +23,7 @@
 #include "internal/clock.h"
 #include "internal/domain.h"
 #include "internal/edge_queue.h"
+#include "internal/event_bus.h"
 #include "internal/graph_data.h"
 #include "internal/graph_io_nodes.h"
 #include "internal/input_group.h"
@@ -114,7 +116,9 @@ InstanceCore::InstanceCore(GraphRevision graph, EngineEnvironment environment,
     : graph_(std::move(graph)),
       environment_(std::move(environment)),
       options_(std::move(options)),
-      store_(options_.state_store != nullptr ? options_.state_store : environment_.state_store),
+      store_(report_store_errors(
+          options_.state_store != nullptr ? options_.state_store : environment_.state_store,
+          environment_.events, graph_.name())),
       services_(std::move(services)),
       serial_(next_instance_serial()),
       end_of_stream_(std::make_shared<const Packet>(make_end_of_stream())) {}
@@ -349,7 +353,7 @@ void InstanceCore::add_edge(std::string id, std::size_t from, std::size_t from_p
   const std::size_t index = edges_.size();
   SpillEnvironment spill{
       environment_.spill_prefix + "-i" + std::to_string(serial_) + "-e" + std::to_string(index),
-      environment_.spill_pool};
+      environment_.spill_pool, environment_.events, graph_.name()};
   edges_.push_back(std::make_unique<EdgeQueue>(std::move(id), options, std::move(spill),
                                                nodes_[to]->arrival_counter));
   edge_producer_.push_back(from);

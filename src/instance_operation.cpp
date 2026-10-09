@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/event.h"
 #include "flowengine/log.h"
 #include "flowengine/node.h"
 #include "flowengine/operation.h"
@@ -19,6 +20,7 @@
 
 #include "internal/clock.h"
 #include "internal/config_resolve.h"
+#include "internal/event_bus.h"
 #include "internal/instance.h"
 #include "internal/log_context.h"
 
@@ -128,11 +130,16 @@ Result<OperationRecord> InstanceCore::invoke_operation(const OperationRequest& r
       op_keys_[dedupe_key] = record.id;
     }
   }
-  log(LogLevel::Info, "operation",
-      "#" + std::to_string(record.id) + " " + node.id + "." + spec->id + " invoked by '" +
-          request.caller + "' run " + std::to_string(run_id) + " args{" + record.param_summary +
-          "} digest " + record.param_digest,
-      log_context(index, run_id));
+  {
+    Event event;
+    event.kind = EventKind::Operation;
+    event.operation = record;
+    log(LogLevel::Info, "operation",
+        "#" + std::to_string(record.id) + " " + node.id + "." + spec->id + " invoked by '" +
+            request.caller + "' run " + std::to_string(run_id) + " args{" + record.param_summary +
+            "} digest " + record.param_digest,
+        log_context(index, run_id), &event);
+  }
 
   const std::uint64_t id = record.id;
   Node* target = node.node.get();
@@ -151,11 +158,15 @@ Result<OperationRecord> InstanceCore::invoke_operation(const OperationRequest& r
       done = entry;
     }
     op_cv_.notify_all();
+    Event event;
+    event.kind = EventKind::Operation;
+    event.operation = done;
+    event.error = done.status;
     log(status.ok() ? LogLevel::Info : LogLevel::Warn, "operation",
         "#" + std::to_string(id) + " " + done.node + "." + done.operation + " " +
             std::string(operation_state_name(done.state)) +
             (status.ok() ? std::string() : ": " + done.status.message()),
-        log_context(call->node, call->run_id));
+        log_context(call->node, call->run_id), &event);
     return done;
   };
   if (spec->mode == OperationMode::Sync) {
@@ -168,6 +179,15 @@ Result<OperationRecord> InstanceCore::invoke_operation(const OperationRequest& r
     entry.state = OperationState::Failed;
     entry.status = failed_precondition_error(where + ": the graph instance is being destroyed");
     op_cv_.notify_all();
+    Event event;
+    event.kind = EventKind::Operation;
+    event.severity = LogLevel::Warn;
+    event.component = "operation";
+    event.message = "#" + std::to_string(id) + " " + entry.node + "." + entry.operation +
+                    " Failed: " + entry.status.message();
+    event.operation = entry;
+    event.error = entry.status;
+    publish(std::move(event), log_context(index, run_id));
     return entry;
   }
   // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
@@ -287,8 +307,7 @@ void OperationContext::log(LogLevel level, std::string_view message) const noexc
   }
   detail::LogContext context = call_->instance->log_context(call_->node, call_->run_id);
   context.config_epoch = call_->config != nullptr ? call_->config->epoch : 0;
-  context.apply(record);
-  call_->instance->write_log(record);
+  call_->instance->report(record, context);
 }
 
 Status Node::invoke(OperationContext& ctx) {

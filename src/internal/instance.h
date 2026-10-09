@@ -64,6 +64,7 @@
 #include "internal/config_resolve.h"
 #include "internal/domain.h"
 #include "internal/edge_queue.h"
+#include "internal/event_bus.h"
 #include "internal/input_group.h"
 #include "internal/log_context.h"
 #include "internal/state_services.h"
@@ -161,6 +162,8 @@ struct EngineEnvironment {
   std::shared_ptr<MatcherBudgetPool> matcher_budget;
   SecretResolver secret_resolver;
   std::shared_ptr<StateStore> state_store;
+  // The event stream (never null in an engine).
+  std::shared_ptr<EventBus> events;
 };
 
 // A committed config transaction a node has not switched to yet.
@@ -412,8 +415,12 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // plus node `node` (kNoIndex = none) and graph run `run_id`.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then run id.
   LogContext log_context(std::size_t node, std::uint64_t run_id) const noexcept;
-  // Writes a record to the engine's log sink.
-  void write_log(const LogRecord& record) const noexcept;
+  // Writes `record` with `context` to the engine's log sink and publishes it: as `typed`
+  // when given, else as an Alert when it is Warn or above (internal/event_bus.h report()).
+  void report(const LogRecord& record, const LogContext& context,
+              Event* typed = nullptr) const noexcept;
+  // Publishes an event that has no log line, with `context`.
+  void publish(Event event, const LogContext& context) const;
   std::string_view instance_id(std::size_t node) const noexcept { return nodes_[node]->id; }
 
  private:
@@ -453,6 +460,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Stamps the emitting activation's epoch on a data packet whose epoch is unset.
   PacketRef stamp_locked(const ActivationState& state, const PacketRef& packet);
   std::uint64_t emit_epoch_locked(const ActivationState& state) const;
+  // Validates, prepares and commits a transaction (commit_config() without its event).
+  Result<ConfigCommit> commit_transaction(const ConfigTransaction& transaction);
   // Commit steps of a transaction (instance_config.cpp).
   Result<ConfigPlan> plan_config(const ConfigTransaction& transaction);
   // Plan steps: the patched nodes and their layers (lock held), one node's new values, and
@@ -542,7 +551,7 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
                    const std::function<Status()>& call);
   void destroy_nodes_reverse() noexcept;
   void log(LogLevel level, std::string_view component, std::string_view message,
-           const LogContext& context) const noexcept;
+           const LogContext& context, Event* typed = nullptr) const noexcept;
 
   // Run control.
   // Validates graph input names and reserves the instance for a run (lock held).
@@ -569,7 +578,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   RunResult release_run_locked(RunResult result);
   Status start_nodes();
   Status stop_nodes(StopMode mode);
-  void set_state_locked(RunState state);
+  // Also publishes RunStateChanged; `error` is why a run ended (terminal states).
+  void set_state_locked(RunState state, const Status& error = {});
   // Wakes the control thread.
   void notify_controller_locked();
   // Earliest Input Group deadline of any node.

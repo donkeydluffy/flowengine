@@ -27,11 +27,13 @@
 
 #include "flowengine/artifact.h"
 #include "flowengine/engine.h"
+#include "flowengine/event.h"
 #include "flowengine/node.h"
 #include "flowengine/state.h"
 #include "flowengine/status.h"
 
 #include "internal/clock.h"
+#include "internal/event_bus.h"
 #include "internal/identifiers.h"
 #include "internal/input_group.h"
 #include "internal/instance.h"
@@ -325,26 +327,41 @@ Result<CheckpointInfo> InstanceCore::checkpoint(const CheckpointRequest& request
   FE_ASSIGN_OR_RETURN(const std::shared_ptr<CheckpointBuild> build, begin_checkpoint_locked(name));
   BarrierInfo barrier;
   const Status settled = await_checkpoint(lock, *build, request.timeout_ns, barrier);
+  const std::uint64_t run_id = run_id_;
   lock.unlock();
+  const auto failed = [this, &name, run_id](const Status& error) {
+    Event event;
+    event.kind = EventKind::Checkpoint;
+    event.severity = LogLevel::Warn;
+    event.component = "checkpoint";
+    event.message = "checkpoint '" + name + "' failed: " + error.to_string();
+    event.error = error;
+    publish(std::move(event), log_context(kNoIndex, run_id));
+    return error;
+  };
   if (!settled.ok()) {
     remove_records(*store_, *build, {});
-    return settled;
+    return failed(settled);
   }
   CheckpointInfo info;
   std::vector<std::string> written;
   const Status status = write_checkpoint(*build, barrier, info, written);
   if (!status.ok()) {
     remove_records(*store_, *build, written);
-    return Status(status.code(), "graph '" + graph_.name() + "': checkpoint '" + name +
-                                     "' could not be written: " + status.message());
+    return failed(Status(status.code(), "graph '" + graph_.name() + "': checkpoint '" + name +
+                                            "' could not be written: " + status.message()));
   }
   LogContext context = log_context(kNoIndex, info.run_id);
   context.config_epoch = info.config_epoch;
+  Event event;
+  event.kind = EventKind::Checkpoint;
+  event.component = "checkpoint";
+  event.checkpoint = info;
   log(LogLevel::Info, graph_.name(),
       "checkpoint '" + name + "' #" + std::to_string(info.id) + " committed at '" + info.location +
           "' (barrier " + std::to_string(info.barrier_id) + ", config epoch " +
           std::to_string(info.config_epoch) + ")",
-      context);
+      context, &event);
   return info;
 }
 

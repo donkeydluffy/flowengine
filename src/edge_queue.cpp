@@ -8,11 +8,14 @@
 #include <utility>
 
 #include "flowengine/engine.h"
+#include "flowengine/event.h"
 #include "flowengine/graph.h"
+#include "flowengine/log.h"
 #include "flowengine/node.h"
 #include "flowengine/packet.h"
 #include "flowengine/status.h"
 
+#include "internal/event_bus.h"
 #include "internal/spill_store.h"
 
 namespace fe::detail {
@@ -31,6 +34,22 @@ EdgeQueue::EdgeQueue(std::string id, EdgeOptions options, SpillEnvironment spill
       options_(std::move(options)),
       spill_env_(std::move(spill)),
       arrival_counter_(&arrival_counter) {}
+
+Status EdgeQueue::spill_failed(Status status) const {
+  if (!status.ok() && spill_env_.events != nullptr &&
+      spill_env_.events->wants(EventKind::DiskPressure)) {
+    Event event;
+    event.kind = EventKind::DiskPressure;
+    event.severity = LogLevel::Error;
+    event.graph = spill_env_.graph;
+    event.component = "spill";
+    event.message =
+        "edge '" + id_ + "': spill to '" + spill_env_.file_prefix + "' failed: " + status.message();
+    event.error = status;
+    spill_env_.events->publish(std::move(event));
+  }
+  return status;
+}
 
 namespace {
 
@@ -103,7 +122,8 @@ Result<PushOutcome> EdgeQueue::push_control(PacketRef packet, std::size_t bytes,
   }
   if (spill_ != nullptr && !spill_->empty()) {
     if (spill_->has_room(bytes)) {
-      FE_RETURN_IF_ERROR(spill_->push(*packet, bytes));  // spilled/restored count data only
+      // Spilled/restored count data only.
+      FE_RETURN_IF_ERROR(spill_failed(spill_->push(*packet, bytes)));
       return PushOutcome::Spilled;
     }
     staged_.push_back(StagedPacket{std::move(packet), bytes, true});
@@ -200,7 +220,7 @@ Result<PushOutcome> EdgeQueue::spill_or_stage(std::int64_t now_ns, PacketRef pac
   if (!spill_->has_room(bytes)) {
     return stage(now_ns, std::move(packet), bytes);
   }
-  FE_RETURN_IF_ERROR(spill_->push(*packet, bytes));
+  FE_RETURN_IF_ERROR(spill_failed(spill_->push(*packet, bytes)));
   ++spilled_;
   return PushOutcome::Spilled;
 }
@@ -304,8 +324,8 @@ Status EdgeQueue::refill(std::int64_t now_ns) {
     const bool control = spill_->front_control();
     Result<PacketRef> restored = spill_->pop();
     if (!restored.ok()) {
-      return {restored.status().code(),
-              "edge '" + id_ + "': spill restore failed: " + restored.status().message()};
+      return spill_failed({restored.status().code(), "edge '" + id_ + "': spill restore failed: " +
+                                                         restored.status().message()});
     }
     PacketRef packet = std::move(restored).value();
     restored_ += control ? 0 : 1;

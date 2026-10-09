@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "flowengine/engine.h"
+#include "flowengine/event.h"
 #include "flowengine/graph.h"
 #include "flowengine/log.h"
 #include "flowengine/node.h"
@@ -27,6 +28,7 @@
 #include "internal/clock.h"
 #include "internal/domain.h"
 #include "internal/edge_queue.h"
+#include "internal/event_bus.h"
 #include "internal/graph_io_nodes.h"
 #include "internal/input_group.h"
 #include "internal/instance.h"
@@ -90,18 +92,26 @@ LogContext InstanceCore::log_context(std::size_t node, std::uint64_t run_id) con
   return context;
 }
 
-void InstanceCore::write_log(const LogRecord& record) const noexcept {
-  environment_.hooks.log_sink_or_default().write(record);
+void InstanceCore::report(const LogRecord& record, const LogContext& context,
+                          Event* typed) const noexcept {
+  detail::report(environment_.hooks.log_sink_or_default(), environment_.events.get(), record,
+                 context, typed);
+}
+
+void InstanceCore::publish(Event event, const LogContext& context) const {
+  if (environment_.events != nullptr && environment_.events->wants(event.kind)) {
+    apply_context(context, event);
+    environment_.events->publish(std::move(event));
+  }
 }
 
 void InstanceCore::log(LogLevel level, std::string_view component, std::string_view message,
-                       const LogContext& context) const noexcept {
+                       const LogContext& context, Event* typed) const noexcept {
   LogRecord record;
   record.level = level;
   record.component = component;
   record.message = message;
-  context.apply(record);
-  write_log(record);
+  report(record, context, typed);
 }
 
 Status InstanceCore::call_node(std::size_t n, std::string_view step, std::int64_t timeout_ns,
@@ -227,11 +237,31 @@ void InstanceCore::notify_cancel() noexcept {
 
 // ---- Run state ----
 
-void InstanceCore::set_state_locked(RunState state) {
-  if (state_ != state) {
-    state_ = state;
-    state_cv_.notify_all();
+void InstanceCore::set_state_locked(RunState state, const Status& error) {
+  if (state_ == state) {
+    return;
   }
+  state_ = state;
+  state_cv_.notify_all();
+  if (environment_.events == nullptr || !environment_.events->wants(EventKind::RunStateChanged)) {
+    return;
+  }
+  Event event;
+  event.kind = EventKind::RunStateChanged;
+  event.severity =
+      state == RunState::Failed || state == RunState::Aborted ? LogLevel::Warn : LogLevel::Info;
+  event.component = "run";
+  event.run_state = state;
+  event.run_mode = mode_;
+  event.error = error;
+  event.message = "graph '" + graph_.name() + "' run " + std::to_string(run_id_) + " (" +
+                  std::string(run_mode_name(mode_)) + ") " + std::string(run_state_name(state));
+  if (!error.ok()) {
+    event.message += ": " + error.to_string();
+  }
+  LogContext context = log_context(kNoIndex, run_id_);
+  context.config_epoch = config_epoch_;
+  publish(std::move(event), context);
 }
 
 void InstanceCore::notify_controller_locked() {
@@ -666,7 +696,7 @@ RunResult InstanceCore::run_body() {
     pending_inputs_.clear();
     abort_barriers_locked("the run failed to start");
     apply_all_config_locked();  // effect boundaries of the run that never ran
-    set_state_locked(RunState::Failed);
+    set_state_locked(RunState::Failed, start_status);
     result.progress = progress_locked(monotonic_ns());
     return release_run_locked(std::move(result));
   }
@@ -775,7 +805,7 @@ RunResult InstanceCore::end_run(std::unique_lock<std::mutex>& lock, std::int64_t
   result.stats.unconsumed_packets = unconsumed_;
   result.stats.activation_timeouts = activation_timeouts_;
   result.stats.duration_ns = monotonic_ns() - started_ns;
-  set_state_locked(final_state);
+  set_state_locked(final_state, status);
   result.state = final_state;
   result.progress = progress_locked(monotonic_ns());
   on_output_ = nullptr;

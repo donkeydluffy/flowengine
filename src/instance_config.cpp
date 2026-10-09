@@ -16,6 +16,7 @@
 
 #include "flowengine/config.h"
 #include "flowengine/engine.h"
+#include "flowengine/event.h"
 #include "flowengine/log.h"
 #include "flowengine/node.h"
 #include "flowengine/packet.h"
@@ -23,6 +24,7 @@
 
 #include "internal/clock.h"
 #include "internal/config_resolve.h"
+#include "internal/event_bus.h"
 #include "internal/graph_data.h"
 #include "internal/instance.h"
 #include "internal/state_services.h"
@@ -660,6 +662,26 @@ std::string describe_commit(const ConfigTransaction& transaction, const ConfigCo
 }  // namespace
 
 Result<ConfigCommit> InstanceCore::commit_config(const ConfigTransaction& transaction) {
+  Result<ConfigCommit> commit = commit_transaction(transaction);
+  if (!commit.ok()) {
+    Event event;
+    event.kind = EventKind::ConfigRejected;
+    event.severity = LogLevel::Warn;
+    event.component = "config";
+    event.message = "config transaction";
+    if (!transaction.caller.empty()) {
+      event.message += " by '" + transaction.caller + "'";
+    }
+    event.message += " rejected: " + commit.status().to_string();
+    event.error = commit.status();
+    LogContext context = log_context(kNoIndex, 0);
+    context.config_epoch = config_epoch();
+    publish(std::move(event), context);
+  }
+  return commit;
+}
+
+Result<ConfigCommit> InstanceCore::commit_transaction(const ConfigTransaction& transaction) {
   const std::scoped_lock txn_lock(txn_mutex_);
   FE_ASSIGN_OR_RETURN(ConfigPlan plan, plan_config(transaction));
   // Prepare: every patched node may still refuse; one refusal aborts the transaction.
@@ -692,7 +714,11 @@ Result<ConfigCommit> InstanceCore::commit_config(const ConfigTransaction& transa
     }
     LogContext context = log_context(kNoIndex, 0);
     context.config_epoch = commit->epoch;
-    log(LogLevel::Info, graph_.name(), text, context);
+    Event event;
+    event.kind = EventKind::ConfigCommitted;
+    event.component = "config";
+    event.config = *commit;
+    log(LogLevel::Info, graph_.name(), text, context, &event);
   }
   return commit;
 }
