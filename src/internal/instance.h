@@ -114,6 +114,8 @@ class ActivationState : public std::enable_shared_from_this<ActivationState> {
   // engine as soon as process() returns (counted then when `overdue_counts`).
   bool overdue = false;
   bool overdue_counts = false;
+  // The node's error was counted (NodeMetrics::errors) when process() failed.
+  bool error_counted = false;
 };
 
 // Timeout of an activation of `kind` (0 = none).

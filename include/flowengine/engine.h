@@ -247,10 +247,13 @@ struct NodeMetrics {
   std::string type_id;
   // Execution domain (empty for a DedicatedThread node).
   std::string domain;
-  // Process and flush activations that ended, and those that ended with an error.
+  // Process and flush activations that ended, and those that failed through the node (its
+  // process()/flush() or its completion returned an error; activations the engine ended on
+  // a cancel, Abort or timeout are not counted).
   std::uint64_t activations = 0;
   std::uint64_t errors = 0;
-  // Data packets the node's activations consumed, and data packets it emitted.
+  // Packets delivered to the node's activations (a reused or default packet counts once per
+  // activation), and data packets it emitted.
   std::uint64_t inputs = 0;
   std::uint64_t outputs = 0;
   // Activations queued or running now.

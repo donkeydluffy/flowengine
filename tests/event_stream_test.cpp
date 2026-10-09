@@ -679,3 +679,26 @@ TEST_CASE("subscribing and unsubscribing while events are published is safe") {
   done.store(true);
   churn.join();
 }
+
+TEST_CASE("a replay without a retained history reports the loss with a Gap") {
+  fe::NodeRegistry registry;
+  const fe::GraphRevision graph = warning_graph(registry);
+  fe::EngineOptions options;
+  options.event_history = 0;
+  const auto engine = quiet_engine(std::move(options));
+  const auto live = subscribe(*engine);
+  auto instance = fe_test::instantiate(*engine, graph);
+  REQUIRE(instance->run_single_shot(packets(2)).ok());
+  const std::vector<fe::Event> seen = drain(*live);
+  REQUIRE_FALSE(seen.empty());
+
+  fe::SubscribeOptions resume;
+  resume.replay = true;
+  const auto resumed = subscribe(*engine, resume);
+  const std::vector<fe::Event> replayed = drain(*resumed);
+  REQUIRE(replayed.size() == 1);
+  CHECK(replayed[0].kind == fe::EventKind::Gap);
+  CHECK(replayed[0].dropped == seen.back().sequence);
+  // A replay's Gap is not queue overflow.
+  CHECK(resumed->stats().dropped == 0);
+}

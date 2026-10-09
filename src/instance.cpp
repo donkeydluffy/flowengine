@@ -916,7 +916,9 @@ void InstanceCore::finalize_locked(ActivationState& state, const Status& status)
     ++activations_;
     NodeRuntime& node = *nodes_[state.node];
     ++node.activations;
-    node.errors += status.ok() ? 0 : 1;
+    const bool node_error = !status.ok() && !state.error_counted &&
+                            !state.engine_finished.load(std::memory_order_relaxed);
+    node.errors += node_error ? 1 : 0;
     for (const std::vector<PacketRef>& port : state.inputs) {
       node.inputs += port.size();
     }
@@ -983,6 +985,8 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state, std::i
   state->process_returned = true;
   if (state->deferred) {
     if (!status.ok()) {
+      ++nodes_[state->node]->errors;
+      state->error_counted = true;
       fail_locked(annotate(state->node, "process failed", status));
     }
     if (!state->completed && aborting_locked()) {

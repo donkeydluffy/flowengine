@@ -189,7 +189,6 @@ void EventSubscriber::offer(const std::shared_ptr<const Event>& event, std::int6
 void EventSubscriber::add_gap(std::uint64_t count) {
   const std::scoped_lock lock(mutex_);
   tail_gap_ += count;
-  stats_.dropped += count;
 }
 
 void EventSubscriber::end() noexcept {
@@ -202,7 +201,18 @@ void EventSubscriber::end() noexcept {
 }
 
 Result<Event> EventSubscriber::poll(std::int64_t timeout_ns) {
-  std::unique_lock lock(mutex_);
+  std::shared_ptr<const Event> taken;
+  {
+    std::unique_lock lock(mutex_);
+    FE_RETURN_IF_ERROR(take_locked(lock, timeout_ns, taken));
+  }
+  // Copied without the lock, so publishers are not held up by the copy.
+  return Event(*taken);
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): lock, timeout, then output.
+Status EventSubscriber::take_locked(std::unique_lock<std::mutex>& lock, std::int64_t timeout_ns,
+                                    std::shared_ptr<const Event>& taken) {
   const auto ready = [this] { return !queue_.empty() || tail_gap_ > 0 || closed_; };
   if (timeout_ns == kWaitForever) {
     ready_.wait(lock, ready);
@@ -213,26 +223,25 @@ Result<Event> EventSubscriber::poll(std::int64_t timeout_ns) {
     Slot& front = queue_.front();
     ++stats_.delivered;
     if (front.gap_before > 0) {
-      const std::uint64_t count = front.gap_before;
+      taken = std::make_shared<const Event>(gap_event(front.gap_before));
       front.gap_before = 0;
-      return gap_event(count);
+      return {};
     }
-    Event event = *front.event;
+    taken = std::move(front.event);
     queue_.pop_front();
-    return event;
+    return {};
   }
   if (tail_gap_ > 0) {
-    const std::uint64_t count = tail_gap_;
+    taken = std::make_shared<const Event>(gap_event(tail_gap_));
     tail_gap_ = 0;
     ++stats_.delivered;
-    return gap_event(count);
+    return {};
   }
   if (closed_) {
-    return Status(StatusCode::Cancelled, engine_gone_
-                                             ? "event subscription: the engine was destroyed"
-                                             : "event subscription: closed");
+    return {StatusCode::Cancelled, engine_gone_ ? "event subscription: the engine was destroyed"
+                                                : "event subscription: closed"};
   }
-  return Status(StatusCode::DeadlineExceeded, "event subscription: no event within the timeout");
+  return {StatusCode::DeadlineExceeded, "event subscription: no event within the timeout"};
 }
 
 void EventSubscriber::close() noexcept {
@@ -315,8 +324,14 @@ Result<std::shared_ptr<EventSubscriber>> EventBus::subscribe(SubscribeOptions op
     return failed_precondition_error("subscribe: the engine is shutting down");
   }
   if (replay) {
-    if (evicted_through_ > after) {
-      subscriber->add_gap(evicted_through_ - after);
+    // Sequences after `after` that are not retained: evicted, Alerts (never retained), or
+    // everything when there is no history.
+    const std::uint64_t last = next_sequence_ - 1;
+    const auto retained = static_cast<std::uint64_t>(
+        std::count_if(history_.begin(), history_.end(),
+                      [after](const auto& event) { return event->sequence > after; }));
+    if (last > after && last - after > retained) {
+      subscriber->add_gap(last - after - retained);
     }
     const std::int64_t now = monotonic_ns();
     for (const auto& event : history_) {

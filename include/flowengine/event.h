@@ -61,7 +61,9 @@ enum class EventKind : std::uint8_t {
   // An execution domain's CPU placement or QoS could not be honoured, at engine creation or
   // when the OS revoked a binding (Event::domain; DomainMetrics::cpu has the details).
   CpuDegraded = 7,
-  // A checkpoint committed (Event::checkpoint) or failed (Event::error).
+  // A checkpoint whose barrier was injected committed (Event::checkpoint) or failed
+  // (Event::error). A request refused before that (no run active, bad name) is only
+  // returned to the caller.
   Checkpoint = 8,
   // A spill file or state store write failed (Event::error; Event::component is "spill"
   // or "state_store").
@@ -118,8 +120,9 @@ struct Event {
   std::optional<OperationRecord> operation;
   std::optional<CheckpointInfo> checkpoint;
   // Gap: events this subscription lost here. For the Gap leading a replay it is an upper
-  // bound: the sequences no longer retained, counting Alerts (never retained) and events the
-  // filters would have removed.
+  // bound: the sequences after SubscribeOptions::replay_after that are not retained
+  // (evicted, Alerts, which are never retained, or all of them without a history),
+  // including events the filters would have removed.
   std::uint64_t dropped = 0;
 };
 
@@ -166,7 +169,8 @@ struct SubscribeOptions {
 struct SubscriptionStats {
   // Events handed out by poll() (Gap markers included).
   std::uint64_t delivered = 0;
-  // Lost to queue overflow (reported by Gap markers).
+  // Lost to queue overflow (reported by Gap markers; a replay's leading Gap is not
+  // counted here).
   std::uint64_t dropped = 0;
   // Removed by sampling and by the rate limit.
   std::uint64_t sampled_out = 0;

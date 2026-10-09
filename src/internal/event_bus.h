@@ -35,7 +35,8 @@ class EventSubscriber {
   // Publisher side (bus lock held): filters `event` and queues it.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): event, then time.
   void offer(const std::shared_ptr<const Event>& event, std::int64_t now_ns);
-  // Publisher side (bus lock held): `count` events this subscription can no longer get.
+  // Publisher side (bus lock held): `count` events a replay can no longer deliver (a Gap
+  // marker; not counted as overflow).
   void add_gap(std::uint64_t count);
   // The engine is gone: no more events.
   void end() noexcept;
@@ -54,6 +55,11 @@ class EventSubscriber {
   };
 
   bool matches(const Event& event) const noexcept;
+  // Waits per poll() and takes the next event or Gap marker into `taken`; the poll() status
+  // otherwise.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): lock, timeout, then output.
+  Status take_locked(std::unique_lock<std::mutex>& lock, std::int64_t timeout_ns,
+                     std::shared_ptr<const Event>& taken);
   // Sampling and rate limit; false when the event is removed (counted).
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): event, then time.
   bool admit_locked(const Event& event, std::int64_t now_ns);
