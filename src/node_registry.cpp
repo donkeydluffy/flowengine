@@ -35,6 +35,22 @@ Status NodeRegistry::register_node(NodeDescriptor descriptor, NodeFactory factor
   return {};
 }
 
+Status NodeRegistry::unregister_node(std::string_view type_id) {
+  // The entry is destroyed outside the lock: its factory may release the last reference to
+  // a plugin library.
+  Entry removed;
+  {
+    const std::scoped_lock lock(mutex_);
+    const auto it = entries_.find(type_id);
+    if (it == entries_.end()) {
+      return not_found_error("node type '" + std::string(type_id) + "' is not registered");
+    }
+    removed = std::move(it->second);
+    entries_.erase(it);
+  }
+  return {};
+}
+
 bool NodeRegistry::contains(std::string_view type_id) const {
   const std::scoped_lock lock(mutex_);
   return entries_.find(type_id) != entries_.end();

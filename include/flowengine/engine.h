@@ -162,6 +162,9 @@ struct EngineCapabilities {
   bool cpu_topology = false;
   // ThreadQos classes are applied to workers.
   bool thread_qos = false;
+  // Dynamic library plugins can be loaded: the plugin loader (fe_plugins, FE_WITH_PLUGINS)
+  // is linked into this program (flowengine/plugin_loader.h).
+  bool dynamic_plugins = false;
 };
 
 // What engines support on this platform (Engine::capabilities() of every engine), for

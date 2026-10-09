@@ -44,6 +44,10 @@ class NodeRegistry {
     return register_node(T::descriptor(), [] { return std::unique_ptr<Node>(new T()); });
   }
 
+  // Removes a node type (e.g. when its plugin is unloaded). Graph revisions built before
+  // keep their own copy of the descriptor and factory. NotFound when not registered.
+  Status unregister_node(std::string_view type_id);
+
   bool contains(std::string_view type_id) const;
   // NotFound when the type is not registered.
   Result<NodeDescriptor> descriptor(std::string_view type_id) const;
