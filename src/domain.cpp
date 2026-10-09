@@ -271,7 +271,7 @@ void Domain::run_worker(std::uint32_t index) {
     const std::scoped_lock lock(mutex_);
     worker_modes_[index] = setup.mode;
     worker_effective_[index] = std::move(setup.effective);
-    if (index == 0 || setup.qos != plan_.qos) {
+    if (setup.qos != plan_.qos) {  // a worker that could not apply the QoS
       effective_qos_ = setup.qos;
     }
     for (std::string& reason : setup.reasons) {

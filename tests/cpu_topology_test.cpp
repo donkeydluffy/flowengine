@@ -1,5 +1,6 @@
 // CPU topology discovery (FR-CPU-001): the Linux sysfs/procfs parser on synthetic trees
 // (runs on every host), CPU list syntax, and the live topology of this machine.
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>

@@ -66,6 +66,7 @@
 // placement, interrupts, frequency scaling and thermal throttling all affect latency.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
