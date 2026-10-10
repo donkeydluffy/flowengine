@@ -73,14 +73,16 @@ std::atomic<std::uint64_t> next_pipe{1};
 // ---- IpcStream ----
 
 IpcStream::IpcStream(IpcStream&& other) noexcept
-    : handle_(std::exchange(other.handle_, -1)), socket_(other.socket_), shut_(other.shut_) {}
+    : handle_(std::exchange(other.handle_, -1)),
+      socket_(other.socket_),
+      shut_(other.shut_.load()) {}
 
 IpcStream& IpcStream::operator=(IpcStream&& other) noexcept {
   if (this != &other) {
     close();
     handle_ = std::exchange(other.handle_, -1);
     socket_ = other.socket_;
-    shut_ = other.shut_;
+    shut_.store(other.shut_.load());
   }
   return *this;
 }
@@ -100,11 +102,11 @@ bool IpcStream::valid() const noexcept {
   return handle_ != -1;
 }
 
-Status IpcStream::write_all(const void* data, std::size_t size) {
+Status IpcStream::write_all(const void* data, std::size_t size) const {
   const auto* bytes = static_cast<const std::uint8_t*>(data);
   const HANDLE handle = as_handle(handle_);
   while (size > 0) {
-    if (shut_) {
+    if (shut_.load()) {
       return Status(StatusCode::Unavailable, "stream was shut down");
     }
     const DWORD chunk = size > (1U << 30U) ? (1U << 30U) : static_cast<DWORD>(size);
@@ -122,8 +124,8 @@ Status IpcStream::write_all(const void* data, std::size_t size) {
   return {};
 }
 
-Result<std::size_t> IpcStream::read_some(void* data, std::size_t size) {
-  if (shut_) {
+Result<std::size_t> IpcStream::read_some(void* data, std::size_t size) const {
+  if (shut_.load()) {
     return Status(StatusCode::Unavailable, "stream was shut down");
   }
   const HANDLE handle = as_handle(handle_);
@@ -147,7 +149,7 @@ Result<std::size_t> IpcStream::read_some(void* data, std::size_t size) {
   return static_cast<std::size_t>(read);
 }
 
-Status IpcStream::read_exact(void* data, std::size_t size) {
+Status IpcStream::read_exact(void* data, std::size_t size) const {
   auto* bytes = static_cast<std::uint8_t*>(data);
   while (size > 0) {
     FE_ASSIGN_OR_RETURN(const std::size_t n, read_some(bytes, size));
@@ -162,7 +164,7 @@ Status IpcStream::read_exact(void* data, std::size_t size) {
 
 void IpcStream::shutdown() noexcept {
   if (handle_ != -1) {
-    shut_ = true;
+    shut_.store(true);
     CancelIoEx(as_handle(handle_), nullptr);
     if (socket_) {
       DisconnectNamedPipe(as_handle(handle_));
@@ -219,6 +221,7 @@ Result<IpcListener> IpcListener::create() {
   return listener;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): timeout, then the peer.
 Result<IpcStream> IpcListener::accept(std::int64_t timeout_ns, std::int64_t expected_pid) {
   if (handle_ == -1) {
     return Status(StatusCode::FailedPrecondition, "listener is closed");

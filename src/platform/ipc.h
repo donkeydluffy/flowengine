@@ -4,6 +4,7 @@
 // plugin module (src/process_plugin/).
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -25,13 +26,13 @@ class IpcStream {
 
   bool valid() const noexcept;
   // Writes all `size` bytes. Unavailable when the peer is gone or after shutdown().
-  Status write_all(const void* data, std::size_t size);
+  Status write_all(const void* data, std::size_t size) const;
   // Reads exactly `size` bytes. Unavailable at end of stream (the peer closed it), on an
   // error or after shutdown().
-  Status read_exact(void* data, std::size_t size);
+  Status read_exact(void* data, std::size_t size) const;
   // Reads what is available, up to `size` bytes, waiting for at least one; 0 at end of
   // stream. Unavailable on an error or after shutdown().
-  Result<std::size_t> read_some(void* data, std::size_t size);
+  Result<std::size_t> read_some(void* data, std::size_t size) const;
   // Wakes blocked reads and writes and makes later ones fail; the handle stays open until
   // close() so no other thread can see it reused.
   void shutdown() noexcept;
@@ -44,8 +45,9 @@ class IpcStream {
  private:
   std::intptr_t handle_ = -1;
   bool socket_ = false;
-  // Windows: set by shutdown() (overlapped I/O is cancelled, the handle kept open).
-  bool shut_ = false;
+  // Windows: set by shutdown() (overlapped I/O is cancelled, the handle kept open); read by
+  // other threads.
+  std::atomic<bool> shut_{false};
 };
 
 // A private endpoint one plugin host connects to. The listener removes its endpoint (socket

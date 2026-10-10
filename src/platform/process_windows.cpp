@@ -265,7 +265,7 @@ Result<ChildProcess> ChildProcess::spawn(const SpawnOptions& options) {
   return child;
 }
 
-void ChildProcess::kill() noexcept {
+void ChildProcess::kill() const noexcept {
   if (pid_ > 0 && !reaped_ && job_ != -1) {
     TerminateJobObject(as_handle(job_), 1);
   }

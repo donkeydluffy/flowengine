@@ -47,6 +47,33 @@ CopyStats& copy_stats_of(const ProcessPluginOptions& options) noexcept {
   return options.copy_stats != nullptr ? *options.copy_stats : global_copy_stats();
 }
 
+// FailedPrecondition when the host does not offer a capability its node types need.
+Status require(const std::set<std::string>& offered, const std::string& library,
+               const char* capability, bool needed) {
+  if (needed && offered.count(capability) == 0) {
+    return failed_precondition_error("plugin host for '" + library + "' does not offer the '" +
+                                     capability + "' capability its node types need");
+  }
+  return {};
+}
+
+// A node type the host serves: validated like a local one (the host is less trusted).
+Status check_type(const NodeDescriptor& d, const std::set<std::string>& offered,
+                  const std::string& library) {
+  const Status valid = validate_descriptor(d);
+  if (!valid.ok()) {
+    return {StatusCode::DataLoss,
+            "plugin host sent an invalid descriptor for '" + d.type_id + "': " + valid.message()};
+  }
+  if (d.concurrency.model == ConcurrencyModel::ExternalAsync) {
+    return {StatusCode::Unimplemented,
+            "node type '" + d.type_id + "': ExternalAsync is not available to plugins"};
+  }
+  FE_RETURN_IF_ERROR(require(offered, library, "checkpoint",
+                             d.state != StateKind::Stateless && d.state != StateKind::RunScoped));
+  return require(offered, library, "operations", !d.operations.empty());
+}
+
 // Checks the host's answer against what the engine asked for (FR-PLUGIN-002).
 Status check_reply(const HelloReply& reply, const std::string& library) {
   if (!reply.status.ok()) {
@@ -59,32 +86,14 @@ Status check_reply(const HelloReply& reply, const std::string& library) {
         std::to_string(kOldestProtocolVersion) + " to " + std::to_string(kProtocolVersion));
   }
   const std::set<std::string> offered(reply.capabilities.begin(), reply.capabilities.end());
-  const auto require = [&](const char* capability, bool needed) -> Status {
-    if (needed && offered.count(capability) == 0) {
-      return failed_precondition_error("plugin host for '" + library + "' does not offer the '" +
-                                       capability + "' capability its node types need");
-    }
-    return {};
-  };
-  FE_RETURN_IF_ERROR(require("cancel", true));
+  FE_RETURN_IF_ERROR(require(offered, library, "cancel", true));
   std::set<std::string> ids;
   for (const RemoteType& type : reply.types) {
-    const NodeDescriptor& d = type.descriptor;
-    const Status valid = validate_descriptor(d);
-    if (!valid.ok()) {
-      return Status(StatusCode::DataLoss, "plugin host sent an invalid descriptor for '" +
-                                              d.type_id + "': " + valid.message());
+    if (!ids.insert(type.descriptor.type_id).second) {
+      return {StatusCode::DataLoss,
+              "plugin host sent node type '" + type.descriptor.type_id + "' twice"};
     }
-    if (!ids.insert(d.type_id).second) {
-      return Status(StatusCode::DataLoss, "plugin host sent node type '" + d.type_id + "' twice");
-    }
-    if (d.concurrency.model == ConcurrencyModel::ExternalAsync) {
-      return Status(StatusCode::Unimplemented,
-                    "node type '" + d.type_id + "': ExternalAsync is not available to plugins");
-    }
-    FE_RETURN_IF_ERROR(
-        require("checkpoint", d.state != StateKind::Stateless && d.state != StateKind::RunScoped));
-    FE_RETURN_IF_ERROR(require("operations", !d.operations.empty()));
+    FE_RETURN_IF_ERROR(check_type(type.descriptor, offered, library));
   }
   return {};
 }
@@ -125,18 +134,30 @@ Status Connection::start(HelloReply& reply) {
   out_ = std::thread([this] { drain(child_.stdout_pipe(), false); });
   err_ = std::thread([this] { drain(child_.stderr_pipe(), true); });
 
-  // Accept in slices so that a host that exits at once is noticed before the timeout.
   const std::int64_t deadline =
       detail::saturating_add(detail::monotonic_ns(), options.start_timeout_ns);
-  platform::IpcStream stream;
+  FE_ASSIGN_OR_RETURN(platform::IpcStream stream, accept_host(listener, deadline));
+  listener.close();
+  channel_ =
+      std::make_unique<Channel>(std::move(stream), options.chunk_bytes, &copy_stats_of(options));
+  FE_RETURN_IF_ERROR(handshake(deadline, reply));
+  limits_.max_head = options.max_message_bytes;
+  limits_.max_payload = options.max_message_bytes;
+  emit_window_ = options.max_inflight_bytes;
+  last_heard_ns_.store(detail::monotonic_ns());
+  reader_ = std::thread([this] { reader(); });
+  heartbeat_ = std::thread([this] { heartbeat(); });
+  return {};
+}
+
+Result<platform::IpcStream> Connection::accept_host(platform::IpcListener& listener,
+                                                    std::int64_t deadline) {
+  // Accept in slices so that a host that exits at once is noticed before the timeout.
+  const ProcessPluginOptions& options = plugin_.options();
   for (;;) {
     Result<platform::IpcStream> accepted = listener.accept(kAcceptSliceNs, pid_);
-    if (accepted.ok()) {
-      stream = std::move(accepted).value();
-      break;
-    }
-    if (accepted.status().code() != StatusCode::DeadlineExceeded) {
-      return accepted.status();
+    if (accepted.ok() || accepted.status().code() != StatusCode::DeadlineExceeded) {
+      return accepted;
     }
     Result<platform::ExitStatus> exited = [&] {
       const std::scoped_lock lock(child_mutex_);
@@ -152,10 +173,10 @@ Status Connection::start(HelloReply& reply) {
                         std::to_string(options.start_timeout_ns / 1'000'000) + " ms");
     }
   }
-  listener.close();
-  channel_ =
-      std::make_unique<Channel>(std::move(stream), options.chunk_bytes, &copy_stats_of(options));
+}
 
+Status Connection::handshake(std::int64_t deadline, HelloReply& reply) {
+  const ProcessPluginOptions& options = plugin_.options();
   Hello hello;
   hello.library = plugin_.library();
   hello.allow_dynamic_loading = options.loader.allow_dynamic_loading;
@@ -191,9 +212,9 @@ Status Connection::start(HelloReply& reply) {
       child_.kill();
     }
   });
-  FrameLimits handshake;
-  handshake.max_head = kHandshakeMaxHead;
-  Result<Incoming> answer = channel_->receive(handshake, pool_);
+  FrameLimits limits;
+  limits.max_head = kHandshakeMaxHead;
+  Result<Incoming> answer = channel_->receive(limits, pool_);
   {
     const std::scoped_lock lock(done_mutex);
     done = true;
@@ -201,36 +222,29 @@ Status Connection::start(HelloReply& reply) {
   done_cv.notify_all();
   timer.join();
   if (!answer.ok()) {
-    if (detail::monotonic_ns() >= deadline) {
-      return Status(StatusCode::DeadlineExceeded,
-                    "plugin host for '" + plugin_.library() +
-                        "' did not complete the handshake within " +
-                        std::to_string(options.start_timeout_ns / 1'000'000) + " ms");
-    }
-    Result<platform::ExitStatus> exited = [&] {
-      const std::scoped_lock lock(child_mutex_);
-      return child_.wait(kExitStatusWaitNs);
-    }();
-    return Status(answer.status().code() == StatusCode::Unavailable ? StatusCode::Unavailable
-                                                                    : StatusCode::DataLoss,
-                  "plugin host for '" + plugin_.library() +
-                      "' failed the handshake: " + answer.status().message() +
-                      (exited.ok() ? " (host " + exited->to_string() + ")" : std::string()));
+    return handshake_failure(answer.status(), deadline);
   }
   detail::ByteReader in = answer->reader();
   if (answer->type != MessageType::HelloReply || !get_hello_reply(in, reply)) {
-    return Status(StatusCode::DataLoss,
-                  "plugin host for '" + plugin_.library() + "' sent a malformed handshake");
+    return {StatusCode::DataLoss,
+            "plugin host for '" + plugin_.library() + "' sent a malformed handshake"};
   }
-  FE_RETURN_IF_ERROR(check_reply(reply, plugin_.library()));
+  return check_reply(reply, plugin_.library());
+}
 
-  limits_.max_head = options.max_message_bytes;
-  limits_.max_payload = options.max_message_bytes;
-  emit_window_ = options.max_inflight_bytes;
-  last_heard_ns_.store(detail::monotonic_ns());
-  reader_ = std::thread([this] { reader(); });
-  heartbeat_ = std::thread([this] { heartbeat(); });
-  return {};
+Status Connection::handshake_failure(const Status& read, std::int64_t deadline) {
+  if (detail::monotonic_ns() >= deadline) {
+    return {StatusCode::DeadlineExceeded,
+            "plugin host for '" + plugin_.library() + "' did not complete the handshake within " +
+                std::to_string(plugin_.options().start_timeout_ns / 1'000'000) + " ms"};
+  }
+  Result<platform::ExitStatus> exited = [&] {
+    const std::scoped_lock lock(child_mutex_);
+    return child_.wait(kExitStatusWaitNs);
+  }();
+  return {read.code() == StatusCode::Unavailable ? StatusCode::Unavailable : StatusCode::DataLoss,
+          "plugin host for '" + plugin_.library() + "' failed the handshake: " + read.message() +
+              (exited.ok() ? " (host " + exited->to_string() + ")" : std::string())};
 }
 
 Connection::~Connection() {
@@ -346,6 +360,7 @@ void Connection::die(const Status& reason, bool notify) noexcept {
   }
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
 void Connection::violation(const std::string& what) noexcept {
   die(Status(StatusCode::DataLoss, "plugin host '" + plugin_.name() + "' (pid " +
                                        std::to_string(pid_) +
@@ -485,8 +500,8 @@ void Connection::heartbeat() {
     ping.type = MessageType::Ping;
     Status sent;
     if (channel_->try_send(ping, sent) && !sent.ok()) {
-      die(Status(StatusCode::Unavailable, "plugin host '" + plugin_.name() +
-                                              "' is unreachable: " + sent.message()));
+      die(Status(StatusCode::Unavailable,
+                 "plugin host '" + plugin_.name() + "' is unreachable: " + sent.message()));
       return;
     }
     lock.lock();
@@ -616,6 +631,8 @@ Result<std::shared_ptr<Connection>> Plugin::connection(bool restart) {
     // The new host must serve the same node types.
     std::vector<std::string> before;
     std::vector<std::string> after;
+    before.reserve(first_.types.size());
+    after.reserve(reply.types.size());
     for (const RemoteType& type : first_.types) {
       before.push_back(type.descriptor.type_id);
     }
@@ -663,6 +680,7 @@ void Plugin::stop() noexcept {
   connection.reset();
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
 void Plugin::on_death(const Connection& connection, const Status& reason) noexcept {
   {
     const std::scoped_lock lock(mutex_);
@@ -674,6 +692,7 @@ void Plugin::on_death(const Connection& connection, const Status& reason) noexce
          reason);
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
 void Plugin::report(LogLevel level, const std::string& message, const Status& error) noexcept {
   const std::string component = "plugin-host:" + name();
   LogRecord record;
@@ -690,7 +709,7 @@ void Plugin::report(LogLevel level, const std::string& message, const Status& er
 }
 
 void Plugin::log_line(LogLevel level, std::string_view component,
-                      std::string_view message) noexcept {
+                      std::string_view message) const noexcept {
   LogRecord record;
   record.level = level;
   record.component = component;

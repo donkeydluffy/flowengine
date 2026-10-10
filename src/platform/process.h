@@ -78,7 +78,7 @@ class ChildProcess {
   IpcStream& stderr_pipe() noexcept { return err_; }
 
   // Kills the process (SIGKILL / TerminateJobObject); no effect once it was reaped.
-  void kill() noexcept;
+  void kill() const noexcept;
   // Waits up to `timeout_ns` (0 = just check, negative = until it ends) for the process to
   // end and reaps it.
   // DeadlineExceeded while it is still running; the same status on later calls once reaped.

@@ -121,11 +121,10 @@ TEST_CASE("A plugin loads, registers its node types like local ones and unloads"
   CHECK(info.abi_version == fe::kPluginAbiVersion);
   CHECK(std::filesystem::path(info.path).is_absolute());
   CHECK(info.sha256.empty());  // no allowlist configured
-  CHECK(info.node_types == std::vector<std::string>{"fe.test.forward", "fe.test.hold",
-                                                    "fe.test.annotate", "fe.test.produce",
-                                                    "fe.test.counter", "fe.test.throw",
-                                                    "fe.test.join", "fe.test.stash",
-                                                    "fe.test.slow"});
+  CHECK(info.node_types ==
+        std::vector<std::string>{"fe.test.forward", "fe.test.hold", "fe.test.annotate",
+                                 "fe.test.produce", "fe.test.counter", "fe.test.throw",
+                                 "fe.test.join", "fe.test.stash", "fe.test.slow"});
   REQUIRE(loader.plugins().size() == 1);
 
   check_descriptors(registry);

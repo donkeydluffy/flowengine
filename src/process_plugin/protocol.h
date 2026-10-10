@@ -62,7 +62,8 @@ inline constexpr std::size_t kHandshakeMaxHead = std::size_t{4} << 20U;
 // Payloads per frame.
 inline constexpr std::uint32_t kMaxPayloadsPerFrame = 4096;
 
-enum class MessageType : std::uint16_t {
+// Sent as u16 on the wire.
+enum class MessageType : std::uint8_t {
   // Engine -> host.
   Hello = 1,
   Request = 2,
@@ -87,7 +88,7 @@ const char* message_type_name(MessageType type) noexcept;
 // call's arguments; a Reply's: the Status, then the call's results (Snapshot: the state
 // records; Invoke: the result values). Node::on_cancel() travels as a Cancel message
 // (instance u64), served by the host's reader at once.
-enum class CallKind : std::uint16_t {
+enum class CallKind : std::uint8_t {
   Create = 0,
   Destroy = 1,
   Configure = 2,
@@ -137,7 +138,7 @@ struct Incoming {
   std::uint64_t payload_bytes = 0;
 
   detail::ByteReader reader() const noexcept {
-    return detail::ByteReader(head.data() + fields, head.size() - fields);
+    return {head.data() + fields, head.size() - fields};
   }
 };
 
@@ -162,6 +163,9 @@ class Channel {
 
  private:
   Status write_locked(const Outgoing& message);
+  // The payloads of a frame whose head was read, into buffers of `pool`.
+  Status read_payloads(Incoming& message, const std::vector<std::uint64_t>& lengths,
+                       const BufferPool& pool);
 
   platform::IpcStream stream_;
   std::mutex send_mutex_;

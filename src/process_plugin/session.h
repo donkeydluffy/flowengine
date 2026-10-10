@@ -88,6 +88,9 @@ class Connection {
   void violation(const std::string& what) noexcept;
 
  private:
+  Result<platform::IpcStream> accept_host(platform::IpcListener& listener, std::int64_t deadline);
+  Status handshake(std::int64_t deadline, HelloReply& reply);
+  Status handshake_failure(const Status& read, std::int64_t deadline);
   void reader();
   void heartbeat();
   void drain(platform::IpcStream& pipe, bool is_stderr);
@@ -144,7 +147,8 @@ class Plugin {
   // Log record (component "plugin-host:<name>") and EventKind::PluginProcess event.
   void report(LogLevel level, const std::string& message, const Status& error) noexcept;
   // A host's log line (stdout/stderr or a Log message outside of calls).
-  void log_line(LogLevel level, std::string_view component, std::string_view message) noexcept;
+  void log_line(LogLevel level, std::string_view component,
+                std::string_view message) const noexcept;
 
   const ProcessPluginOptions& options() const noexcept { return options_; }
   const std::string& library() const noexcept { return library_; }

@@ -58,6 +58,11 @@ namespace {
 using detail::ByteReader;
 using detail::ByteWriter;
 
+// A line on the host's stderr, which the engine captures into its log.
+void say(const std::string& message) noexcept {
+  std::fputs(("flowengine-plugin-host: " + message + "\n").c_str(), stderr);
+}
+
 constexpr int kExitShutdown = 0;
 constexpr int kExitProtocol = 2;
 constexpr int kExitHeartbeat = 3;
@@ -65,7 +70,7 @@ constexpr int kExitHandshake = 4;
 
 // The call this worker thread is serving (0 outside of calls): Log messages carry it, so
 // the engine logs them with the context of that call.
-thread_local std::uint64_t t_call = 0;
+thread_local std::uint64_t t_call = 0;  // NOLINT(*-avoid-non-const-global-variables)
 
 class Host;
 
@@ -115,10 +120,12 @@ class Host {
   int run(const std::string& endpoint);
 
   // Sends a Log message (best effort: a broken channel ends the host anyway).
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): component, then message.
   void send_log(std::uint64_t call, LogLevel level, std::string_view component,
                 std::string_view message) noexcept;
   Status send(const Outgoing& message) { return channel_->send(message); }
   // Waits for room in the call's Emit window, then sends the packet.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): call, then port.
   Status emit(std::uint64_t call, std::size_t port, const PacketRef& packet);
   std::shared_ptr<Instance> instance(std::uint64_t id);
 
@@ -132,6 +139,13 @@ class Host {
   void execute(const Incoming& request);
   Status call(CallKind kind, std::uint64_t id, ByteReader& in, const Incoming& request,
               ByteWriter& results);
+  Status validate(ByteReader& in);
+  Status create(std::uint64_t id, ByteReader& in);
+  static Status configure(Instance& target, ByteReader& in);
+  Status initialize_state(Instance& target, ByteReader& in);
+  Status lifecycle(CallKind kind, Instance& target, ByteReader& in);
+  Status update(CallKind kind, Instance& target, ByteReader& in);
+  Status invoke(Instance& target, ByteReader& in, ByteWriter& results);
   Status process(const std::shared_ptr<Instance>& instance, bool flush, ByteReader& in,
                  const Incoming& request);
   Status snapshot(const std::shared_ptr<Instance>& instance, ByteReader& in, ByteWriter& results);
@@ -174,26 +188,42 @@ void ForwardingSink::write(const LogRecord& record) noexcept {
   host_.send_log(t_call, record.level, record.component, record.message);
 }
 
+// What a Process/Flush request says about the engine's activation.
+struct Activation {
+  std::uint64_t run_id = 0;
+  std::uint64_t epoch = 0;
+  bool flush = false;
+  // The run was cancelled when the engine dispatched the activation.
+  bool cancelled = false;
+  MatchInfo match;
+  // The bytes MatchInfo::group_id views.
+  std::string group_id;
+};
+
 // The engine's activation as the plugin sees it.
 class RemoteSink final : public plugin_host::ActivationSink {
  public:
-  RemoteSink(Host& host, std::uint64_t call, std::shared_ptr<Instance> instance) noexcept
-      : host_(host), call_(call), instance_(std::move(instance)) {}
+  RemoteSink(Host& host, std::uint64_t call, std::shared_ptr<Instance> instance,
+             const Activation& activation) noexcept
+      : host_(host), call_(call), instance_(std::move(instance)), activation_(activation) {}
 
   void log(LogLevel level, std::string_view message) const noexcept override {
     host_.send_log(call_, level, instance_->instance_id, message);
   }
-  std::uint64_t run_id() const noexcept override { return run_id_; }
-  std::uint64_t config_epoch() const noexcept override { return epoch_; }
-  bool is_flush() const noexcept override { return flush_; }
-  const MatchInfo& match() const noexcept override { return match_; }
+  std::uint64_t run_id() const noexcept override { return activation_.run_id; }
+  std::uint64_t config_epoch() const noexcept override { return activation_.epoch; }
+  bool is_flush() const noexcept override { return activation_.flush; }
+  const MatchInfo& match() const noexcept override { return activation_.match; }
   Status emit(std::size_t port, const PacketRef& packet) override {
     if (packet == nullptr) {
       return invalid_argument_error("emit: empty packet");
     }
     return host_.emit(call_, port, packet);
   }
-  bool cancelled() const noexcept override { return cancelled_ || instance_->cancelled.load(); }
+  bool cancelled() const noexcept override {
+    return activation_.cancelled || instance_->cancelled.load();
+  }
+  // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
   void source_done() noexcept override {
     Outgoing message;
     message.type = MessageType::SourceDone;
@@ -211,19 +241,15 @@ class RemoteSink final : public plugin_host::ActivationSink {
     return host_.send(message);
   }
 
-  std::uint64_t run_id_ = 0;
-  std::uint64_t epoch_ = 0;
-  bool flush_ = false;
-  bool cancelled_ = false;
-  MatchInfo match_;
-  std::string group_id_;
-
  private:
   Host& host_;
   std::uint64_t call_;
   std::shared_ptr<Instance> instance_;
+  const Activation& activation_;
 };
 
+// Allocation failure terminates (no exceptions); component, then message.
+// NOLINTNEXTLINE(bugprone-exception-escape, bugprone-easily-swappable-parameters)
 void Host::send_log(std::uint64_t call, LogLevel level, std::string_view component,
                     std::string_view message) noexcept {
   if (channel_ == nullptr) {
@@ -238,6 +264,7 @@ void Host::send_log(std::uint64_t call, LogLevel level, std::string_view compone
   static_cast<void>(channel_->send(out));
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): call, then port.
 Status Host::emit(std::uint64_t call, std::size_t port, const PacketRef& packet) {
   std::shared_ptr<EmitCredit> credit;
   {
@@ -258,10 +285,10 @@ Status Host::emit(std::uint64_t call, std::size_t port, const PacketRef& packet)
     bytes += view.length();
   }
   if (bytes > limits_.max_payload) {
-    return Status(StatusCode::ResourceExhausted,
-                  "packet payloads of " + std::to_string(bytes) +
-                      " bytes exceed the process plugin message limit of " +
-                      std::to_string(limits_.max_payload));
+    return {StatusCode::ResourceExhausted,
+            "packet payloads of " + std::to_string(bytes) +
+                " bytes exceed the process plugin message limit of " +
+                std::to_string(limits_.max_payload)};
   }
   {
     // Bounded: at most the window's bytes are unacknowledged (one larger packet alone).
@@ -289,7 +316,7 @@ Status Host::handshake(Hello& hello, HelloReply& reply) {
   FE_ASSIGN_OR_RETURN(Incoming message, channel_->receive(limits_, pool_));
   ByteReader in = message.reader();
   if (message.type != MessageType::Hello || !get_hello(in, hello)) {
-    return Status(StatusCode::DataLoss, "expected a Hello message from the engine");
+    return {StatusCode::DataLoss, "expected a Hello message from the engine"};
   }
   reply.pid = platform::current_process_id();
   if (hello.max_version < kOldestProtocolVersion || hello.min_version > kProtocolVersion ||
@@ -351,6 +378,7 @@ Status Host::start_workers(const Hello& hello, HelloReply& reply) {
                       detail::plan_placement(domain, topology, platform::cpu_support()));
   placements_.resize(domain.workers);
   for (std::uint32_t i = 0; i < domain.workers; ++i) {
+    // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates.
     workers_.emplace_back([this, i, plan] { worker(i, plan); });
   }
   std::unique_lock lock(placement_mutex_);
@@ -429,7 +457,7 @@ void Host::watchdog() {
   while (watching_.load()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     if (detail::monotonic_ns() - last_heard_ns_.load() > timeout) {
-      std::fprintf(stderr, "flowengine-plugin-host: no heartbeat from the engine, exiting\n");
+      say("no heartbeat from the engine, exiting");
       end(kExitHeartbeat);
     }
   }
@@ -460,164 +488,195 @@ void Host::execute(const Incoming& request) {
   }
 }
 
+Status malformed(CallKind kind) {
+  return {StatusCode::DataLoss, std::string("malformed ") + call_kind_name(kind) + " request"};
+}
+
 Status Host::call(CallKind kind, std::uint64_t id, ByteReader& in, const Incoming& request,
                   ByteWriter& results) {
-  const auto malformed = [kind] {
-    return Status(StatusCode::DataLoss,
-                  std::string("malformed ") + call_kind_name(kind) + " request");
-  };
-  if (kind == CallKind::ValidateParams) {
-    std::string type_id;
-    ParamSet values;
-    if (!in.get_text(type_id) || !get_params(in, values)) {
-      return malformed();
+  switch (kind) {
+    case CallKind::ValidateParams:
+      return validate(in);
+    case CallKind::Create:
+      return create(id, in);
+    case CallKind::Destroy: {
+      const std::scoped_lock lock(instances_mutex_);
+      return instances_.erase(id) != 0 ? Status()
+                                       : not_found_error("no node instance " + std::to_string(id));
     }
-    FE_ASSIGN_OR_RETURN(const NodeDescriptor descriptor, registry_.descriptor(type_id));
-    return descriptor.validate_params ? descriptor.validate_params(values) : Status();
+    default:
+      break;
   }
-  if (kind == CallKind::Create) {
-    std::string type_id;
-    if (!in.get_text(type_id)) {
-      return malformed();
-    }
-    FE_ASSIGN_OR_RETURN(const NodeFactory factory, registry_.factory(type_id));
-    auto created = std::make_shared<Instance>();
-    created->node = factory();
-    const std::scoped_lock lock(instances_mutex_);
-    if (!instances_.emplace(id, std::move(created)).second) {
-      return Status(StatusCode::AlreadyExists, "instance " + std::to_string(id) + " exists");
-    }
-    return {};
-  }
-  std::shared_ptr<Instance> target = instance(id);
+  const std::shared_ptr<Instance> target = instance(id);
   if (target == nullptr) {
     return not_found_error("no node instance " + std::to_string(id));
   }
-  Node& node = *target->node;
   switch (kind) {
-    case CallKind::Destroy: {
-      const std::scoped_lock lock(instances_mutex_);
-      instances_.erase(id);
-      return {};
-    }
-    case CallKind::Configure: {
-      NodeConfig config;
-      if (!in.get_text(config.instance_id) || !get_metadata(in, config.params) ||
-          !get_params(in, config.values) || !in.get(config.config_epoch)) {
-        return malformed();
-      }
-      target->instance_id = config.instance_id;
-      return node.configure(config);
-    }
-    case CallKind::Prepare:
-    case CallKind::Warmup:
-    case CallKind::Start:
-    case CallKind::PrepareFreeze:
-    case CallKind::AbortFreeze: {
-      CallConfig config;
-      if (!get_config(in, config)) {
-        return malformed();
-      }
-      if (kind == CallKind::PrepareFreeze || kind == CallKind::AbortFreeze) {
-        FreezeContext ctx(target->instance_id, hooks_, nullptr, config.config);
-        if (kind == CallKind::AbortFreeze) {
-          node.abort_freeze(ctx);
-          return {};
-        }
-        return node.prepare_freeze(ctx);
-      }
-      LifecycleContext ctx(target->instance_id, hooks_, nullptr, config.config);
-      if (kind == CallKind::Start) {
-        target->cancelled.store(false);
-        return node.start(ctx);
-      }
-      return kind == CallKind::Prepare ? node.prepare(ctx) : node.warmup(ctx);
-    }
-    case CallKind::InitializeState: {
-      CallConfig config;
-      detail::RestoreView restore;
-      if (!get_config(in, config) || !get_bool(in, restore.restoring) ||
-          !in.get(restore.checkpoint) || !get_records(in, restore.records)) {
-        return malformed();
-      }
-      InitializeStateContext ctx(target->instance_id, hooks_, nullptr, config.config, &restore);
-      return node.initialize_state(ctx);
-    }
+    case CallKind::Configure:
+      return configure(*target, in);
     case CallKind::Process:
     case CallKind::Flush:
       return process(target, kind == CallKind::Flush, in, request);
     case CallKind::Snapshot:
       return snapshot(target, in, results);
+    case CallKind::InitializeState:
+      return initialize_state(*target, in);
     case CallKind::PrepareUpdate:
-    case CallKind::AbortUpdate: {
-      ConfigUpdate update;
-      if (!get_update(in, update)) {
-        return malformed();
+    case CallKind::AbortUpdate:
+    case CallKind::ApplyUpdate:
+      return update(kind, *target, in);
+    case CallKind::Invoke:
+      return invoke(*target, in, results);
+    default:
+      return lifecycle(kind, *target, in);
+  }
+}
+
+Status Host::validate(ByteReader& in) {
+  std::string type_id;
+  ParamSet values;
+  if (!in.get_text(type_id) || !get_params(in, values)) {
+    return malformed(CallKind::ValidateParams);
+  }
+  FE_ASSIGN_OR_RETURN(const NodeDescriptor descriptor, registry_.descriptor(type_id));
+  return descriptor.validate_params ? descriptor.validate_params(values) : Status();
+}
+
+Status Host::create(std::uint64_t id, ByteReader& in) {
+  std::string type_id;
+  if (!in.get_text(type_id)) {
+    return malformed(CallKind::Create);
+  }
+  FE_ASSIGN_OR_RETURN(const NodeFactory factory, registry_.factory(type_id));
+  auto created = std::make_shared<Instance>();
+  created->node = factory();
+  const std::scoped_lock lock(instances_mutex_);
+  if (!instances_.emplace(id, std::move(created)).second) {
+    return {StatusCode::AlreadyExists, "instance " + std::to_string(id) + " exists"};
+  }
+  return {};
+}
+
+Status Host::configure(Instance& target, ByteReader& in) {
+  NodeConfig config;
+  if (!in.get_text(config.instance_id) || !get_metadata(in, config.params) ||
+      !get_params(in, config.values) || !in.get(config.config_epoch)) {
+    return malformed(CallKind::Configure);
+  }
+  target.instance_id = config.instance_id;
+  return target.node->configure(config);
+}
+
+Status Host::initialize_state(Instance& target, ByteReader& in) {
+  CallConfig config;
+  detail::RestoreView restore;
+  if (!get_config(in, config) || !get_bool(in, restore.restoring) || !in.get(restore.checkpoint) ||
+      !get_records(in, restore.records)) {
+    return malformed(CallKind::InitializeState);
+  }
+  InitializeStateContext ctx(target.instance_id, hooks_, nullptr, config.config, &restore);
+  return target.node->initialize_state(ctx);
+}
+
+// Prepare, Warmup, Start, Stop, PrepareFreeze, AbortFreeze.
+Status Host::lifecycle(CallKind kind, Instance& target, ByteReader& in) {
+  CallConfig config;
+  if (!get_config(in, config)) {
+    return malformed(kind);
+  }
+  Node& node = *target.node;
+  switch (kind) {
+    case CallKind::Prepare:
+    case CallKind::Warmup:
+    case CallKind::Start: {
+      LifecycleContext ctx(target.instance_id, hooks_, nullptr, config.config);
+      if (kind == CallKind::Start) {
+        target.cancelled.store(false);
+        return node.start(ctx);
       }
-      if (kind == CallKind::AbortUpdate) {
-        node.abort_update(update);
-        return {};
-      }
-      return node.prepare_update(update);
-    }
-    case CallKind::ApplyUpdate: {
-      CallConfig config;
-      ConfigUpdate update;
-      if (!get_config(in, config) || !get_update(in, update)) {
-        return malformed();
-      }
-      LifecycleContext ctx(target->instance_id, hooks_, nullptr, config.config);
-      return node.apply_update(ctx, update);
-    }
-    case CallKind::Invoke: {
-      detail::OperationCall op;
-      CallConfig config;
-      if (!in.get_text(op.operation) || !get_params(in, op.args) || !get_config(in, config)) {
-        return malformed();
-      }
-      op.instance_id = target->instance_id;
-      op.config = config.config;
-      op.hooks = &hooks_;
-      OperationContext ctx = detail::OperationAccess::context(&op);
-      FE_RETURN_IF_ERROR(node.invoke(ctx));
-      put_params(results, op.result);
-      return {};
+      return kind == CallKind::Prepare ? node.prepare(ctx) : node.warmup(ctx);
     }
     case CallKind::Stop: {
-      CallConfig config;
       std::uint8_t mode = 0;
-      if (!get_config(in, config) || !in.get(mode) || mode > 2) {
-        return malformed();
+      if (!in.get(mode) || mode > static_cast<std::uint8_t>(StopMode::Abort)) {
+        return malformed(kind);
       }
-      LifecycleContext ctx(target->instance_id, hooks_, nullptr, config.config);
+      LifecycleContext ctx(target.instance_id, hooks_, nullptr, config.config);
       return node.stop(ctx, static_cast<StopMode>(mode));
     }
+    case CallKind::PrepareFreeze:
+    case CallKind::AbortFreeze: {
+      FreezeContext ctx(target.instance_id, hooks_, nullptr, config.config);
+      if (kind == CallKind::AbortFreeze) {
+        node.abort_freeze(ctx);
+        return {};
+      }
+      return node.prepare_freeze(ctx);
+    }
     default:
-      return malformed();
+      return malformed(kind);
   }
+}
+
+Status Host::update(CallKind kind, Instance& target, ByteReader& in) {
+  CallConfig config;
+  ConfigUpdate update;
+  if ((kind == CallKind::ApplyUpdate && !get_config(in, config)) || !get_update(in, update)) {
+    return malformed(kind);
+  }
+  Node& node = *target.node;
+  if (kind == CallKind::AbortUpdate) {
+    node.abort_update(update);
+    return {};
+  }
+  if (kind == CallKind::PrepareUpdate) {
+    return node.prepare_update(update);
+  }
+  LifecycleContext ctx(target.instance_id, hooks_, nullptr, config.config);
+  return node.apply_update(ctx, update);
+}
+
+Status Host::invoke(Instance& target, ByteReader& in, ByteWriter& results) {
+  detail::OperationCall op;
+  CallConfig config;
+  if (!in.get_text(op.operation) || !get_params(in, op.args) || !get_config(in, config)) {
+    return malformed(CallKind::Invoke);
+  }
+  op.instance_id = target.instance_id;
+  op.config = config.config;
+  op.hooks = &hooks_;
+  OperationContext ctx = detail::OperationAccess::context(&op);
+  FE_RETURN_IF_ERROR(target.node->invoke(ctx));
+  put_params(results, op.result);
+  return {};
 }
 
 Status Host::process(const std::shared_ptr<Instance>& instance, bool flush, ByteReader& in,
                      const Incoming& request) {
   CallConfig config;
-  RemoteSink sink(*this, request.call, instance);
-  sink.flush_ = flush;
+  Activation activation;
+  activation.flush = flush;
   std::uint32_t ports = 0;
-  if (!get_config(in, config) || !in.get(sink.run_id_) || !get_bool(in, sink.cancelled_) ||
-      !get_match(in, sink.match_, sink.group_id_) || !in.get(ports)) {
-    return Status(StatusCode::DataLoss, "malformed process request");
+  if (!get_config(in, config) || !in.get(activation.run_id) ||
+      !get_bool(in, activation.cancelled) ||
+      !get_match(in, activation.match, activation.group_id) || !in.get(ports)) {
+    return {StatusCode::DataLoss, "malformed process request"};
   }
-  sink.epoch_ = config.config->epoch;
+  activation.epoch = config.config->epoch;
+  if (ports > in.remaining()) {
+    return {StatusCode::DataLoss, "malformed process request"};
+  }
+  RemoteSink sink(*this, request.call, instance, activation);
   std::vector<std::vector<PacketRef>> inputs(ports);
   for (std::vector<PacketRef>& port : inputs) {
     std::uint32_t count = 0;
     if (!in.get(count)) {
-      return Status(StatusCode::DataLoss, "malformed process request");
+      return {StatusCode::DataLoss, "malformed process request"};
     }
     for (std::uint32_t i = 0; i < count; ++i) {
       PacketRef packet;
       if (!get_packet(in, request, packet)) {
-        return Status(StatusCode::DataLoss, "malformed input packet");
+        return {StatusCode::DataLoss, "malformed input packet"};
       }
       port.push_back(std::move(packet));
     }
@@ -641,7 +700,7 @@ Status Host::snapshot(const std::shared_ptr<Instance>& instance, ByteReader& in,
   CallConfig config;
   auto build = std::make_shared<detail::CheckpointBuild>();
   if (!get_config(in, config) || !in.get(build->id) || !in.get(build->barrier)) {
-    return Status(StatusCode::DataLoss, "malformed snapshot request");
+    return {StatusCode::DataLoss, "malformed snapshot request"};
   }
   // The records are written into a private store and returned to the engine, which writes
   // them into its own checkpoint.
@@ -671,7 +730,7 @@ int Host::serve() {
         // The engine went away: nothing is left to serve.
         end(kExitShutdown);
       }
-      std::fprintf(stderr, "flowengine-plugin-host: %s\n", received.status().to_string().c_str());
+      say(received.status().to_string());
       return kExitProtocol;
     }
     last_heard_ns_.store(detail::monotonic_ns());
@@ -730,8 +789,7 @@ int Host::serve() {
         break;
       }
       default:
-        std::fprintf(stderr, "flowengine-plugin-host: unexpected %s message\n",
-                     message_type_name(message.type));
+        say(std::string("unexpected ") + message_type_name(message.type) + " message");
         return kExitProtocol;
     }
   }
@@ -740,12 +798,12 @@ int Host::serve() {
 int Host::run(const std::string& endpoint) {
   Result<platform::IpcStream> stream = platform::ipc_connect(endpoint);
   if (!stream.ok()) {
-    std::fprintf(stderr, "flowengine-plugin-host: %s\n", stream.status().to_string().c_str());
+    say(stream.status().to_string());
     return kExitHandshake;
   }
   Result<BufferPool> pool = detail::restore_pool("plugin_host_receive", hooks_);
   if (!pool.ok()) {
-    std::fprintf(stderr, "flowengine-plugin-host: %s\n", pool.status().to_string().c_str());
+    say(pool.status().to_string());
     return kExitHandshake;
   }
   pool_ = std::move(pool).value();
@@ -796,9 +854,10 @@ int run_plugin_host(int argc, char** argv) {
     }
   }
   if (endpoint.empty()) {
-    std::fprintf(stderr,
-                 "usage: flowengine-plugin-host --connect <endpoint>\n"
-                 "Started by a FlowEngine engine to run a plugin out of process.\n");
+    std::fputs(
+        "usage: flowengine-plugin-host --connect <endpoint>\n"
+        "Started by a FlowEngine engine to run a plugin out of process.\n",
+        stderr);
     return kExitProtocol;
   }
   // Leaked on purpose when the host ends through end(): the process is gone then.

@@ -314,7 +314,7 @@ bool get_selector(ByteReader& in, CpuSelector& s) {
 }
 
 Status corrupt(const std::string& what) {
-  return Status(StatusCode::DataLoss, "plugin host protocol violation: " + what);
+  return {StatusCode::DataLoss, "plugin host protocol violation: " + what};
 }
 
 }  // namespace
@@ -359,13 +359,45 @@ const char* message_type_name(MessageType type) noexcept {
 }
 
 const char* call_kind_name(CallKind kind) noexcept {
-  static constexpr std::array<const char*, kMaxCallKind + 1> kNames = {
-      "create",         "destroy",      "configure",      "prepare",      "initialize_state",
-      "warmup",         "start",        "process",        "flush",        "snapshot",
-      "prepare_freeze", "abort_freeze", "prepare_update", "abort_update", "apply_update",
-      "invoke",         "stop",         "validate_params"};
-  const auto index = static_cast<std::size_t>(kind);
-  return index < kNames.size() ? kNames.at(index) : "unknown";
+  switch (kind) {
+    case CallKind::Create:
+      return "create";
+    case CallKind::Destroy:
+      return "destroy";
+    case CallKind::Configure:
+      return "configure";
+    case CallKind::Prepare:
+      return "prepare";
+    case CallKind::InitializeState:
+      return "initialize_state";
+    case CallKind::Warmup:
+      return "warmup";
+    case CallKind::Start:
+      return "start";
+    case CallKind::Process:
+      return "process";
+    case CallKind::Flush:
+      return "flush";
+    case CallKind::Snapshot:
+      return "snapshot";
+    case CallKind::PrepareFreeze:
+      return "prepare_freeze";
+    case CallKind::AbortFreeze:
+      return "abort_freeze";
+    case CallKind::PrepareUpdate:
+      return "prepare_update";
+    case CallKind::AbortUpdate:
+      return "abort_update";
+    case CallKind::ApplyUpdate:
+      return "apply_update";
+    case CallKind::Invoke:
+      return "invoke";
+    case CallKind::Stop:
+      return "stop";
+    case CallKind::ValidateParams:
+      return "validate_params";
+  }
+  return "unknown";
 }
 
 // ---- Channel ----
@@ -405,7 +437,7 @@ Status Channel::write_locked(const Outgoing& message) {
   frame.put(std::uint16_t{0});
   frame.put(message.call);
   const std::size_t head_size =
-      message.payloads.size() * sizeof(std::uint64_t) + message.head.bytes().size();
+      (message.payloads.size() * sizeof(std::uint64_t)) + message.head.bytes().size();
   frame.put(static_cast<std::uint32_t>(head_size));
   frame.put(static_cast<std::uint32_t>(message.payloads.size()));
   frame.put(payload_size);
@@ -447,6 +479,7 @@ Result<Incoming> Channel::receive(const FrameLimits& limits, const BufferPool& p
   header.get(head_size);
   header.get(payload_count);
   header.get(message.payload_bytes);
+  // Checked before anything is allocated for the frame.
   if (magic != kFrameMagic) {
     return corrupt("bad frame magic");
   }
@@ -454,9 +487,9 @@ Result<Incoming> Channel::receive(const FrameLimits& limits, const BufferPool& p
     return corrupt("unknown message type " + std::to_string(type));
   }
   message.type = static_cast<MessageType>(type);
+  const std::string name = message_type_name(message.type);
   if (head_size > limits.max_head) {
-    return corrupt(std::string(message_type_name(message.type)) + " head of " +
-                   std::to_string(head_size) + " bytes exceeds the limit of " +
+    return corrupt(name + " head of " + std::to_string(head_size) + " bytes exceeds the limit of " +
                    std::to_string(limits.max_head));
   }
   if (payload_count > kMaxPayloadsPerFrame ||
@@ -464,9 +497,8 @@ Result<Incoming> Channel::receive(const FrameLimits& limits, const BufferPool& p
     return corrupt("bad payload count " + std::to_string(payload_count));
   }
   if (message.payload_bytes > limits.max_payload) {
-    return corrupt(std::string(message_type_name(message.type)) + " payload of " +
-                   std::to_string(message.payload_bytes) + " bytes exceeds the limit of " +
-                   std::to_string(limits.max_payload));
+    return corrupt(name + " payload of " + std::to_string(message.payload_bytes) +
+                   " bytes exceeds the limit of " + std::to_string(limits.max_payload));
   }
   message.head.resize(head_size);
   FE_RETURN_IF_ERROR(stream_.read_exact(message.head.data(), message.head.size()));
@@ -484,7 +516,13 @@ Result<Incoming> Channel::receive(const FrameLimits& limits, const BufferPool& p
     return corrupt("payload lengths do not add up to the frame's payload size");
   }
   message.fields = table.offset();
-  message.payloads.reserve(payload_count);
+  FE_RETURN_IF_ERROR(read_payloads(message, lengths, pool));
+  return message;
+}
+
+Status Channel::read_payloads(Incoming& message, const std::vector<std::uint64_t>& lengths,
+                              const BufferPool& pool) {
+  message.payloads.reserve(lengths.size());
   for (const std::uint64_t length : lengths) {
     const auto size = static_cast<std::size_t>(length);
     FE_ASSIGN_OR_RETURN(WritableLease lease, pool.acquire(size));
@@ -499,7 +537,7 @@ Result<Incoming> Channel::receive(const FrameLimits& limits, const BufferPool& p
     }
     message.payloads.push_back(std::move(lease).publish());
   }
-  return message;
+  return {};
 }
 
 void Channel::shutdown() noexcept {

@@ -30,10 +30,12 @@ std::string os_error(const char* what, int code) {
 }
 
 void set_cloexec(int fd) noexcept {
+  // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg, *-signed-bitwise): the fcntl API.
   const int flags = fcntl(fd, F_GETFD);
   if (flags >= 0) {
-    fcntl(fd, F_SETFD, flags | FD_CLOEXEC);  // NOLINT(*-signed-bitwise)
+    fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
   }
+  // NOLINTEND(cppcoreguidelines-pro-type-vararg, *-signed-bitwise)
 }
 
 // A stream socket that never raises SIGPIPE (macOS: per socket; Linux: MSG_NOSIGNAL on
@@ -67,7 +69,7 @@ bool fill_address(const std::string& path, sockaddr_un& address) {
 
 // Process ID of the peer of a connected socket; 0 when the platform cannot tell.
 std::int64_t peer_pid(int fd) noexcept {
-#if defined(__linux__)
+#ifdef __linux__
   ucred credentials{};
   socklen_t size = sizeof(credentials);
   if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &size) == 0) {
@@ -108,14 +110,16 @@ Result<std::string> make_private_directory() {
 // ---- IpcStream ----
 
 IpcStream::IpcStream(IpcStream&& other) noexcept
-    : handle_(std::exchange(other.handle_, -1)), socket_(other.socket_), shut_(other.shut_) {}
+    : handle_(std::exchange(other.handle_, -1)),
+      socket_(other.socket_),
+      shut_(other.shut_.load()) {}
 
 IpcStream& IpcStream::operator=(IpcStream&& other) noexcept {
   if (this != &other) {
     close();
     handle_ = std::exchange(other.handle_, -1);
     socket_ = other.socket_;
-    shut_ = other.shut_;
+    shut_.store(other.shut_.load());
   }
   return *this;
 }
@@ -135,7 +139,7 @@ bool IpcStream::valid() const noexcept {
   return handle_ >= 0;
 }
 
-Status IpcStream::write_all(const void* data, std::size_t size) {
+Status IpcStream::write_all(const void* data, std::size_t size) const {
   const auto* bytes = static_cast<const std::uint8_t*>(data);
   const int fd = static_cast<int>(handle_);
   while (size > 0) {
@@ -148,7 +152,7 @@ Status IpcStream::write_all(const void* data, std::size_t size) {
       if (errno == EINTR) {
         continue;
       }
-      return Status(StatusCode::Unavailable, os_error("write", errno));
+      return {StatusCode::Unavailable, os_error("write", errno)};
     }
     bytes += n;
     size -= static_cast<std::size_t>(n);
@@ -156,7 +160,7 @@ Status IpcStream::write_all(const void* data, std::size_t size) {
   return {};
 }
 
-Result<std::size_t> IpcStream::read_some(void* data, std::size_t size) {
+Result<std::size_t> IpcStream::read_some(void* data, std::size_t size) const {
   for (;;) {
     const ssize_t n = read(static_cast<int>(handle_), data, size);
     if (n >= 0) {
@@ -168,12 +172,12 @@ Result<std::size_t> IpcStream::read_some(void* data, std::size_t size) {
   }
 }
 
-Status IpcStream::read_exact(void* data, std::size_t size) {
+Status IpcStream::read_exact(void* data, std::size_t size) const {
   auto* bytes = static_cast<std::uint8_t*>(data);
   while (size > 0) {
     FE_ASSIGN_OR_RETURN(const std::size_t n, read_some(bytes, size));
     if (n == 0) {
-      return Status(StatusCode::Unavailable, "end of stream");
+      return {StatusCode::Unavailable, "end of stream"};
     }
     bytes += n;
     size -= n;
@@ -181,6 +185,7 @@ Status IpcStream::read_exact(void* data, std::size_t size) {
   return {};
 }
 
+// NOLINTNEXTLINE(readability-make-member-function-const): ends the stream (state on Windows).
 void IpcStream::shutdown() noexcept {
   if (handle_ >= 0 && socket_) {
     ::shutdown(static_cast<int>(handle_), SHUT_RDWR);
@@ -241,16 +246,20 @@ Result<IpcListener> IpcListener::create() {
   return listener;
 }
 
+// NOLINTNEXTLINE(readability-make-member-function-const, bugprone-easily-swappable-parameters)
 Result<IpcStream> IpcListener::accept(std::int64_t timeout_ns, std::int64_t expected_pid) {
   if (handle_ < 0) {
     return Status(StatusCode::FailedPrecondition, "listener is closed");
   }
   pollfd waiting{static_cast<int>(handle_), POLLIN, 0};
   const std::int64_t ms = timeout_ns <= 0 ? 0 : (timeout_ns + 999'999) / 1'000'000;
-  int ready = 0;
-  do {
+  int ready = -1;
+  while (ready < 0) {
     ready = poll(&waiting, 1, ms > 0x7fffffff ? 0x7fffffff : static_cast<int>(ms));
-  } while (ready < 0 && errno == EINTR);
+    if (ready < 0 && errno != EINTR) {
+      break;
+    }
+  }
   if (ready < 0) {
     return Status(StatusCode::Unavailable, os_error("poll", errno));
   }
@@ -258,9 +267,12 @@ Result<IpcStream> IpcListener::accept(std::int64_t timeout_ns, std::int64_t expe
     return Status(StatusCode::DeadlineExceeded, "no plugin host connected in time");
   }
   int fd = -1;
-  do {
+  while (fd < 0) {
     fd = ::accept(static_cast<int>(handle_), nullptr, nullptr);
-  } while (fd < 0 && errno == EINTR);
+    if (fd < 0 && errno != EINTR) {
+      break;
+    }
+  }
   if (fd < 0) {
     return Status(StatusCode::Unavailable, os_error("accept", errno));
   }
@@ -303,11 +315,14 @@ Result<IpcStream> ipc_connect(const std::string& name) {
     return Status(StatusCode::Unavailable, os_error("socket", errno));
   }
   IpcStream stream = IpcStream::adopt(fd, true);
-  int result = 0;
-  do {
+  int result = -1;
+  while (result != 0) {
     // NOLINTNEXTLINE(*-reinterpret-cast): the sockets API takes a generic address.
     result = connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
-  } while (result != 0 && errno == EINTR);
+    if (result != 0 && errno != EINTR) {
+      break;
+    }
+  }
   if (result != 0) {
     return Status(StatusCode::Unavailable, os_error(("connect to '" + name + "'").c_str(), errno));
   }

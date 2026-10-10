@@ -26,7 +26,9 @@
 #include <mach-o/dyld.h>
 #endif
 
-extern char** environ;  // NOLINT(readability-redundant-declaration): POSIX declares it nowhere.
+// POSIX declares it in no header.
+extern char**
+    environ;  // NOLINT(readability-redundant-declaration, *-avoid-non-const-global-variables)
 
 namespace fe::platform {
 namespace {
@@ -64,7 +66,7 @@ bool make_pipe(std::array<int, 2>& fds) noexcept {
     return false;
   }
   for (const int fd : fds) {
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    fcntl(fd, F_SETFD, FD_CLOEXEC);  // NOLINT(cppcoreguidelines-pro-type-vararg): fcntl API
   }
   return true;
 }
@@ -96,7 +98,7 @@ LimitReport apply_limits_to_self(const ProcessLimits& limits) {
   if (limits.memory_bytes != 0) {
 #ifdef __APPLE__
     // Darwin accepts RLIMIT_AS but does not enforce it.
-    report.unsupported.push_back("memory limit: macOS does not enforce address space limits");
+    report.unsupported.emplace_back("memory limit: macOS does not enforce address space limits");
 #else
     rlimit limit{};
     limit.rlim_cur = limit.rlim_max = static_cast<rlim_t>(limits.memory_bytes);
@@ -132,6 +134,7 @@ ChildProcess::ChildProcess(ChildProcess&& other) noexcept
       out_(std::move(other.out_)),
       err_(std::move(other.err_)) {}
 
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
 ChildProcess& ChildProcess::operator=(ChildProcess&& other) noexcept {
   if (this != &other) {
     if (pid_ > 0 && !reaped_) {
@@ -147,6 +150,7 @@ ChildProcess& ChildProcess::operator=(ChildProcess&& other) noexcept {
   return *this;
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
 ChildProcess::~ChildProcess() {
   if (pid_ > 0 && !reaped_) {
     kill();
@@ -166,12 +170,12 @@ Result<ChildProcess> ChildProcess::spawn(const SpawnOptions& options) {
     close_fd(out[1]);
     return Status(StatusCode::Unavailable, os_error("pipe", code));
   }
-  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_t actions{};
   posix_spawn_file_actions_init(&actions);
   posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
   posix_spawn_file_actions_adddup2(&actions, out[1], 1);
   posix_spawn_file_actions_adddup2(&actions, err[1], 2);
-  posix_spawnattr_t attributes;
+  posix_spawnattr_t attributes{};
   posix_spawnattr_init(&attributes);
 #ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
   // Darwin: close every descriptor the file actions do not name.
@@ -179,7 +183,7 @@ Result<ChildProcess> ChildProcess::spawn(const SpawnOptions& options) {
 #endif
   std::vector<std::string> words;
   words.reserve(options.args.size() + 1);
-  words.push_back(options.executable);
+  words.emplace_back(options.executable);
   words.insert(words.end(), options.args.begin(), options.args.end());
   std::vector<char*> argv;
   argv.reserve(words.size() + 1);
@@ -207,7 +211,7 @@ Result<ChildProcess> ChildProcess::spawn(const SpawnOptions& options) {
   return child;
 }
 
-void ChildProcess::kill() noexcept {
+void ChildProcess::kill() const noexcept {
   if (pid_ > 0 && !reaped_) {
     ::kill(static_cast<pid_t>(pid_), SIGKILL);
   }

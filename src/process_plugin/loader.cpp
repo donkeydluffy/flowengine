@@ -79,7 +79,7 @@ using detail::ByteWriter;
   return true;
 }();
 
-std::atomic<std::uint64_t> next_instance{1};
+std::atomic<std::uint64_t> next_instance{1};  // NOLINT(*-avoid-non-const-global-variables)
 
 using LogFn = std::function<void(LogLevel, std::string_view)>;
 
@@ -96,7 +96,7 @@ struct Answer {
   std::size_t results = 0;
 
   ByteReader results_reader() const noexcept {
-    return ByteReader(reply.head.data() + results, reply.head.size() - results);
+    return {reply.head.data() + results, reply.head.size() - results};
   }
 };
 
@@ -111,6 +111,7 @@ class ProxyNode final : public Node {
   ProxyNode(ProxyNode&&) = delete;
   ProxyNode& operator=(ProxyNode&&) = delete;
 
+  // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
   ~ProxyNode() override {
     const std::shared_ptr<Connection> connection = plugin_->current();
     if (connection != nullptr && generation_.load() == connection->generation()) {
@@ -195,7 +196,7 @@ class ProxyNode final : public Node {
     ByteReader in = answer.results_reader();
     StateRecords records;
     if (!get_records(in, records)) {
-      return Status(StatusCode::DataLoss, "plugin host sent malformed state records");
+      return {StatusCode::DataLoss, "plugin host sent malformed state records"};
     }
     for (const StateRecord& record : records) {
       FE_RETURN_IF_ERROR(ctx.write_state(record.name, record.data, record.stream_key));
@@ -207,6 +208,7 @@ class ProxyNode final : public Node {
     return simple(CallKind::PrepareFreeze, ctx, false);
   }
 
+  // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
   void abort_freeze(FreezeContext& ctx) noexcept override {
     static_cast<void>(simple(CallKind::AbortFreeze, ctx, false));
   }
@@ -245,7 +247,7 @@ class ProxyNode final : public Node {
     ByteReader in = answer.results_reader();
     ParamSet result;
     if (!get_params(in, result)) {
-      return Status(StatusCode::DataLoss, "plugin host sent a malformed operation result");
+      return {StatusCode::DataLoss, "plugin host sent a malformed operation result"};
     }
     for (const auto& [id, value] : result.entries()) {
       ctx.set_result(id, value);
@@ -298,7 +300,7 @@ class ProxyNode final : public Node {
   }
 
   LogFn plugin_log() const {
-    Plugin* plugin = plugin_.get();
+    const Plugin* plugin = plugin_.get();
     return [plugin](LogLevel level, std::string_view message) {
       plugin->log_line(level, "plugin-host:" + plugin->name(), message);
     };
@@ -418,10 +420,10 @@ class ProxyNode final : public Node {
     const ProcessPluginOptions& options = plugin_->options();
     if (bytes > options.max_message_bytes ||
         request.head.bytes().size() > options.max_message_bytes) {
-      return Status(StatusCode::ResourceExhausted,
-                    "activation inputs of " + std::to_string(bytes) +
-                        " payload bytes exceed the process plugin message limit of " +
-                        std::to_string(options.max_message_bytes));
+      return {StatusCode::ResourceExhausted,
+              "activation inputs of " + std::to_string(bytes) +
+                  " payload bytes exceed the process plugin message limit of " +
+                  std::to_string(options.max_message_bytes)};
     }
     acquire(bytes, **connection);
     const Answer answer =
@@ -475,6 +477,34 @@ class ProxyNode final : public Node {
     credit_cv_.notify_all();
   }
 
+  // An Emit of the host: the packet goes out of the engine-side activation, then the
+  // host gets its credit back. False for a malformed Emit.
+  bool deliver(Connection& connection, PendingCall& pending, const Incoming& message,
+               ProcessContext& activation, Status& emit_error) const {
+    ByteReader in = message.reader();
+    std::uint64_t port = 0;
+    PacketRef packet;
+    if (!in.get(port) || port >= type_->descriptor.outputs.size() ||
+        !get_packet(in, message, packet) || !in.at_end()) {
+      return false;
+    }
+    const Status emitted = activation.emit(static_cast<std::size_t>(port), packet);
+    if (!emitted.ok() && emitted.code() != StatusCode::Cancelled && emit_error.ok()) {
+      emit_error = emitted;
+    }
+    packet.reset();
+    {
+      const std::scoped_lock lock(pending.mutex);
+      pending.unacked -= std::min(pending.unacked, message.payload_bytes);
+    }
+    Outgoing ack;
+    ack.type = MessageType::EmitAck;
+    ack.call = message.call;
+    ack.head.put(message.payload_bytes);
+    static_cast<void>(connection.send(ack));
+    return true;
+  }
+
   // The host sent a malformed frame for a call: it is killed, the call is lost.
   static Answer broken(Connection& connection, const std::string& what) {
     connection.violation(what);
@@ -510,71 +540,62 @@ class ProxyNode final : public Node {
         message = std::move(pending->inbox.front());
         pending->inbox.pop_front();
       }
-      ByteReader in = message.reader();
-      switch (message.type) {
-        case MessageType::Reply: {
-          connection.finish(id);
-          Status status;
-          if (!get_status(in, status)) {
-            return broken(connection, "malformed Reply");
-          }
-          answer.status = status.ok() ? emit_error : status;
-          answer.results = message.fields + in.offset();
-          answer.reply = std::move(message);
-          return answer;
+      if (message.type == MessageType::Reply) {
+        connection.finish(id);
+        ByteReader in = message.reader();
+        Status status;
+        if (!get_status(in, status)) {
+          return broken(connection, "malformed Reply");
         }
-        case MessageType::Log: {
-          std::uint8_t level = 0;
-          std::string component;
-          std::string text;
-          if (!in.get(level) || level > static_cast<std::uint8_t>(LogLevel::Error) ||
-              !in.get_text(component) || !in.get_text(text)) {
-            return broken(connection, "malformed Log");
-          }
-          log(static_cast<LogLevel>(level), text);
-          break;
-        }
-        case MessageType::Emit: {
-          std::uint64_t port = 0;
-          PacketRef packet;
-          if (!in.get(port) || port >= type_->descriptor.outputs.size() ||
-              !get_packet(in, message, packet) || !in.at_end()) {
-            return broken(connection, "malformed Emit (bad output port or packet)");
-          }
-          const Status emitted = activation->emit(static_cast<std::size_t>(port), packet);
-          if (!emitted.ok() && emitted.code() != StatusCode::Cancelled && emit_error.ok()) {
-            emit_error = emitted;
-          }
-          packet.reset();
-          {
-            const std::scoped_lock lock(pending->mutex);
-            pending->unacked -= std::min(pending->unacked, message.payload_bytes);
-          }
-          Outgoing ack;
-          ack.type = MessageType::EmitAck;
-          ack.call = id;
-          ack.head.put(message.payload_bytes);
-          static_cast<void>(connection.send(ack));
-          break;
-        }
-        case MessageType::SourceDone:
-          activation->source_done();
-          break;
-        case MessageType::Position: {
-          SourcePosition position;
-          if (!in.get(position.offset) || !in.get(position.range_begin) ||
-              !in.get(position.range_end) || !in.get(position.total)) {
-            return broken(connection, "malformed Position");
-          }
-          const Status reported = activation->report_position(position);
-          if (!reported.ok() && emit_error.ok()) {
-            emit_error = reported;
-          }
-          break;
-        }
-        default:
-          break;
+        answer.status = status.ok() ? emit_error : status;
+        answer.results = message.fields + in.offset();
+        answer.reply = std::move(message);
+        return answer;
       }
+      const char* problem = serve(connection, *pending, message, activation, log, emit_error);
+      if (problem != nullptr) {
+        return broken(connection, problem);
+      }
+    }
+  }
+
+  // A frame the host sent during a call, before its Reply: nullptr, or what is malformed.
+  const char* serve(Connection& connection, PendingCall& pending, const Incoming& message,
+                    ProcessContext* activation, const LogFn& log, Status& emit_error) const {
+    ByteReader in = message.reader();
+    switch (message.type) {
+      case MessageType::Log: {
+        std::uint8_t level = 0;
+        std::string component;
+        std::string text;
+        if (!in.get(level) || level > static_cast<std::uint8_t>(LogLevel::Error) ||
+            !in.get_text(component) || !in.get_text(text)) {
+          return "malformed Log";
+        }
+        log(static_cast<LogLevel>(level), text);
+        return nullptr;
+      }
+      case MessageType::Emit:
+        return deliver(connection, pending, message, *activation, emit_error)
+                   ? nullptr
+                   : "malformed Emit (bad output port or packet)";
+      case MessageType::SourceDone:
+        activation->source_done();
+        return nullptr;
+      case MessageType::Position: {
+        SourcePosition position;
+        if (!in.get(position.offset) || !in.get(position.range_begin) ||
+            !in.get(position.range_end) || !in.get(position.total)) {
+          return "malformed Position";
+        }
+        const Status reported = activation->report_position(position);
+        if (!reported.ok() && emit_error.ok()) {
+          emit_error = reported;
+        }
+        return nullptr;
+      }
+      default:
+        return nullptr;
     }
   }
 
@@ -609,50 +630,57 @@ NodeFactory make_factory(const std::shared_ptr<Plugin>& plugin, const RemoteType
   return [plugin, type] { return std::unique_ptr<Node>(new ProxyNode(plugin, type)); };
 }
 
+// The plugin's parameter validator, run in the host (FR-CONFIG-003).
+Status validate_remote(Plugin& plugin, const std::string& type_id, const ParamSet& values) {
+  FE_ASSIGN_OR_RETURN(const std::shared_ptr<Connection> connection, plugin.connection(true));
+  Outgoing request;
+  request.type = MessageType::Request;
+  request.head.put(static_cast<std::uint16_t>(CallKind::ValidateParams));
+  request.head.put(std::uint64_t{0});
+  request.head.put_text(type_id);
+  put_params(request.head, values);
+  FE_ASSIGN_OR_RETURN(const std::shared_ptr<PendingCall> pending,
+                      connection->begin(request, false));
+  for (;;) {
+    Incoming message;
+    {
+      std::unique_lock lock(pending->mutex);
+      pending->ready.wait(lock, [&] { return !pending->inbox.empty() || pending->ended; });
+      if (pending->inbox.empty()) {
+        return connection->failure();
+      }
+      message = std::move(pending->inbox.front());
+      pending->inbox.pop_front();
+    }
+    ByteReader in = message.reader();
+    if (message.type == MessageType::Log) {
+      std::uint8_t level = 0;
+      std::string component;
+      std::string text;
+      if (in.get(level) && level <= static_cast<std::uint8_t>(LogLevel::Error) &&
+          in.get_text(component) && in.get_text(text)) {
+        plugin.log_line(static_cast<LogLevel>(level), component, text);
+      }
+      continue;
+    }
+    // Only Log and Reply can arrive for a validation (the reader checks).
+    connection->finish(request.call);
+    Status status;
+    if (!get_status(in, status)) {
+      connection->violation("malformed Reply");
+      return connection->failure();
+    }
+    return status;
+  }
+}
+
 NodeDescriptor make_descriptor(const std::shared_ptr<Plugin>& plugin, const RemoteType* type) {
   NodeDescriptor descriptor = type->descriptor;
   if (type->has_validator) {
     const std::string type_id = descriptor.type_id;
-    descriptor.validate_params = [plugin, type_id](const ParamSet& values) -> Status {
-      FE_ASSIGN_OR_RETURN(const std::shared_ptr<Connection> connection, plugin->connection(true));
-      Outgoing request;
-      request.type = MessageType::Request;
-      request.head.put(static_cast<std::uint16_t>(CallKind::ValidateParams));
-      request.head.put(std::uint64_t{0});
-      request.head.put_text(type_id);
-      put_params(request.head, values);
-      FE_ASSIGN_OR_RETURN(const std::shared_ptr<PendingCall> pending,
-                          connection->begin(request, false));
-      for (;;) {
-        Incoming message;
-        {
-          std::unique_lock lock(pending->mutex);
-          pending->ready.wait(lock, [&] { return !pending->inbox.empty() || pending->ended; });
-          if (pending->inbox.empty()) {
-            return connection->failure();
-          }
-          message = std::move(pending->inbox.front());
-          pending->inbox.pop_front();
-        }
-        ByteReader in = message.reader();
-        if (message.type == MessageType::Log) {
-          std::uint8_t level = 0;
-          std::string component;
-          std::string text;
-          if (in.get(level) && level <= static_cast<std::uint8_t>(LogLevel::Error) &&
-              in.get_text(component) && in.get_text(text)) {
-            plugin->log_line(static_cast<LogLevel>(level), component, text);
-          }
-          continue;
-        }
-        // Only Log and Reply can arrive for a validation (the reader checks).
-        connection->finish(request.call);
-        Status status;
-        if (!get_status(in, status)) {
-          return Status(StatusCode::DataLoss, "malformed Reply from the plugin host");
-        }
-        return status;
-      }
+    // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates.
+    descriptor.validate_params = [plugin, type_id](const ParamSet& values) {
+      return validate_remote(*plugin, type_id, values);
     };
   }
   return descriptor;
