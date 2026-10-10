@@ -637,12 +637,12 @@ const char* proc_instance_id(const fe_process_ctx* ctx) noexcept {
 
 void proc_log(const fe_process_ctx* ctx, std::uint32_t level, const char* message) noexcept {
   if (ctx != nullptr) {
-    ctx->ctx->log(log_level(level), text_or_empty(message));
+    ctx->sink->log(log_level(level), text_or_empty(message));
   }
 }
 
 std::uint64_t proc_run_id(const fe_process_ctx* ctx) noexcept {
-  return ctx != nullptr ? ctx->ctx->run_id() : 0;
+  return ctx != nullptr ? ctx->sink->run_id() : 0;
 }
 
 const fe_params* proc_config(const fe_process_ctx* ctx, std::uint64_t* epoch) noexcept {
@@ -650,20 +650,20 @@ const fe_params* proc_config(const fe_process_ctx* ctx, std::uint64_t* epoch) no
     return nullptr;
   }
   if (epoch != nullptr) {
-    *epoch = ctx->ctx->config_epoch();
+    *epoch = ctx->sink->config_epoch();
   }
   return &ctx->config;
 }
 
 std::uint32_t proc_is_flush(const fe_process_ctx* ctx) noexcept {
-  return ctx != nullptr && ctx->ctx->is_flush() ? 1 : 0;
+  return ctx != nullptr && ctx->sink->is_flush() ? 1 : 0;
 }
 
 void proc_match(const fe_process_ctx* ctx, fe_match_info* out) noexcept {
   if (ctx == nullptr || out == nullptr) {
     return;
   }
-  const MatchInfo& match = ctx->ctx->match();
+  const MatchInfo& match = ctx->sink->match();
   *out = fe_match_info{};
   out->group = match.group;
   out->group_id = ctx->group_id.c_str();
@@ -680,7 +680,10 @@ void proc_match(const fe_process_ctx* ctx, fe_match_info* out) noexcept {
 }
 
 std::size_t proc_input_count(const fe_process_ctx* ctx, std::size_t port) noexcept {
-  return ctx != nullptr ? ctx->ctx->input_count(port) : 0;
+  if (ctx == nullptr || port + 1 >= ctx->first_input.size()) {
+    return 0;
+  }
+  return ctx->first_input[port + 1] - ctx->first_input[port];
 }
 
 const fe_packet* proc_input(const fe_process_ctx* ctx, std::size_t port,
@@ -697,7 +700,7 @@ std::uint32_t proc_emit(fe_process_ctx* ctx, std::size_t port, const fe_packet* 
   if (ctx == nullptr || packet == nullptr) {
     return invalid(error, "proc_emit: null context or packet");
   }
-  return report(ctx->ctx->emit(port, packet->ref), error);
+  return report(ctx->sink->emit(port, packet->ref), error);
 }
 
 std::uint32_t proc_emit_watermark(fe_process_ctx* ctx, std::size_t port, std::int64_t time_ns,
@@ -705,16 +708,17 @@ std::uint32_t proc_emit_watermark(fe_process_ctx* ctx, std::size_t port, std::in
   if (ctx == nullptr) {
     return invalid(error, "proc_emit_watermark: null context");
   }
-  return report(ctx->ctx->emit(port, make_watermark(time_ns)), error);
+  return report(ctx->sink->emit(port, std::make_shared<const Packet>(make_watermark(time_ns))),
+                error);
 }
 
 std::uint32_t proc_cancelled(const fe_process_ctx* ctx) noexcept {
-  return ctx != nullptr && ctx->ctx->cancelled() ? 1 : 0;
+  return ctx != nullptr && ctx->sink->cancelled() ? 1 : 0;
 }
 
 void proc_source_done(fe_process_ctx* ctx) noexcept {
   if (ctx != nullptr) {
-    ctx->ctx->source_done();
+    ctx->sink->source_done();
   }
 }
 
@@ -728,7 +732,7 @@ std::uint32_t proc_report_position(fe_process_ctx* ctx, const fe_source_position
   converted.range_begin = position->range_begin;
   converted.range_end = position->range_end;
   converted.total = position->total;
-  return report(ctx->ctx->report_position(converted), error);
+  return report(ctx->sink->report_position(converted), error);
 }
 
 // ---- Operations ----
