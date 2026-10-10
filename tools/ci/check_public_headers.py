@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Fail if a public header under include/ includes anything other than C++ standard
-library headers or other flowengine/ headers (PRD §19, NFR-MAINT-001).
+library headers or other flowengine/ headers (PRD §19, NFR-MAINT-001), or if a core header
+(include/flowengine/*.h) includes a header of an optional module (flowengine/<module>/...):
+the core must build without them (FR-DEP-001).
 
 Headers under include/flowengine/plugin/ form the dynamic plugin C ABI (FR-PLUGIN-010):
 they may include only the C headers in C_ABI_HEADERS and other flowengine/plugin/
-headers, never a C++ header. (Whether they compile as C is checked by building the C test
+headers, never a C++ header. The plugin module's own C++ headers (MODULE_ROOT_HEADERS) sit
+next to the core headers but are not core headers: they may include the C ABI. (Whether they compile as C is checked by building the C test
 plugin, tests/plugins/c_plugin.c.)
 
 Usage: check_public_headers.py [include_dir]   (default: <repo>/include)
@@ -32,6 +35,9 @@ STANDARD_HEADERS = frozenset(
 
 # C standard headers allowed in the plugin C ABI: fixed-width integers and size_t only.
 C_ABI_HEADERS = frozenset({"stddef.h", "stdint.h"})
+
+# Headers directly under include/flowengine/ that belong to an optional module, not the core.
+MODULE_ROOT_HEADERS = frozenset({"plugin_loader.h", "plugin_sdk.h"})
 
 # The only accepted include form: one literal header per line, optional trailing comment.
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*(<([^<>"]+)>|"([^<>"]+)")\s*(//.*)?$')
@@ -61,6 +67,16 @@ def check_file(path: pathlib.Path, include_root: pathlib.Path) -> list[str]:
                                   f"plugin C ABI (allowed: {', '.join(sorted(C_ABI_HEADERS))})")
             elif system_header not in STANDARD_HEADERS:
                 errors.append(f"{rel}:{lineno}: <{system_header}> is not a C++ standard header")
+            continue
+        if (
+            path.parent.resolve() == flowengine_root
+            and path.name not in MODULE_ROOT_HEADERS
+            and quoted_header.startswith("flowengine/")
+            and quoted_header.count("/") > 1
+        ):
+            errors.append(
+                f'{rel}:{lineno}: core header includes optional module header "{quoted_header}"'
+            )
             continue
         target = (include_root / quoted_header).resolve()
         if not quoted_header.startswith("flowengine/") or not target.is_relative_to(

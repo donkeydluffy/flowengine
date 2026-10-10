@@ -27,6 +27,7 @@ else()
 endif()
 option(FE_WITH_PLUGINS "Build the optional fe_plugins module (dynamic library plugins, C ABI)"
        ${FE_PLUGINS_DEFAULT})
+option(FE_WITH_RECORDING "Build the optional fe_recording module (recording container, recorder, reader)" ON)
 include(CMakeDependentOption)
 cmake_dependent_option(FE_BUILD_CLI "Build the flowengine CLI (tools/cli, needs FE_WITH_TEXT)"
                        ${FE_IS_TOP_LEVEL} "FE_WITH_TEXT" OFF)
@@ -170,6 +171,26 @@ if(FE_WITH_PLUGINS)
   # The plugin tests include a plugin written in C: the C compile check of the ABI header.
   if(FE_BUILD_TESTS)
     enable_language(C)
+  endif()
+endif()
+
+# fe_recording: recorder (packet tap, pre-record rings, bounded writer), self-designed
+# chunked + indexed container format and reader (FR-REC-001..007, docs/recording-format.md).
+if(FE_WITH_RECORDING)
+  add_library(fe_recording
+    src/recording/format.cpp
+    src/recording/reader.cpp
+    src/recording/recorder.cpp
+    src/recording/storage.cpp
+    src/recording/writer.cpp
+    src/platform/build_info.cpp
+  )
+  add_library(flowengine::recording ALIAS fe_recording)
+  target_link_libraries(fe_recording PUBLIC fe_core)
+  target_include_directories(fe_recording PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  fe_set_warnings(fe_recording)
+  if(FE_NO_EXCEPTIONS)
+    fe_disable_exceptions(fe_recording)
   endif()
 endif()
 

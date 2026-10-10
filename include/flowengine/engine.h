@@ -566,6 +566,7 @@ Result<CheckpointInfo> read_checkpoint(const StateStore& store, std::string_view
 namespace detail {
 class EngineCore;
 class InstanceCore;
+struct EngineAccess;
 }  // namespace detail
 
 // Run Plans (flowengine/run_plan.h).
@@ -768,6 +769,7 @@ class Engine {
   const RuntimeHooks& hooks() const noexcept;
 
  private:
+  friend struct detail::EngineAccess;
   explicit Engine(std::shared_ptr<detail::EngineCore> core) noexcept;
 
   std::shared_ptr<detail::EngineCore> core_;

@@ -28,6 +28,7 @@
 #include "internal/graph_io_nodes.h"
 #include "internal/input_group.h"
 #include "internal/input_group_config.h"
+#include "internal/phase_services.h"
 
 namespace fe::detail {
 
@@ -175,6 +176,7 @@ Status InstanceCore::build_nodes(const GraphData& data) {
     add_internal_node(NodeRole::GraphOutput, binding.name);
   }
   wire_edges(data);
+  setup_taps();
   FE_RETURN_IF_ERROR(finish_nodes(data));
   order_ = input_nodes_;
   order_.insert(order_.end(), data.topological_order.begin(), data.topological_order.end());
@@ -226,6 +228,41 @@ void InstanceCore::wire_edges(const GraphData& data) {
              data.nodes[from].descriptor.output_index(binding.port), output_nodes_[i], 0,
              binding.options);
   }
+}
+
+void InstanceCore::setup_taps() {
+  PacketTap* tap = environment_.hooks.packet_tap;
+  if (tap == nullptr) {
+    return;
+  }
+  edge_tap_.assign(edges_.size(), kNoTap);
+  bool wanted = false;
+  for (std::size_t e = 0; e < edges_.size(); ++e) {
+    const NodeRuntime& from = *nodes_[edge_producer_[e]];
+    const NodeRuntime& to = *nodes_[edge_consumer_[e]];
+    TapPoint point;
+    point.graph = &graph_;
+    if (services_ != nullptr) {
+      point.plan_run_id = services_->run_id();
+      point.phase = services_->phase();
+    }
+    point.edge = edges_[e]->id();
+    point.from_node = from.id;
+    point.to_node = to.id;
+    point.to_port = to.descriptor.inputs[edge_consumer_port_[e]].id;
+    for (std::size_t port = 0; port < from.output_edges.size(); ++port) {
+      const std::vector<std::size_t>& port_edges = from.output_edges[port];
+      for (std::size_t i = 0; i < port_edges.size(); ++i) {
+        if (port_edges[i] == e) {
+          point.from_port = from.descriptor.outputs[port].id;
+          point.from_port_edge = i;
+        }
+      }
+    }
+    edge_tap_[e] = tap->wants(point);
+    wanted = wanted || edge_tap_[e] != kNoTap;
+  }
+  tap_ = wanted ? tap : nullptr;
 }
 
 Status InstanceCore::reserve_matcher_budget() {
@@ -1082,6 +1119,9 @@ Status InstanceCore::emit_checked_locked(ActivationState& state, std::size_t por
 Status InstanceCore::emit_locked(std::size_t node, std::size_t port, const PacketRef& packet,
                                  std::int64_t now) {
   for (const std::size_t e : nodes_[node]->output_edges[port]) {
+    if (tap_ != nullptr && edge_tap_[e] != kNoTap) {
+      tap_->on_packet(edge_tap_[e], packet);
+    }
     Result<PushOutcome> outcome = edges_[e]->push(packet, now);
     if (!outcome.ok()) {
       return outcome.status();

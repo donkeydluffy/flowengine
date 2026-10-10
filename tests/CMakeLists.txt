@@ -72,6 +72,7 @@ fe_add_test(log_context_test)
 fe_add_test(event_stream_test)
 fe_add_test(node_metrics_test)
 fe_add_test(observability_overhead_test)
+fe_add_test(packet_tap_test)
 
 if(TARGET fe_reference_nodes)
   fe_add_test(reference_nodes_test fe_reference_nodes)
@@ -93,6 +94,14 @@ if(TARGET fe_plugins)
   fe_add_plugin_test(plugin_loader_test)
   fe_add_plugin_test(plugin_node_test)
   fe_add_plugin_test(plugin_stress_test)
+endif()
+
+# fe_recording tests (optional module).
+if(TARGET fe_recording)
+  fe_add_test(recording_test fe_recording)
+  fe_add_test(recording_stress_test fe_recording)
+  fe_add_test(recording_format_test fe_recording)
+  target_include_directories(recording_format_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
 
 # fe_text tests (optional module).
@@ -208,5 +217,33 @@ if(TARGET fe_cli)
     fe_add_cli_test(capabilities_plugins 0 "capabilities" EXPECT "dynamic plugins: supported")
   elseif(NOT TARGET fe_plugins)
     fe_add_cli_test(capabilities_plugins 0 "capabilities" EXPECT "dynamic plugins: unsupported")
+  endif()
+
+  if(TARGET fe_recording)
+    set(fe_cli_recording ${CMAKE_CURRENT_BINARY_DIR}/cli_recording)
+    # A recorder never overwrites a recording: start from an empty directory.
+    add_test(NAME cli_recording_clean
+             COMMAND ${CMAKE_COMMAND} -E rm -rf ${fe_cli_recording} ${fe_cli_recording}-x)
+    set_tests_properties(cli_recording_clean PROPERTIES FIXTURES_SETUP cli_recording_clean)
+    fe_add_cli_test(run_record 0
+                    "run|${fe_examples}/basic_plan.json|${basic_inputs}|--record|${fe_cli_recording}|--record-level|payload"
+                    EXPECT "outcome: Succeeded|recording: .*\\(30 packets, [0-9]+ timeline entries, 0 dropped")
+    set_tests_properties(cli_run_record PROPERTIES FIXTURES_SETUP cli_recording
+                                                   FIXTURES_REQUIRED cli_recording_clean)
+    fe_add_cli_test(recording_info 0 "recording|info|${fe_cli_recording}"
+                    EXPECT "format: 1\\.0|segments: 1 \\(1 complete\\)|fe\\.engine\\.version = |basic_graph@[0-9]+: 5 nodes|fe\\.ref\\.counter_source 1\\.0\\.0|plan: basic_plan@|Run FullPayload basic_graph@[0-9]+ Main edge source\\.out->fanout\\.in|index: [0-9]+ chunks|packets_recorded = 30")
+    fe_add_cli_test(recording_info_json 0 "recording|info|${fe_cli_recording}|--format|json"
+                    EXPECT "\"truncated\": false|\"packets\": 30|\"kind\": \"Run\"")
+    set_tests_properties(cli_recording_info cli_recording_info_json
+                         PROPERTIES FIXTURES_REQUIRED cli_recording)
+    fe_add_cli_test(recording_info_missing 2 "recording|info|no_such_recording"
+                    EXPECT "does not exist")
+    fe_add_cli_test(usage_recording 2 "recording|list" EXPECT "recording info <path>")
+    fe_add_cli_test(usage_record_level 2
+                    "run|${fe_examples}/basic_plan.json|--record|${fe_cli_recording}-x|--record-level|full"
+                    EXPECT "--record-level must be")
+  else()
+    fe_add_cli_test(run_record_unavailable 2 "run|${fe_examples}/basic_plan.json|--record|x"
+                    EXPECT "without recording")
   endif()
 endif()
