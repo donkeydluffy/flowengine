@@ -10,6 +10,7 @@ Input Groups, checkpoints, freeze, operations, metrics and events treat it the s
 | `include/flowengine/plugin/abi.h` | the ABI itself: C99, no C++ or third-party types, no exceptions |
 | `include/flowengine/plugin_sdk.h` | plugin authors in C++ (header-only, links nothing from FlowEngine) |
 | `include/flowengine/plugin_loader.h` | hosts: `fe::PluginLoader`, `fe::sha256_file` (module `fe_plugins`) |
+| `include/flowengine/process_plugin.h` | hosts running plugins out of process: `fe::ProcessPluginLoader` (module `fe_process_plugins`) |
 | `examples/plugin/` | an example plugin and a run plan that uses it |
 
 Build option `FE_WITH_PLUGINS` is ON on Windows, macOS and Linux and OFF on Android and iOS
@@ -87,13 +88,93 @@ less trusted than the process can write the plugin directory. A library serves o
 
 The library's static initializers run when the OS loader opens it, before step 3. Dynamic
 libraries are trusted in-process code (FR-SEC-006). Run untrusted plugins in a separate
-process.
+process ([Process plugins](#process-plugins)).
 
 `unload(name)` refuses while node instances, graph revisions (they keep copies of the
 node factories) or plugin-owned handles exist, and reports what remains (FR-PLUGIN-013).
 The CLI loads plugins for `validate`, `report`, `diff`, `run` and `types` with
 `--plugin <library>`. Documents refer to plugin node types by type ID, the same way as to
 local types.
+
+## Process plugins
+
+The same library can run in a separate plugin host process instead (PRD §15.3): its crashes,
+leaks and dependencies stay out of the engine process, which is how untrusted plugins must
+run (FR-SEC-006). `fe::ProcessPluginLoader` (`include/flowengine/process_plugin.h`, module
+`fe_process_plugins`, build option `FE_WITH_PROCESS_PLUGINS`) starts
+`flowengine-plugin-host`, which loads the library with the loader above, with the same
+checks (safe mode, allowlist, build mode), and registers its node types in the engine's
+registry. Nothing changes for the plugin: the host drives it through the same C ABI and node
+adapter, and the engine schedules the remote types like local ones (FR-PLUGIN-001).
+`EngineCapabilities::process_plugins` is true when the loader is linked in. The option is
+ON on Windows, macOS and Linux and OFF on Android and iOS (PRD §21: conditional on Android,
+not a baseline on iOS).
+
+```cpp
+fe::NodeRegistry registry;
+fe::ProcessPluginLoader loader(registry, engine.get());  // the engine receives the events
+fe::ProcessPluginOptions options;
+options.on_failure = fe::PluginFailurePolicy::Restart;
+options.max_memory_bytes = 2ULL << 30;
+auto info = loader.load("plugins/libacme_vision.so", options);
+```
+
+The CLI runs a plugin out of process with `--process-plugin <library>` (and
+`--plugin-host <executable>` when the host is not next to the CLI).
+
+**Channel and protocol** (FR-IPC-001, FR-PLUGIN-002). A Unix domain socket in a private
+0700 directory (macOS, Linux) or a named pipe that refuses remote clients (Windows); the
+engine accepts only the host process it started where the OS reports the peer's process
+ID. The framing is self-written (`src/process_plugin/protocol.h`): a 32-byte header, the
+message fields, then the payload bytes. The handshake negotiates the protocol version
+(`fe::kProcessPluginProtocolVersion`, independent of the ABI version), the message size
+limit, chunk size and credit window, and the capabilities the node types need (cancel,
+checkpoint, operations, config updates, freeze), and reports the plugin, its descriptors,
+the resource limits in effect and the host's CPU placement. Then every `fe::Node` call is a
+request with a reply carrying a Status code and message; heartbeats run both ways;
+`on_cancel()` is a Cancel message the host serves at once. The engine checks every inbound
+frame against the negotiated limits before allocating anything and decodes every field
+with bounds checks: a host that breaks the protocol is killed (`DataLoss`).
+
+**Data** (FR-IPC-002). Packet header, metadata and payloads are copied through the channel;
+payload bytes are written in chunks (`chunk_bytes`) and land in buffers of the receiver's
+pool (`receive_pool`). The engine counts every payload it sends or receives as one copy
+with `CopyReason::Ipc` (`copy_stats`). Flow control is by credit: a node instance has at
+most `max_inflight_bytes` of inputs in the host, and an activation at most as many
+unacknowledged output bytes, so a slow host or a slow downstream makes the other side wait
+instead of buffering (NFR-STAB-003). There is no zero-copy transport (FR-IPC-004).
+
+**Process management** (FR-IPC-003, FR-SEC-009, FR-CPU-009). The loader detects a host's
+exit or crash (end of the channel, exit code or signal), missed heartbeats (it then kills the
+host) and protocol violations, and publishes each as `EventKind::PluginProcess` with the
+reason. The host's stdout and stderr go to the log sink line by line (component
+`plugin-host:<plugin> stdout|stderr`); plugin log calls during a node call carry that node's
+context. Memory and CPU time limits are applied where the OS enforces them and the others
+are reported in `ProcessPluginInfo::limits_unsupported`:
+
+| Limit | Linux | macOS | Windows |
+|---|---|---|---|
+| memory (`max_memory_bytes`) | `RLIMIT_AS` | not enforced (reported) | Job Object, process memory |
+| CPU time (`max_cpu_time_ns`) | `RLIMIT_CPU` | `RLIMIT_CPU` | Job Object, user time |
+
+`host_domain` places the host's worker threads exactly as an execution domain's workers
+(Prefer/Restrict, selector, failure policy, QoS; see `flowengine/cpu.h`); the result is
+`ProcessPluginInfo::host_cpu`.
+
+**Failures** (NFR-STAB-002). A host crash never touches engine memory: calls in flight end
+with the host's exit status, and the buffers of the activation in flight are released when
+it ends. What happens next is `on_failure`:
+
+| Policy | Activation in flight | Later calls in the run | Host restart |
+|---|---|---|---|
+| `FailRun` | fails (`Unavailable`) | fail | at the next run's start |
+| `Restart` | dropped, logged as Error | run on the restarted host, instances re-created (state starts over) | at once, at most `max_restarts` |
+| `Bypass` | dropped, logged as Error | return without outputs | at the next run's start |
+
+After `max_restarts` restarts every policy behaves as `FailRun`.
+
+Not available out of process: `ExternalAsync` node types (as in process). A plugin's emit
+errors other than `Cancelled` surface when its activation completes.
 
 ## Versioning (NFR-COMP-002)
 

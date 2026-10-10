@@ -37,7 +37,7 @@ STANDARD_HEADERS = frozenset(
 C_ABI_HEADERS = frozenset({"stddef.h", "stdint.h"})
 
 # Headers directly under include/flowengine/ that belong to an optional module, not the core.
-MODULE_ROOT_HEADERS = frozenset({"plugin_loader.h", "plugin_sdk.h"})
+MODULE_ROOT_HEADERS = frozenset({"plugin_loader.h", "plugin_sdk.h", "process_plugin.h"})
 
 # The only accepted include form: one literal header per line, optional trailing comment.
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*(<([^<>"]+)>|"([^<>"]+)")\s*(//.*)?$')
