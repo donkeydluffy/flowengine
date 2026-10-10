@@ -53,7 +53,8 @@
 //   DeterministicStep  kept as recorded; the replay waits for each released packet to be
 //                      processed through the whole graph (a barrier injected after it
 //                      reached every sink) before the next one, and does not pace: results
-//                      do not depend on timing (NFR-DET-003). clock_ns() is the event time
+//                      do not depend on timing when the replay source is the graph's only
+//                      source (NFR-DET-003). clock_ns() is the event time
 //                      of the last released packet.
 #pragma once
 

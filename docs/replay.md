@@ -93,8 +93,9 @@ Pacing always follows record times (when the recorder saw each packet), not even
 while it still holds the replay source's handle, so the barrier is inserted right after the
 released packet; it completes the handle and waits until the barrier reached every sink
 before releasing the next packet. Every packet is therefore processed through the whole
-graph before the next one enters, and pacing is off: outputs do not depend on timing or
-worker counts. Barrier alignment holds back joins whose inputs come from different sources
+graph before the next one enters, and pacing is off: when the replay source is the graph's
+only source, outputs do not depend on timing or worker counts (live sources that stay in the
+graph keep running concurrently). Barrier alignment holds back joins whose inputs come from different sources
 (see "Barriers" in `engine.h`); a graph that cannot absorb that may stall.
 
 Engine timers (Input Group timeouts, activation timeouts) still use the real monotonic clock;
