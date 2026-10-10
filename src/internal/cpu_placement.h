@@ -36,6 +36,25 @@ Result<PlacementPlan> plan_placement(const ExecutionDomainOptions& options,
                                      const CpuTopology& topology,
                                      const platform::CpuSupport& support);
 
+// What a worker thread got when it applied a domain's placement.
+struct WorkerPlacement {
+  PlacementMode mode = PlacementMode::Automatic;
+  ThreadQos qos = ThreadQos::Default;
+  std::vector<std::uint32_t> effective;
+  std::vector<std::string> reasons;
+  std::uint64_t degradations = 0;
+  std::uint64_t affinity_failures = 0;
+  // A Restrict binding failed under CpuFailurePolicy::Fail.
+  Status fatal;
+};
+
+// Applies `plan` (of the domain `options`) to the calling thread, worker `index` of the
+// domain: binds or hints its CPUs, applies the QoS, and degrades per the failure policy when
+// a Restrict binding fails or yields another set. Every worker of an execution domain (and
+// of a plugin host process, FR-CPU-009) calls it once when it starts.
+WorkerPlacement apply_worker_placement(const PlacementPlan& plan,
+                                       const ExecutionDomainOptions& options, std::uint32_t index);
+
 // "Restrict placement of execution domain 'x'" etc. for messages.
 std::string placement_subject(const ExecutionDomainOptions& options);
 

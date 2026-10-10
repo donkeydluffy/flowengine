@@ -510,6 +510,84 @@ CpuResolution resolve_cpu_selector(const CpuSelector& selector, const CpuTopolog
 
 namespace detail {
 
+namespace {
+
+// A Restrict binding of worker `index` failed with `reason`: applies the plan's policy.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): plan, then the domain's options.
+void apply_failure_policy(const PlacementPlan& plan, const ExecutionDomainOptions& options,
+                          std::uint32_t index, std::string reason, WorkerPlacement& setup) {
+  ++setup.affinity_failures;
+  Status unbound;
+  switch (plan.policy) {
+    case CpuFailurePolicy::Fail:
+      setup.fatal = Status(StatusCode::FailedPrecondition,
+                           placement_subject(options) + " cannot be honoured: " + reason);
+      break;
+    case CpuFailurePolicy::DegradeToPrefer: {
+      unbound = platform::unbind_current_thread(plan.allowed);
+      const std::string hint = platform::hint_current_thread(plan.resolved, index);
+      setup.mode = PlacementMode::Prefer;
+      reason += "; degraded to Prefer (DegradeToPrefer)";
+      if (!hint.empty()) {
+        reason += "; " + hint;
+      }
+      ++setup.degradations;
+      break;
+    }
+    case CpuFailurePolicy::IgnoreWithWarning:
+      unbound = platform::unbind_current_thread(plan.allowed);
+      setup.mode = PlacementMode::Automatic;
+      reason += "; ignored, running Automatic (IgnoreWithWarning)";
+      ++setup.degradations;
+      break;
+  }
+  if (!unbound.ok()) {
+    reason += "; restoring the allowed CPUs failed: " + unbound.message();
+  }
+  setup.reasons.push_back(std::move(reason));
+}
+
+}  // namespace
+
+WorkerPlacement apply_worker_placement(const PlacementPlan& plan,
+                                       const ExecutionDomainOptions& options, std::uint32_t index) {
+  WorkerPlacement setup;
+  setup.mode = plan.mode;
+  const std::string worker = "worker " + std::to_string(index) + ": ";
+  if (plan.mode == PlacementMode::Restrict) {
+    const Status bound = platform::bind_current_thread(plan.resolved, index);
+    const std::vector<std::uint32_t> effective =
+        bound.ok() ? platform::current_thread_affinity() : std::vector<std::uint32_t>{};
+    if (!bound.ok() || effective.empty() ||
+        !std::includes(plan.resolved.begin(), plan.resolved.end(), effective.begin(),
+                       effective.end())) {
+      apply_failure_policy(
+          plan, options, index,
+          worker + "binding to CPUs " + format_cpu_list(plan.resolved) + " failed: " +
+              (!bound.ok() ? bound.message() : "the OS reports CPUs " + format_cpu_list(effective)),
+          setup);
+    }
+  } else if (plan.mode == PlacementMode::Prefer) {
+    const std::string hint = platform::hint_current_thread(plan.resolved, index);
+    if (!hint.empty()) {
+      setup.reasons.push_back(worker + "Prefer hint not applied: " + hint);
+      ++setup.degradations;
+    }
+  }
+  if (plan.qos != ThreadQos::Default) {
+    std::string note;
+    setup.qos = platform::apply_current_thread_qos(plan.qos, note);
+    if (!note.empty()) {
+      setup.reasons.push_back(worker + note);
+      ++setup.degradations;
+    }
+  }
+  if (setup.mode != PlacementMode::Automatic) {
+    setup.effective = platform::current_thread_affinity();
+  }
+  return setup;
+}
+
 std::string placement_subject(const ExecutionDomainOptions& options) {
   return std::string(placement_mode_name(options.placement)) + " placement of execution domain '" +
          options.name + "'";
