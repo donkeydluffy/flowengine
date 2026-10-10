@@ -475,6 +475,15 @@ class ProxyNode final : public Node {
     credit_cv_.notify_all();
   }
 
+  // The host sent a malformed frame for a call: it is killed, the call is lost.
+  static Answer broken(Connection& connection, const std::string& what) {
+    connection.violation(what);
+    Answer answer;
+    answer.status = connection.failure();
+    answer.lost = true;
+    return answer;
+  }
+
   // Sends `request` and serves the host's frames for it until its Reply (or its loss).
   Answer call(Connection& connection, Outgoing& request, ProcessContext* activation,
               const LogFn& log) {
@@ -507,10 +516,7 @@ class ProxyNode final : public Node {
           connection.finish(id);
           Status status;
           if (!get_status(in, status)) {
-            connection.die(Status(StatusCode::DataLoss, "malformed Reply from the plugin host"));
-            answer.status = connection.failure();
-            answer.lost = true;
-            return answer;
+            return broken(connection, "malformed Reply");
           }
           answer.status = status.ok() ? emit_error : status;
           answer.results = message.fields + in.offset();
@@ -523,8 +529,7 @@ class ProxyNode final : public Node {
           std::string text;
           if (!in.get(level) || level > static_cast<std::uint8_t>(LogLevel::Error) ||
               !in.get_text(component) || !in.get_text(text)) {
-            connection.die(Status(StatusCode::DataLoss, "malformed Log from the plugin host"));
-            break;
+            return broken(connection, "malformed Log");
           }
           log(static_cast<LogLevel>(level), text);
           break;
@@ -534,9 +539,7 @@ class ProxyNode final : public Node {
           PacketRef packet;
           if (!in.get(port) || port >= type_->descriptor.outputs.size() ||
               !get_packet(in, message, packet) || !in.at_end()) {
-            connection.die(Status(StatusCode::DataLoss,
-                                  "malformed Emit from the plugin host (bad port or packet)"));
-            break;
+            return broken(connection, "malformed Emit (bad output port or packet)");
           }
           const Status emitted = activation->emit(static_cast<std::size_t>(port), packet);
           if (!emitted.ok() && emitted.code() != StatusCode::Cancelled && emit_error.ok()) {
@@ -561,8 +564,7 @@ class ProxyNode final : public Node {
           SourcePosition position;
           if (!in.get(position.offset) || !in.get(position.range_begin) ||
               !in.get(position.range_end) || !in.get(position.total)) {
-            connection.die(Status(StatusCode::DataLoss, "malformed Position from the plugin host"));
-            break;
+            return broken(connection, "malformed Position");
           }
           const Status reported = activation->report_position(position);
           if (!reported.ok() && emit_error.ok()) {

@@ -56,8 +56,8 @@ struct PendingCall {
 class Connection {
  public:
   // `plugin` outlives the connection (it owns it; callers holding a connection hold the
-  // plugin too). `label` names the plugin in messages.
-  Connection(Plugin& plugin, std::uint32_t generation, std::string label) noexcept;
+  // plugin too).
+  Connection(Plugin& plugin, std::uint32_t generation) noexcept;
   Connection(const Connection&) = delete;
   Connection& operator=(const Connection&) = delete;
   Connection(Connection&&) = delete;
@@ -84,18 +84,17 @@ class Connection {
   // Kills the host and fails every call in flight with `reason` (first call wins). With
   // `notify` the plugin reports the death (not for a host that failed to start).
   void die(const Status& reason, bool notify = true) noexcept;
+  // The host broke the protocol: dies with DataLoss naming `what`.
+  void violation(const std::string& what) noexcept;
 
  private:
   void reader();
   void heartbeat();
   void drain(platform::IpcStream& pipe, bool is_stderr);
-  // The host broke the protocol.
-  void violation(const std::string& what) noexcept;
   void route(Incoming message);
 
   Plugin& plugin_;
   const std::uint32_t generation_;
-  const std::string label_;
   std::int64_t pid_ = 0;
   platform::ChildProcess child_;
   std::mutex child_mutex_;

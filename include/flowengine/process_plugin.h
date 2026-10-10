@@ -60,6 +60,7 @@
 #include <string_view>
 #include <vector>
 
+#include "flowengine/buffer.h"
 #include "flowengine/copy_stats.h"
 #include "flowengine/engine.h"
 #include "flowengine/log.h"
@@ -119,6 +120,11 @@ struct ProcessPluginOptions {
   // Counts the payload bytes the engine sends to and receives from the host
   // (CopyReason::Ipc); null = global_copy_stats().
   CopyStats* copy_stats = nullptr;
+  // Pool the payloads received from the host are copied into. If invalid, the loader
+  // creates one with lazily allocated size classes up to 256 MiB per payload. A payload the
+  // pool cannot serve ends the host like a protocol violation (the stream cannot continue
+  // mid-frame).
+  BufferPool receive_pool;
 
   static ExecutionDomainOptions default_host_domain() {
     ExecutionDomainOptions domain;

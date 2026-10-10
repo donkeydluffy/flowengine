@@ -93,8 +93,8 @@ Status check_reply(const HelloReply& reply, const std::string& library) {
 
 // ---- Connection ----
 
-Connection::Connection(Plugin& plugin, std::uint32_t generation, std::string label) noexcept
-    : plugin_(plugin), generation_(generation), label_(std::move(label)) {}
+Connection::Connection(Plugin& plugin, std::uint32_t generation) noexcept
+    : plugin_(plugin), generation_(generation) {}
 
 const ProcessPluginOptions& Connection::options() const noexcept {
   return plugin_.options();
@@ -102,9 +102,13 @@ const ProcessPluginOptions& Connection::options() const noexcept {
 
 Status Connection::start(HelloReply& reply) {
   const ProcessPluginOptions& options = plugin_.options();
-  RuntimeHooks hooks;
-  hooks.copy_stats = &copy_stats_of(options);
-  FE_ASSIGN_OR_RETURN(pool_, detail::restore_pool("plugin_host:" + plugin_.library(), hooks));
+  if (options.receive_pool.valid()) {
+    pool_ = options.receive_pool;
+  } else {
+    RuntimeHooks hooks;
+    hooks.copy_stats = &copy_stats_of(options);
+    FE_ASSIGN_OR_RETURN(pool_, detail::restore_pool("plugin_host:" + plugin_.name(), hooks));
+  }
   FE_ASSIGN_OR_RETURN(platform::IpcListener listener, platform::IpcListener::create());
   platform::SpawnOptions spawn;
   spawn.executable = plugin_.host_executable();
@@ -230,21 +234,24 @@ Status Connection::start(HelloReply& reply) {
 }
 
 Connection::~Connection() {
-  if (alive() && channel_ != nullptr) {
-    Outgoing shutdown;
-    shutdown.type = MessageType::Shutdown;
-    static_cast<void>(channel_->send(shutdown));
-    const std::scoped_lock lock(child_mutex_);
-    if (child_.valid() && !child_.wait(kShutdownGraceNs).ok()) {
-      child_.kill();
-    }
-  }
-  dead_.store(true);
+  // The heartbeat stops first: nothing may report the host's planned exit as a failure.
   {
     const std::scoped_lock lock(beat_mutex_);
     stopping_ = true;
   }
   beat_wake_.notify_all();
+  if (heartbeat_.joinable()) {
+    heartbeat_.join();
+  }
+  const bool was_alive = !dead_.exchange(true);
+  if (was_alive && channel_ != nullptr) {
+    Outgoing shutdown;
+    shutdown.type = MessageType::Shutdown;
+    if (channel_->send(shutdown).ok()) {
+      const std::scoped_lock lock(child_mutex_);
+      static_cast<void>(child_.wait(kShutdownGraceNs));
+    }
+  }
   if (channel_ != nullptr) {
     channel_->shutdown();
   }
@@ -255,7 +262,7 @@ Connection::~Connection() {
       static_cast<void>(child_.wait(-1));
     }
   }
-  for (std::thread* thread : {&reader_, &heartbeat_, &out_, &err_}) {
+  for (std::thread* thread : {&reader_, &out_, &err_}) {
     if (thread->joinable()) {
       thread->join();
     }
@@ -275,7 +282,7 @@ Status Connection::send(const Outgoing& message) {
   if (!sent.ok()) {
     // The reader reports why the host is gone; a failed write alone means the same.
     die(Status(StatusCode::Unavailable,
-               "plugin host '" + label_ + "' is unreachable: " + sent.message()));
+               "plugin host '" + plugin_.name() + "' is unreachable: " + sent.message()));
     return failure();
   }
   return {};
@@ -340,7 +347,8 @@ void Connection::die(const Status& reason, bool notify) noexcept {
 }
 
 void Connection::violation(const std::string& what) noexcept {
-  die(Status(StatusCode::DataLoss, "plugin host '" + label_ + "' (pid " + std::to_string(pid_) +
+  die(Status(StatusCode::DataLoss, "plugin host '" + plugin_.name() + "' (pid " +
+                                       std::to_string(pid_) +
                                        ") broke the protocol and was killed: " + what));
 }
 
@@ -351,8 +359,16 @@ void Connection::reader() {
       if (dead_.load()) {
         return;
       }
-      if (received.status().code() != StatusCode::Unavailable) {
+      if (received.status().code() == StatusCode::DataLoss) {
         violation(received.status().message());
+        return;
+      }
+      if (received.status().code() != StatusCode::Unavailable) {
+        // The receive pool could not take a payload: the stream cannot continue mid-frame.
+        die(Status(received.status().code(),
+                   "cannot receive from plugin host '" + plugin_.name() + "' (pid " +
+                       std::to_string(pid_) +
+                       "), which was killed: " + received.status().message()));
         return;
       }
       // End of stream: the host exited or crashed. Its exit status says how.
@@ -361,7 +377,7 @@ void Connection::reader() {
         return child_.wait(kExitStatusWaitNs);
       }();
       die(Status(StatusCode::Unavailable,
-                 "plugin host '" + label_ + "' (pid " + std::to_string(pid_) + ") " +
+                 "plugin host '" + plugin_.name() + "' (pid " + std::to_string(pid_) + ") " +
                      (exited.ok() ? "ended: " + exited->to_string()
                                   : "closed its channel: " + received.status().message())));
       return;
@@ -461,7 +477,7 @@ void Connection::heartbeat() {
     const std::int64_t silent = detail::monotonic_ns() - last_heard_ns_.load();
     if (sent.ok() && silent > options.heartbeat_timeout_ns) {
       die(Status(StatusCode::DeadlineExceeded,
-                 "plugin host '" + label_ + "' (pid " + std::to_string(pid_) +
+                 "plugin host '" + plugin_.name() + "' (pid " + std::to_string(pid_) +
                      ") missed its heartbeats for " + std::to_string(silent / 1'000'000) +
                      " ms and was killed"));
     }
@@ -473,8 +489,12 @@ void Connection::drain(platform::IpcStream& pipe, bool is_stderr) {
   std::array<char, 4096> buffer{};
   std::string line;
   const LogLevel level = is_stderr ? LogLevel::Warn : LogLevel::Info;
-  const std::string component =
-      std::string("plugin-host:") + label_ + (is_stderr ? " stderr" : " stdout");
+  const auto emit = [&] {
+    // The plugin's name is known once the handshake completed.
+    plugin_.log_line(level, "plugin-host:" + plugin_.name() + (is_stderr ? " stderr" : " stdout"),
+                     line);
+    line.clear();
+  };
   for (;;) {
     Result<std::size_t> n = pipe.read_some(buffer.data(), buffer.size());
     if (!n.ok() || *n == 0) {
@@ -486,8 +506,7 @@ void Connection::drain(platform::IpcStream& pipe, bool is_stderr) {
         if (!line.empty() && line.back() == '\r') {
           line.pop_back();
         }
-        plugin_.log_line(level, component, line);
-        line.clear();
+        emit();
         if (c == '\n') {
           continue;
         }
@@ -496,7 +515,7 @@ void Connection::drain(platform::IpcStream& pipe, bool is_stderr) {
     }
   }
   if (!line.empty()) {
-    plugin_.log_line(level, component, line);
+    emit();
   }
 }
 
@@ -519,7 +538,7 @@ Plugin::~Plugin() {
 }
 
 Result<std::shared_ptr<Connection>> Plugin::launch(std::uint32_t generation, HelloReply& reply) {
-  auto connection = std::make_shared<Connection>(*this, generation, name());
+  auto connection = std::make_shared<Connection>(*this, generation);
   const Status started = connection->start(reply);
   if (!started.ok()) {
     connection->die(started, false);
