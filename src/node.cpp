@@ -126,6 +126,20 @@ std::string_view concurrency_model_name(ConcurrencyModel model) noexcept {
   return "Unknown";
 }
 
+std::string_view side_effect_name(SideEffect effect) noexcept {
+  switch (effect) {
+    case SideEffect::None:
+      return "None";
+    case SideEffect::DeviceWrite:
+      return "DeviceWrite";
+    case SideEffect::ProductionSink:
+      return "ProductionSink";
+    case SideEffect::Irreversible:
+      return "Irreversible";
+  }
+  return "Unknown";
+}
+
 std::string_view source_recovery_name(SourceRecovery recovery) noexcept {
   switch (recovery) {
     case SourceRecovery::NotRecoverable:

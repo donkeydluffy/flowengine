@@ -91,3 +91,35 @@ TEST_CASE("packets carry multiple payload views and copying a packet shares them
   }
   CHECK(many.add_payload(fe::BufferView(image)).code() == fe::StatusCode::ResourceExhausted);
 }
+
+TEST_CASE("packet_hash covers content and ignores per-run identity and the Replay flag") {
+  const fe::BufferPool pool = fe_test::make_pool(256, 4);
+  fe::Packet packet;
+  packet.header().sequence = 4;
+  packet.header().stream_key = 2;
+  packet.header().event_time_ns = 1000;
+  REQUIRE(packet.metadata().set_string("device", "cam0").ok());
+  REQUIRE(packet.metadata().set_double("gain", 1.5).ok());
+  REQUIRE(packet.add_payload(fe::BufferView(fe_test::make_filled(pool, 64))).ok());
+  const std::uint64_t hash = fe::packet_hash(packet);
+
+  fe::Packet stamped = packet;  // same content, other run identity
+  stamped.header().packet_id = 99;
+  stamped.header().run_id = 7;
+  stamped.header().graph_revision = 12;
+  stamped.header().config_epoch = 3;
+  stamped.header().ingest_time_ns = 55;
+  stamped.header().flags = fe::PacketFlags::Replay;
+  CHECK(fe::packet_hash(stamped) == hash);
+
+  fe::Packet other = packet;
+  other.header().event_time_ns = 1001;
+  CHECK(fe::packet_hash(other) != hash);
+  other = packet;
+  REQUIRE(other.metadata().set_string("device", "cam1").ok());
+  CHECK(fe::packet_hash(other) != hash);
+  other = packet;
+  other.clear_payloads();
+  REQUIRE(other.add_payload(fe::BufferView(fe_test::make_filled(pool, 63))).ok());
+  CHECK(fe::packet_hash(other) != hash);
+}
