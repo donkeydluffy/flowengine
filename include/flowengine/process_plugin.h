@@ -1,0 +1,192 @@
+// Process plugins (PRD §15.3; optional module fe_process_plugins, FE_WITH_PROCESS_PLUGINS).
+//
+// A process plugin is a dynamic library plugin (flowengine/plugin_loader.h, the same C ABI
+// and the same node types) run in a separate plugin host process, flowengine-plugin-host,
+// so that its crashes, leaks and dependencies stay out of the engine process (FR-SEC-006:
+// untrusted plugins run out of process; NFR-STAB-002). The host loads the library with the
+// B7 loader and its checks; the engine registers each node type it serves in a
+// NodeRegistry as an ordinary fe::Node adapter, so scheduling, Input Groups, checkpoints,
+// freeze, operations, metrics and events treat it like a local node type (FR-PLUGIN-001).
+//
+// Channel (FR-IPC-001): a Unix domain socket in a private directory (macOS, Linux) or a
+// local-only named pipe (Windows), with a versioned handshake that negotiates the protocol
+// version, capabilities (cancel, checkpoint, operations, config updates, freeze) and the
+// message size limit (FR-PLUGIN-002), then configuration, Node calls, Operations,
+// heartbeats both ways, cancellation and structured errors (Status code and message).
+// Data (FR-IPC-002): packet header, metadata and payloads are copied through the channel,
+// payload bytes in chunks of ProcessPluginOptions::chunk_bytes; every payload the engine
+// sends or receives is counted as one copy with CopyReason::Ipc
+// (ProcessPluginOptions::copy_stats). There is no zero-copy transport (FR-IPC-004 is not
+// implemented). Flow control is credit based: a node instance has at most max_inflight_bytes of
+// input payloads in the host, and an activation at most the same of unacknowledged outputs, so a
+// slow host makes the engine wait instead of buffering (NFR-STAB-003).
+//
+// Process management (FR-IPC-003): the loader starts the host, detects its exit or crash
+// (end of the channel, the exit status) and missed heartbeats (it then kills the host),
+// captures its stdout/stderr into the log sink (component "plugin-host:<name>"), applies
+// memory and CPU time limits where the OS can enforce them and reports the others
+// (FR-SEC-009), and has the host place its worker threads per host_domain (FR-CPU-009).
+// Every start, exit, crash, restart and refusal is published as EventKind::PluginProcess
+// on the event stream of the engine given to the loader.
+//
+// What happens to node instances when their host fails (PluginFailurePolicy):
+//
+//   policy    activation in flight         later calls in the run        host restart
+//   FailRun   fails (Unavailable)          fail (Unavailable)            at the next run's
+//                                                                         start
+//   Restart   lost: returns OK without     run on the restarted host     at once (the next
+//             outputs, logged as Error     (instances re-created fresh:  call), at most
+//                                          state is not carried over)    max_restarts
+//   Bypass    lost: returns OK without     return OK without outputs     at the next run's
+//             outputs, logged as Error     (the node is bypassed)        start
+//
+// A host is restarted at most max_restarts times over the loader's lifetime; after that
+// every policy behaves as FailRun. Restarted instances replay create, configure, prepare,
+// initialize_state (with the records the instance was initialized with), warmup and, during
+// a run, start. Buffers of an activation in flight are released when it ends, whatever the
+// host did. Calls other than activations fail with Unavailable when the host is down,
+// except stop(), abort_freeze() and abort_update(), which succeed (there is nothing left to
+// undo in a dead host).
+//
+// Not supported out of process: ExternalAsync node types (as for dynamic plugins), and
+// Node::export_artifact (dynamic plugins have none). A plugin's packet emit errors other
+// than Cancelled surface when its activation completes, not from the emit call.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "flowengine/copy_stats.h"
+#include "flowengine/engine.h"
+#include "flowengine/log.h"
+#include "flowengine/node_registry.h"
+#include "flowengine/plugin_loader.h"
+#include "flowengine/status.h"
+
+namespace fe {
+
+// Protocol version of the engine/host channel and the oldest one this build speaks.
+inline constexpr std::uint32_t kProcessPluginProtocolVersion = 1;
+inline constexpr std::uint32_t kOldestProcessPluginProtocolVersion = 1;
+
+enum class PluginFailurePolicy : std::uint8_t {
+  FailRun = 0,
+  Restart = 1,
+  Bypass = 2,
+};
+
+std::string_view plugin_failure_policy_name(PluginFailurePolicy policy) noexcept;
+
+struct ProcessPluginOptions {
+  // The plugin host executable; empty = default_plugin_host_path().
+  std::string host_executable;
+  // Checks the host makes before it loads the library (safe mode, SHA-256 allowlist, build
+  // mode; see flowengine/plugin_loader.h). Safe mode refuses in the engine process already.
+  PluginLoaderOptions loader;
+  PluginFailurePolicy on_failure = PluginFailurePolicy::FailRun;
+  std::uint32_t max_restarts = 3;
+  // Wait before restart attempt n: n x restart_backoff_ns.
+  std::int64_t restart_backoff_ns = 50'000'000;
+  // Both sides send a heartbeat every interval; a side that hears nothing for the timeout
+  // gives up on the other (the engine kills the host, the host exits).
+  std::int64_t heartbeat_interval_ns = 200'000'000;
+  std::int64_t heartbeat_timeout_ns = 5'000'000'000;
+  // From starting the host to the end of the handshake.
+  std::int64_t start_timeout_ns = 10'000'000'000;
+  // Largest message (head and payload bytes each); the host must accept it. 4 KiB to
+  // 256 MiB.
+  std::size_t max_message_bytes = std::size_t{64} << 20U;
+  // Payload bytes per write.
+  std::size_t chunk_bytes = std::size_t{256} << 10U;
+  // Per node instance: input payload bytes in the host at once, and per activation the
+  // emitted payload bytes not yet taken by the engine (a single larger packet still
+  // passes alone).
+  std::size_t max_inflight_bytes = std::size_t{64} << 20U;
+  // Resource limits of the host process; 0 = none. See ProcessPluginInfo for what applied.
+  std::uint64_t max_memory_bytes = 0;
+  std::int64_t max_cpu_time_ns = 0;
+  // The host's worker threads (`workers`, >= 1) and their CPU placement and QoS, applied in
+  // the host exactly as for an execution domain (flowengine/cpu.h; FR-CPU-009). The
+  // Restrict failure policy Fail makes the load fail.
+  ExecutionDomainOptions host_domain = default_host_domain();
+  // Receives the host's stdout/stderr lines and the loader's process messages; null = the
+  // default sink.
+  LogSink* log_sink = nullptr;
+  // Counts the payload bytes the engine sends to and receives from the host
+  // (CopyReason::Ipc); null = global_copy_stats().
+  CopyStats* copy_stats = nullptr;
+
+  static ExecutionDomainOptions default_host_domain() {
+    ExecutionDomainOptions domain;
+    domain.name = "plugin-host";
+    domain.workers = 4;
+    return domain;
+  }
+};
+
+struct ProcessPluginInfo {
+  // As the host's loader reported it.
+  PluginInfo plugin;
+  std::string host_executable;
+  // Process ID of the current host (0 while none runs).
+  std::int64_t pid = 0;
+  std::uint32_t protocol_version = 0;
+  std::uint64_t max_message_bytes = 0;
+  // Negotiated capabilities: "cancel", "checkpoint", "operations", "config-update",
+  // "freeze".
+  std::vector<std::string> capabilities;
+  // Resource limits in effect in the host, and requested ones the OS cannot enforce there.
+  std::vector<std::string> limits_applied;
+  std::vector<std::string> limits_unsupported;
+  // Placement of the host's workers (as DomainMetrics::cpu).
+  CpuMetrics host_cpu;
+  PluginFailurePolicy on_failure = PluginFailurePolicy::FailRun;
+  // Restarts so far, and why the last host ended (empty while the first one runs).
+  std::uint32_t restarts = 0;
+  std::string last_failure;
+  bool running = false;
+};
+
+// Starts plugin hosts and registers their node types into `registry`, which must outlive
+// the loader. Thread-safe. Node instances and graph revisions may outlive the loader: a
+// host keeps running until nothing references its plugin any more.
+class ProcessPluginLoader {
+ public:
+  // `engine` (optional) receives EventKind::PluginProcess events; it may be destroyed
+  // before the loader (events are then dropped).
+  explicit ProcessPluginLoader(NodeRegistry& registry, const Engine* engine = nullptr);
+  ~ProcessPluginLoader();
+  ProcessPluginLoader(const ProcessPluginLoader&) = delete;
+  ProcessPluginLoader& operator=(const ProcessPluginLoader&) = delete;
+  ProcessPluginLoader(ProcessPluginLoader&&) = delete;
+  ProcessPluginLoader& operator=(ProcessPluginLoader&&) = delete;
+
+  // Starts a host for the library at `path` and registers its node types. Fails with the
+  // host's status for a library its loader refuses (the codes of PluginLoader::load()),
+  // PermissionDenied in safe mode, InvalidArgument for bad options, NotFound when the host
+  // executable does not exist, Unavailable when the host cannot be started or exits early,
+  // DeadlineExceeded when the handshake takes longer than start_timeout_ns,
+  // FailedPrecondition for a protocol version mismatch, DataLoss for a host that breaks the
+  // protocol, AlreadyExists for a plugin name or node type ID already registered. Nothing
+  // stays registered or running when it fails.
+  Result<ProcessPluginInfo> load(const std::string& path, ProcessPluginOptions options = {});
+  // Unregisters the plugin's node types and stops its host. NotFound for an unknown name;
+  // FailedPrecondition while node instances or graph revisions use it (it then stays).
+  Status unload(std::string_view name);
+  std::vector<ProcessPluginInfo> plugins() const;
+  Result<ProcessPluginInfo> info(std::string_view name) const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// flowengine-plugin-host next to the running executable (".exe" on Windows); empty when
+// the executable's location is unknown.
+std::string default_plugin_host_path();
+
+}  // namespace fe

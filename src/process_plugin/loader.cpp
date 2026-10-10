@@ -1,0 +1,799 @@
+// ProcessPluginLoader and the node adapter of a remote node type: an ordinary fe::Node
+// whose calls are forwarded to the plugin host (FR-PLUGIN-001), with the failure policy of
+// flowengine/process_plugin.h applied when the host goes away.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include "flowengine/buffer_view.h"
+#include "flowengine/config.h"
+#include "flowengine/engine.h"
+#include "flowengine/log.h"
+#include "flowengine/node.h"
+#include "flowengine/node_registry.h"
+#include "flowengine/operation.h"
+#include "flowengine/packet.h"
+#include "flowengine/process_plugin.h"
+#include "flowengine/source.h"
+#include "flowengine/state.h"
+#include "flowengine/status.h"
+
+#include "internal/capabilities.h"
+#include "internal/engine_access.h"
+#include "internal/packet_codec.h"
+#include "platform/process.h"
+#include "process_plugin/protocol.h"
+#include "process_plugin/session.h"
+
+namespace fe {
+
+static_assert(kProcessPluginProtocolVersion == process_plugin::kProtocolVersion);
+static_assert(kOldestProcessPluginProtocolVersion == process_plugin::kOldestProtocolVersion);
+
+std::string_view plugin_failure_policy_name(PluginFailurePolicy policy) noexcept {
+  switch (policy) {
+    case PluginFailurePolicy::FailRun:
+      return "FailRun";
+    case PluginFailurePolicy::Restart:
+      return "Restart";
+    case PluginFailurePolicy::Bypass:
+      return "Bypass";
+  }
+  return "Unknown";
+}
+
+std::string default_plugin_host_path() {
+  const std::string self = platform::current_executable_path();
+  if (self.empty()) {
+    return {};
+  }
+#ifdef _WIN32
+  const char* name = "flowengine-plugin-host.exe";
+#else
+  const char* name = "flowengine-plugin-host";
+#endif
+  return (std::filesystem::u8path(self).parent_path() / name).u8string();
+}
+
+namespace process_plugin {
+namespace {
+
+using detail::ByteReader;
+using detail::ByteWriter;
+
+// Marks process plugins as available in EngineCapabilities once the loader is linked in.
+[[maybe_unused]] const bool kCapabilityRegistered = []() noexcept {
+  detail::set_process_plugins_supported(true);
+  return true;
+}();
+
+std::atomic<std::uint64_t> next_instance{1};
+
+using LogFn = std::function<void(LogLevel, std::string_view)>;
+
+void put_config(ByteWriter& out, const ConfigSnapshot& config) {
+  out.put(config.epoch);
+  put_params(out, config.values);
+}
+
+// What a call ended with: the host's reply, or `lost` when the host went away first.
+struct Answer {
+  Status status;
+  bool lost = false;
+  Incoming reply;
+  std::size_t results = 0;
+
+  ByteReader results_reader() const noexcept {
+    return ByteReader(reply.head.data() + results, reply.head.size() - results);
+  }
+};
+
+class ProxyNode final : public Node {
+ public:
+  ProxyNode(std::shared_ptr<Plugin> plugin, const RemoteType* type) noexcept
+      : plugin_(std::move(plugin)), type_(type), id_(next_instance.fetch_add(1)) {
+    plugin_->instances().fetch_add(1);
+  }
+  ProxyNode(const ProxyNode&) = delete;
+  ProxyNode& operator=(const ProxyNode&) = delete;
+  ProxyNode(ProxyNode&&) = delete;
+  ProxyNode& operator=(ProxyNode&&) = delete;
+
+  ~ProxyNode() override {
+    const std::shared_ptr<Connection> connection = plugin_->current();
+    if (connection != nullptr && generation_.load() == connection->generation()) {
+      Outgoing request = make(CallKind::Destroy);
+      static_cast<void>(call(*connection, request, nullptr, plugin_log()));
+    }
+    plugin_->instances().fetch_sub(1);
+  }
+
+  Status configure(const NodeConfig& config) override {
+    {
+      const std::scoped_lock lock(remote_mutex_);
+      config_ = config;
+    }
+    Outgoing request = make(CallKind::Configure);
+    put_configure(request.head, config);
+    FE_RETURN_IF_ERROR(lifecycle(request, true, plugin_log()));
+    const std::scoped_lock lock(remote_mutex_);
+    configured_ = true;
+    return {};
+  }
+
+  Status prepare(LifecycleContext& ctx) override {
+    remember(ctx);
+    FE_RETURN_IF_ERROR(simple(CallKind::Prepare, ctx, true));
+    const std::scoped_lock lock(remote_mutex_);
+    prepared_ = true;
+    return {};
+  }
+
+  Status initialize_state(InitializeStateContext& ctx) override {
+    remember(ctx);
+    {
+      const std::scoped_lock lock(remote_mutex_);
+      restoring_ = ctx.restoring();
+      checkpoint_ = ctx.checkpoint_id();
+      records_ = ctx.records();
+    }
+    Outgoing request = make(CallKind::InitializeState);
+    put_config(request.head, ctx.config());
+    put_bool(request.head, ctx.restoring());
+    request.head.put(ctx.checkpoint_id());
+    put_records(request.head, ctx.records());
+    FE_RETURN_IF_ERROR(lifecycle(request, true, context_log(ctx)));
+    const std::scoped_lock lock(remote_mutex_);
+    initialized_ = true;
+    return {};
+  }
+
+  Status warmup(LifecycleContext& ctx) override {
+    remember(ctx);
+    FE_RETURN_IF_ERROR(simple(CallKind::Warmup, ctx, true));
+    const std::scoped_lock lock(remote_mutex_);
+    warmed_ = true;
+    return {};
+  }
+
+  Status start(LifecycleContext& ctx) override {
+    remember(ctx);
+    bypassed_.store(false);
+    {
+      const std::scoped_lock lock(remote_mutex_);
+      // A new run: a host lost in the previous one may be restarted.
+      started_ = false;
+    }
+    FE_RETURN_IF_ERROR(simple(CallKind::Start, ctx, true));
+    const std::scoped_lock lock(remote_mutex_);
+    started_ = true;
+    return {};
+  }
+
+  Status process(ProcessContext& ctx) override { return activation(ctx, false); }
+  Status flush(ProcessContext& ctx) override { return activation(ctx, true); }
+
+  Status snapshot(SnapshotContext& ctx) override {
+    Outgoing request = make(CallKind::Snapshot);
+    put_config(request.head, ctx.config());
+    request.head.put(ctx.checkpoint_id());
+    request.head.put(ctx.barrier_id());
+    FE_ASSIGN_OR_RETURN(const Answer answer, remote(request, nullptr, context_log(ctx)));
+    FE_RETURN_IF_ERROR(answer.status);
+    ByteReader in = answer.results_reader();
+    StateRecords records;
+    if (!get_records(in, records)) {
+      return Status(StatusCode::DataLoss, "plugin host sent malformed state records");
+    }
+    for (const StateRecord& record : records) {
+      FE_RETURN_IF_ERROR(ctx.write_state(record.name, record.data, record.stream_key));
+    }
+    return {};
+  }
+
+  Status prepare_freeze(FreezeContext& ctx) override {
+    return simple(CallKind::PrepareFreeze, ctx, false);
+  }
+
+  void abort_freeze(FreezeContext& ctx) noexcept override {
+    static_cast<void>(simple(CallKind::AbortFreeze, ctx, false));
+  }
+
+  Status prepare_update(const ConfigUpdate& update) override {
+    Outgoing request = make(CallKind::PrepareUpdate);
+    put_update(request.head, update);
+    FE_ASSIGN_OR_RETURN(const Answer answer, remote(request, nullptr, plugin_log()));
+    return answer.status;
+  }
+
+  // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
+  void abort_update(const ConfigUpdate& update) noexcept override {
+    Outgoing request = make(CallKind::AbortUpdate);
+    put_update(request.head, update);
+    static_cast<void>(remote(request, nullptr, plugin_log()));
+  }
+
+  Status apply_update(LifecycleContext& ctx, const ConfigUpdate& update) override {
+    remember(ctx);
+    Outgoing request = make(CallKind::ApplyUpdate);
+    put_config(request.head, ctx.config());
+    put_update(request.head, update);
+    FE_ASSIGN_OR_RETURN(const Answer answer, remote(request, nullptr, context_log(ctx)));
+    return answer.status;
+  }
+
+  Status invoke(OperationContext& ctx) override {
+    Outgoing request = make(CallKind::Invoke);
+    request.head.put_text(std::string(ctx.operation()));
+    put_params(request.head, ctx.args());
+    put_config(request.head, ctx.config());
+    const LogFn log = [&ctx](LogLevel level, std::string_view message) { ctx.log(level, message); };
+    FE_ASSIGN_OR_RETURN(const Answer answer, remote(request, nullptr, log));
+    FE_RETURN_IF_ERROR(answer.status);
+    ByteReader in = answer.results_reader();
+    ParamSet result;
+    if (!get_params(in, result)) {
+      return Status(StatusCode::DataLoss, "plugin host sent a malformed operation result");
+    }
+    for (const auto& [id, value] : result.entries()) {
+      ctx.set_result(id, value);
+    }
+    return {};
+  }
+
+  // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
+  void on_cancel() noexcept override {
+    const std::shared_ptr<Connection> connection = plugin_->current();
+    if (connection != nullptr && generation_.load() == connection->generation()) {
+      Outgoing cancel;
+      cancel.type = MessageType::Cancel;
+      cancel.head.put(id_);
+      static_cast<void>(connection->send(cancel));
+    }
+  }
+
+  Status stop(LifecycleContext& ctx, StopMode mode) override {
+    {
+      const std::scoped_lock lock(remote_mutex_);
+      started_ = false;
+    }
+    const std::shared_ptr<Connection> connection = plugin_->current();
+    if (connection == nullptr || generation_.load() != connection->generation()) {
+      // Nothing runs in a dead host: nothing to stop.
+      return {};
+    }
+    Outgoing request = make(CallKind::Stop);
+    put_config(request.head, ctx.config());
+    request.head.put(static_cast<std::uint8_t>(mode));
+    const Answer answer = call(*connection, request, nullptr, context_log(ctx));
+    return answer.lost ? Status() : answer.status;
+  }
+
+ private:
+  Outgoing make(CallKind kind) const {
+    Outgoing request;
+    request.type = MessageType::Request;
+    request.head.put(static_cast<std::uint16_t>(kind));
+    request.head.put(id_);
+    return request;
+  }
+
+  static void put_configure(ByteWriter& out, const NodeConfig& config) {
+    out.put_text(config.instance_id);
+    put_metadata(out, config.params);
+    put_params(out, config.values);
+    out.put(config.config_epoch);
+  }
+
+  LogFn plugin_log() const {
+    Plugin* plugin = plugin_.get();
+    return [plugin](LogLevel level, std::string_view message) {
+      plugin->log_line(level, "plugin-host:" + plugin->name(), message);
+    };
+  }
+
+  static LogFn context_log(const LifecycleContext& ctx) {
+    return [&ctx](LogLevel level, std::string_view message) { ctx.log(level, message); };
+  }
+
+  void remember(const LifecycleContext& ctx) {
+    const std::scoped_lock lock(remote_mutex_);
+    config_snapshot_ = ctx.config();
+  }
+
+  Status simple(CallKind kind, LifecycleContext& ctx, bool create) {
+    Outgoing request = make(kind);
+    put_config(request.head, ctx.config());
+    return lifecycle(request, create, context_log(ctx));
+  }
+
+  // A lifecycle call: fails with Unavailable when the host is down (and cannot be
+  // restarted when `restart`).
+  Status lifecycle(Outgoing& request, bool restart, const LogFn& log) {
+    FE_ASSIGN_OR_RETURN(const std::shared_ptr<Connection> connection, ready(restart));
+    Answer answer = call(*connection, request, nullptr, log);
+    return answer.status;
+  }
+
+  // Any call but an activation; the host is restarted for it under the Restart policy.
+  Result<Answer> remote(Outgoing& request, ProcessContext* activation, const LogFn& log) {
+    FE_ASSIGN_OR_RETURN(const std::shared_ptr<Connection> connection, ready(false));
+    return call(*connection, request, activation, log);
+  }
+
+  // The live connection, with this instance created on it. `restart`: a dead host may be
+  // restarted (instance creation, start of a run); the Restart policy always allows it.
+  Result<std::shared_ptr<Connection>> ready(bool restart) {
+    const bool may_restart =
+        restart || plugin_->options().on_failure == PluginFailurePolicy::Restart;
+    FE_ASSIGN_OR_RETURN(std::shared_ptr<Connection> connection, plugin_->connection(may_restart));
+    const std::scoped_lock lock(remote_mutex_);
+    if (generation_.load() == connection->generation()) {
+      return connection;
+    }
+    if (generation_.load() != 0 && started_ && !restart &&
+        plugin_->options().on_failure != PluginFailurePolicy::Restart) {
+      return Status(StatusCode::Unavailable,
+                    "the plugin host of node '" + config_.instance_id +
+                        "' was restarted during the run; the node's state is gone");
+    }
+    FE_RETURN_IF_ERROR(rematerialize(connection));
+    return connection;
+  }
+
+  // Creates this instance on `connection` and replays the lifecycle it went through.
+  Status rematerialize(const std::shared_ptr<Connection>& connection) {
+    const LogFn log = plugin_log();
+    const bool replay = generation_.load() != 0;
+    Outgoing create = make(CallKind::Create);
+    create.head.put_text(type_->descriptor.type_id);
+    FE_RETURN_IF_ERROR(call(*connection, create, nullptr, log).status);
+    generation_.store(connection->generation());
+    if (!replay) {
+      return {};
+    }
+    plugin_->log_line(LogLevel::Warn, "plugin-host:" + plugin_->name(),
+                      "re-creating node '" + config_.instance_id +
+                          "' on the restarted host (its state starts over)");
+    const auto step = [&](bool done, CallKind kind, auto&& fill) -> Status {
+      if (!done) {
+        return {};
+      }
+      Outgoing request = make(kind);
+      fill(request.head);
+      return call(*connection, request, nullptr, log).status;
+    };
+    const auto config = [&](ByteWriter& out) { put_config(out, config_snapshot_); };
+    FE_RETURN_IF_ERROR(step(configured_, CallKind::Configure,
+                            [&](ByteWriter& out) { put_configure(out, config_); }));
+    FE_RETURN_IF_ERROR(step(prepared_, CallKind::Prepare, config));
+    FE_RETURN_IF_ERROR(step(initialized_, CallKind::InitializeState, [&](ByteWriter& out) {
+      put_config(out, config_snapshot_);
+      put_bool(out, restoring_);
+      out.put(checkpoint_);
+      put_records(out, records_);
+    }));
+    FE_RETURN_IF_ERROR(step(warmed_, CallKind::Warmup, config));
+    return step(started_, CallKind::Start, config);
+  }
+
+  Status activation(ProcessContext& ctx, bool flush) {
+    if (bypassed_.load()) {
+      return {};
+    }
+    Result<std::shared_ptr<Connection>> connection = ready(false);
+    if (!connection.ok()) {
+      return host_lost(ctx, connection.status(), false);
+    }
+    Outgoing request = make(flush ? CallKind::Flush : CallKind::Process);
+    put_config(request.head, ctx.config());
+    request.head.put(ctx.run_id());
+    put_bool(request.head, ctx.cancelled());
+    put_match(request.head, ctx.match());
+    const std::size_t ports = type_->descriptor.inputs.size();
+    request.head.put(static_cast<std::uint32_t>(ports));
+    for (std::size_t port = 0; port < ports; ++port) {
+      const std::size_t count = ctx.input_count(port);
+      request.head.put(static_cast<std::uint32_t>(count));
+      for (std::size_t i = 0; i < count; ++i) {
+        put_packet(request, *ctx.input(port, i));
+      }
+    }
+    std::uint64_t bytes = 0;
+    for (const BufferView& view : request.payloads) {
+      bytes += view.length();
+    }
+    const ProcessPluginOptions& options = plugin_->options();
+    if (bytes > options.max_message_bytes ||
+        request.head.bytes().size() > options.max_message_bytes) {
+      return Status(StatusCode::ResourceExhausted,
+                    "activation inputs of " + std::to_string(bytes) +
+                        " payload bytes exceed the process plugin message limit of " +
+                        std::to_string(options.max_message_bytes));
+    }
+    acquire(bytes, **connection);
+    const Answer answer =
+        call(**connection, request, &ctx,
+             [&ctx](LogLevel level, std::string_view message) { ctx.log(level, message); });
+    release(bytes);
+    if (answer.lost) {
+      return host_lost(ctx, answer.status, true);
+    }
+    return answer.status;
+  }
+
+  // The policy for an activation whose host is gone (`in_flight`: during the call).
+  Status host_lost(ProcessContext& ctx, const Status& why, bool in_flight) {
+    switch (plugin_->options().on_failure) {
+      case PluginFailurePolicy::FailRun:
+        return why;
+      case PluginFailurePolicy::Restart:
+        if (!in_flight) {
+          return why;  // the restart failed or the budget is used up
+        }
+        ctx.log(LogLevel::Error,
+                "activation lost with its plugin host (Restart policy): " + why.message());
+        return {};
+      case PluginFailurePolicy::Bypass:
+        if (!bypassed_.exchange(true)) {
+          ctx.log(LogLevel::Error,
+                  "plugin host lost; node bypassed until the run ends: " + why.message());
+        }
+        return {};
+    }
+    return why;
+  }
+
+  // Input credit (NFR-STAB-003): at most max_inflight_bytes of inputs in the host, or one
+  // larger activation alone.
+  void acquire(std::uint64_t bytes, const Connection& connection) {
+    const std::uint64_t limit = plugin_->options().max_inflight_bytes;
+    std::unique_lock lock(credit_mutex_);
+    while (inflight_ != 0 && inflight_ + bytes > limit && connection.alive()) {
+      credit_cv_.wait_for(lock, std::chrono::milliseconds(50));
+    }
+    inflight_ += bytes;
+  }
+
+  void release(std::uint64_t bytes) {
+    {
+      const std::scoped_lock lock(credit_mutex_);
+      inflight_ -= bytes;
+    }
+    credit_cv_.notify_all();
+  }
+
+  // Sends `request` and serves the host's frames for it until its Reply (or its loss).
+  Answer call(Connection& connection, Outgoing& request, ProcessContext* activation,
+              const LogFn& log) {
+    Answer answer;
+    Result<std::shared_ptr<PendingCall>> begun = connection.begin(request, activation != nullptr);
+    if (!begun.ok()) {
+      answer.status = begun.status();
+      answer.lost = true;
+      return answer;
+    }
+    const std::shared_ptr<PendingCall>& pending = *begun;
+    const std::uint64_t id = request.call;
+    Status emit_error;
+    for (;;) {
+      Incoming message;
+      {
+        std::unique_lock lock(pending->mutex);
+        pending->ready.wait(lock, [&] { return !pending->inbox.empty() || pending->ended; });
+        if (pending->inbox.empty()) {
+          answer.status = connection.failure();
+          answer.lost = true;
+          return answer;
+        }
+        message = std::move(pending->inbox.front());
+        pending->inbox.pop_front();
+      }
+      ByteReader in = message.reader();
+      switch (message.type) {
+        case MessageType::Reply: {
+          connection.finish(id);
+          Status status;
+          if (!get_status(in, status)) {
+            connection.die(Status(StatusCode::DataLoss, "malformed Reply from the plugin host"));
+            answer.status = connection.failure();
+            answer.lost = true;
+            return answer;
+          }
+          answer.status = status.ok() ? emit_error : status;
+          answer.results = message.fields + in.offset();
+          answer.reply = std::move(message);
+          return answer;
+        }
+        case MessageType::Log: {
+          std::uint8_t level = 0;
+          std::string component;
+          std::string text;
+          if (!in.get(level) || level > static_cast<std::uint8_t>(LogLevel::Error) ||
+              !in.get_text(component) || !in.get_text(text)) {
+            connection.die(Status(StatusCode::DataLoss, "malformed Log from the plugin host"));
+            break;
+          }
+          log(static_cast<LogLevel>(level), text);
+          break;
+        }
+        case MessageType::Emit: {
+          std::uint64_t port = 0;
+          PacketRef packet;
+          if (!in.get(port) || port >= type_->descriptor.outputs.size() ||
+              !get_packet(in, message, packet) || !in.at_end()) {
+            connection.die(Status(StatusCode::DataLoss,
+                                  "malformed Emit from the plugin host (bad port or packet)"));
+            break;
+          }
+          const Status emitted = activation->emit(static_cast<std::size_t>(port), packet);
+          if (!emitted.ok() && emitted.code() != StatusCode::Cancelled && emit_error.ok()) {
+            emit_error = emitted;
+          }
+          packet.reset();
+          {
+            const std::scoped_lock lock(pending->mutex);
+            pending->unacked -= std::min(pending->unacked, message.payload_bytes);
+          }
+          Outgoing ack;
+          ack.type = MessageType::EmitAck;
+          ack.call = id;
+          ack.head.put(message.payload_bytes);
+          static_cast<void>(connection.send(ack));
+          break;
+        }
+        case MessageType::SourceDone:
+          activation->source_done();
+          break;
+        case MessageType::Position: {
+          SourcePosition position;
+          if (!in.get(position.offset) || !in.get(position.range_begin) ||
+              !in.get(position.range_end) || !in.get(position.total)) {
+            connection.die(Status(StatusCode::DataLoss, "malformed Position from the plugin host"));
+            break;
+          }
+          const Status reported = activation->report_position(position);
+          if (!reported.ok() && emit_error.ok()) {
+            emit_error = reported;
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  }
+
+  std::shared_ptr<Plugin> plugin_;
+  const RemoteType* type_;
+  const std::uint64_t id_;
+  // Generation of the host the remote instance lives on (0 = none yet).
+  std::atomic<std::uint32_t> generation_{0};
+  std::atomic<bool> bypassed_{false};
+
+  // What a re-created instance replays (guarded by remote_mutex_, which also serializes
+  // re-creation).
+  std::mutex remote_mutex_;
+  NodeConfig config_;
+  ConfigSnapshot config_snapshot_;
+  bool configured_ = false;
+  bool prepared_ = false;
+  bool initialized_ = false;
+  bool restoring_ = false;
+  std::uint64_t checkpoint_ = 0;
+  StateRecords records_;
+  bool warmed_ = false;
+  bool started_ = false;
+
+  std::mutex credit_mutex_;
+  std::condition_variable credit_cv_;
+  std::uint64_t inflight_ = 0;
+};
+
+// Registry entries of a plugin's node types.
+NodeFactory make_factory(const std::shared_ptr<Plugin>& plugin, const RemoteType* type) {
+  return [plugin, type] { return std::unique_ptr<Node>(new ProxyNode(plugin, type)); };
+}
+
+NodeDescriptor make_descriptor(const std::shared_ptr<Plugin>& plugin, const RemoteType* type) {
+  NodeDescriptor descriptor = type->descriptor;
+  if (type->has_validator) {
+    const std::string type_id = descriptor.type_id;
+    descriptor.validate_params = [plugin, type_id](const ParamSet& values) -> Status {
+      FE_ASSIGN_OR_RETURN(const std::shared_ptr<Connection> connection, plugin->connection(true));
+      Outgoing request;
+      request.type = MessageType::Request;
+      request.head.put(static_cast<std::uint16_t>(CallKind::ValidateParams));
+      request.head.put(std::uint64_t{0});
+      request.head.put_text(type_id);
+      put_params(request.head, values);
+      FE_ASSIGN_OR_RETURN(const std::shared_ptr<PendingCall> pending,
+                          connection->begin(request, false));
+      for (;;) {
+        Incoming message;
+        {
+          std::unique_lock lock(pending->mutex);
+          pending->ready.wait(lock, [&] { return !pending->inbox.empty() || pending->ended; });
+          if (pending->inbox.empty()) {
+            return connection->failure();
+          }
+          message = std::move(pending->inbox.front());
+          pending->inbox.pop_front();
+        }
+        ByteReader in = message.reader();
+        if (message.type == MessageType::Log) {
+          std::uint8_t level = 0;
+          std::string component;
+          std::string text;
+          if (in.get(level) && level <= static_cast<std::uint8_t>(LogLevel::Error) &&
+              in.get_text(component) && in.get_text(text)) {
+            plugin->log_line(static_cast<LogLevel>(level), component, text);
+          }
+          continue;
+        }
+        // Only Log and Reply can arrive for a validation (the reader checks).
+        connection->finish(request.call);
+        Status status;
+        if (!get_status(in, status)) {
+          return Status(StatusCode::DataLoss, "malformed Reply from the plugin host");
+        }
+        return status;
+      }
+    };
+  }
+  return descriptor;
+}
+
+}  // namespace
+}  // namespace process_plugin
+
+struct ProcessPluginLoader::Impl {
+  Impl(NodeRegistry& r, std::shared_ptr<detail::EventBus> b) : registry(r), bus(std::move(b)) {}
+
+  NodeRegistry& registry;
+  std::shared_ptr<detail::EventBus> bus;
+  mutable std::mutex mutex;
+  std::vector<std::shared_ptr<process_plugin::Plugin>> plugins;  // guarded by mutex
+
+  std::shared_ptr<process_plugin::Plugin> find(std::string_view name) const {
+    for (const auto& plugin : plugins) {
+      if (plugin->name() == name) {
+        return plugin;
+      }
+    }
+    return nullptr;
+  }
+
+  Status register_types(const std::shared_ptr<process_plugin::Plugin>& plugin) {
+    std::size_t registered = 0;
+    for (const process_plugin::RemoteType& type : plugin->first().types) {
+      const Status status = registry.register_node(process_plugin::make_descriptor(plugin, &type),
+                                                   process_plugin::make_factory(plugin, &type));
+      if (!status.ok()) {
+        for (std::size_t i = 0; i < registered; ++i) {
+          static_cast<void>(registry.unregister_node(plugin->first().types[i].descriptor.type_id));
+        }
+        return status;
+      }
+      ++registered;
+    }
+    return {};
+  }
+
+  void unregister_types(const process_plugin::Plugin& plugin) {
+    for (const process_plugin::RemoteType& type : plugin.first().types) {
+      static_cast<void>(registry.unregister_node(type.descriptor.type_id));
+    }
+  }
+};
+
+ProcessPluginLoader::ProcessPluginLoader(NodeRegistry& registry, const Engine* engine)
+    : impl_(std::make_unique<Impl>(
+          registry, engine != nullptr ? detail::EngineAccess::events(*engine) : nullptr)) {
+  detail::set_process_plugins_supported(true);
+}
+
+ProcessPluginLoader::~ProcessPluginLoader() {
+  const std::scoped_lock lock(impl_->mutex);
+  for (const auto& plugin : impl_->plugins) {
+    impl_->unregister_types(*plugin);
+  }
+  impl_->plugins.clear();
+}
+
+Result<ProcessPluginInfo> ProcessPluginLoader::load(const std::string& path,
+                                                    ProcessPluginOptions options) {
+  if (!options.loader.allow_dynamic_loading) {
+    return Status(StatusCode::PermissionDenied,
+                  "dynamic plugin loading is disabled (safe mode): '" + path + "'");
+  }
+  if (options.max_message_bytes < 4096 || options.max_message_bytes > (std::size_t{256} << 20U) ||
+      options.chunk_bytes == 0 || options.max_inflight_bytes == 0 ||
+      options.heartbeat_interval_ns <= 0 || options.heartbeat_timeout_ns <= 0 ||
+      options.start_timeout_ns <= 0 || options.restart_backoff_ns < 0 ||
+      options.max_cpu_time_ns < 0) {
+    return invalid_argument_error("process plugin options out of range for '" + path + "'");
+  }
+  FE_RETURN_IF_ERROR(validate_execution_domain(options.host_domain));
+  std::error_code ec;
+  const std::filesystem::path absolute =
+      std::filesystem::absolute(std::filesystem::u8path(path), ec);
+  if (ec || !std::filesystem::is_regular_file(absolute, ec)) {
+    return not_found_error("plugin library '" + path + "' does not exist");
+  }
+  auto plugin =
+      std::make_shared<process_plugin::Plugin>(absolute.u8string(), std::move(options), impl_->bus);
+  FE_RETURN_IF_ERROR(plugin->start());
+  const std::scoped_lock lock(impl_->mutex);
+  if (impl_->find(plugin->name()) != nullptr) {
+    plugin->stop();
+    return Status(StatusCode::AlreadyExists,
+                  "a process plugin named '" + plugin->name() + "' is already loaded");
+  }
+  const Status registered = impl_->register_types(plugin);
+  if (!registered.ok()) {
+    plugin->stop();
+    return Status(registered.code(),
+                  "process plugin '" + plugin->name() + "': " + registered.message());
+  }
+  impl_->plugins.push_back(plugin);
+  return plugin->info();
+}
+
+Status ProcessPluginLoader::unload(std::string_view name) {
+  const std::scoped_lock lock(impl_->mutex);
+  std::shared_ptr<process_plugin::Plugin> plugin = impl_->find(name);
+  if (plugin == nullptr) {
+    return not_found_error("no process plugin named '" + std::string(name) + "' is loaded");
+  }
+  impl_->unregister_types(*plugin);
+  // Holders now: the loader's list and `plugin`.
+  const auto holders = static_cast<std::size_t>(plugin.use_count());
+  const std::int64_t instances = plugin->instances().load();
+  if (holders > 2 || instances != 0) {
+    const Status restored = impl_->register_types(plugin);
+    std::string message =
+        "process plugin '" + std::string(name) + "' is still in use: " + std::to_string(instances) +
+        " node instance(s), " + std::to_string(holders - 2) + " graph or factory reference(s)";
+    if (!restored.ok()) {
+      message += "; re-registering its node types failed: " + restored.message();
+    }
+    return failed_precondition_error(std::move(message));
+  }
+  impl_->plugins.erase(std::find(impl_->plugins.begin(), impl_->plugins.end(), plugin));
+  plugin->stop();
+  return {};
+}
+
+std::vector<ProcessPluginInfo> ProcessPluginLoader::plugins() const {
+  const std::scoped_lock lock(impl_->mutex);
+  std::vector<ProcessPluginInfo> out;
+  out.reserve(impl_->plugins.size());
+  for (const auto& plugin : impl_->plugins) {
+    out.push_back(plugin->info());
+  }
+  return out;
+}
+
+Result<ProcessPluginInfo> ProcessPluginLoader::info(std::string_view name) const {
+  const std::scoped_lock lock(impl_->mutex);
+  const std::shared_ptr<process_plugin::Plugin> plugin = impl_->find(name);
+  if (plugin == nullptr) {
+    return not_found_error("no process plugin named '" + std::string(name) + "' is loaded");
+  }
+  return plugin->info();
+}
+
+}  // namespace fe

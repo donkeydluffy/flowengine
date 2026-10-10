@@ -1,0 +1,272 @@
+// Wire protocol between an engine and a plugin host process (B8, FR-IPC-001/002). Self-
+// written framing over a platform-local stream (src/platform/ipc.h); no third-party code.
+//
+// Frame: a fixed 32-byte header, the head, then the payload bytes.
+//
+//   magic u32 'FEPH' | type u16 | reserved u16 | call u64 | head_size u32 |
+//   payload_count u32 | payload_size u64
+//   head:     payload_count x u64 payload lengths, then the message fields (ByteWriter,
+//             native little-endian, as the packet codec of src/internal/packet_codec.h)
+//   payloads: payload_size bytes, the payloads back to back, written in chunks of at most
+//             the negotiated chunk size
+//
+// Payload bytes are copied (CopyReason::Ipc) into buffers of the receiver's pool, one copy
+// per payload; packets refer to their payloads by index. A sender writes a whole frame under
+// its send lock, so frames never interleave. Every inbound frame is checked before anything
+// is allocated for it: magic, known type, head and payload sizes against the negotiated
+// limits, payload lengths adding up; every message field is decoded with bounds checks.
+//
+// Conversation. The engine starts the host with the endpoint name, accepts its connection
+// and sends Hello (protocol versions it speaks, limits, plugin library, loader options, CPU
+// placement, resource limits). The host answers HelloReply with the version it chose, the
+// capabilities and limits it accepts, the plugin's node descriptors and the limits and CPU
+// placement it applied, or an error. Then the engine sends Requests (one per Node call,
+// call ID unique per connection) and the host answers each with Reply. While a Process or
+// Flush request runs the host sends Emit (credit-based: at most the negotiated window of
+// unacknowledged payload bytes per call; the engine acknowledges with EmitAck after the
+// packet reached the engine), Log, SourceDone and Position under that call's ID. Ping/Pong
+// carry heartbeats both ways; Cancel asks the host to cancel an instance's work; Shutdown
+// ends the host.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "flowengine/buffer.h"
+#include "flowengine/buffer_view.h"
+#include "flowengine/config.h"
+#include "flowengine/copy_stats.h"
+#include "flowengine/engine.h"
+#include "flowengine/input_group.h"
+#include "flowengine/node.h"
+#include "flowengine/packet.h"
+#include "flowengine/state.h"
+#include "flowengine/status.h"
+
+#include "internal/packet_codec.h"
+#include "platform/ipc.h"
+
+namespace fe::process_plugin {
+
+// Protocol version of this build and the oldest one it still speaks (FR-PLUGIN-002).
+inline constexpr std::uint32_t kProtocolVersion = 1;
+inline constexpr std::uint32_t kOldestProtocolVersion = 1;
+
+inline constexpr std::uint32_t kFrameMagic = 0x48504546U;  // "FEPH"
+inline constexpr std::size_t kFrameHeaderSize = 32;
+// Limits before the handshake settled them (Hello and HelloReply only).
+inline constexpr std::size_t kHandshakeMaxHead = std::size_t{4} << 20U;
+// Payloads per frame.
+inline constexpr std::uint32_t kMaxPayloadsPerFrame = 4096;
+
+enum class MessageType : std::uint16_t {
+  // Engine -> host.
+  Hello = 1,
+  Request = 2,
+  EmitAck = 3,
+  Cancel = 4,
+  Ping = 5,
+  Shutdown = 6,
+  // Host -> engine.
+  HelloReply = 32,
+  Reply = 33,
+  Emit = 34,
+  Log = 35,
+  SourceDone = 36,
+  Position = 37,
+  Pong = 38,
+};
+
+bool known_message_type(std::uint16_t type) noexcept;
+const char* message_type_name(MessageType type) noexcept;
+
+// The Node call a Request carries. A Request's fields: kind u16, instance u64, then the
+// call's arguments; a Reply's: the Status, then the call's results (Snapshot: the state
+// records; Invoke: the result values). Node::on_cancel() travels as a Cancel message
+// (instance u64), served by the host's reader at once.
+enum class CallKind : std::uint16_t {
+  Create = 0,
+  Destroy = 1,
+  Configure = 2,
+  Prepare = 3,
+  InitializeState = 4,
+  Warmup = 5,
+  Start = 6,
+  Process = 7,
+  Flush = 8,
+  Snapshot = 9,
+  PrepareFreeze = 10,
+  AbortFreeze = 11,
+  PrepareUpdate = 12,
+  AbortUpdate = 13,
+  ApplyUpdate = 14,
+  Invoke = 15,
+  Stop = 16,
+  ValidateParams = 17,
+};
+
+inline constexpr std::uint16_t kMaxCallKind = 17;
+const char* call_kind_name(CallKind kind) noexcept;
+
+// Limits a receiver applies to every frame.
+struct FrameLimits {
+  std::size_t max_head = kHandshakeMaxHead;
+  std::uint64_t max_payload = 0;
+};
+
+// A message to send: the head fields and the payloads its packets refer to.
+struct Outgoing {
+  MessageType type = MessageType::Ping;
+  std::uint64_t call = 0;
+  detail::ByteWriter head;
+  std::vector<BufferView> payloads;
+};
+
+// A received message. `payloads` hold the copied payload bytes.
+struct Incoming {
+  MessageType type = MessageType::Ping;
+  std::uint64_t call = 0;
+  std::vector<std::uint8_t> head;
+  // Where the message fields start in `head` (after the payload length table).
+  std::size_t fields = 0;
+  std::vector<BufferHandle> payloads;
+  // Payload bytes of the frame.
+  std::uint64_t payload_bytes = 0;
+
+  detail::ByteReader reader() const noexcept {
+    return detail::ByteReader(head.data() + fields, head.size() - fields);
+  }
+};
+
+// One end of a connection: thread-safe sends, one reader.
+class Channel {
+ public:
+  // `chunk_bytes`: payload bytes per write; `stats` counts payload copies (CopyReason::Ipc).
+  Channel(platform::IpcStream stream, std::size_t chunk_bytes, CopyStats* stats) noexcept;
+
+  // Writes `message` as one frame. Unavailable once the stream failed or was shut down.
+  Status send(const Outgoing& message);
+  // Reads the next frame (one reader thread at a time). Payloads are copied into buffers of
+  // `pool`. Unavailable at the end of the stream; DataLoss for a frame that breaks the
+  // protocol or `limits` (the connection is unusable afterwards).
+  Result<Incoming> receive(const FrameLimits& limits, const BufferPool& pool);
+  // Wakes a blocked reader and writers; later calls fail.
+  void shutdown() noexcept;
+  void set_chunk_bytes(std::size_t bytes) noexcept;
+
+ private:
+  platform::IpcStream stream_;
+  std::mutex send_mutex_;
+  std::size_t chunk_bytes_;
+  CopyStats* stats_;
+};
+
+// ---- Field codecs (all decoders return false on malformed input) ----
+
+void put_bool(detail::ByteWriter& out, bool value);
+bool get_bool(detail::ByteReader& in, bool& value);
+void put_status(detail::ByteWriter& out, const Status& status);
+bool get_status(detail::ByteReader& in, Status& status);
+void put_strings(detail::ByteWriter& out, const std::vector<std::string>& items);
+bool get_strings(detail::ByteReader& in, std::vector<std::string>& items);
+void put_u32s(detail::ByteWriter& out, const std::vector<std::uint32_t>& items);
+bool get_u32s(detail::ByteReader& in, std::vector<std::uint32_t>& items);
+
+void put_value(detail::ByteWriter& out, const ParamValue& value);
+bool get_value(detail::ByteReader& in, ParamValue& value);
+void put_params(detail::ByteWriter& out, const ParamSet& params);
+bool get_params(detail::ByteReader& in, ParamSet& params);
+void put_metadata(detail::ByteWriter& out, const Metadata& metadata);
+bool get_metadata(detail::ByteReader& in, Metadata& metadata);
+
+// The descriptor fields the plugin C ABI can express (see src/plugin/descriptor.cpp);
+// `has_validator` tells whether the type has a parameter validator. The receiver must
+// validate the result (validate_descriptor()).
+void put_descriptor(detail::ByteWriter& out, const NodeDescriptor& descriptor, bool has_validator);
+bool get_descriptor(detail::ByteReader& in, NodeDescriptor& descriptor, bool& has_validator);
+
+void put_match(detail::ByteWriter& out, const MatchInfo& match);
+// `group_id` keeps the bytes MatchInfo::group_id views.
+bool get_match(detail::ByteReader& in, MatchInfo& match, std::string& group_id);
+
+void put_update(detail::ByteWriter& out, const ConfigUpdate& update);
+bool get_update(detail::ByteReader& in, ConfigUpdate& update);
+
+void put_records(detail::ByteWriter& out, const StateRecords& records);
+bool get_records(detail::ByteReader& in, StateRecords& records);
+
+void put_cpu_metrics(detail::ByteWriter& out, const CpuMetrics& cpu);
+bool get_cpu_metrics(detail::ByteReader& in, CpuMetrics& cpu);
+void put_domain(detail::ByteWriter& out, const ExecutionDomainOptions& domain);
+bool get_domain(detail::ByteReader& in, ExecutionDomainOptions& domain);
+
+// A packet: header, metadata and payload descriptions; the payload bytes travel as payloads
+// of `message`.
+void put_packet(Outgoing& message, const Packet& packet);
+// The packet's payloads are views of `message.payloads`. False for a malformed packet
+// (unknown payload index, a length or layout that does not fit the payload).
+bool get_packet(detail::ByteReader& in, const Incoming& message, PacketRef& packet);
+
+// ---- Handshake ----
+
+// Hello: what the engine asks of the host.
+struct Hello {
+  std::uint32_t min_version = kOldestProtocolVersion;
+  std::uint32_t max_version = kProtocolVersion;
+  std::string library;
+  // PluginLoaderOptions (flowengine/plugin_loader.h).
+  bool allow_dynamic_loading = true;
+  bool has_allowlist = false;
+  std::vector<std::string> allowlist;
+  bool require_matching_build_mode = true;
+  // Limits of every later frame (head and payload bytes), payload bytes per write, and
+  // unacknowledged Emit payload bytes per call.
+  std::uint64_t max_message_bytes = 0;
+  std::uint64_t chunk_bytes = 0;
+  std::uint64_t emit_window = 0;
+  // The host exits when it hears nothing from the engine for heartbeat_timeout_ns.
+  std::int64_t heartbeat_interval_ns = 0;
+  std::int64_t heartbeat_timeout_ns = 0;
+  std::uint64_t max_memory_bytes = 0;
+  std::uint64_t max_cpu_time_ns = 0;
+  // The host's worker threads and their CPU placement (FR-CPU-009).
+  ExecutionDomainOptions domain;
+};
+
+void put_hello(detail::ByteWriter& out, const Hello& hello);
+bool get_hello(detail::ByteReader& in, Hello& hello);
+
+// One node type the host serves.
+struct RemoteType {
+  NodeDescriptor descriptor;
+  bool has_validator = false;
+};
+
+// HelloReply: the host's answer. `status` not OK: the host refuses (nothing else is set).
+struct HelloReply {
+  Status status;
+  std::uint32_t version = 0;
+  std::int64_t pid = 0;
+  // Negotiated capabilities (FR-PLUGIN-002): "cancel", "checkpoint", "operations",
+  // "config-update", "freeze".
+  std::vector<std::string> capabilities;
+  // PluginInfo of the loaded library.
+  std::string name;
+  std::string version_text;
+  std::string vendor;
+  std::string path;
+  std::string sha256;
+  std::uint32_t abi_version = 0;
+  std::vector<RemoteType> types;
+  std::vector<std::string> limits_applied;
+  std::vector<std::string> limits_unsupported;
+  CpuMetrics cpu;
+};
+
+void put_hello_reply(detail::ByteWriter& out, const HelloReply& reply);
+bool get_hello_reply(detail::ByteReader& in, HelloReply& reply);
+
+}  // namespace fe::process_plugin
