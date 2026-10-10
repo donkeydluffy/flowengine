@@ -247,6 +247,7 @@ Status Connection::handshake_failure(const Status& read, std::int64_t deadline) 
               (exited.ok() ? " (host " + exited->to_string() + ")" : std::string())};
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
 Connection::~Connection() {
   // The heartbeat stops first: nothing may report the host's planned exit as a failure.
   {
