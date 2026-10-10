@@ -21,6 +21,7 @@
 #include "flowengine/log.h"
 #include "flowengine/status.h"
 
+#include "internal/capabilities.h"
 #include "internal/clock.h"
 #include "internal/cpu_placement.h"
 #include "internal/domain.h"
@@ -35,6 +36,21 @@
 
 namespace fe {
 namespace detail {
+
+namespace {
+std::atomic<bool>& dynamic_plugins() noexcept {
+  static std::atomic<bool> supported{false};
+  return supported;
+}
+}  // namespace
+
+void set_dynamic_plugins_supported(bool supported) noexcept {
+  dynamic_plugins().store(supported);
+}
+
+bool dynamic_plugins_supported() noexcept {
+  return dynamic_plugins().load();
+}
 
 EngineCore::EngineCore(EngineEnvironment environment, std::string artifact_directory)
     : environment_(std::move(environment)),
@@ -386,6 +402,7 @@ EngineCapabilities engine_capabilities() noexcept {
   capabilities.cpu_metrics = support.current_cpu;
   capabilities.cpu_topology = std::string_view(support.name) != "generic";
   capabilities.thread_qos = support.qos;
+  capabilities.dynamic_plugins = detail::dynamic_plugins_supported();
   return capabilities;
 }
 

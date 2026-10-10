@@ -1,0 +1,593 @@
+// Test plugin "fe.test" (C++ through flowengine/plugin_sdk.h). Built as a shared library
+// that links nothing from FlowEngine: everything it uses comes through the host table.
+//   fe.test.forward   forwards its input unchanged (zero copy), up to 4 activations at once
+//   fe.test.hold      forwards its input and keeps the last `keep` packets as owned handles
+//   fe.test.annotate  forwards a new packet sharing the input's payloads, with metadata
+//   fe.test.produce   source: fills pooled buffers and emits `count` packets
+//   fe.test.counter   Checkpointable: counts packets and sums sequence x scale; operations,
+//                     a parameter validator and config updates
+//   fe.test.throw     throws a C++ exception from process()
+//   fe.test.join      two inputs in one declared Input Group; pairs payloads (zero copy)
+//   fe.test.stash     on destroy, keeps its last packet in a library-wide stash that the
+//                     operation release_stash frees (holds the library loaded meanwhile)
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+#include "flowengine/plugin/abi.h"
+#include "flowengine/plugin_sdk.h"
+
+namespace {
+
+namespace sdk = fe::plugin;
+using sdk::Status;
+
+constexpr std::uint32_t kReentrant = 0;
+constexpr std::uint32_t kMaxConcurrency = 3;
+constexpr std::uint32_t kCheckpointable = 2;
+constexpr std::uint32_t kParamInt = 1;
+constexpr std::uint32_t kHot = 0;
+constexpr std::uint32_t kMatcherZip = 0;
+constexpr std::uint32_t kMatcherExactKey = 1;
+constexpr std::uint32_t kFieldStreamKey = 2;
+
+Status add_port(fe_descriptor_builder* b, std::uint32_t direction, const char* id) {
+  fe_error error{};
+  const fe_port_desc port = sdk::port(id, "test.frame");
+  return sdk::check(sdk::api().desc_add_port(b, direction, &port, &error), error);
+}
+
+Status set_info(fe_descriptor_builder* b, const fe_node_info& info) {
+  fe_error error{};
+  return sdk::check(sdk::api().desc_set_info(b, &info, &error), error);
+}
+
+Status emit(fe_process_ctx* ctx, std::size_t port, const fe_packet* packet) {
+  fe_error error{};
+  const std::uint32_t code = sdk::api().proc_emit(ctx, port, packet, &error);
+  // A cancelled run refuses packets; that is not this node's failure.
+  return code == FE_STATUS_CANCELLED ? Status{} : sdk::check(code, error);
+}
+
+// ---- fe.test.forward ----
+
+class Forward : public sdk::Node {
+ public:
+  static Status describe(const fe_host_api& /*api*/, fe_descriptor_builder* b) {
+    fe_node_info info = sdk::node_info("fe.test.forward", 1, 2, 3);
+    info.display_name = "Forward";
+    info.implementation_version = "test-build";
+    info.concurrency_model = kMaxConcurrency;
+    info.concurrency_limit = 4;
+    Status s = set_info(b, info);
+    if (s.ok()) {
+      s = add_port(b, FE_PORT_INPUT, "in");
+    }
+    if (s.ok()) {
+      s = add_port(b, FE_PORT_OUTPUT, "out");
+    }
+    return s;
+  }
+
+  Status process(fe_process_ctx* ctx) override {
+    const fe_packet* in = sdk::api().proc_input(ctx, 0, 0);
+    return in != nullptr ? emit(ctx, 0, in) : Status{};
+  }
+};
+
+// ---- fe.test.hold ----
+
+class Hold : public sdk::Node {
+ public:
+  static Status describe(const fe_host_api& /*api*/, fe_descriptor_builder* b) {
+    Status s = set_info(b, sdk::node_info("fe.test.hold", 1, 0, 0));
+    if (s.ok()) {
+      s = add_port(b, FE_PORT_INPUT, "in");
+    }
+    if (s.ok()) {
+      s = add_port(b, FE_PORT_OUTPUT, "out");
+    }
+    if (s.ok()) {
+      fe_param_desc keep = sdk::param("keep", kParamInt);
+      const fe_value fallback = sdk::int_value(4);
+      keep.default_value = &fallback;
+      fe_error error{};
+      s = sdk::check(sdk::api().desc_add_param(b, &keep, &error), error);
+    }
+    return s;
+  }
+
+  Status configure(const char* /*id*/, const fe_params* values, std::uint64_t /*epoch*/) override {
+    keep_ = static_cast<std::size_t>(sdk::get_int(values, "keep", 4));
+    return {};
+  }
+
+  Status process(fe_process_ctx* ctx) override {
+    const fe_packet* in = sdk::api().proc_input(ctx, 0, 0);
+    if (in == nullptr) {
+      return {};
+    }
+    held_.emplace_back(sdk::api().packet_retain(in));
+    while (held_.size() > keep_) {
+      held_.pop_front();
+    }
+    // Emit through the owned handle (it shares the same packet).
+    return emit(ctx, 0, held_.back().get());
+  }
+
+  Status stop(fe_lifecycle_ctx* /*ctx*/, std::uint32_t /*mode*/) override {
+    held_.clear();
+    return {};
+  }
+
+ private:
+  std::size_t keep_ = 4;
+  std::deque<sdk::OwnedPacket> held_;
+};
+
+// ---- fe.test.annotate ----
+
+class Annotate : public sdk::Node {
+ public:
+  static Status describe(const fe_host_api& /*api*/, fe_descriptor_builder* b) {
+    fe_node_info info = sdk::node_info("fe.test.annotate", 1, 0, 0);
+    info.concurrency_model = kReentrant;
+    Status s = set_info(b, info);
+    if (s.ok()) {
+      s = add_port(b, FE_PORT_INPUT, "in");
+    }
+    if (s.ok()) {
+      s = add_port(b, FE_PORT_OUTPUT, "out");
+    }
+    return s;
+  }
+
+  Status process(fe_process_ctx* ctx) override {
+    const fe_host_api& api = sdk::api();
+    const fe_packet* in = api.proc_input(ctx, 0, 0);
+    if (in == nullptr) {
+      return {};
+    }
+    // Read the payload in place: the first byte is reported as metadata.
+    std::int64_t first = -1;
+    fe_payload_view view{};
+    if (api.packet_payload_count(in) > 0 && api.packet_payload(in, 0, &view) == FE_STATUS_OK &&
+        view.length > 0) {
+      first = view.data[0];
+    }
+    sdk::OwnedBuilder builder(api.builder_from_packet(in));
+    fe_error error{};
+    const fe_value seen = sdk::int_value(first);
+    Status s =
+        sdk::check(api.builder_set_metadata(builder.get(), "fe.test.first", &seen, &error), error);
+    if (!s.ok()) {
+      return s;
+    }
+    const sdk::OwnedPacket out(api.builder_finish(builder.release()));
+    return emit(ctx, 0, out.get());
+  }
+};
+
+// ---- fe.test.produce ----
+
+class Produce : public sdk::Node {
+ public:
+  static Status describe(const fe_host_api& /*api*/, fe_descriptor_builder* b) {
+    Status s = set_info(b, sdk::node_info("fe.test.produce", 1, 0, 0));
+    if (s.ok()) {
+      s = add_port(b, FE_PORT_OUTPUT, "out");
+    }
+    for (const char* id : {"count", "bytes"}) {
+      if (s.ok()) {
+        fe_param_desc p = sdk::param(id, kParamInt);
+        const fe_value fallback = sdk::int_value(std::strcmp(id, "count") == 0 ? 10 : 1024);
+        p.default_value = &fallback;
+        fe_error error{};
+        s = sdk::check(sdk::api().desc_add_param(b, &p, &error), error);
+      }
+    }
+    return s;
+  }
+
+  Status configure(const char* /*id*/, const fe_params* values, std::uint64_t /*epoch*/) override {
+    count_ = static_cast<std::uint64_t>(sdk::get_int(values, "count", 10));
+    bytes_ = static_cast<std::size_t>(sdk::get_int(values, "bytes", 1024));
+    return {};
+  }
+
+  Status prepare(fe_lifecycle_ctx* ctx) override {
+    const fe_pool_size_class size_class{bytes_, 64, 0};
+    fe_pool_options options{};
+    options.struct_size = sizeof(options);
+    options.name = "fe.test.produce";
+    options.classes = &size_class;
+    options.class_count = 1;
+    fe_error error{};
+    pool_.reset(sdk::api().pool_create(ctx, &options, &error));
+    return pool_ ? Status{} : sdk::error(FE_STATUS_RESOURCE_EXHAUSTED, error.message);
+  }
+
+  Status start(fe_lifecycle_ctx* /*ctx*/) override {
+    next_ = 0;
+    return {};
+  }
+
+  Status process(fe_process_ctx* ctx) override {
+    const fe_host_api& api = sdk::api();
+    if (next_ >= count_) {
+      api.proc_source_done(ctx);
+      return {};
+    }
+    const std::uint64_t n = next_++;
+    fe_error error{};
+    sdk::OwnedLease lease(api.pool_acquire(pool_.get(), bytes_, &error));
+    if (!lease) {
+      return sdk::error(FE_STATUS_RESOURCE_EXHAUSTED, error.message);
+    }
+    std::memset(api.lease_data(lease.get()), static_cast<int>(n & 0xFFU), bytes_);
+    const sdk::OwnedBuffer buffer(api.lease_publish(lease.release()));
+    sdk::OwnedBuilder builder(api.builder_create(sdk::host()));
+    fe_packet_header header{};
+    header.sequence = n;
+    header.event_time_ns = static_cast<std::int64_t>(n);
+    header.stream_key = n % 2;
+    api.builder_set_header(builder.get(), &header);
+    Status s = sdk::check(
+        api.builder_add_payload(builder.get(), buffer.get(), 0, bytes_, nullptr, 0, &error), error);
+    if (!s.ok()) {
+      return s;
+    }
+    const sdk::OwnedPacket packet(api.builder_finish(builder.release()));
+    s = emit(ctx, 0, packet.get());
+    if (!s.ok()) {
+      return s;
+    }
+    fe_source_position position{n + 1, 0, n + 1, count_};
+    s = sdk::check(api.proc_report_position(ctx, &position, &error), error);
+    if (s.ok() && next_ >= count_) {
+      api.proc_source_done(ctx);
+    }
+    return s;
+  }
+
+ private:
+  std::uint64_t count_ = 10;
+  std::size_t bytes_ = 1024;
+  std::uint64_t next_ = 0;
+  sdk::OwnedPool pool_;
+};
+
+// ---- fe.test.counter ----
+
+void put_u64(std::uint8_t* out, std::uint64_t v) {
+  for (int i = 0; i < 8; ++i) {
+    out[i] = static_cast<std::uint8_t>(v >> (8 * i));
+  }
+}
+
+std::uint64_t get_u64(const std::uint8_t* in) {
+  std::uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) {
+    v |= static_cast<std::uint64_t>(in[i]) << (8 * i);
+  }
+  return v;
+}
+
+class Counter : public sdk::Node {
+ public:
+  static constexpr unsigned kExtensions =
+      sdk::kState | sdk::kOperations | sdk::kParamValidator | sdk::kConfigUpdate | sdk::kFreeze;
+
+  static Status describe(const fe_host_api& api, fe_descriptor_builder* b) {
+    fe_node_info info = sdk::node_info("fe.test.counter", 2, 0, 0);
+    info.state_kind = kCheckpointable;
+    info.state_schema_version = 1;
+    info.recovery = 2;  // AtLeastOnce
+    Status s = set_info(b, info);
+    if (s.ok()) {
+      s = add_port(b, FE_PORT_INPUT, "in");
+    }
+    if (s.ok()) {
+      s = add_port(b, FE_PORT_OUTPUT, "out");
+    }
+    fe_error error{};
+    if (s.ok()) {
+      fe_param_desc scale = sdk::param("scale", kParamInt);
+      const fe_value fallback = sdk::int_value(1);
+      scale.default_value = &fallback;
+      scale.update_mode = kHot;
+      scale.has_min = 1;
+      scale.min = 0;
+      scale.unit = "x";
+      s = sdk::check(api.desc_add_param(b, &scale, &error), error);
+    }
+    if (s.ok()) {
+      fe_operation_desc get{};
+      get.struct_size = sizeof(get);
+      get.id = "get";
+      get.result_type = "count";
+      get.idempotent = 1;
+      s = sdk::check(api.desc_add_operation(b, &get, &error), error);
+    }
+    if (s.ok()) {
+      fe_param_desc add = sdk::param("amount", kParamInt);
+      fe_operation_desc op{};
+      op.struct_size = sizeof(op);
+      op.id = "add";
+      op.params = &add;
+      op.param_count = 1;
+      s = sdk::check(api.desc_add_operation(b, &op, &error), error);
+    }
+    return s;
+  }
+
+  // 13 is refused by the semantic validator (FR-CONFIG-003 through the plugin).
+  static Status validate_params(const fe_params* values) {
+    if (sdk::get_int(values, "scale", 1) == 13) {
+      return sdk::error(FE_STATUS_INVALID_ARGUMENT, "scale 13 is unlucky");
+    }
+    return {};
+  }
+
+  Status initialize_state(fe_lifecycle_ctx* ctx) override {
+    const fe_host_api& api = sdk::api();
+    restored_ = api.ctx_restoring(ctx) != 0;
+    const std::uint8_t* data = nullptr;
+    std::size_t size = 0;
+    if (api.ctx_record_get(ctx, "count", 0, &data, &size) == FE_STATUS_OK && size == 16) {
+      count_.store(get_u64(data));
+      sum_.store(get_u64(data + 8));
+    }
+    return {};
+  }
+
+  Status process(fe_process_ctx* ctx) override {
+    const fe_host_api& api = sdk::api();
+    const fe_packet* in = api.proc_input(ctx, 0, 0);
+    if (in == nullptr) {
+      return {};
+    }
+    fe_packet_header header{};
+    api.packet_header(in, &header);
+    const std::int64_t scale = sdk::get_int(api.proc_config(ctx, nullptr), "scale", 1);
+    const std::uint64_t count = count_.fetch_add(1) + 1;
+    const std::uint64_t sum = sum_.fetch_add(header.sequence * static_cast<std::uint64_t>(scale)) +
+                              header.sequence * static_cast<std::uint64_t>(scale);
+    sdk::OwnedBuilder builder(api.builder_from_packet(in));
+    fe_error error{};
+    const fe_value count_value = sdk::int_value(static_cast<std::int64_t>(count));
+    const fe_value sum_value = sdk::int_value(static_cast<std::int64_t>(sum));
+    const fe_value restored_value = sdk::bool_value(restored_);
+    Status s =
+        sdk::check(api.builder_set_metadata(builder.get(), "count", &count_value, &error), error);
+    if (s.ok()) {
+      s = sdk::check(api.builder_set_metadata(builder.get(), "sum", &sum_value, &error), error);
+    }
+    if (s.ok()) {
+      s = sdk::check(api.builder_set_metadata(builder.get(), "restored", &restored_value, &error),
+                     error);
+    }
+    if (!s.ok()) {
+      return s;
+    }
+    const sdk::OwnedPacket out(api.builder_finish(builder.release()));
+    return emit(ctx, 0, out.get());
+  }
+
+  Status snapshot(fe_lifecycle_ctx* ctx) override {
+    std::uint8_t record[16];
+    const std::uint64_t count = count_.load();
+    put_u64(record, count);
+    put_u64(record + 8, sum_.load());
+    fe_error error{};
+    Status s = sdk::check(
+        sdk::api().ctx_write_state(ctx, "count", 0, record, sizeof(record), &error), error);
+    if (s.ok()) {
+      last_snapshot_.store(count);
+    }
+    return s;
+  }
+
+  Status prepare_update(const fe_config_update* update) override {
+    if (sdk::get_int(update->values, "scale", 1) == 99) {
+      return sdk::error(FE_STATUS_FAILED_PRECONDITION, "scale 99 needs a recalibration first");
+    }
+    return {};
+  }
+
+  Status prepare_freeze(fe_lifecycle_ctx* /*ctx*/) override {
+    frozen_.store(true);
+    return {};
+  }
+
+  Status invoke(fe_operation_ctx* ctx) override {
+    const fe_host_api& api = sdk::api();
+    const std::string op = api.op_id(ctx);
+    if (op == "add") {
+      count_.fetch_add(static_cast<std::uint64_t>(sdk::get_int(api.op_args(ctx), "amount", 0)));
+    }
+    fe_error error{};
+    const fe_value count = sdk::int_value(static_cast<std::int64_t>(count_.load()));
+    const fe_value last = sdk::int_value(static_cast<std::int64_t>(last_snapshot_.load()));
+    const fe_value restored = sdk::bool_value(restored_);
+    Status s = sdk::check(api.op_set_result(ctx, "count", &count, &error), error);
+    if (s.ok()) {
+      s = sdk::check(api.op_set_result(ctx, "last_snapshot", &last, &error), error);
+    }
+    if (s.ok()) {
+      s = sdk::check(api.op_set_result(ctx, "restored", &restored, &error), error);
+    }
+    return s;
+  }
+
+ private:
+  std::atomic<std::uint64_t> count_{0};
+  std::atomic<std::uint64_t> sum_{0};
+  std::atomic<std::uint64_t> last_snapshot_{0};
+  std::atomic<bool> frozen_{false};
+  bool restored_ = false;
+};
+
+// ---- fe.test.throw ----
+
+class Throw : public sdk::Node {
+ public:
+  static Status describe(const fe_host_api& /*api*/, fe_descriptor_builder* b) {
+    Status s = set_info(b, sdk::node_info("fe.test.throw", 1, 0, 0));
+    if (s.ok()) {
+      s = add_port(b, FE_PORT_INPUT, "in");
+    }
+    return s;
+  }
+
+  Status process(fe_process_ctx* /*ctx*/) override {
+    throw std::runtime_error("boom from plugin code");
+  }
+};
+
+// ---- fe.test.join ----
+
+class Join : public sdk::Node {
+ public:
+  static Status describe(const fe_host_api& api, fe_descriptor_builder* b) {
+    Status s = set_info(b, sdk::node_info("fe.test.join", 1, 0, 0));
+    for (const char* id : {"a", "b"}) {
+      if (s.ok()) {
+        s = add_port(b, FE_PORT_INPUT, id);
+      }
+    }
+    if (s.ok()) {
+      s = add_port(b, FE_PORT_OUTPUT, "out");
+    }
+    if (s.ok()) {
+      static const char* const kPorts[] = {"a", "b"};
+      static const std::uint32_t kMatchers[] = {kMatcherZip, kMatcherExactKey};
+      static const fe_packet_field kKey[] = {{kFieldStreamKey, 0, nullptr}};
+      fe_input_group_desc group{};
+      group.struct_size = sizeof(group);
+      group.id = "pair";
+      group.ports = kPorts;
+      group.port_count = 2;
+      group.matchers = kMatchers;
+      group.matcher_count = 2;
+      group.matcher = kMatcherExactKey;
+      group.key_fields = kKey;
+      group.key_field_count = 1;
+      group.max_packets = 64;
+      group.max_bytes = 0;
+      group.watermark = 0;
+      fe_error error{};
+      s = sdk::check(api.desc_add_input_group(b, &group, &error), error);
+    }
+    return s;
+  }
+
+  Status process(fe_process_ctx* ctx) override {
+    const fe_host_api& api = sdk::api();
+    const fe_packet* a = api.proc_input(ctx, 0, 0);
+    const fe_packet* b = api.proc_input(ctx, 1, 0);
+    if (a == nullptr || b == nullptr) {
+      return sdk::error(FE_STATUS_FAILED_PRECONDITION, "join without both inputs");
+    }
+    fe_match_info match{};
+    api.proc_match(ctx, &match);
+    sdk::OwnedBuilder builder(api.builder_from_packet(a));
+    fe_error error{};
+    Status s;
+    for (std::size_t i = 0; s.ok() && i < api.packet_payload_count(b); ++i) {
+      s = sdk::check(api.builder_add_payload_of(builder.get(), b, i, &error), error);
+    }
+    fe_packet_header hb{};
+    api.packet_header(b, &hb);
+    const fe_value b_seq = sdk::int_value(static_cast<std::int64_t>(hb.sequence));
+    const fe_value group = sdk::string_value(match.group_id != nullptr ? match.group_id : "");
+    if (s.ok()) {
+      s = sdk::check(api.builder_set_metadata(builder.get(), "b_seq", &b_seq, &error), error);
+    }
+    if (s.ok()) {
+      s = sdk::check(api.builder_set_metadata(builder.get(), "group", &group, &error), error);
+    }
+    if (!s.ok()) {
+      return s;
+    }
+    const sdk::OwnedPacket out(api.builder_finish(builder.release()));
+    return emit(ctx, 0, out.get());
+  }
+};
+
+// ---- fe.test.stash ----
+
+std::mutex& stash_mutex() {
+  static std::mutex m;
+  return m;
+}
+sdk::OwnedPacket& stash() {
+  static sdk::OwnedPacket packet;
+  return packet;
+}
+
+class Stash : public sdk::Node {
+ public:
+  static constexpr unsigned kExtensions = sdk::kOperations;
+
+  static Status describe(const fe_host_api& api, fe_descriptor_builder* b) {
+    fe_node_info info = sdk::node_info("fe.test.stash", 1, 0, 0);
+    Status s = set_info(b, info);
+    if (s.ok()) {
+      fe_port_desc in = sdk::port("in", "test.frame");
+      in.required = 0;
+      fe_error error{};
+      s = sdk::check(api.desc_add_port(b, FE_PORT_INPUT, &in, &error), error);
+    }
+    if (s.ok()) {
+      fe_operation_desc op{};
+      op.struct_size = sizeof(op);
+      op.id = "release_stash";
+      fe_error error{};
+      s = sdk::check(api.desc_add_operation(b, &op, &error), error);
+    }
+    return s;
+  }
+
+  Stash() = default;
+  Stash(const Stash&) = delete;
+  Stash& operator=(const Stash&) = delete;
+  Stash(Stash&&) = delete;
+  Stash& operator=(Stash&&) = delete;
+  ~Stash() override {
+    if (last_) {
+      const std::scoped_lock lock(stash_mutex());
+      stash() = std::move(last_);
+    }
+  }
+
+  Status process(fe_process_ctx* ctx) override {
+    const fe_packet* in = sdk::api().proc_input(ctx, 0, 0);
+    if (in != nullptr) {
+      last_.reset(sdk::api().packet_retain(in));
+    }
+    return {};
+  }
+
+  Status invoke(fe_operation_ctx* /*ctx*/) override {
+    const std::scoped_lock lock(stash_mutex());
+    stash().reset();
+    return {};
+  }
+
+ private:
+  sdk::OwnedPacket last_;
+};
+
+}  // namespace
+
+FE_PLUGIN_ENTRY {
+  return fe::plugin::manifest<Forward, Hold, Annotate, Produce, Counter, Throw, Join, Stash>(
+      "fe.test", "1.0.0", "FlowEngine tests");
+}

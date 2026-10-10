@@ -17,6 +17,16 @@ option(FE_BUILD_TESTS "Build FlowEngine unit tests" ${FE_IS_TOP_LEVEL})
 option(FE_DEBUG_BUFFER_TRACKING "Track buffer allocation/reference/release and report leaks" OFF)
 option(FE_NO_EXCEPTIONS "Compile fe_core with C++ exceptions disabled" OFF)
 option(FE_WITH_TEXT "Build the optional fe_text module (JSON documents, validation, report, diff)" ON)
+# Dynamic library plugins are a desktop capability (PRD §21): on by default on Windows,
+# macOS and Linux, off on Android, iOS and other targets.
+if(WIN32 OR (APPLE AND NOT IOS AND NOT CMAKE_SYSTEM_NAME MATCHES "^(iOS|tvOS|watchOS|visionOS)$")
+   OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(FE_PLUGINS_DEFAULT ON)
+else()
+  set(FE_PLUGINS_DEFAULT OFF)
+endif()
+option(FE_WITH_PLUGINS "Build the optional fe_plugins module (dynamic library plugins, C ABI)"
+       ${FE_PLUGINS_DEFAULT})
 option(FE_WITH_RECORDING "Build the optional fe_recording module (recording container, recorder, reader)" ON)
 include(CMakeDependentOption)
 cmake_dependent_option(FE_BUILD_CLI "Build the flowengine CLI (tools/cli, needs FE_WITH_TEXT)"
@@ -124,6 +134,43 @@ if(FE_WITH_TEXT)
   fe_set_warnings(fe_text)
   if(FE_NO_EXCEPTIONS)
     fe_disable_exceptions(fe_text)
+  endif()
+endif()
+
+# fe_plugins: loader and host side of the dynamic plugin C ABI (PRD §15.2,
+# include/flowengine/plugin/abi.h). Platform loader and SHA-256 code lives in src/platform/.
+if(FE_WITH_PLUGINS)
+  add_library(fe_plugins
+    src/plugin/descriptor.cpp
+    src/plugin/host_api.cpp
+    src/plugin/loader.cpp
+    src/plugin/plugin_node.cpp
+  )
+  add_library(flowengine::plugins ALIAS fe_plugins)
+  if(WIN32)
+    target_sources(fe_plugins PRIVATE src/platform/dynamic_library_windows.cpp
+                                      src/platform/sha256_windows.cpp)
+    target_link_libraries(fe_plugins PRIVATE bcrypt)
+  else()
+    target_sources(fe_plugins PRIVATE src/platform/dynamic_library_posix.cpp)
+    if(APPLE)
+      target_sources(fe_plugins PRIVATE src/platform/sha256_darwin.cpp)
+    elseif(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android)$")
+      target_sources(fe_plugins PRIVATE src/platform/sha256_linux.cpp)
+    else()
+      target_sources(fe_plugins PRIVATE src/platform/sha256_generic.cpp)
+    endif()
+    target_link_libraries(fe_plugins PRIVATE ${CMAKE_DL_LIBS})
+  endif()
+  target_link_libraries(fe_plugins PUBLIC fe_core)
+  target_include_directories(fe_plugins PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  fe_set_warnings(fe_plugins)
+  if(FE_NO_EXCEPTIONS)
+    fe_disable_exceptions(fe_plugins)
+  endif()
+  # The plugin tests include a plugin written in C: the C compile check of the ABI header.
+  if(FE_BUILD_TESTS)
+    enable_language(C)
   endif()
 endif()
 

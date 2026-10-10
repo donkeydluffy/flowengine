@@ -157,7 +157,7 @@ jobs:
       - name: Configure (FR-DEP-001)
         run: >
           cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON
-          -DFE_WITH_TEXT=OFF -DFE_WITH_RECORDING=OFF -DFE_BUILD_CLI=OFF
+          -DFE_WITH_TEXT=OFF -DFE_WITH_RECORDING=OFF -DFE_BUILD_CLI=OFF -DFE_WITH_PLUGINS=OFF
           -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
       - name: Build
         run: cmake --build build
