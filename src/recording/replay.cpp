@@ -195,10 +195,23 @@ class ReplayCore {
     if (playing_) {
       return failed_precondition_error("replay: step while playing (pause first)");
     }
-    steps_.push_back(frame);
     const std::uint64_t ticket = ++steps_requested_;
+    steps_.push_back(Step{frame, ticket});
     wake_.notify_all();
-    return wait_ticket_locked(lock, steps_done_, ticket, timeout_ns);
+    Status status = wait_ticket_locked(lock, steps_done_, ticket, timeout_ns);
+    if (status.code() == StatusCode::DeadlineExceeded) {
+      // Withdrawn: a timed-out step is not carried out later (packets of a frame step
+      // already released stay released).
+      const auto it = std::find_if(steps_.begin(), steps_.end(),
+                                   [ticket](const Step& step) { return step.ticket == ticket; });
+      if (it != steps_.end()) {
+        if (it == steps_.begin()) {
+          in_frame_ = false;
+        }
+        steps_.erase(it);
+      }
+    }
+    return status;
   }
 
   Status seek(std::optional<std::int64_t> time_ns, std::optional<std::uint64_t> sequence) {
@@ -231,9 +244,19 @@ class ReplayCore {
     std::unique_lock lock(mutex_);
     FE_RETURN_IF_ERROR(check_active_locked("inject"));
     const std::uint64_t ticket = ++injects_requested_;
-    injections_.push_back(Injection{ports->second, std::move(packet), recorded});
+    injections_.push_back(Injection{ports->second, std::move(packet), recorded, ticket});
     wake_.notify_all();
-    return wait_ticket_locked(lock, injects_done_, ticket, timeout_ns);
+    Status status = wait_ticket_locked(lock, injects_done_, ticket, timeout_ns);
+    if (status.code() == StatusCode::DeadlineExceeded) {
+      // Withdrawn unless the driver already took it.
+      const auto it =
+          std::find_if(injections_.begin(), injections_.end(),
+                       [ticket](const Injection& queued) { return queued.ticket == ticket; });
+      if (it != injections_.end()) {
+        injections_.erase(it);
+      }
+    }
+    return status;
   }
 
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): sequence, then timeout.
@@ -337,6 +360,12 @@ class ReplayCore {
     Packet packet;
     // A recorded packet: the time mode applies.
     bool recorded = false;
+    std::uint64_t ticket = 0;
+  };
+
+  struct Step {
+    bool frame = false;
+    std::uint64_t ticket = 0;
   };
 
   Status set_playing(bool playing) {
@@ -474,6 +503,9 @@ class ReplayCore {
     }
     seek_pending_ = false;
     reanchor_ = true;
+    if (!steps_.empty() && in_frame_) {
+      complete_step_locked();  // a frame ends where the replay seeks away
+    }
     lock.unlock();
     cursor_ = std::make_unique<RecordingCursor>(reader_.cursor(std::move(query)));
     has_lookahead_ = false;
@@ -494,7 +526,7 @@ class ReplayCore {
     const Status released = release(handle, injection.ports, packet);
     lock.lock();
     ++progress_.injected;
-    ++injects_done_;
+    injects_done_ = injection.ticket;
     return settle_locked(released);
   }
 
@@ -514,12 +546,15 @@ class ReplayCore {
     }
     const bool data = !lookahead_.packet.control;
     const std::uint64_t frame = lookahead_.packet.packet->header().sequence;
-    if (data && !steps_.empty() && steps_.front() && in_frame_ && frame != frame_) {
+    if (data && !steps_.empty() && steps_.front().frame && in_frame_ && frame != frame_) {
       // The frame step ends before the first packet of the next frame.
       complete_step_locked();
       return true;
     }
     const bool stepping = !steps_.empty();
+    // The step this release serves (0: released by play); checked again after the release,
+    // which runs without the lock.
+    const std::uint64_t step_ticket = stepping ? steps_.front().ticket : 0;
     if ((!playing_ && !stepping) || (!stepping && wait_until_due_locked(lock))) {
       return true;  // re-evaluate: paused, a seek, an injection or the due time
     }
@@ -545,8 +580,8 @@ class ReplayCore {
     progress_.last_sequence = entry.sequence;
     progress_.last_record_time_ns = entry.time_ns;
     progress_.last_event_time_ns = packet.header().event_time_ns;
-    if (data && !steps_.empty()) {
-      if (steps_.front()) {
+    if (data && step_ticket != 0 && !steps_.empty() && steps_.front().ticket == step_ticket) {
+      if (steps_.front().frame) {
         in_frame_ = true;
         frame_ = frame;
       } else {
@@ -593,9 +628,9 @@ class ReplayCore {
   }
 
   void complete_step_locked() {
+    steps_done_ = steps_.front().ticket;
     steps_.pop_front();
     in_frame_ = false;
-    ++steps_done_;
     changed_.notify_all();
   }
 
@@ -637,11 +672,11 @@ class ReplayCore {
   // At the end of a pass: starts the next one (true) or ends the replay (false).
   bool next_pass() {
     std::unique_lock lock(mutex_);
+    if (!steps_.empty() && in_frame_) {
+      complete_step_locked();  // a frame ends with its pass
+    }
     const bool more_passes = options_.loops == 0 || progress_.pass < options_.loops;
     if (!more_passes || pass_released_ == 0) {
-      if (!steps_.empty() && in_frame_) {
-        complete_step_locked();  // the last frame ended with the recording
-      }
       return false;
     }
     ++progress_.pass;
@@ -753,8 +788,9 @@ class ReplayCore {
   bool run_ended_ = false;
   // The deferred activation of the replay source, when it waits for a packet.
   AsyncCompletion handle_;
-  // Requested steps, oldest first (true = frame).
-  std::deque<bool> steps_;
+  // Requested steps, oldest first. steps_done_ / injects_done_ hold the ticket of the last
+  // completed one (served in ticket order).
+  std::deque<Step> steps_;
   std::uint64_t steps_requested_ = 0;
   std::uint64_t steps_done_ = 0;
   std::deque<Injection> injections_;

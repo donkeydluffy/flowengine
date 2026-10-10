@@ -2,10 +2,12 @@
 // injection points, side-effect isolation, version comparison and truncated recordings.
 #include "flowengine/recording/replay.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -515,4 +517,103 @@ TEST_CASE("a truncated recording replays up to its last complete record") {
   for (std::size_t i = 0; i < replayed.size(); ++i) {
     CHECK(replayed[i] == static_cast<std::int64_t>(i));
   }
+}
+
+TEST_CASE("frame steps end with their pass; timed-out steps are withdrawn") {
+  fe_test::LineOptions line;
+  line.count = 2;
+  line.frame = 2;  // the whole interval is one frame
+  const Fixture f(line);
+  rec::ReplayOptions options;
+  options.time_mode = ReplayTimeMode::DeterministicStep;
+  options.start_paused = true;
+  options.loops = 0;
+  auto replay = fe_test::make_replay(*f.reader, *f.engine, *f.graph, options);
+  REQUIRE(replay->start().ok());
+  // A step that times out before the driver serves it is not carried out later.
+  CHECK(replay->step(0).code() == fe::StatusCode::DeadlineExceeded);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  CHECK(replay->progress().packets == 0);
+  // Endless loops: each frame step releases one pass's frame, not every pass.
+  REQUIRE(replay->step_frame(10'000'000'000).ok());
+  CHECK(replay->progress().packets == 2);
+  REQUIRE(replay->step_frame(10'000'000'000).ok());
+  CHECK(replay->progress().packets == 4);
+  CHECK(replay->progress().pass >= 2);
+  replay->cancel();
+  REQUIRE(replay->wait().ok());
+}
+
+TEST_CASE("a step after pause() releases a new packet, not the one play had in flight") {
+  const Fixture f;
+  fe_test::Gate gate;
+  std::atomic<bool> entered{false};
+  rec::ReplayOptions options;
+  options.time_mode = ReplayTimeMode::DeterministicStep;
+  options.on_output = [&](std::string_view name, const fe::PacketRef& /*packet*/) {
+    if (name == "out" && !entered.exchange(true)) {
+      gate.wait();  // holds the first packet's barrier: the driver is inside its release
+    }
+  };
+  auto replay = fe_test::make_replay(*f.reader, *f.engine, *f.graph, options);
+  REQUIRE(replay->start().ok());
+  REQUIRE(fe_test::eventually([&] { return entered.load(); }));
+  REQUIRE(replay->pause().ok());
+  fe::Status stepped = fe::internal_error("not run");
+  std::thread stepper([&] { stepped = replay->step(); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  gate.open();
+  stepper.join();
+  CHECK(stepped.ok());
+  CHECK(replay->progress().packets == 2);  // the in-flight packet and the step's own
+  replay->cancel();
+  REQUIRE(replay->wait().ok());
+}
+
+TEST_CASE("default injection covers every recorded edge of a source without a port channel") {
+  fe_test::ScratchDir dir;
+  fe::NodeRegistry registry;
+  fe_test::register_line_types(registry);
+  fe::GraphBuilder builder("fork", registry);
+  builder.add_node("gen", "t.gen")
+      .add_node("scale", "t.scale")
+      .add_node("tag", "t.tag")
+      .connect({"gen", "out"}, {"scale", "in"})
+      .connect({"gen", "out"}, {"tag", "in"})
+      .add_output("a", {"scale", "out"})
+      .add_output("b", {"tag", "out"});
+  const fe::GraphRevision graph = fe_test::build(builder);
+
+  rec::RecordingPolicy policy;
+  policy.directory = dir.path() + "/rec";
+  for (const char* node : {"scale", "tag"}) {
+    rec::RecordingPoint input =
+        fe_test::point(rec::PointKind::InputPort, rec::RecordLevel::FullPayload);
+    input.node = node;
+    input.port = "in";
+    policy.points.push_back(input);
+  }
+  auto recorder = fe_test::make_recorder(policy);
+  std::map<std::string, std::vector<fe::PacketRef>> original;
+  {
+    fe::EngineOptions engine_options;
+    engine_options.hooks.packet_tap = recorder->tap();
+    const auto engine = fe_test::make_engine(std::move(engine_options));
+    fe::Result<fe::SingleShotResult> run = engine->run_single_shot(graph, {});
+    REQUIRE(run.ok());
+    original = run->outputs;
+  }
+  REQUIRE(recorder->stop().ok());
+  const auto reader = fe_test::open_recording(policy.directory);
+  const auto engine = fe_test::make_engine();
+  rec::ReplayOptions options;
+  options.time_mode = ReplayTimeMode::DeterministicStep;
+  auto replay = fe_test::make_replay(*reader, *engine, graph, options);
+  CHECK(replay->info().injections.size() == 2);
+  CHECK(replay->info().removed_nodes == std::vector<std::string>{"gen"});
+  REQUIRE(replay->start().ok());
+  const rec::ReplayResult result = fe_test::finish_replay(*replay);
+  CHECK(result.output("a")->digest == fe_test::digest_of(original["a"]));
+  CHECK(result.output("b")->digest == fe_test::digest_of(original["b"]));
+  CHECK(result.output("b")->digest.packets == 6);
 }

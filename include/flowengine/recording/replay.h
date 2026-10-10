@@ -30,7 +30,8 @@
 //      stubs with the same ports (they consume their inputs, emit nothing, refuse their
 //      operations) unless ReplayOptions::allow_side_effects is set (FR-REPLAY-005).
 // Without injections, every channel of the graph's name whose producer is a source (a node
-// without inputs, or a graph input) present in `graph` is replayed from that source.
+// without inputs, or a graph input) present in `graph` is replayed from that source (one per
+// producer port, or one per recorded edge when only InputPort / Edge channels record it).
 //
 // Playback (FR-REPLAY-001). The replay source emits the recorded data packets and
 // watermarks of the injected channels in recording order (one per activation, so edge
@@ -280,7 +281,8 @@ class Replay {
   // every data packet of the next frame, and returns once they were emitted
   // (DeterministicStep: processed through the graph). FailedPrecondition when not paused,
   // OutOfRange when the replay reached its end first, Cancelled after cancel(),
-  // DeadlineExceeded after `timeout_ns`.
+  // DeadlineExceeded after `timeout_ns` (the step is withdrawn; packets of a frame step
+  // already released stay released). A frame also ends with its pass and at a seek.
   Status step(std::int64_t timeout_ns = kWaitForever);
   Status step_frame(std::int64_t timeout_ns = kWaitForever);
   // Continues at the first packet at or after record time `time_ns` / recording sequence
@@ -292,7 +294,8 @@ class Replay {
   // paused, and returns once it was emitted (DeterministicStep: processed). Its times are
   // used as given. NotFound for a channel that is not injected, InvalidArgument for a
   // packet the replay source cannot emit (End-of-Stream, barrier), FailedPrecondition before
-  // start() and once finished, DeadlineExceeded after `timeout_ns`.
+  // start() and once finished, DeadlineExceeded after `timeout_ns` (the packet is withdrawn
+  // unless it is being emitted).
   Status inject(std::uint32_t channel, Packet packet, std::int64_t timeout_ns = kWaitForever);
   // Reads the recorded packet with recording sequence `sequence` of an injected channel and
   // emits it like inject(), with the time mode applied. NotFound when there is none.

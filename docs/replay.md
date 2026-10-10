@@ -18,8 +18,9 @@ same name and instantiates it:
    `InputPort` / `Edge` channels the destination port. Graph outputs bound to a replaced
    producer port are bound to the replay source. Without any injection, every channel of
    the graph's name whose producer is a source present in the graph (a node without inputs,
-   or a graph input) is replayed from that source; one channel per producer port (the
-   highest level first, then port-level points, the latest graph revision, the lowest ID).
+   or a graph input) is replayed from that source: one channel per producer port when a
+   port-level point (OutputPort / Phase / Run) recorded it, else one per recorded edge of
+   the port (the highest level first, then the latest graph revision, the lowest ID).
 2. **Cut.** Every edge and graph input binding into a target port is removed: nothing
    upstream of an injection point feeds it any more.
 3. **Prune.** Nodes that had a consumer (an edge or a graph output) and lost all of them are
@@ -65,8 +66,8 @@ thread. Recorded watermarks are replayed; recorded End-of-Stream and barrier pac
 |---|---|
 | `speed` | Pacing against record times: 1 = recorded speed, 2 = twice as fast, 0 = as fast as the graph takes them |
 | `pause()` / `resume()` | Hold / release the replay source only; the rest of the graph keeps processing what it received |
-| `step()` | While paused: the next data packet (with the watermarks before it); returns once emitted |
-| `step_frame()` | While paused: every data packet of the next frame, i.e. consecutive packets with the same `PacketHeader::sequence` (frame ID) |
+| `step()` | While paused: the next data packet (with the watermarks before it); returns once emitted. A step that times out is withdrawn |
+| `step_frame()` | While paused: every data packet of the next frame, i.e. consecutive packets with the same `PacketHeader::sequence` (frame ID); a frame also ends with its pass and at a seek |
 | `seek_time()` / `seek_sequence()` | Continue at the first packet at or after a record time / recording sequence within the interval |
 | `from_*` / `to_*` | Inclusive interval of record times and recording sequences |
 | `loops` | Passes over the interval (0 = until stopped); a pass that releases nothing ends the replay |

@@ -281,33 +281,45 @@ class Deriver {
   }
 
  private:
-  // Every channel of the graph's name whose producer is a source present in the graph, one
-  // per producer port (the highest level, then OutputPort / Phase / Run over InputPort /
-  // Edge, then the latest graph revision, then the lowest ID).
+  // Every channel of the graph's name whose producer is a source present in the graph: one
+  // per producer port when a port-level channel (OutputPort / Phase / Run) records it, else
+  // one per recorded edge of the port (InputPort / Edge channels each cover one consumer);
+  // among equals the highest level, then the latest graph revision, then the lowest ID.
   Result<std::vector<ReplayInjection>> default_injections() const {
-    std::map<std::string, const RecordedChannel*> best;
     const auto rank = [](const RecordedChannel& c) {
-      const bool per_port = c.point_kind != PointKind::InputPort && c.point_kind != PointKind::Edge;
-      return std::make_tuple(static_cast<int>(c.level), per_port, c.graph_revision);
+      return std::make_tuple(static_cast<int>(c.level), c.graph_revision);
     };
+    const auto per_port = [](const RecordedChannel& c) {
+      return c.point_kind != PointKind::InputPort && c.point_kind != PointKind::Edge;
+    };
+    // By producer port, then by consumer port ("" for port-level channels).
+    std::map<std::string, std::map<std::string, const RecordedChannel*>> best;
     for (const RecordedChannel& channel : recording_->channels) {
       if (channel.graph != graph_->name() || !is_source(channel)) {
         continue;
       }
-      const std::string key = port_name(channel.from_node, channel.from_port);
-      const auto it = best.find(key);
-      if (it == best.end() || rank(channel) > rank(*it->second)) {
-        best[key] = &channel;
+      const std::string consumer =
+          per_port(channel) ? std::string() : port_name(channel.to_node, channel.to_port);
+      const RecordedChannel*& slot =
+          best[port_name(channel.from_node, channel.from_port)][consumer];
+      if (slot == nullptr || rank(channel) > rank(*slot)) {
+        slot = &channel;
       }
     }
-    if (best.empty()) {
+    std::vector<ReplayInjection> injections;
+    for (const auto& [producer, consumers] : best) {
+      const auto port_level = consumers.find(std::string());
+      if (port_level != consumers.end()) {
+        injections.push_back(ReplayInjection{port_level->second->id, {}, {}});
+        continue;
+      }
+      for (const auto& entry : consumers) {
+        injections.push_back(ReplayInjection{entry.second->id, {}, {}});
+      }
+    }
+    if (injections.empty()) {
       return not_found_error("replay: the recording has no channel from a source of graph '" +
                              graph_->name() + "'; name the channels to inject");
-    }
-    std::vector<ReplayInjection> injections;
-    injections.reserve(best.size());
-    for (const auto& entry : best) {
-      injections.push_back(ReplayInjection{entry.second->id, {}, {}});
     }
     std::sort(injections.begin(), injections.end(),
               [](const auto& a, const auto& b) { return a.channel < b.channel; });
