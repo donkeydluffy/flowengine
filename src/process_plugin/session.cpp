@@ -471,15 +471,23 @@ void Connection::heartbeat() {
       return;
     }
     lock.unlock();
-    Outgoing ping;
-    ping.type = MessageType::Ping;
-    const Status sent = send(ping);
+    // Silence is checked first and the ping never waits: a frame stuck in a write to a
+    // stalled host must not hide the stall (die() then unblocks that write).
     const std::int64_t silent = detail::monotonic_ns() - last_heard_ns_.load();
-    if (sent.ok() && silent > options.heartbeat_timeout_ns) {
+    if (silent > options.heartbeat_timeout_ns) {
       die(Status(StatusCode::DeadlineExceeded,
                  "plugin host '" + plugin_.name() + "' (pid " + std::to_string(pid_) +
                      ") missed its heartbeats for " + std::to_string(silent / 1'000'000) +
                      " ms and was killed"));
+      return;
+    }
+    Outgoing ping;
+    ping.type = MessageType::Ping;
+    Status sent;
+    if (channel_->try_send(ping, sent) && !sent.ok()) {
+      die(Status(StatusCode::Unavailable, "plugin host '" + plugin_.name() +
+                                              "' is unreachable: " + sent.message()));
+      return;
     }
     lock.lock();
   }

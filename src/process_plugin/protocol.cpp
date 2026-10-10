@@ -381,6 +381,20 @@ void Channel::set_chunk_bytes(std::size_t bytes) noexcept {
 }
 
 Status Channel::send(const Outgoing& message) {
+  const std::scoped_lock lock(send_mutex_);
+  return write_locked(message);
+}
+
+bool Channel::try_send(const Outgoing& message, Status& status) {
+  const std::unique_lock lock(send_mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return false;
+  }
+  status = write_locked(message);
+  return true;
+}
+
+Status Channel::write_locked(const Outgoing& message) {
   ByteWriter frame;
   std::uint64_t payload_size = 0;
   for (const BufferView& view : message.payloads) {
@@ -398,7 +412,6 @@ Status Channel::send(const Outgoing& message) {
   for (const BufferView& view : message.payloads) {
     frame.put(static_cast<std::uint64_t>(view.length()));
   }
-  const std::scoped_lock lock(send_mutex_);
   FE_RETURN_IF_ERROR(stream_.write_all(frame.bytes().data(), frame.bytes().size()));
   FE_RETURN_IF_ERROR(stream_.write_all(message.head.bytes().data(), message.head.bytes().size()));
   for (const BufferView& view : message.payloads) {

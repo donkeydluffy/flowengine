@@ -149,6 +149,9 @@ class Channel {
 
   // Writes `message` as one frame. Unavailable once the stream failed or was shut down.
   Status send(const Outgoing& message);
+  // As send(), but returns false at once (sending nothing) while another frame is being
+  // written: for heartbeats, which must not wait behind a large frame to a stalled peer.
+  bool try_send(const Outgoing& message, Status& status);
   // Reads the next frame (one reader thread at a time). Payloads are copied into buffers of
   // `pool`. Unavailable at the end of the stream; DataLoss for a frame that breaks the
   // protocol or `limits` (the connection is unusable afterwards).
@@ -158,6 +161,8 @@ class Channel {
   void set_chunk_bytes(std::size_t bytes) noexcept;
 
  private:
+  Status write_locked(const Outgoing& message);
+
   platform::IpcStream stream_;
   std::mutex send_mutex_;
   std::size_t chunk_bytes_;
