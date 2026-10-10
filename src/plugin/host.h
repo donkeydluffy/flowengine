@@ -14,13 +14,43 @@
 
 #include "flowengine/buffer.h"
 #include "flowengine/config.h"
+#include "flowengine/input_group.h"
+#include "flowengine/log.h"
 #include "flowengine/node.h"
 #include "flowengine/node_registry.h"
 #include "flowengine/operation.h"
 #include "flowengine/packet.h"
 #include "flowengine/plugin/abi.h"
 #include "flowengine/plugin_loader.h"
+#include "flowengine/source.h"
 #include "flowengine/status.h"
+
+namespace fe::plugin_host {
+
+// What an activation offers a plugin's process()/flush() besides its inputs: the engine's
+// ProcessContext for a plugin loaded into the engine, or the IPC side of an activation
+// forwarded to a plugin host process. Same semantics as the ProcessContext members.
+class ActivationSink {
+ public:
+  ActivationSink() = default;
+  ActivationSink(const ActivationSink&) = delete;
+  ActivationSink& operator=(const ActivationSink&) = delete;
+  ActivationSink(ActivationSink&&) = delete;
+  ActivationSink& operator=(ActivationSink&&) = delete;
+  virtual ~ActivationSink() = default;
+
+  virtual void log(LogLevel level, std::string_view message) const noexcept = 0;
+  virtual std::uint64_t run_id() const noexcept = 0;
+  virtual std::uint64_t config_epoch() const noexcept = 0;
+  virtual bool is_flush() const noexcept = 0;
+  virtual const MatchInfo& match() const noexcept = 0;
+  virtual Status emit(std::size_t port, const PacketRef& packet) = 0;
+  virtual bool cancelled() const noexcept = 0;
+  virtual void source_done() noexcept = 0;
+  virtual Status report_position(const SourcePosition& position) = 0;
+};
+
+}  // namespace fe::plugin_host
 
 // ---- Handle objects (global namespace: they complete the C declarations) ----
 
@@ -87,7 +117,9 @@ struct fe_lifecycle_ctx {
 };
 
 struct fe_process_ctx {
-  fe::ProcessContext* ctx = nullptr;
+  // The activation: the engine's ProcessContext in the engine process, a remote activation
+  // in a plugin host process (flowengine-plugin-host).
+  fe::plugin_host::ActivationSink* sink = nullptr;
   const char* instance_id = "";
   // Inputs as borrowed packets: port p's packets start at first_input[p].
   std::vector<fe_packet> inputs;
@@ -173,6 +205,14 @@ struct NodeTypeEntry {
 Result<NodeTypeEntry> describe_node_type(const fe_plugin_node_type* type);
 
 class Module;
+
+// Runs process() of a plugin node created by a factory of make_factory() (flush() when
+// `sink.is_flush()`) with `sink` as the activation and `inputs` per input port, outside of
+// an engine activation: the plugin host process (flowengine-plugin-host) serves remote
+// activations this way. InvalidArgument when `node` is not a plugin node.
+Status run_plugin_activation(Node& node, ActivationSink& sink,
+                             const std::vector<std::vector<PacketRef>>& inputs,
+                             const ConfigSnapshot& config);
 
 // Registry entry for `entry` of `module`: the factory and validator keep the module alive.
 NodeFactory make_factory(const std::shared_ptr<Module>& module, const NodeTypeEntry* entry);

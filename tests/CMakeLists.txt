@@ -97,6 +97,26 @@ if(TARGET fe_plugins)
   fe_add_plugin_test(plugin_stress_test)
 endif()
 
+# Process plugin tests (optional module fe_process_plugins): the test plugins run in the
+# plugin host (FE_PLUGIN_HOST_PATH) and in misbehaving fake hosts (tests/plugins/bad_host.cpp,
+# FE_BAD_HOST_PATH). They spawn processes: a timeout keeps a hung child from wedging ctest.
+if(TARGET fe_process_plugins)
+  function(fe_add_process_plugin_test name)
+    fe_add_test(${name} fe_process_plugins)
+    add_dependencies(${name} ${FE_TEST_PLUGINS} fe_plugin_host fe_bad_host)
+    foreach(plugin ${FE_TEST_PLUGINS})
+      string(TOUPPER ${plugin} upper)
+      target_compile_definitions(${name} PRIVATE ${upper}_PATH="$<TARGET_FILE:${plugin}>")
+    endforeach()
+    target_compile_definitions(${name} PRIVATE
+      FE_PLUGIN_HOST_PATH="$<TARGET_FILE:fe_plugin_host>"
+      FE_BAD_HOST_PATH="$<TARGET_FILE:fe_bad_host>")
+    set_tests_properties(${name} PROPERTIES TIMEOUT 300)
+  endfunction()
+
+  fe_add_process_plugin_test(process_plugin_test)
+endif()
+
 # fe_recording tests (optional module).
 if(TARGET fe_recording)
   fe_add_test(recording_test fe_recording)
@@ -220,6 +240,26 @@ if(TARGET fe_cli)
     fe_add_cli_test(capabilities_plugins 0 "capabilities" EXPECT "dynamic plugins: supported")
   elseif(NOT TARGET fe_plugins)
     fe_add_cli_test(capabilities_plugins 0 "capabilities" EXPECT "dynamic plugins: unsupported")
+  endif()
+
+  # The same plugin run out of process, with the plugin host found next to the CLI.
+  if(TARGET fe_process_plugins AND FE_BUILD_EXAMPLES)
+    set(fe_process_args "--process-plugin|$<TARGET_FILE:fe_example_plugin>")
+    fe_add_cli_test(process_plugin_types 0 "types|${fe_process_args}"
+                    EXPECT "example\\.checksum 1\\.0\\.0  in: in  out: out")
+    fe_add_cli_test(process_plugin_run 0 "run|${fe_plugin_plan}|${fe_process_args}"
+                    EXPECT "outcome: Succeeded|output checked: 5 packets|\"example\\.checksum\":")
+    fe_add_cli_test(process_plugin_bad_host 2
+                    "types|${fe_process_args}|--plugin-host|no_such_plugin_host"
+                    EXPECT "NotFound: plugin host executable 'no_such_plugin_host' does not exist")
+    fe_add_cli_test(process_plugin_host_alone 2 "types|--plugin-host|flowengine-plugin-host"
+                    EXPECT "--plugin-host needs --process-plugin")
+    fe_add_cli_test(capabilities_process_plugins 0 "capabilities"
+                    EXPECT "process plugins: supported")
+    set_tests_properties(cli_process_plugin_types cli_process_plugin_run PROPERTIES TIMEOUT 120)
+  elseif(NOT TARGET fe_process_plugins)
+    fe_add_cli_test(capabilities_process_plugins 0 "capabilities"
+                    EXPECT "process plugins: unsupported")
   endif()
 
   if(TARGET fe_recording)

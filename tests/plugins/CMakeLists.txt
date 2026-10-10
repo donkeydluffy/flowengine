@@ -50,3 +50,12 @@ fe_add_test_plugin(fe_bad_null_validator bad_plugin.cpp FE_BAD_VARIANT="null_val
 set(FE_TEST_PLUGINS fe_test_plugin fe_test_c_plugin fe_bad_abi fe_bad_old_abi fe_bad_os
     fe_bad_arch fe_bad_pointer fe_bad_build fe_bad_host_api fe_bad_extension fe_bad_init
     fe_bad_stateful fe_bad_async fe_bad_no_entry fe_bad_null_validator PARENT_SCOPE)
+
+# A fake plugin host that breaks the protocol on purpose (process plugin tests). It links the
+# protocol code of fe_process_plugins; FE_BAD_HOST mode is chosen by its first argument.
+if(TARGET fe_process_plugins)
+  add_executable(fe_bad_host bad_host.cpp)
+  target_link_libraries(fe_bad_host PRIVATE fe_process_plugins)
+  target_include_directories(fe_bad_host PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  fe_set_warnings(fe_bad_host)
+endif()

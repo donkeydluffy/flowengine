@@ -4,9 +4,9 @@
 // follow: graph run state changes, the Run Plan audit trail (phase states, retries,
 // Prepare commit, rollback, Finalize freeze), alerts, config transaction commits and
 // rejections (Epoch Conflict included), Operations, CPU placement degradations,
-// checkpoints, disk pressure and recording state. Each occurrence is published once, as its typed
-// kind when it has one; Warn/Error log records without one are published as Alerts. Every event is
-// still written to the log sink as before.
+// checkpoints, disk pressure, recording state and plugin host processes. Each occurrence
+// is published once, as its typed kind when it has one; Warn/Error log records without one
+// are published as Alerts. Every event is still written to the log sink as before.
 //
 // Delivery is pull-based: Engine::subscribe() returns an EventSubscription with its own
 // bounded queue, and the consumer takes events with poll() on its own thread. Publishing
@@ -73,9 +73,13 @@ enum class EventKind : std::uint8_t {
   // "recording"; Event::error says why for a degradation or stop). Disk-full and write
   // failures of a recording are DiskPressure events with component "recording".
   Recording = 10,
+  // A plugin host process (flowengine/process_plugin.h) started, exited, crashed, missed
+  // its heartbeats, broke the protocol, was restarted or refused to start (Event::component
+  // is "plugin-host:<plugin>"; Event::error says why it ended or failed).
+  PluginProcess = 11,
 };
 
-inline constexpr std::size_t kEventKindCount = 11;
+inline constexpr std::size_t kEventKindCount = 12;
 
 std::string_view event_kind_name(EventKind kind) noexcept;
 

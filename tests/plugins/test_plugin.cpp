@@ -10,14 +10,21 @@
 //   fe.test.join      two inputs in one declared Input Group; pairs payloads (zero copy)
 //   fe.test.stash     on destroy, keeps its last packet in a library-wide stash that the
 //                     operation release_stash frees (holds the library loaded meanwhile)
+//   fe.test.slow      forwards its input after `delay_ms` (returning early once cancelled);
+//                     aborts the process on the packet whose sequence is `crash_at` (for
+//                     plugin host crash tests only) and logs every packet when `verbose`
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "flowengine/plugin/abi.h"
@@ -585,9 +592,82 @@ class Stash : public sdk::Node {
   sdk::OwnedPacket last_;
 };
 
+// ---- fe.test.slow ----
+
+class Slow : public sdk::Node {
+ public:
+  static Status describe(const fe_host_api& api, fe_descriptor_builder* b) {
+    Status s = set_info(b, sdk::node_info("fe.test.slow", 1, 0, 0));
+    if (s.ok()) {
+      s = add_port(b, FE_PORT_INPUT, "in");
+    }
+    if (s.ok()) {
+      s = add_port(b, FE_PORT_OUTPUT, "out");
+    }
+    for (const char* id : {"delay_ms", "crash_at", "verbose"}) {
+      if (s.ok()) {
+        fe_param_desc p = sdk::param(id, kParamInt);
+        const fe_value fallback = sdk::int_value(std::string(id) == "crash_at" ? -1 : 0);
+        p.default_value = &fallback;
+        p.update_mode = kHot;
+        fe_error error{};
+        s = sdk::check(api.desc_add_param(b, &p, &error), error);
+      }
+    }
+    return s;
+  }
+
+  Status configure(const char* /*id*/, const fe_params* values, std::uint64_t /*epoch*/) override {
+    delay_ms_ = sdk::get_int(values, "delay_ms", 0);
+    crash_at_ = sdk::get_int(values, "crash_at", -1);
+    verbose_ = sdk::get_int(values, "verbose", 0) != 0;
+    return {};
+  }
+
+  Status start(fe_lifecycle_ctx* /*ctx*/) override {
+    cancelled_.store(false);
+    return {};
+  }
+
+  void on_cancel() noexcept override { cancelled_.store(true); }
+
+  Status process(fe_process_ctx* ctx) override {
+    const fe_host_api& api = sdk::api();
+    const fe_packet* in = api.proc_input(ctx, 0, 0);
+    if (in == nullptr) {
+      return {};
+    }
+    fe_packet_header header{};
+    api.packet_header(in, &header);
+    if (crash_at_ >= 0 && header.sequence == static_cast<std::uint64_t>(crash_at_)) {
+      std::fprintf(stderr, "fe.test.slow: crashing on packet %llu\n",
+                   static_cast<unsigned long long>(header.sequence));
+      std::fflush(stderr);
+      std::abort();
+    }
+    if (verbose_) {
+      const std::string line = "packet " + std::to_string(header.sequence);
+      api.proc_log(ctx, 2, line.c_str());
+    }
+    for (std::int64_t waited = 0; waited < delay_ms_; ++waited) {
+      if (cancelled_.load() || api.proc_cancelled(ctx) != 0) {
+        return {};
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return emit(ctx, 0, in);
+  }
+
+ private:
+  std::int64_t delay_ms_ = 0;
+  std::int64_t crash_at_ = -1;
+  bool verbose_ = false;
+  std::atomic<bool> cancelled_{false};
+};
+
 }  // namespace
 
 FE_PLUGIN_ENTRY {
-  return fe::plugin::manifest<Forward, Hold, Annotate, Produce, Counter, Throw, Join, Stash>(
+  return fe::plugin::manifest<Forward, Hold, Annotate, Produce, Counter, Throw, Join, Stash, Slow>(
       "fe.test", "1.0.0", "FlowEngine tests");
 }

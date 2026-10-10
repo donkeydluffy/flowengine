@@ -52,6 +52,21 @@ bool dynamic_plugins_supported() noexcept {
   return dynamic_plugins().load();
 }
 
+namespace {
+std::atomic<bool>& process_plugins() noexcept {
+  static std::atomic<bool> supported{false};
+  return supported;
+}
+}  // namespace
+
+void set_process_plugins_supported(bool supported) noexcept {
+  process_plugins().store(supported);
+}
+
+bool process_plugins_supported() noexcept {
+  return process_plugins().load();
+}
+
 EngineCore::EngineCore(EngineEnvironment environment, std::string artifact_directory)
     : environment_(std::move(environment)),
       artifact_directory_(std::move(artifact_directory)),
@@ -403,6 +418,7 @@ EngineCapabilities engine_capabilities() noexcept {
   capabilities.cpu_topology = std::string_view(support.name) != "generic";
   capabilities.thread_qos = support.qos;
   capabilities.dynamic_plugins = detail::dynamic_plugins_supported();
+  capabilities.process_plugins = detail::process_plugins_supported();
   return capabilities;
 }
 

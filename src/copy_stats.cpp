@@ -18,6 +18,9 @@ void CopyStats::record(CopyReason reason, std::uint64_t bytes) noexcept {
     case CopyReason::Spill:
       spill_copies_.fetch_add(1, std::memory_order_relaxed);
       break;
+    case CopyReason::Ipc:
+      ipc_copies_.fetch_add(1, std::memory_order_relaxed);
+      break;
   }
 }
 
@@ -28,6 +31,7 @@ CopyStatsSnapshot CopyStats::snapshot() const noexcept {
   snap.cow_copies = cow_copies_.load(std::memory_order_relaxed);
   snap.explicit_copies = explicit_copies_.load(std::memory_order_relaxed);
   snap.spill_copies = spill_copies_.load(std::memory_order_relaxed);
+  snap.ipc_copies = ipc_copies_.load(std::memory_order_relaxed);
   return snap;
 }
 
@@ -37,6 +41,7 @@ void CopyStats::reset() noexcept {
   cow_copies_.store(0, std::memory_order_relaxed);
   explicit_copies_.store(0, std::memory_order_relaxed);
   spill_copies_.store(0, std::memory_order_relaxed);
+  ipc_copies_.store(0, std::memory_order_relaxed);
 }
 
 CopyStats& global_copy_stats() noexcept {

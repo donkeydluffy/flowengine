@@ -37,6 +37,9 @@
 
 #ifdef FE_CLI_WITH_PLUGINS
 #include "flowengine/plugin_loader.h"
+#ifdef FE_CLI_WITH_PROCESS_PLUGINS
+#include "flowengine/process_plugin.h"
+#endif
 #endif
 #ifdef FE_CLI_RECORDING
 #include "flowengine/recording/reader.h"
@@ -80,6 +83,10 @@ options:
   --format text|json              output format (default text)
   --plugin <library>              loads a dynamic plugin's node types first (repeatable;
                                   validate, report, diff, run, types)
+  --process-plugin <library>      as --plugin, but runs the plugin in a plugin host process
+                                  (repeatable; FE_WITH_PROCESS_PLUGINS)
+  --plugin-host <executable>      the plugin host for --process-plugin (default:
+                                  flowengine-plugin-host next to this executable)
 
 exit codes: 0 success, 1 errors / differences / Run not succeeded, 2 usage or input error.
 run resolves SecretRef <name> from the environment variable FLOWENGINE_SECRET_<NAME>.
@@ -116,8 +123,9 @@ struct Args {
   std::string command;
   std::vector<std::string> positional;
   std::map<std::string, std::string, std::less<>> options;
-  // --plugin libraries, in order.
+  // --plugin and --process-plugin libraries, in order.
   std::vector<std::string> plugins;
+  std::vector<std::string> process_plugins;
   // --inject specifications, in order.
   std::vector<std::string> injections;
   // Options without a value (--fast, --allow-side-effects).
@@ -158,9 +166,9 @@ std::optional<Args> parse_args(int argc, char** argv, std::string& error) {
       continue;
     }
     static const std::vector<std::string> kValued = {
-        "--profile", "--run-config", "--format",       "--secrets",   "--queue-budget",
-        "--plugin",  "--record",     "--record-level", "--speed",     "--from",
-        "--to",      "--inject",     "--compare",      "--time-mode", "--loop"};
+        "--profile", "--run-config",   "--format", "--secrets",        "--queue-budget", "--plugin",
+        "--record",  "--record-level", "--speed",  "--from",           "--to",           "--inject",
+        "--compare", "--time-mode",    "--loop",   "--process-plugin", "--plugin-host"};
     static const std::vector<std::string> kFlags = {"--fast", "--allow-side-effects"};
     if (std::find(kFlags.begin(), kFlags.end(), word) != kFlags.end()) {
       args.flags.insert(word);
@@ -176,6 +184,10 @@ std::optional<Args> parse_args(int argc, char** argv, std::string& error) {
     }
     if (word == "--plugin") {
       args.plugins.push_back(words[++i]);
+      continue;
+    }
+    if (word == "--process-plugin") {
+      args.process_plugins.push_back(words[++i]);
       continue;
     }
     if (word == "--inject") {
@@ -1422,6 +1434,7 @@ int cmd_capabilities(const Args& args) {
     out.set("cpuTopology", text::JsonValue::boolean(caps.cpu_topology));
     out.set("threadQos", text::JsonValue::boolean(caps.thread_qos));
     out.set("dynamicPlugins", text::JsonValue::boolean(caps.dynamic_plugins));
+    out.set("processPlugins", text::JsonValue::boolean(caps.process_plugins));
     text::JsonValue cpus = text::JsonValue::object();
     cpus.set("source", text::JsonValue::string(topology.source));
     cpus.set("logical", text::JsonValue::unsigned_integer(topology.cpus.size()));
@@ -1443,6 +1456,7 @@ int cmd_capabilities(const Args& args) {
               << "cpu metrics: " << support(caps.cpu_metrics) << "\n"
               << "thread qos: " << support(caps.thread_qos) << "\n"
               << "dynamic plugins: " << support(caps.dynamic_plugins) << "\n"
+              << "process plugins: " << support(caps.process_plugins) << "\n"
               << "cpu topology (" << topology.source << "): " << topology.cpus.size()
               << " logical CPUs, " << topology.physical_cores() << " cores, allowed "
               << fe::format_cpu_list(topology.allowed()) << "\n";
@@ -1491,6 +1505,27 @@ int run(int argc, char** argv) {
 #else
   if (!args->plugins.empty()) {
     return usage_error("--plugin: this build has no dynamic plugin support (FE_WITH_PLUGINS=OFF)");
+  }
+#endif
+#ifdef FE_CLI_WITH_PROCESS_PLUGINS
+  // Declared after the registry, like the dynamic loader: it unregisters its types first.
+  if (args->process_plugins.empty() && !args->option("--plugin-host").empty()) {
+    return usage_error("--plugin-host needs --process-plugin");
+  }
+  fe::ProcessPluginLoader process_loader(registry);
+  for (const std::string& path : args->process_plugins) {
+    fe::ProcessPluginOptions options;
+    options.host_executable = args->option("--plugin-host");
+    const fe::Result<fe::ProcessPluginInfo> plugin = process_loader.load(path, options);
+    if (!plugin.ok()) {
+      return input_error(plugin.status().to_string());
+    }
+  }
+#else
+  if (!args->process_plugins.empty() || !args->option("--plugin-host").empty()) {
+    return usage_error(
+        "--process-plugin: this build has no process plugin support "
+        "(FE_WITH_PROCESS_PLUGINS=OFF)");
   }
 #endif
   if (command == "validate") {

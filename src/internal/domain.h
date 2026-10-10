@@ -79,24 +79,10 @@ class Domain {
     std::deque<ReadyItem> items;
   };
 
-  // What a worker got when it applied the placement.
-  struct WorkerSetup {
-    PlacementMode mode = PlacementMode::Automatic;
-    ThreadQos qos = ThreadQos::Default;
-    std::vector<std::uint32_t> effective;
-    std::vector<std::string> reasons;
-    std::uint64_t degradations = 0;
-    std::uint64_t affinity_failures = 0;
-    Status fatal;
-  };
-
   // Not noexcept: an exception (allocation failure) ends the process either way, as it
   // escapes a std::thread.
   void run_worker(std::uint32_t index);
   bool pop_locked(ReadyItem& out);
-  WorkerSetup setup_worker(std::uint32_t index) const;
-  // A Restrict binding of worker `index` failed with `reason`: applies the domain's policy.
-  void apply_failure_policy(std::uint32_t index, std::string reason, WorkerSetup& setup) const;
   // A worker of a Restrict domain found itself on `cpu`, outside the resolved set.
   void handle_revocation(std::uint32_t index, std::int32_t cpu);
   void add_reason_locked(std::string reason);

@@ -29,6 +29,12 @@ option(FE_WITH_PLUGINS "Build the optional fe_plugins module (dynamic library pl
        ${FE_PLUGINS_DEFAULT})
 option(FE_WITH_RECORDING "Build the optional fe_recording module (recording container, recorder, reader)" ON)
 include(CMakeDependentOption)
+# Process plugins (plugin host processes with copy-based IPC) are a desktop capability like
+# dynamic plugins (PRD §21: conditional on Android, not a baseline on iOS); they reuse the
+# dynamic plugin loader.
+cmake_dependent_option(FE_WITH_PROCESS_PLUGINS
+                       "Build the optional fe_process_plugins module and flowengine-plugin-host (needs FE_WITH_PLUGINS)"
+                       ${FE_PLUGINS_DEFAULT} "FE_WITH_PLUGINS" OFF)
 cmake_dependent_option(FE_BUILD_CLI "Build the flowengine CLI (tools/cli, needs FE_WITH_TEXT)"
                        ${FE_IS_TOP_LEVEL} "FE_WITH_TEXT" OFF)
 option(FE_BUILD_EXAMPLES "Build the examples (examples/), linked against fe_reference_nodes" ${FE_IS_TOP_LEVEL})
@@ -175,6 +181,32 @@ if(FE_WITH_PLUGINS)
   endif()
 endif()
 
+# fe_process_plugins: process plugins (PRD §15.3): the engine-side loader and node adapter,
+# the plugin host (tools/plugin_host) and their self-written protocol over a Unix domain
+# socket or a named pipe. Process and channel code lives in src/platform/.
+if(FE_WITH_PROCESS_PLUGINS)
+  add_library(fe_process_plugins
+    src/process_plugin/host.cpp
+    src/process_plugin/loader.cpp
+    src/process_plugin/protocol.cpp
+    src/process_plugin/session.cpp
+  )
+  add_library(flowengine::process_plugins ALIAS fe_process_plugins)
+  if(WIN32)
+    target_sources(fe_process_plugins PRIVATE src/platform/ipc_windows.cpp
+                                              src/platform/process_windows.cpp)
+  else()
+    target_sources(fe_process_plugins PRIVATE src/platform/ipc_posix.cpp
+                                              src/platform/process_posix.cpp)
+  endif()
+  target_link_libraries(fe_process_plugins PUBLIC fe_plugins)
+  target_include_directories(fe_process_plugins PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  fe_set_warnings(fe_process_plugins)
+  if(FE_NO_EXCEPTIONS)
+    fe_disable_exceptions(fe_process_plugins)
+  endif()
+endif()
+
 # fe_recording: recorder (packet tap, pre-record rings, bounded writer), self-designed
 # chunked + indexed container format and reader (FR-REC-001..007, docs/recording-format.md).
 if(FE_WITH_RECORDING)
@@ -210,6 +242,10 @@ endif()
 
 if(FE_BUILD_CLI)
   add_subdirectory(tools/cli)
+endif()
+
+if(FE_WITH_PROCESS_PLUGINS)
+  add_subdirectory(tools/plugin_host)
 endif()
 
 if(FE_BUILD_TESTS)

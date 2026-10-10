@@ -72,75 +72,6 @@ Status Domain::start() {
   return start_status_;
 }
 
-void Domain::apply_failure_policy(std::uint32_t index, std::string reason,
-                                  WorkerSetup& setup) const {
-  ++setup.affinity_failures;
-  Status unbound;
-  switch (plan_.policy) {
-    case CpuFailurePolicy::Fail:
-      setup.fatal = Status(StatusCode::FailedPrecondition,
-                           placement_subject(options_) + " cannot be honoured: " + reason);
-      break;
-    case CpuFailurePolicy::DegradeToPrefer: {
-      unbound = platform::unbind_current_thread(plan_.allowed);
-      const std::string hint = platform::hint_current_thread(plan_.resolved, index);
-      setup.mode = PlacementMode::Prefer;
-      reason += "; degraded to Prefer (DegradeToPrefer)";
-      if (!hint.empty()) {
-        reason += "; " + hint;
-      }
-      ++setup.degradations;
-      break;
-    }
-    case CpuFailurePolicy::IgnoreWithWarning:
-      unbound = platform::unbind_current_thread(plan_.allowed);
-      setup.mode = PlacementMode::Automatic;
-      reason += "; ignored, running Automatic (IgnoreWithWarning)";
-      ++setup.degradations;
-      break;
-  }
-  if (!unbound.ok()) {
-    reason += "; restoring the allowed CPUs failed: " + unbound.message();
-  }
-  setup.reasons.push_back(std::move(reason));
-}
-
-Domain::WorkerSetup Domain::setup_worker(std::uint32_t index) const {
-  WorkerSetup setup;
-  setup.mode = plan_.mode;
-  const std::string worker = "worker " + std::to_string(index) + ": ";
-  if (plan_.mode == PlacementMode::Restrict) {
-    const Status bound = platform::bind_current_thread(plan_.resolved, index);
-    const std::vector<std::uint32_t> effective =
-        bound.ok() ? platform::current_thread_affinity() : std::vector<std::uint32_t>{};
-    if (!bound.ok() || effective.empty() || !subset_of(effective, plan_.resolved)) {
-      apply_failure_policy(
-          index,
-          worker + "binding to CPUs " + format_cpu_list(plan_.resolved) + " failed: " +
-              (!bound.ok() ? bound.message() : "the OS reports CPUs " + format_cpu_list(effective)),
-          setup);
-    }
-  } else if (plan_.mode == PlacementMode::Prefer) {
-    const std::string hint = platform::hint_current_thread(plan_.resolved, index);
-    if (!hint.empty()) {
-      setup.reasons.push_back(worker + "Prefer hint not applied: " + hint);
-      ++setup.degradations;
-    }
-  }
-  if (plan_.qos != ThreadQos::Default) {
-    std::string note;
-    setup.qos = platform::apply_current_thread_qos(plan_.qos, note);
-    if (!note.empty()) {
-      setup.reasons.push_back(worker + note);
-      ++setup.degradations;
-    }
-  }
-  if (setup.mode != PlacementMode::Automatic) {
-    setup.effective = platform::current_thread_affinity();
-  }
-  return setup;
-}
-
 void Domain::add_reason_locked(std::string reason) {
   if (reasons_.size() < kMaxReasons &&
       std::find(reasons_.begin(), reasons_.end(), reason) == reasons_.end()) {
@@ -271,7 +202,7 @@ bool Domain::pop_locked(ReadyItem& out) {
 }
 
 void Domain::run_worker(std::uint32_t index) {
-  WorkerSetup setup = setup_worker(index);
+  WorkerPlacement setup = apply_worker_placement(plan_, options_, index);
   for (const std::string& reason : setup.reasons) {
     warn("execution domain '" + options_.name + "': " + reason);
   }

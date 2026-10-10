@@ -20,6 +20,9 @@ Milestone A (this release) covers:
   semantic diff, and the `flowengine` CLI;
 - the optional `fe_plugins` module: dynamic library plugins through a versioned pure-C ABI
   (Windows, macOS, Linux; see [docs/plugin-sdk.md](docs/plugin-sdk.md));
+- the optional `fe_process_plugins` module and `flowengine-plugin-host`: the same plugins run
+  in a separate host process over a copy-based local IPC channel, with crash isolation and
+  restart/bypass/fail policies ([docs/plugin-sdk.md](docs/plugin-sdk.md#process-plugins));
 - the optional `fe_recording` module: recordings ([docs/recording-format.md](docs/recording-format.md))
   and their replay into a graph with playback control, time modes, mid-graph injection,
   side-effect isolation and version comparison ([docs/replay.md](docs/replay.md));
@@ -36,9 +39,10 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 |---|---|
 | `include/flowengine/` | public C++ API (`flowengine.h` is the core umbrella header) |
 | `include/flowengine/text/` | `fe_text` API: `json.h`, `documents.h`, `validation.h`, `diff.h` |
-| `include/flowengine/plugin/` | the plugin C ABI (`abi.h`); `plugin_loader.h` and `plugin_sdk.h` are the host and plugin-author C++ sides |
-| `src/` | `fe_core` implementation; `src/text/` is `fe_text`, `src/plugin/` is `fe_plugins`, `src/reference/` the reference nodes |
+| `include/flowengine/plugin/` | the plugin C ABI (`abi.h`); `include/flowengine/plugin_loader.h` and `plugin_sdk.h` are the host and plugin-author C++ sides, `include/flowengine/process_plugin.h` runs plugins out of process |
+| `src/` | `fe_core` implementation; `src/text/` is `fe_text`, `src/plugin/` is `fe_plugins`, `src/process_plugin/` is `fe_process_plugins`, `src/reference/` the reference nodes |
 | `tools/cli/` | the `flowengine` command-line tool |
+| `tools/plugin_host/` | `flowengine-plugin-host`, the process that runs a process plugin |
 | `examples/basic_graph/` | per-platform minimal example (C++) and its JSON documents |
 | `examples/plugin/` | example dynamic plugin and a run plan that uses it |
 | `tests/` | doctest unit tests and CLI tests |
@@ -53,14 +57,16 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 | `FE_WITH_TEXT` | ON | optional `fe_text` module; `fe_core` never depends on it |
 | `FE_BUILD_CLI` | ON when top level and `FE_WITH_TEXT` | the `flowengine` CLI (needs `fe_text`, links the reference nodes) |
 | `FE_WITH_PLUGINS` | ON on Windows, macOS, Linux; OFF on Android, iOS | optional `fe_plugins` module (dynamic library plugins); `fe_core` never depends on it |
+| `FE_WITH_PROCESS_PLUGINS` | as `FE_WITH_PLUGINS` (needs it) | optional `fe_process_plugins` module and `flowengine-plugin-host` (process plugins); `fe_core` never depends on it |
 | `FE_WITH_RECORDING` | ON | optional `fe_recording` module (recorder, reader, replay) and the CLI's `run --record`, `recording` and `replay`; `fe_core` never depends on it |
 | `FE_SANITIZE` | empty | `address`, `undefined` or `thread` for all targets |
 | `FE_DEBUG_BUFFER_TRACKING` | OFF | buffer allocation/reference tracking and leak reports |
 | `FE_NO_EXCEPTIONS` | OFF | build the libraries with exceptions disabled |
 
 `fe_core` needs only a C++17 toolchain, CMake 3.20+ and threads; it has no third-party
-dependencies. With every optional module off (`-DFE_WITH_TEXT=OFF -DFE_WITH_PLUGINS=OFF`) the core, the
-reference nodes and the basic example still build and run (FR-DEP-001).
+dependencies. With every optional module off (`-DFE_WITH_TEXT=OFF -DFE_WITH_PLUGINS=OFF`, which
+also turns `FE_WITH_PROCESS_PLUGINS` off) the core, the reference nodes and the basic example
+still build and run (FR-DEP-001).
 
 ## Building and testing
 

@@ -1,0 +1,1116 @@
+#include "process_plugin/protocol.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "flowengine/buffer.h"
+#include "flowengine/buffer_view.h"
+#include "flowengine/config.h"
+#include "flowengine/copy_stats.h"
+#include "flowengine/cpu.h"
+#include "flowengine/engine.h"
+#include "flowengine/input_group.h"
+#include "flowengine/node.h"
+#include "flowengine/operation.h"
+#include "flowengine/packet.h"
+#include "flowengine/state.h"
+#include "flowengine/status.h"
+
+#include "internal/clock.h"
+#include "internal/packet_codec.h"
+#include "platform/ipc.h"
+
+namespace fe::process_plugin {
+
+using detail::ByteReader;
+using detail::ByteWriter;
+
+namespace {
+
+// ParamValue tags.
+enum class ValueTag : std::uint8_t {
+  Bool = 0,
+  Int = 1,
+  Double = 2,
+  String = 3,
+  Ints = 4,
+  Doubles = 5,
+  Strings = 6,
+  Secret = 7,
+};
+
+constexpr std::uint8_t kMaxConcurrencyModel = 6;
+constexpr std::uint8_t kMaxThreadModel = 2;
+constexpr std::uint8_t kMaxStateKind = 5;
+constexpr std::uint8_t kMaxRecovery = 3;
+constexpr std::uint8_t kMaxSourceRecovery = 2;
+constexpr std::uint8_t kMaxSideEffect = 3;
+constexpr std::uint8_t kMaxMemoryDomain = 5;
+constexpr std::uint8_t kMaxTrafficClass = 3;
+constexpr std::uint8_t kMaxFanIn = 1;
+constexpr std::uint8_t kMaxParamType = 7;
+constexpr std::uint8_t kMaxUpdateMode = 2;
+constexpr std::uint8_t kMaxParamCategory = 5;
+constexpr std::uint8_t kMaxOperationMode = 1;
+constexpr std::uint8_t kMaxPortRole = 3;
+constexpr std::uint8_t kMaxMissingPolicy = 4;
+constexpr std::uint8_t kMaxDuplicatePolicy = 3;
+constexpr std::uint8_t kMaxLatePolicy = 3;
+constexpr std::uint8_t kMaxOverflowPolicy = 3;
+constexpr std::uint8_t kMaxEpochRule = 2;
+constexpr std::uint8_t kMaxWatermarkSource = 1;
+constexpr std::uint8_t kMaxFieldSource = 5;
+constexpr std::uint8_t kMaxMatcher = 7;
+constexpr std::uint8_t kMaxMatchReason = 7;
+constexpr std::uint8_t kMaxPlacement = 2;
+constexpr std::uint8_t kMaxCoreClass = 2;
+constexpr std::uint8_t kMaxCpuPolicy = 2;
+constexpr std::uint8_t kMaxQos = 3;
+constexpr std::uint8_t kMaxBoundary = 5;
+
+template <typename E>
+void put_enum(ByteWriter& out, E value) {
+  out.put(static_cast<std::uint8_t>(value));
+}
+
+// Reads an enumerator in 0..max.
+template <typename E>
+bool get_enum(ByteReader& in, E& value, std::uint8_t max) {
+  std::uint8_t raw = 0;
+  if (!in.get(raw) || raw > max) {
+    return false;
+  }
+  value = static_cast<E>(raw);
+  return true;
+}
+
+void put_size(ByteWriter& out, std::size_t value) {
+  out.put(static_cast<std::uint64_t>(value));
+}
+
+bool get_size(ByteReader& in, std::size_t& value) {
+  std::uint64_t raw = 0;
+  if (!in.get(raw) || raw > static_cast<std::uint64_t>(SIZE_MAX)) {
+    return false;
+  }
+  value = static_cast<std::size_t>(raw);
+  return true;
+}
+
+void put_optional_double(ByteWriter& out, const std::optional<double>& value) {
+  put_bool(out, value.has_value());
+  out.put(value.value_or(0.0));
+}
+
+bool get_optional_double(ByteReader& in, std::optional<double>& value) {
+  bool has = false;
+  double raw = 0.0;
+  if (!get_bool(in, has) || !in.get(raw)) {
+    return false;
+  }
+  value = has ? std::optional<double>(raw) : std::nullopt;
+  return true;
+}
+
+void put_spec(ByteWriter& out, const ParamSpec& spec) {
+  out.put_text(spec.id);
+  out.put_text(spec.display_name);
+  put_enum(out, spec.type);
+  put_bool(out, spec.default_value.has_value());
+  if (spec.default_value.has_value()) {
+    put_value(out, *spec.default_value);
+  }
+  put_optional_double(out, spec.min);
+  put_optional_double(out, spec.max);
+  put_size(out, spec.max_items);
+  out.put_text(spec.unit);
+  put_strings(out, spec.enum_values);
+  out.put_text(spec.help);
+  put_bool(out, spec.sensitive);
+  put_enum(out, spec.update_mode);
+  put_enum(out, spec.category);
+  put_bool(out, spec.immediate_safe);
+}
+
+bool get_spec(ByteReader& in, ParamSpec& spec) {
+  bool has_default = false;
+  if (!in.get_text(spec.id) || !in.get_text(spec.display_name) ||
+      !get_enum(in, spec.type, kMaxParamType) || !get_bool(in, has_default)) {
+    return false;
+  }
+  if (has_default) {
+    ParamValue value;
+    if (!get_value(in, value)) {
+      return false;
+    }
+    spec.default_value = std::move(value);
+  }
+  return get_optional_double(in, spec.min) && get_optional_double(in, spec.max) &&
+         get_size(in, spec.max_items) && in.get_text(spec.unit) &&
+         get_strings(in, spec.enum_values) && in.get_text(spec.help) &&
+         get_bool(in, spec.sensitive) && get_enum(in, spec.update_mode, kMaxUpdateMode) &&
+         get_enum(in, spec.category, kMaxParamCategory) && get_bool(in, spec.immediate_safe);
+}
+
+void put_specs(ByteWriter& out, const std::vector<ParamSpec>& specs) {
+  out.put(static_cast<std::uint32_t>(specs.size()));
+  for (const ParamSpec& spec : specs) {
+    put_spec(out, spec);
+  }
+}
+
+bool get_specs(ByteReader& in, std::vector<ParamSpec>& specs) {
+  std::uint32_t count = 0;
+  if (!in.get(count)) {
+    return false;
+  }
+  for (std::uint32_t i = 0; i < count; ++i) {
+    ParamSpec spec;
+    if (!get_spec(in, spec)) {
+      return false;
+    }
+    specs.push_back(std::move(spec));
+  }
+  return true;
+}
+
+void put_port(ByteWriter& out, const PortDescriptor& port) {
+  out.put_text(port.id);
+  out.put_text(port.display_name);
+  out.put_text(port.data_type);
+  out.put(port.schema_id);
+  out.put(port.schema_version);
+  put_enum(out, port.memory_domain);
+  put_enum(out, port.traffic_class);
+  put_bool(out, port.required);
+  put_enum(out, port.fan_in);
+}
+
+bool get_port(ByteReader& in, PortDescriptor& port) {
+  return in.get_text(port.id) && in.get_text(port.display_name) && in.get_text(port.data_type) &&
+         in.get(port.schema_id) && in.get(port.schema_version) &&
+         get_enum(in, port.memory_domain, kMaxMemoryDomain) &&
+         get_enum(in, port.traffic_class, kMaxTrafficClass) && get_bool(in, port.required) &&
+         get_enum(in, port.fan_in, kMaxFanIn);
+}
+
+void put_field(ByteWriter& out, const PacketField& field) {
+  put_enum(out, field.source);
+  out.put_text(field.key);
+}
+
+bool get_field(ByteReader& in, PacketField& field) {
+  return get_enum(in, field.source, kMaxFieldSource) && in.get_text(field.key);
+}
+
+void put_group(ByteWriter& out, const InputGroupDescriptor& group) {
+  out.put_text(group.id);
+  put_strings(out, group.ports);
+  out.put(static_cast<std::uint32_t>(group.matchers.size()));
+  for (const MatcherKind kind : group.matchers) {
+    put_enum(out, kind);
+  }
+  const InputGroupConfig& c = group.defaults;
+  put_enum(out, c.matcher);
+  out.put(static_cast<std::uint32_t>(c.roles.size()));
+  for (const PortRoleBinding& role : c.roles) {
+    out.put_text(role.port);
+    put_enum(out, role.role);
+  }
+  out.put(static_cast<std::uint32_t>(c.key_fields.size()));
+  for (const PacketField& field : c.key_fields) {
+    put_field(out, field);
+  }
+  put_field(out, c.timestamp_field);
+  out.put_text(c.primary_port);
+  out.put(c.tolerance_ns);
+  out.put(c.timeout_ns);
+  out.put(c.max_out_of_order_ns);
+  put_enum(out, c.missing);
+  put_enum(out, c.duplicate);
+  put_enum(out, c.late);
+  put_enum(out, c.overflow);
+  put_enum(out, c.epoch_rule);
+  put_enum(out, c.watermark);
+  put_size(out, c.max_packets);
+  put_size(out, c.max_bytes);
+  put_bool(out, c.allow_reuse);
+  put_size(out, group.limits.max_packets);
+  put_size(out, group.limits.max_bytes);
+}
+
+bool get_group(ByteReader& in, InputGroupDescriptor& group) {
+  std::uint32_t matchers = 0;
+  if (!in.get_text(group.id) || !get_strings(in, group.ports) || !in.get(matchers)) {
+    return false;
+  }
+  // Custom matchers are not available to plugins (ABI version 1).
+  for (std::uint32_t i = 0; i < matchers; ++i) {
+    MatcherKind kind = MatcherKind::ZipByOrder;
+    if (!get_enum(in, kind, kMaxMatcher)) {
+      return false;
+    }
+    group.matchers.push_back(kind);
+  }
+  InputGroupConfig& c = group.defaults;
+  std::uint32_t roles = 0;
+  if (!get_enum(in, c.matcher, kMaxMatcher) || !in.get(roles)) {
+    return false;
+  }
+  for (std::uint32_t i = 0; i < roles; ++i) {
+    PortRoleBinding role;
+    if (!in.get_text(role.port) || !get_enum(in, role.role, kMaxPortRole)) {
+      return false;
+    }
+    c.roles.push_back(std::move(role));
+  }
+  std::uint32_t fields = 0;
+  if (!in.get(fields)) {
+    return false;
+  }
+  for (std::uint32_t i = 0; i < fields; ++i) {
+    PacketField field;
+    if (!get_field(in, field)) {
+      return false;
+    }
+    c.key_fields.push_back(std::move(field));
+  }
+  return get_field(in, c.timestamp_field) && in.get_text(c.primary_port) &&
+         in.get(c.tolerance_ns) && in.get(c.timeout_ns) && in.get(c.max_out_of_order_ns) &&
+         get_enum(in, c.missing, kMaxMissingPolicy) &&
+         get_enum(in, c.duplicate, kMaxDuplicatePolicy) && get_enum(in, c.late, kMaxLatePolicy) &&
+         get_enum(in, c.overflow, kMaxOverflowPolicy) &&
+         get_enum(in, c.epoch_rule, kMaxEpochRule) &&
+         get_enum(in, c.watermark, kMaxWatermarkSource) && get_size(in, c.max_packets) &&
+         get_size(in, c.max_bytes) && get_bool(in, c.allow_reuse) &&
+         get_size(in, group.limits.max_packets) && get_size(in, group.limits.max_bytes);
+}
+
+void put_selector(ByteWriter& out, const CpuSelector& s) {
+  put_u32s(out, s.logical_cpus);
+  out.put(s.physical_cores);
+  put_enum(out, s.core_class);
+  out.put(s.numa_node);
+  put_bool(out, s.avoid_smt_siblings);
+  put_bool(out, s.prefer_same_llc);
+  put_u32s(out, s.include);
+  put_u32s(out, s.exclude);
+}
+
+bool get_selector(ByteReader& in, CpuSelector& s) {
+  return get_u32s(in, s.logical_cpus) && in.get(s.physical_cores) &&
+         get_enum(in, s.core_class, kMaxCoreClass) && in.get(s.numa_node) &&
+         get_bool(in, s.avoid_smt_siblings) && get_bool(in, s.prefer_same_llc) &&
+         get_u32s(in, s.include) && get_u32s(in, s.exclude);
+}
+
+Status corrupt(const std::string& what) {
+  return {StatusCode::DataLoss, "plugin host protocol violation: " + what};
+}
+
+}  // namespace
+
+bool known_message_type(std::uint16_t type) noexcept {
+  return (type >= static_cast<std::uint16_t>(MessageType::Hello) &&
+          type <= static_cast<std::uint16_t>(MessageType::Shutdown)) ||
+         (type >= static_cast<std::uint16_t>(MessageType::HelloReply) &&
+          type <= static_cast<std::uint16_t>(MessageType::Pong));
+}
+
+const char* message_type_name(MessageType type) noexcept {
+  switch (type) {
+    case MessageType::Hello:
+      return "Hello";
+    case MessageType::Request:
+      return "Request";
+    case MessageType::EmitAck:
+      return "EmitAck";
+    case MessageType::Cancel:
+      return "Cancel";
+    case MessageType::Ping:
+      return "Ping";
+    case MessageType::Shutdown:
+      return "Shutdown";
+    case MessageType::HelloReply:
+      return "HelloReply";
+    case MessageType::Reply:
+      return "Reply";
+    case MessageType::Emit:
+      return "Emit";
+    case MessageType::Log:
+      return "Log";
+    case MessageType::SourceDone:
+      return "SourceDone";
+    case MessageType::Position:
+      return "Position";
+    case MessageType::Pong:
+      return "Pong";
+  }
+  return "unknown";
+}
+
+const char* call_kind_name(CallKind kind) noexcept {
+  switch (kind) {
+    case CallKind::Create:
+      return "create";
+    case CallKind::Destroy:
+      return "destroy";
+    case CallKind::Configure:
+      return "configure";
+    case CallKind::Prepare:
+      return "prepare";
+    case CallKind::InitializeState:
+      return "initialize_state";
+    case CallKind::Warmup:
+      return "warmup";
+    case CallKind::Start:
+      return "start";
+    case CallKind::Process:
+      return "process";
+    case CallKind::Flush:
+      return "flush";
+    case CallKind::Snapshot:
+      return "snapshot";
+    case CallKind::PrepareFreeze:
+      return "prepare_freeze";
+    case CallKind::AbortFreeze:
+      return "abort_freeze";
+    case CallKind::PrepareUpdate:
+      return "prepare_update";
+    case CallKind::AbortUpdate:
+      return "abort_update";
+    case CallKind::ApplyUpdate:
+      return "apply_update";
+    case CallKind::Invoke:
+      return "invoke";
+    case CallKind::Stop:
+      return "stop";
+    case CallKind::ValidateParams:
+      return "validate_params";
+  }
+  return "unknown";
+}
+
+Status check_limits(const Outgoing& message, const FrameLimits& limits) {
+  std::uint64_t payload = 0;
+  for (const BufferView& view : message.payloads) {
+    payload += view.length();
+  }
+  const std::size_t head =
+      (message.payloads.size() * sizeof(std::uint64_t)) + message.head.bytes().size();
+  if (head > limits.max_head || payload > limits.max_payload ||
+      message.payloads.size() > kMaxPayloadsPerFrame) {
+    return {StatusCode::ResourceExhausted,
+            std::string(message_type_name(message.type)) + " of " + std::to_string(head) +
+                " head and " + std::to_string(payload) + " payload bytes (" +
+                std::to_string(message.payloads.size()) +
+                " payloads) exceeds the process plugin message limit of " +
+                std::to_string(limits.max_head) + " bytes"};
+  }
+  return {};
+}
+
+// ---- Channel ----
+
+Channel::Channel(platform::IpcStream stream, std::size_t chunk_bytes, CopyStats* stats) noexcept
+    : stream_(std::move(stream)),
+      chunk_bytes_(std::max<std::size_t>(chunk_bytes, 4096)),
+      stats_(stats) {}
+
+void Channel::set_chunk_bytes(std::size_t bytes) noexcept {
+  const std::scoped_lock lock(send_mutex_);
+  chunk_bytes_ = std::max<std::size_t>(bytes, 4096);
+}
+
+Status Channel::send(const Outgoing& message) {
+  const std::scoped_lock lock(send_mutex_);
+  return write_locked(message);
+}
+
+bool Channel::try_send(const Outgoing& message, Status& status) {
+  const std::unique_lock lock(send_mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return false;
+  }
+  status = write_locked(message);
+  return true;
+}
+
+Status Channel::write_locked(const Outgoing& message) {
+  writing_since_.store(detail::monotonic_ns());
+  const Status written = write_frame(message);
+  writing_since_.store(0);
+  return written;
+}
+
+Status Channel::write_frame(const Outgoing& message) {
+  ByteWriter frame;
+  std::uint64_t payload_size = 0;
+  for (const BufferView& view : message.payloads) {
+    payload_size += view.length();
+  }
+  frame.put(kFrameMagic);
+  frame.put(static_cast<std::uint16_t>(message.type));
+  frame.put(std::uint16_t{0});
+  frame.put(message.call);
+  const std::size_t head_size =
+      (message.payloads.size() * sizeof(std::uint64_t)) + message.head.bytes().size();
+  frame.put(static_cast<std::uint32_t>(head_size));
+  frame.put(static_cast<std::uint32_t>(message.payloads.size()));
+  frame.put(payload_size);
+  for (const BufferView& view : message.payloads) {
+    frame.put(static_cast<std::uint64_t>(view.length()));
+  }
+  FE_RETURN_IF_ERROR(stream_.write_all(frame.bytes().data(), frame.bytes().size()));
+  FE_RETURN_IF_ERROR(stream_.write_all(message.head.bytes().data(), message.head.bytes().size()));
+  for (const BufferView& view : message.payloads) {
+    const std::byte* data = view.data();
+    std::size_t left = view.length();
+    while (left > 0) {
+      const std::size_t n = std::min(left, chunk_bytes_);
+      FE_RETURN_IF_ERROR(stream_.write_all(data, n));
+      data += n;
+      left -= n;
+    }
+    if (stats_ != nullptr && view.length() > 0) {
+      stats_->record(CopyReason::Ipc, view.length());
+    }
+  }
+  return {};
+}
+
+Result<Incoming> Channel::receive(const FrameLimits& limits, const BufferPool& pool) {
+  std::array<std::uint8_t, kFrameHeaderSize> raw{};
+  FE_RETURN_IF_ERROR(stream_.read_exact(raw.data(), raw.size()));
+  ByteReader header(raw.data(), raw.size());
+  std::uint32_t magic = 0;
+  std::uint16_t type = 0;
+  std::uint16_t reserved = 0;
+  std::uint32_t head_size = 0;
+  std::uint32_t payload_count = 0;
+  Incoming message;
+  header.get(magic);
+  header.get(type);
+  header.get(reserved);
+  header.get(message.call);
+  header.get(head_size);
+  header.get(payload_count);
+  header.get(message.payload_bytes);
+  // Checked before anything is allocated for the frame.
+  if (magic != kFrameMagic) {
+    return corrupt("bad frame magic");
+  }
+  if (!known_message_type(type)) {
+    return corrupt("unknown message type " + std::to_string(type));
+  }
+  message.type = static_cast<MessageType>(type);
+  const std::string name = message_type_name(message.type);
+  if (head_size > limits.max_head) {
+    return corrupt(name + " head of " + std::to_string(head_size) + " bytes exceeds the limit of " +
+                   std::to_string(limits.max_head));
+  }
+  if (payload_count > kMaxPayloadsPerFrame ||
+      static_cast<std::uint64_t>(payload_count) * sizeof(std::uint64_t) > head_size) {
+    return corrupt("bad payload count " + std::to_string(payload_count));
+  }
+  if (message.payload_bytes > limits.max_payload) {
+    return corrupt(name + " payload of " + std::to_string(message.payload_bytes) +
+                   " bytes exceeds the limit of " + std::to_string(limits.max_payload));
+  }
+  message.head.resize(head_size);
+  FE_RETURN_IF_ERROR(stream_.read_exact(message.head.data(), message.head.size()));
+  ByteReader table(message.head.data(), message.head.size());
+  std::vector<std::uint64_t> lengths(payload_count);
+  std::uint64_t total = 0;
+  for (std::uint64_t& length : lengths) {
+    table.get(length);
+    if (length > message.payload_bytes - total) {
+      return corrupt("payload lengths exceed the frame's payload size");
+    }
+    total += length;
+  }
+  if (total != message.payload_bytes) {
+    return corrupt("payload lengths do not add up to the frame's payload size");
+  }
+  message.fields = table.offset();
+  FE_RETURN_IF_ERROR(read_payloads(message, lengths, pool));
+  return message;
+}
+
+Status Channel::read_payloads(Incoming& message, const std::vector<std::uint64_t>& lengths,
+                              const BufferPool& pool) {
+  message.payloads.reserve(lengths.size());
+  for (const std::uint64_t length : lengths) {
+    const auto size = static_cast<std::size_t>(length);
+    FE_ASSIGN_OR_RETURN(WritableLease lease, pool.acquire(size));
+    std::size_t done = 0;
+    while (done < size) {
+      const std::size_t n = std::min(size - done, chunk_bytes_);
+      FE_RETURN_IF_ERROR(stream_.read_exact(lease.data() + done, n));
+      done += n;
+    }
+    if (size > 0) {
+      // Copies into a pool are counted in that pool's CopyStats (flowengine/copy_stats.h).
+      pool.copy_stats().record(CopyReason::Ipc, size);
+    }
+    message.payloads.push_back(std::move(lease).publish());
+  }
+  return {};
+}
+
+void Channel::shutdown() noexcept {
+  stream_.shutdown();
+}
+
+// ---- Fields ----
+
+void put_bool(ByteWriter& out, bool value) {
+  out.put(static_cast<std::uint8_t>(value ? 1 : 0));
+}
+
+bool get_bool(ByteReader& in, bool& value) {
+  std::uint8_t raw = 0;
+  if (!in.get(raw) || raw > 1) {
+    return false;
+  }
+  value = raw != 0;
+  return true;
+}
+
+void put_status(ByteWriter& out, const Status& status) {
+  out.put(static_cast<std::uint32_t>(status.code()));
+  out.put_text(std::string(status.message()));
+}
+
+bool get_status(ByteReader& in, Status& status) {
+  std::uint32_t code = 0;
+  std::string message;
+  if (!in.get(code) || !in.get_text(message)) {
+    return false;
+  }
+  if (code > static_cast<std::uint32_t>(StatusCode::RequiresNewGraphRevision)) {
+    code = static_cast<std::uint32_t>(StatusCode::Internal);
+  }
+  status = code == 0 ? Status() : Status(static_cast<StatusCode>(code), std::move(message));
+  return true;
+}
+
+void put_strings(ByteWriter& out, const std::vector<std::string>& items) {
+  out.put(static_cast<std::uint32_t>(items.size()));
+  for (const std::string& item : items) {
+    out.put_text(item);
+  }
+}
+
+bool get_strings(ByteReader& in, std::vector<std::string>& items) {
+  std::uint32_t count = 0;
+  if (!in.get(count)) {
+    return false;
+  }
+  for (std::uint32_t i = 0; i < count; ++i) {
+    std::string item;
+    if (!in.get_text(item)) {
+      return false;
+    }
+    items.push_back(std::move(item));
+  }
+  return true;
+}
+
+void put_u32s(ByteWriter& out, const std::vector<std::uint32_t>& items) {
+  out.put(static_cast<std::uint32_t>(items.size()));
+  for (const std::uint32_t item : items) {
+    out.put(item);
+  }
+}
+
+bool get_u32s(ByteReader& in, std::vector<std::uint32_t>& items) {
+  std::uint32_t count = 0;
+  if (!in.get(count) || count > in.remaining() / sizeof(std::uint32_t)) {
+    return false;
+  }
+  items.resize(count);
+  for (std::uint32_t& item : items) {
+    in.get(item);
+  }
+  return true;
+}
+
+void put_value(ByteWriter& out, const ParamValue& value) {
+  if (const auto* b = std::get_if<bool>(&value)) {
+    out.put(ValueTag::Bool);
+    put_bool(out, *b);
+  } else if (const auto* i = std::get_if<std::int64_t>(&value)) {
+    out.put(ValueTag::Int);
+    out.put(*i);
+  } else if (const auto* d = std::get_if<double>(&value)) {
+    out.put(ValueTag::Double);
+    out.put(*d);
+  } else if (const auto* s = std::get_if<std::string>(&value)) {
+    out.put(ValueTag::String);
+    out.put_text(*s);
+  } else if (const auto* is = std::get_if<std::vector<std::int64_t>>(&value)) {
+    out.put(ValueTag::Ints);
+    out.put(static_cast<std::uint32_t>(is->size()));
+    for (const std::int64_t item : *is) {
+      out.put(item);
+    }
+  } else if (const auto* ds = std::get_if<std::vector<double>>(&value)) {
+    out.put(ValueTag::Doubles);
+    out.put(static_cast<std::uint32_t>(ds->size()));
+    for (const double item : *ds) {
+      out.put(item);
+    }
+  } else if (const auto* ss = std::get_if<std::vector<std::string>>(&value)) {
+    out.put(ValueTag::Strings);
+    put_strings(out, *ss);
+  } else {
+    out.put(ValueTag::Secret);
+    out.put_text(std::get<SecretRef>(value).name);
+  }
+}
+
+bool get_value(ByteReader& in, ParamValue& value) {
+  ValueTag tag = ValueTag::Bool;
+  if (!in.get(tag)) {
+    return false;
+  }
+  switch (tag) {
+    case ValueTag::Bool: {
+      bool b = false;
+      if (!get_bool(in, b)) {
+        return false;
+      }
+      value = b;
+      return true;
+    }
+    case ValueTag::Int: {
+      std::int64_t i = 0;
+      if (!in.get(i)) {
+        return false;
+      }
+      value = i;
+      return true;
+    }
+    case ValueTag::Double: {
+      double d = 0.0;
+      if (!in.get(d)) {
+        return false;
+      }
+      value = d;
+      return true;
+    }
+    case ValueTag::String: {
+      std::string s;
+      if (!in.get_text(s)) {
+        return false;
+      }
+      value = std::move(s);
+      return true;
+    }
+    case ValueTag::Ints: {
+      std::uint32_t count = 0;
+      if (!in.get(count) || count > in.remaining() / sizeof(std::int64_t)) {
+        return false;
+      }
+      std::vector<std::int64_t> items(count);
+      for (std::int64_t& item : items) {
+        in.get(item);
+      }
+      value = std::move(items);
+      return true;
+    }
+    case ValueTag::Doubles: {
+      std::uint32_t count = 0;
+      if (!in.get(count) || count > in.remaining() / sizeof(double)) {
+        return false;
+      }
+      std::vector<double> items(count);
+      for (double& item : items) {
+        in.get(item);
+      }
+      value = std::move(items);
+      return true;
+    }
+    case ValueTag::Strings: {
+      std::vector<std::string> items;
+      if (!get_strings(in, items)) {
+        return false;
+      }
+      value = std::move(items);
+      return true;
+    }
+    case ValueTag::Secret: {
+      SecretRef ref;
+      if (!in.get_text(ref.name)) {
+        return false;
+      }
+      value = std::move(ref);
+      return true;
+    }
+  }
+  return false;
+}
+
+void put_params(ByteWriter& out, const ParamSet& params) {
+  out.put(static_cast<std::uint32_t>(params.entries().size()));
+  for (const auto& [id, value] : params.entries()) {
+    out.put_text(id);
+    put_value(out, value);
+  }
+}
+
+bool get_params(ByteReader& in, ParamSet& params) {
+  std::uint32_t count = 0;
+  if (!in.get(count)) {
+    return false;
+  }
+  for (std::uint32_t i = 0; i < count; ++i) {
+    std::string id;
+    ParamValue value;
+    if (!in.get_text(id) || !get_value(in, value)) {
+      return false;
+    }
+    params.set(std::move(id), std::move(value));
+  }
+  return true;
+}
+
+void put_metadata(ByteWriter& out, const Metadata& metadata) {
+  detail::write_metadata(out, metadata);
+}
+
+bool get_metadata(ByteReader& in, Metadata& metadata) {
+  return detail::read_metadata(in, metadata);
+}
+
+void put_descriptor(ByteWriter& out, const NodeDescriptor& d, bool has_validator) {
+  out.put_text(d.type_id);
+  out.put_text(d.display_name);
+  out.put(d.version.major);
+  out.put(d.version.minor);
+  out.put(d.version.patch);
+  out.put_text(d.implementation_version);
+  out.put(static_cast<std::uint32_t>(d.inputs.size()));
+  for (const PortDescriptor& port : d.inputs) {
+    put_port(out, port);
+  }
+  out.put(static_cast<std::uint32_t>(d.outputs.size()));
+  for (const PortDescriptor& port : d.outputs) {
+    put_port(out, port);
+  }
+  put_enum(out, d.concurrency.model);
+  out.put(d.concurrency.limit);
+  put_enum(out, d.thread_model);
+  put_enum(out, d.state);
+  put_bool(out, d.may_block);
+  out.put(static_cast<std::uint32_t>(d.input_groups.size()));
+  for (const InputGroupDescriptor& group : d.input_groups) {
+    put_group(out, group);
+  }
+  put_enum(out, d.source_recovery);
+  put_bool(out, d.repeatable);
+  put_specs(out, d.params);
+  put_bool(out, has_validator);
+  out.put(static_cast<std::uint32_t>(d.operations.size()));
+  for (const OperationDescriptor& op : d.operations) {
+    out.put_text(op.id);
+    out.put_text(op.display_name);
+    out.put_text(op.help);
+    put_specs(out, op.params);
+    out.put_text(op.permission);
+    put_bool(out, op.idempotent);
+    put_enum(out, op.mode);
+    out.put_text(op.result_type);
+  }
+  out.put(d.state_schema_version);
+  put_enum(out, d.recovery);
+  put_enum(out, d.side_effect);
+}
+
+bool get_descriptor(ByteReader& in, NodeDescriptor& d, bool& has_validator) {
+  std::uint32_t count = 0;
+  if (!in.get_text(d.type_id) || !in.get_text(d.display_name) || !in.get(d.version.major) ||
+      !in.get(d.version.minor) || !in.get(d.version.patch) ||
+      !in.get_text(d.implementation_version) || !in.get(count)) {
+    return false;
+  }
+  for (std::uint32_t i = 0; i < count; ++i) {
+    PortDescriptor port;
+    if (!get_port(in, port)) {
+      return false;
+    }
+    d.inputs.push_back(std::move(port));
+  }
+  if (!in.get(count)) {
+    return false;
+  }
+  for (std::uint32_t i = 0; i < count; ++i) {
+    PortDescriptor port;
+    if (!get_port(in, port)) {
+      return false;
+    }
+    d.outputs.push_back(std::move(port));
+  }
+  if (!get_enum(in, d.concurrency.model, kMaxConcurrencyModel) || !in.get(d.concurrency.limit) ||
+      !get_enum(in, d.thread_model, kMaxThreadModel) || !get_enum(in, d.state, kMaxStateKind) ||
+      !get_bool(in, d.may_block) || !in.get(count)) {
+    return false;
+  }
+  for (std::uint32_t i = 0; i < count; ++i) {
+    InputGroupDescriptor group;
+    if (!get_group(in, group)) {
+      return false;
+    }
+    d.input_groups.push_back(std::move(group));
+  }
+  if (!get_enum(in, d.source_recovery, kMaxSourceRecovery) || !get_bool(in, d.repeatable) ||
+      !get_specs(in, d.params) || !get_bool(in, has_validator) || !in.get(count)) {
+    return false;
+  }
+  for (std::uint32_t i = 0; i < count; ++i) {
+    OperationDescriptor op;
+    if (!in.get_text(op.id) || !in.get_text(op.display_name) || !in.get_text(op.help) ||
+        !get_specs(in, op.params) || !in.get_text(op.permission) || !get_bool(in, op.idempotent) ||
+        !get_enum(in, op.mode, kMaxOperationMode) || !in.get_text(op.result_type)) {
+      return false;
+    }
+    d.operations.push_back(std::move(op));
+  }
+  return in.get(d.state_schema_version) && get_enum(in, d.recovery, kMaxRecovery) &&
+         get_enum(in, d.side_effect, kMaxSideEffect);
+}
+
+void put_match(ByteWriter& out, const MatchInfo& match) {
+  put_size(out, match.group);
+  out.put_text(std::string(match.group_id));
+  put_enum(out, match.matcher);
+  put_enum(out, match.reason);
+  put_size(out, match.trigger_port);
+  put_bool(out, match.partial);
+  put_bool(out, match.defaulted);
+  out.put(match.key);
+  out.put(match.time_ns);
+  out.put(match.window_start_ns);
+  out.put(match.window_end_ns);
+  out.put(match.barrier_id);
+}
+
+bool get_match(ByteReader& in, MatchInfo& match, std::string& group_id) {
+  if (!get_size(in, match.group) || !in.get_text(group_id) ||
+      !get_enum(in, match.matcher, kMaxMatcher + 1) ||
+      !get_enum(in, match.reason, kMaxMatchReason) || !get_size(in, match.trigger_port) ||
+      !get_bool(in, match.partial) || !get_bool(in, match.defaulted) || !in.get(match.key) ||
+      !in.get(match.time_ns) || !in.get(match.window_start_ns) || !in.get(match.window_end_ns) ||
+      !in.get(match.barrier_id)) {
+    return false;
+  }
+  match.group_id = group_id;
+  return true;
+}
+
+void put_update(ByteWriter& out, const ConfigUpdate& update) {
+  out.put(update.epoch);
+  put_enum(out, update.mode);
+  put_enum(out, update.boundary);
+  put_params(out, update.values);
+  put_strings(out, update.changed);
+}
+
+bool get_update(ByteReader& in, ConfigUpdate& update) {
+  return in.get(update.epoch) && get_enum(in, update.mode, kMaxUpdateMode) &&
+         get_enum(in, update.boundary, kMaxBoundary) && get_params(in, update.values) &&
+         get_strings(in, update.changed);
+}
+
+void put_records(ByteWriter& out, const StateRecords& records) {
+  out.put(static_cast<std::uint32_t>(records.size()));
+  for (const StateRecord& record : records) {
+    out.put(record.stream_key);
+    out.put_text(record.name);
+    out.put_blob(record.data);
+  }
+}
+
+bool get_records(ByteReader& in, StateRecords& records) {
+  std::uint32_t count = 0;
+  if (!in.get(count)) {
+    return false;
+  }
+  for (std::uint32_t i = 0; i < count; ++i) {
+    StateRecord record;
+    if (!in.get(record.stream_key) || !in.get_text(record.name) || !in.get_blob(record.data)) {
+      return false;
+    }
+    records.push_back(std::move(record));
+  }
+  return true;
+}
+
+void put_cpu_metrics(ByteWriter& out, const CpuMetrics& cpu) {
+  put_bool(out, cpu.supported);
+  out.put(cpu.degradations);
+  out.put(cpu.affinity_failures);
+  put_enum(out, cpu.effective_placement);
+  put_u32s(out, cpu.requested);
+  put_u32s(out, cpu.resolved);
+  put_u32s(out, cpu.effective);
+  put_enum(out, cpu.effective_qos);
+  put_strings(out, cpu.reasons);
+}
+
+bool get_cpu_metrics(ByteReader& in, CpuMetrics& cpu) {
+  return get_bool(in, cpu.supported) && in.get(cpu.degradations) && in.get(cpu.affinity_failures) &&
+         get_enum(in, cpu.effective_placement, kMaxPlacement) && get_u32s(in, cpu.requested) &&
+         get_u32s(in, cpu.resolved) && get_u32s(in, cpu.effective) &&
+         get_enum(in, cpu.effective_qos, kMaxQos) && get_strings(in, cpu.reasons);
+}
+
+void put_domain(ByteWriter& out, const ExecutionDomainOptions& domain) {
+  out.put_text(domain.name);
+  out.put(domain.workers);
+  put_enum(out, domain.placement);
+  put_selector(out, domain.cpus);
+  put_enum(out, domain.on_placement_failure);
+  put_enum(out, domain.qos);
+}
+
+bool get_domain(ByteReader& in, ExecutionDomainOptions& domain) {
+  return in.get_text(domain.name) && in.get(domain.workers) &&
+         get_enum(in, domain.placement, kMaxPlacement) && get_selector(in, domain.cpus) &&
+         get_enum(in, domain.on_placement_failure, kMaxCpuPolicy) &&
+         get_enum(in, domain.qos, kMaxQos);
+}
+
+void put_packet(Outgoing& message, const Packet& packet) {
+  ByteWriter& out = message.head;
+  detail::write_packet_header(out, packet.header());
+  detail::write_metadata(out, packet.metadata());
+  out.put(static_cast<std::uint32_t>(packet.payload_count()));
+  for (std::size_t i = 0; i < packet.payload_count(); ++i) {
+    const BufferView& view = packet.payload(i);
+    detail::write_payload_info(out, view);
+    out.put(static_cast<std::uint32_t>(message.payloads.size()));
+    message.payloads.push_back(view);
+  }
+}
+
+bool get_packet(ByteReader& in, const Incoming& message, PacketRef& packet) {
+  auto out = std::make_shared<Packet>();
+  std::uint32_t payloads = 0;
+  if (!detail::read_packet_header(in, out->header()) ||
+      !detail::read_metadata(in, out->metadata()) || !in.get(payloads)) {
+    return false;
+  }
+  for (std::uint32_t i = 0; i < payloads; ++i) {
+    detail::PayloadInfo info;
+    std::uint32_t index = 0;
+    if (!detail::read_payload_info(in, info) || !in.get(index) ||
+        index >= message.payloads.size() || message.payloads[index].size() != info.length) {
+      return false;
+    }
+    BufferView view(message.payloads[index]);
+    if (info.layout.rank > 0) {
+      Result<BufferView> shaped = view.with_layout(info.layout);
+      if (!shaped.ok()) {
+        return false;
+      }
+      view = std::move(shaped).value();
+    }
+    if (!out->add_payload(view.with_plane(info.plane)).ok()) {
+      return false;
+    }
+  }
+  packet = std::move(out);
+  return true;
+}
+
+// ---- Handshake ----
+
+void put_hello(ByteWriter& out, const Hello& hello) {
+  out.put(hello.min_version);
+  out.put(hello.max_version);
+  out.put_text(hello.library);
+  put_bool(out, hello.allow_dynamic_loading);
+  put_bool(out, hello.has_allowlist);
+  put_strings(out, hello.allowlist);
+  put_bool(out, hello.require_matching_build_mode);
+  out.put(hello.max_message_bytes);
+  out.put(hello.chunk_bytes);
+  out.put(hello.emit_window);
+  out.put(hello.heartbeat_interval_ns);
+  out.put(hello.heartbeat_timeout_ns);
+  out.put(hello.max_memory_bytes);
+  out.put(hello.max_cpu_time_ns);
+  put_domain(out, hello.domain);
+}
+
+bool get_hello(ByteReader& in, Hello& hello) {
+  return in.get(hello.min_version) && in.get(hello.max_version) && in.get_text(hello.library) &&
+         get_bool(in, hello.allow_dynamic_loading) && get_bool(in, hello.has_allowlist) &&
+         get_strings(in, hello.allowlist) && get_bool(in, hello.require_matching_build_mode) &&
+         in.get(hello.max_message_bytes) && in.get(hello.chunk_bytes) &&
+         in.get(hello.emit_window) && in.get(hello.heartbeat_interval_ns) &&
+         in.get(hello.heartbeat_timeout_ns) && in.get(hello.max_memory_bytes) &&
+         in.get(hello.max_cpu_time_ns) && get_domain(in, hello.domain);
+}
+
+void put_hello_reply(ByteWriter& out, const HelloReply& reply) {
+  put_status(out, reply.status);
+  if (!reply.status.ok()) {
+    return;
+  }
+  out.put(reply.version);
+  out.put(reply.pid);
+  put_strings(out, reply.capabilities);
+  out.put_text(reply.name);
+  out.put_text(reply.version_text);
+  out.put_text(reply.vendor);
+  out.put_text(reply.path);
+  out.put_text(reply.sha256);
+  out.put(reply.abi_version);
+  out.put(static_cast<std::uint32_t>(reply.types.size()));
+  for (const RemoteType& type : reply.types) {
+    put_descriptor(out, type.descriptor, type.has_validator);
+  }
+  put_strings(out, reply.limits_applied);
+  put_strings(out, reply.limits_unsupported);
+  put_cpu_metrics(out, reply.cpu);
+}
+
+bool get_hello_reply(ByteReader& in, HelloReply& reply) {
+  if (!get_status(in, reply.status)) {
+    return false;
+  }
+  if (!reply.status.ok()) {
+    return true;
+  }
+  std::uint32_t types = 0;
+  if (!in.get(reply.version) || !in.get(reply.pid) || !get_strings(in, reply.capabilities) ||
+      !in.get_text(reply.name) || !in.get_text(reply.version_text) || !in.get_text(reply.vendor) ||
+      !in.get_text(reply.path) || !in.get_text(reply.sha256) || !in.get(reply.abi_version) ||
+      !in.get(types)) {
+    return false;
+  }
+  for (std::uint32_t i = 0; i < types; ++i) {
+    RemoteType type;
+    if (!get_descriptor(in, type.descriptor, type.has_validator)) {
+      return false;
+    }
+    reply.types.push_back(std::move(type));
+  }
+  return get_strings(in, reply.limits_applied) && get_strings(in, reply.limits_unsupported) &&
+         get_cpu_metrics(in, reply.cpu);
+}
+
+}  // namespace fe::process_plugin
