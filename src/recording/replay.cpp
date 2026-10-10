@@ -400,9 +400,13 @@ class ReplayCore {
     const auto ready = [&] {
       return done >= ticket || finished_ || cancel_requested_ || run_cancelled_;
     };
+    // A zero timeout never releases the lock (libstdc++'s wait_for does even for 0 ns), so
+    // the driver cannot take a request that the caller then fails to withdraw.
     if (timeout_ns == kWaitForever) {
       changed_.wait(lock, ready);
-    } else if (!changed_.wait_for(lock, std::chrono::nanoseconds(timeout_ns), ready)) {
+    } else if (timeout_ns <= 0
+                   ? !ready()
+                   : !changed_.wait_for(lock, std::chrono::nanoseconds(timeout_ns), ready)) {
       return {StatusCode::DeadlineExceeded,
               "replay: timed out after " + std::to_string(timeout_ns) + " ns"};
     }

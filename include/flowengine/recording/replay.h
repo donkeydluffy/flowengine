@@ -281,8 +281,9 @@ class Replay {
   // every data packet of the next frame, and returns once they were emitted
   // (DeterministicStep: processed through the graph). FailedPrecondition when not paused,
   // OutOfRange when the replay reached its end first, Cancelled after cancel(),
-  // DeadlineExceeded after `timeout_ns` (the step is withdrawn; packets of a frame step
-  // already released stay released). A frame also ends with its pass and at a seek.
+  // DeadlineExceeded after `timeout_ns` (the step is withdrawn unless it is being carried
+  // out; packets of a frame step already released stay released; a timeout of 0 always
+  // withdraws it). A frame also ends with its pass and at a seek.
   Status step(std::int64_t timeout_ns = kWaitForever);
   Status step_frame(std::int64_t timeout_ns = kWaitForever);
   // Continues at the first packet at or after record time `time_ns` / recording sequence
