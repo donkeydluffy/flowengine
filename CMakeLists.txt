@@ -67,6 +67,7 @@ add_library(fe_core
   src/metrics.cpp
   src/node.cpp
   src/node_registry.cpp
+  src/node_test_harness.cpp
   src/packet.cpp
   src/packet_codec.cpp
   src/phase_context.cpp

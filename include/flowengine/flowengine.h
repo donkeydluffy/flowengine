@@ -16,6 +16,7 @@
 #include "flowengine/metrics.h"         // IWYU pragma: export
 #include "flowengine/node.h"            // IWYU pragma: export
 #include "flowengine/node_registry.h"   // IWYU pragma: export
+#include "flowengine/node_test_harness.h"  // IWYU pragma: export
 #include "flowengine/packet.h"          // IWYU pragma: export
 #include "flowengine/packet_tap.h"      // IWYU pragma: export
 #include "flowengine/phase_context.h"   // IWYU pragma: export
