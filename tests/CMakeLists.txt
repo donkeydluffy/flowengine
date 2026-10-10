@@ -97,6 +97,23 @@ if(TARGET fe_plugins)
   fe_add_plugin_test(plugin_stress_test)
 endif()
 
+# Process plugin tests (optional module fe_process_plugins): the test plugins run in the
+# plugin host (FE_PLUGIN_HOST_PATH) and in misbehaving fake hosts (tests/plugins/bad_host.cpp,
+# FE_BAD_HOST_PATH). They spawn processes: a timeout keeps a hung child from wedging ctest.
+if(TARGET fe_process_plugins)
+  function(fe_add_process_plugin_test name)
+    fe_add_plugin_test(${name})
+    target_link_libraries(${name} PRIVATE fe_process_plugins)
+    add_dependencies(${name} fe_plugin_host fe_bad_host)
+    target_compile_definitions(${name} PRIVATE
+      FE_PLUGIN_HOST_PATH="$<TARGET_FILE:fe_plugin_host>"
+      FE_BAD_HOST_PATH="$<TARGET_FILE:fe_bad_host>")
+    set_tests_properties(${name} PROPERTIES TIMEOUT 300)
+  endfunction()
+
+  fe_add_process_plugin_test(process_plugin_test)
+endif()
+
 # fe_recording tests (optional module).
 if(TARGET fe_recording)
   fe_add_test(recording_test fe_recording)
