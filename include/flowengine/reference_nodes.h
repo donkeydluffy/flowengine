@@ -14,7 +14,8 @@
 //   fe.ref.null_sink       counts and discards packets; "in" (fan-in Merge).
 //   fe.ref.file_sink       writes one JSON line per packet (sequence, event time, metadata,
 //                          payload size) to the file `path`, truncated when a run starts;
-//                          "in" (fan-in Merge). Declares may_block.
+//                          "in" (fan-in Merge). Declares may_block and a ProductionSink
+//                          side effect (replay stubs it unless side effects are allowed).
 //
 // Registration is explicit (register_all) rather than through FE_REGISTER_NODE, whose
 // static registrars a linker drops from static libraries unless something references them.

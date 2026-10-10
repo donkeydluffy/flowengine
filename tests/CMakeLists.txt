@@ -73,6 +73,7 @@ fe_add_test(event_stream_test)
 fe_add_test(node_metrics_test)
 fe_add_test(observability_overhead_test)
 fe_add_test(packet_tap_test)
+fe_add_test(node_test_harness_test)
 
 if(TARGET fe_reference_nodes)
   fe_add_test(reference_nodes_test fe_reference_nodes)
@@ -101,6 +102,8 @@ if(TARGET fe_recording)
   fe_add_test(recording_test fe_recording)
   fe_add_test(recording_stress_test fe_recording)
   fe_add_test(recording_format_test fe_recording)
+  fe_add_test(replay_test fe_recording)
+  fe_add_test(replay_stress_test fe_recording)
   target_include_directories(recording_format_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
 
@@ -236,6 +239,33 @@ if(TARGET fe_cli)
                     EXPECT "\"truncated\": false|\"packets\": 30|\"kind\": \"Run\"")
     set_tests_properties(cli_recording_info cli_recording_info_json
                          PROPERTIES FIXTURES_REQUIRED cli_recording)
+    # Replay of the recorded run (FullPayload): from the recorded source, compared with the
+    # same graph and with a changed one (add -> merge, a file sink that is stubbed).
+    set(fe_replay "replay|${fe_cli_recording}")
+    fe_add_cli_test(replay_plan 0 "${fe_replay}|${fe_examples}/basic_plan.json|--fast"
+                    EXPECT "inject: channel [0-9]+ \\(source\\.out\\) -> fanout\\.in|removed nodes: source|stubbed nodes \\(side effects\\): none|outcome: Completed|replayed: 5 packets, 0 watermarks, 1 pass|output sum: 5 packets, digest [0-9a-f]+")
+    fe_add_cli_test(replay_compare_equal 0
+                    "${fe_replay}|${fe_examples}/basic_plan.json|--compare|${fe_examples}/basic_graph.json"
+                    EXPECT "\\(DeterministicStep\\)|output sum: equal \\(5 packets|payload copies: base 0, candidate 0|result: outputs equal")
+    fe_add_cli_test(replay_compare_differs 1
+                    "${fe_replay}|${fe_examples}/basic_plan.json|--compare|replay_changed_graph.json"
+                    EXPECT "output sum: differs: base 5 packets, digest [0-9a-f]+|candidate 10 packets|result: outputs differ")
+    fe_add_cli_test(replay_inject_json 0
+                    "${fe_replay}|replay_changed_graph.json|--speed|50|--inject|pass.out=add.a|--time-mode|virtual|--format|json"
+                    EXPECT "\"removedNodes\": \\[\"pass\"\\]|\"stubbedNodes\": \\[\"sink\"\\]|\"targets\": \\[\"add\\.a\"\\]|\"timeMode\": \"VirtualClock\"|\"runState\": \"Completed\"")
+    set_tests_properties(cli_replay_plan cli_replay_compare_equal cli_replay_compare_differs
+                         cli_replay_inject_json PROPERTIES FIXTURES_REQUIRED cli_recording)
+    fe_add_cli_test(usage_replay_inject 2 "${fe_replay}|replay_changed_graph.json|--inject|99"
+                    EXPECT "the recording has no channel 99")
+    fe_add_cli_test(usage_replay_speed 2 "${fe_replay}|replay_changed_graph.json|--speed|0"
+                    EXPECT "--speed must be a factor")
+    fe_add_cli_test(usage_replay_fast_speed 2
+                    "${fe_replay}|replay_changed_graph.json|--speed|2|--fast"
+                    EXPECT "exclude each other")
+    set_tests_properties(cli_usage_replay_inject cli_usage_replay_speed cli_usage_replay_fast_speed
+                         PROPERTIES FIXTURES_REQUIRED cli_recording)
+    fe_add_cli_test(replay_missing_recording 2 "replay|no_such_recording|replay_changed_graph.json"
+                    EXPECT "does not exist")
     fe_add_cli_test(recording_info_missing 2 "recording|info|no_such_recording"
                     EXPECT "does not exist")
     fe_add_cli_test(usage_recording 2 "recording|list" EXPECT "recording info <path>")
@@ -244,6 +274,8 @@ if(TARGET fe_cli)
                     EXPECT "--record-level must be")
   else()
     fe_add_cli_test(run_record_unavailable 2 "run|${fe_examples}/basic_plan.json|--record|x"
+                    EXPECT "without recording")
+    fe_add_cli_test(replay_unavailable 2 "replay|x|${fe_examples}/basic_plan.json"
                     EXPECT "without recording")
   endif()
 endif()

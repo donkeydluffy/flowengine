@@ -67,6 +67,7 @@ add_library(fe_core
   src/metrics.cpp
   src/node.cpp
   src/node_registry.cpp
+  src/node_test_harness.cpp
   src/packet.cpp
   src/packet_codec.cpp
   src/phase_context.cpp
@@ -181,6 +182,8 @@ if(FE_WITH_RECORDING)
     src/recording/format.cpp
     src/recording/reader.cpp
     src/recording/recorder.cpp
+    src/recording/replay.cpp
+    src/recording/replay_graph.cpp
     src/recording/storage.cpp
     src/recording/writer.cpp
     src/platform/build_info.cpp

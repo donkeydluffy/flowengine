@@ -1,14 +1,16 @@
 // flowengine: command-line front end of the fe_text module (validate, report, diff), of
 // the engine (run) and, when built with fe_recording, of recordings (run --record,
-// recording info), with the reference nodes statically linked in.
+// recording info, replay), with the reference nodes statically linked in.
 //
 // Exit codes: 0 success (validate/report: no errors; diff: identical; run: the Run
 // succeeded), 1 failure (errors found; documents differ; run: the plan does not load, the
-// engine refuses the deployment, or the Run did not succeed), 2 usage or input errors (bad
+// engine refuses the deployment, or the Run did not succeed; replay: the replay failed or,
+// with --compare, the outputs differ), 2 usage or input errors (bad
 // arguments, unreadable files, --profile / --run-config documents that do not load, a
 // document of the wrong kind for the command).
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -17,9 +19,11 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -37,6 +41,7 @@
 #ifdef FE_CLI_RECORDING
 #include "flowengine/recording/reader.h"
 #include "flowengine/recording/recording.h"
+#include "flowengine/recording/replay.h"
 #endif
 
 #ifdef __APPLE__
@@ -88,6 +93,22 @@ recording (fe_recording):
                                       manifests (docs/recording-format.md)
   --record-level header|metadata|payload   packet level of --record (default metadata)
   recording info <path>               prints a recording's metadata, channels and index
+  replay <recording> <graph-or-runplan.json>
+                                      replays a recording into a graph (a run plan's Main
+                                      phase graph), from the recorded sources by default,
+                                      and prints the digest of every graph output
+  --speed <factor> | --fast           pacing against the recorded times (default 1)
+  --from <ns> --to <ns>               interval of record times to replay
+  --loop <passes>                     passes over the interval (0 = until interrupted)
+  --time-mode original|remap|virtual|deterministic
+                                      event times (default original; deterministic with
+                                      --compare): see docs/replay.md
+  --inject <channel>[=<node>.<port>]  replays a channel (ID or recorded producer
+                                      <node>.<port>) into an input port (repeatable)
+  --allow-side-effects                runs nodes that declare side effects (stubbed
+                                      otherwise)
+  --compare <graph-or-runplan.json>   replays into both graphs, compares the output digests
+                                      (exit 1 when they differ), latency and copies
 )";
 #endif
 
@@ -97,6 +118,10 @@ struct Args {
   std::map<std::string, std::string, std::less<>> options;
   // --plugin libraries, in order.
   std::vector<std::string> plugins;
+  // --inject specifications, in order.
+  std::vector<std::string> injections;
+  // Options without a value (--fast, --allow-side-effects).
+  std::set<std::string, std::less<>> flags;
 
   bool json() const {
     const auto it = options.find("--format");
@@ -132,9 +157,15 @@ std::optional<Args> parse_args(int argc, char** argv, std::string& error) {
       args.positional.push_back(word);
       continue;
     }
-    static const std::vector<std::string> kValued = {"--profile", "--run-config",   "--format",
-                                                     "--secrets", "--queue-budget", "--plugin",
-                                                     "--record",  "--record-level"};
+    static const std::vector<std::string> kValued = {
+        "--profile", "--run-config", "--format",       "--secrets",   "--queue-budget",
+        "--plugin",  "--record",     "--record-level", "--speed",     "--from",
+        "--to",      "--inject",     "--compare",      "--time-mode", "--loop"};
+    static const std::vector<std::string> kFlags = {"--fast", "--allow-side-effects"};
+    if (std::find(kFlags.begin(), kFlags.end(), word) != kFlags.end()) {
+      args.flags.insert(word);
+      continue;
+    }
     if (std::find(kValued.begin(), kValued.end(), word) == kValued.end()) {
       error = "unknown option '" + word + "'";
       return std::nullopt;
@@ -145,6 +176,10 @@ std::optional<Args> parse_args(int argc, char** argv, std::string& error) {
     }
     if (word == "--plugin") {
       args.plugins.push_back(words[++i]);
+      continue;
+    }
+    if (word == "--inject") {
+      args.injections.push_back(words[++i]);
       continue;
     }
     args.options[word] = words[++i];
@@ -900,6 +935,419 @@ int cmd_recording(const Args& args) {
   }
   return kOk;
 }
+
+// ---- replay ----
+
+// The graph of a graph document, or the Main phase's graph (else the first phase's) of a
+// run plan document; replay executes that graph alone (no Prepare / Finalize).
+fe::Result<fe::GraphRevision> load_replay_graph(const fs::path& path,
+                                                const fe::NodeRegistry& registry) {
+  FE_ASSIGN_OR_RETURN(const std::string content, read_file(path));
+  FE_ASSIGN_OR_RETURN(const text::JsonValue json, text::parse_json(content));
+  FE_ASSIGN_OR_RETURN(const text::DocumentKind kind, text::document_kind(json));
+  text::LoadOptions load;
+  load.registry = &registry;
+  load.read_file = reader_for(path);
+  if (kind == text::DocumentKind::Graph) {
+    return text::load_graph(json, load);
+  }
+  if (kind != text::DocumentKind::RunPlan) {
+    return fe::invalid_argument_error("'" + path.string() +
+                                      "': replay takes a graph or run plan document, not a " +
+                                      std::string(text::document_kind_name(kind)) + " document");
+  }
+  FE_ASSIGN_OR_RETURN(const fe::RunPlan plan, text::load_run_plan(json, load));
+  const fe::PhasePlan* phase = plan.phase(fe::PhaseKind::Main);
+  if (phase == nullptr) {
+    phase = plan.phase(plan.phases().front());
+  }
+  return phase->graph;
+}
+
+template <typename T>
+std::optional<T> parse_number(const std::string& text) {
+  T value{};
+  const char* end = text.data() + text.size();
+  const std::from_chars_result parsed = std::from_chars(text.data(), end, value);
+  if (text.empty() || parsed.ec != std::errc() || parsed.ptr != end) {
+    return std::nullopt;
+  }
+  return value;
+}
+
+// "<n>" (channel ID), "<node>.<port>" or "input:<name>.out" (the recorded producer port).
+fe::Result<std::uint32_t> parse_channel(const rec::RecordingInfo& info, const std::string& spec) {
+  if (const std::optional<std::uint32_t> id = parse_number<std::uint32_t>(spec)) {
+    if (info.channel(*id) == nullptr) {
+      return fe::not_found_error("--inject: the recording has no channel " + spec);
+    }
+    return *id;
+  }
+  std::vector<std::uint32_t> matches;
+  for (const rec::RecordedChannel& channel : info.channels) {
+    if (channel.from_node + "." + channel.from_port == spec) {
+      matches.push_back(channel.id);
+    }
+  }
+  if (matches.empty()) {
+    return fe::not_found_error("--inject: no recorded channel was emitted by '" + spec + "'");
+  }
+  if (matches.size() > 1) {
+    std::string ids;
+    for (const std::uint32_t id : matches) {
+      ids += (ids.empty() ? "" : ", ") + std::to_string(id);
+    }
+    return fe::invalid_argument_error("--inject: '" + spec + "' names channels " + ids +
+                                      "; give the channel ID");
+  }
+  return matches.front();
+}
+
+// --inject <channel>[=<node>.<port>].
+fe::Result<rec::ReplayInjection> parse_injection(const rec::RecordingInfo& info,
+                                                 const std::string& spec) {
+  const std::size_t equals = spec.find('=');
+  rec::ReplayInjection injection;
+  FE_ASSIGN_OR_RETURN(injection.channel, parse_channel(info, spec.substr(0, equals)));
+  if (equals != std::string::npos) {
+    const std::string target = spec.substr(equals + 1);
+    const std::size_t dot = target.rfind('.');
+    if (dot == std::string::npos || dot == 0 || dot + 1 == target.size()) {
+      return fe::invalid_argument_error("--inject: target '" + target + "' is not <node>.<port>");
+    }
+    injection.node = target.substr(0, dot);
+    injection.port = target.substr(dot + 1);
+  }
+  return injection;
+}
+
+// --time-mode, --speed / --fast into `options`; false with a usage message on error.
+bool parse_pacing(const Args& args, rec::ReplayOptions& options, std::string& error) {
+  const std::string mode = args.option("--time-mode");
+  if (mode.empty()) {
+    options.time_mode = args.options.count("--compare") != 0
+                            ? rec::ReplayTimeMode::DeterministicStep
+                            : rec::ReplayTimeMode::OriginalEventTime;
+  } else if (mode == "original") {
+    options.time_mode = rec::ReplayTimeMode::OriginalEventTime;
+  } else if (mode == "remap") {
+    options.time_mode = rec::ReplayTimeMode::RemapToNow;
+  } else if (mode == "virtual") {
+    options.time_mode = rec::ReplayTimeMode::VirtualClock;
+  } else if (mode == "deterministic") {
+    options.time_mode = rec::ReplayTimeMode::DeterministicStep;
+  } else {
+    error = "--time-mode must be original, remap, virtual or deterministic";
+    return false;
+  }
+  const bool fast = args.flags.count("--fast") != 0;
+  const std::string speed = args.option("--speed");
+  if (fast && !speed.empty()) {
+    error = "--speed and --fast exclude each other";
+    return false;
+  }
+  if (fast) {
+    options.speed = 0.0;
+  } else if (!speed.empty()) {
+    std::istringstream in(speed);
+    in.imbue(std::locale::classic());
+    double factor = 0.0;
+    if (!(in >> factor) || !in.eof() || !(factor > 0.0) || factor > 1e9) {
+      error = "--speed must be a factor > 0 (use --fast for no pacing)";
+      return false;
+    }
+    options.speed = factor;
+  }
+  return true;
+}
+
+// The replay options from the command line; a usage message on error.
+std::optional<rec::ReplayOptions> replay_options(const Args& args, const rec::RecordingInfo& info,
+                                                 std::string& error) {
+  rec::ReplayOptions options;
+  if (!parse_pacing(args, options, error)) {
+    return std::nullopt;
+  }
+  for (const auto& [name, field] :
+       {std::pair<const char*, std::int64_t*>{"--from", &options.from_time_ns},
+        std::pair<const char*, std::int64_t*>{"--to", &options.to_time_ns}}) {
+    const std::string value = args.option(name);
+    if (value.empty()) {
+      continue;
+    }
+    const std::optional<std::int64_t> parsed = parse_number<std::int64_t>(value);
+    if (!parsed.has_value()) {
+      error = std::string(name) + " must be a record time in nanoseconds";
+      return std::nullopt;
+    }
+    *field = *parsed;
+  }
+  const std::string loop = args.option("--loop");
+  if (!loop.empty()) {
+    const std::optional<std::uint32_t> passes = parse_number<std::uint32_t>(loop);
+    if (!passes.has_value()) {
+      error = "--loop must be a number of passes (0 = until interrupted)";
+      return std::nullopt;
+    }
+    options.loops = *passes;
+  }
+  for (const std::string& spec : args.injections) {
+    fe::Result<rec::ReplayInjection> injection = parse_injection(info, spec);
+    if (!injection.ok()) {
+      error = injection.status().message();
+      return std::nullopt;
+    }
+    options.injections.push_back(*injection);
+  }
+  options.allow_side_effects = args.flags.count("--allow-side-effects") != 0;
+  return options;
+}
+
+std::string hex(std::uint64_t value) {
+  std::ostringstream out;
+  out << std::hex;
+  out.width(16);
+  out.fill('0');
+  out << value;
+  return out.str();
+}
+
+text::JsonValue digest_json(const rec::PacketDigest& digest) {
+  text::JsonValue out = text::JsonValue::object();
+  out.set("packets", text::JsonValue::unsigned_integer(digest.packets));
+  out.set("digest", text::JsonValue::string(hex(digest.hash)));
+  return out;
+}
+
+text::JsonValue replay_info_json(const rec::ReplayInfo& info) {
+  text::JsonValue out = text::JsonValue::object();
+  out.set("graph", text::JsonValue::string(info.graph.name()));
+  text::JsonValue injections = text::JsonValue::array();
+  for (const rec::ReplayInjectionInfo& injection : info.injections) {
+    text::JsonValue item = text::JsonValue::object();
+    item.set("channel", text::JsonValue::unsigned_integer(injection.channel));
+    std::vector<std::string> targets;
+    targets.reserve(injection.targets.size());
+    for (const fe::InputPortRef& target : injection.targets) {
+      targets.push_back(target.node + "." + target.port);
+    }
+    item.set("targets", strings_json(targets));
+    item.set("outputs", strings_json(injection.outputs));
+    injections.push_back(std::move(item));
+  }
+  out.set("injections", std::move(injections));
+  out.set("removedNodes", strings_json(info.removed_nodes));
+  out.set("stubbedNodes", strings_json(info.stubbed_nodes));
+  out.set("truncatedRecording", text::JsonValue::boolean(info.truncated));
+  return out;
+}
+
+void print_replay_info(const rec::RecordingInfo& recording, const rec::ReplayInfo& info) {
+  std::cout << "graph: " << text::printable(info.graph.name()) << "\n";
+  for (const rec::ReplayInjectionInfo& injection : info.injections) {
+    const rec::RecordedChannel* channel = recording.channel(injection.channel);
+    std::vector<std::string> targets;
+    targets.reserve(injection.targets.size() + injection.outputs.size());
+    for (const fe::InputPortRef& target : injection.targets) {
+      targets.push_back(target.node + "." + target.port);
+    }
+    for (const std::string& output : injection.outputs) {
+      targets.push_back("output:" + output);
+    }
+    std::cout << "inject: channel " << injection.channel << " ("
+              << text::printable(channel->from_node + "." + channel->from_port) << ") -> "
+              << text::printable(join(targets)) << "\n";
+  }
+  std::cout << "removed nodes: "
+            << (info.removed_nodes.empty() ? "none" : text::printable(join(info.removed_nodes)))
+            << "\n"
+            << "stubbed nodes (side effects): "
+            << (info.stubbed_nodes.empty() ? "none" : text::printable(join(info.stubbed_nodes)))
+            << "\n";
+  if (info.truncated) {
+    std::cout << "note: the recording is truncated; replayed up to its last complete record\n";
+  }
+}
+
+// Sum of the node latency percentiles (a coarse whole-graph figure).
+std::uint64_t latency_sum(const std::vector<fe::NodeMetrics>& nodes, bool p99) {
+  std::uint64_t sum = 0;
+  for (const fe::NodeMetrics& node : nodes) {
+    sum += p99 ? node.latency.p99_ns : node.latency.p50_ns;
+  }
+  return sum;
+}
+
+text::JsonValue replay_result_json(const rec::ReplayResult& result) {
+  text::JsonValue out = text::JsonValue::object();
+  out.set("status", text::JsonValue::string(result.status.to_string()));
+  out.set("runState", text::JsonValue::string(std::string(fe::run_state_name(result.run.state))));
+  out.set("packets", text::JsonValue::unsigned_integer(result.progress.packets));
+  out.set("watermarks", text::JsonValue::unsigned_integer(result.progress.watermarks));
+  out.set("passes", text::JsonValue::unsigned_integer(result.progress.pass));
+  text::JsonValue outputs = text::JsonValue::object();
+  for (const rec::ReplayOutput& output : result.outputs) {
+    outputs.set(output.name, digest_json(output.digest));
+  }
+  out.set("outputs", std::move(outputs));
+  out.set("latencyP50SumNs", text::JsonValue::unsigned_integer(latency_sum(result.nodes, false)));
+  out.set("latencyP99SumNs", text::JsonValue::unsigned_integer(latency_sum(result.nodes, true)));
+  out.set("payloadCopies", text::JsonValue::unsigned_integer(result.copies.copies));
+  return out;
+}
+
+void print_replay_result(const rec::ReplayResult& result) {
+  std::cout << "outcome: " << fe::run_state_name(result.run.state) << "\n";
+  if (!result.status.ok()) {
+    std::cout << "status: " << text::printable(result.status.to_string()) << "\n";
+  }
+  std::cout << "replayed: " << result.progress.packets << " packets, " << result.progress.watermarks
+            << " watermarks, " << result.progress.pass
+            << (result.progress.pass == 1 ? " pass\n" : " passes\n");
+  for (const rec::ReplayOutput& output : result.outputs) {
+    std::cout << "output " << text::printable(output.name) << ": " << output.digest.packets
+              << " packets, digest " << hex(output.digest.hash) << "\n";
+  }
+}
+
+// --compare: the same recording into a second graph revision (FR-REPLAY-004).
+int replay_compare(const Args& args, const rec::RecordingReader& reader,
+                   const fe::GraphRevision& base, const rec::ReplayOptions& options,
+                   const fe::EngineOptions& engine, const fe::NodeRegistry& registry) {
+  const std::string path = args.option("--compare");
+  fe::Result<fe::GraphRevision> candidate = load_replay_graph(path, registry);
+  if (!candidate.ok()) {
+    std::cerr << path << ": " << text::printable(candidate.status().to_string()) << "\n";
+    return kFailed;
+  }
+  fe::Result<rec::ReplayComparison> comparison =
+      rec::compare_replays(reader, base, *candidate, options, engine);
+  if (!comparison.ok()) {
+    std::cerr << "replay: " << text::printable(comparison.status().to_string()) << "\n";
+    return kFailed;
+  }
+  if (args.json()) {
+    text::JsonValue out = text::JsonValue::object();
+    out.set("recording", text::JsonValue::string(args.positional[0]));
+    out.set("timeMode",
+            text::JsonValue::string(std::string(rec::replay_time_mode_name(options.time_mode))));
+    out.set("equal", text::JsonValue::boolean(comparison->equal));
+    text::JsonValue outputs = text::JsonValue::array();
+    for (const rec::OutputComparison& output : comparison->outputs) {
+      text::JsonValue item = text::JsonValue::object();
+      item.set("name", text::JsonValue::string(output.name));
+      item.set("equal", text::JsonValue::boolean(output.equal));
+      item.set("base", output.in_base ? digest_json(output.base) : text::JsonValue());
+      item.set("candidate",
+               output.in_candidate ? digest_json(output.candidate) : text::JsonValue());
+      outputs.push_back(std::move(item));
+    }
+    out.set("outputs", std::move(outputs));
+    out.set("base", replay_result_json(comparison->base));
+    out.set("candidate", replay_result_json(comparison->candidate));
+    print_json(out);
+    return comparison->equal ? kOk : kFailed;
+  }
+  std::cout << "compare: " << text::printable(args.positional[1]) << " vs " << text::printable(path)
+            << " (" << rec::replay_time_mode_name(options.time_mode) << ")\n";
+  for (const rec::OutputComparison& output : comparison->outputs) {
+    std::cout << "output " << text::printable(output.name) << ": ";
+    if (!output.in_base || !output.in_candidate) {
+      std::cout << "only in " << (output.in_base ? "base" : "candidate") << "\n";
+    } else if (output.equal) {
+      std::cout << "equal (" << output.base.packets << " packets, digest " << hex(output.base.hash)
+                << ")\n";
+    } else {
+      std::cout << "differs: base " << output.base.packets << " packets, digest "
+                << hex(output.base.hash) << "; candidate " << output.candidate.packets
+                << " packets, digest " << hex(output.candidate.hash) << "\n";
+    }
+  }
+  std::cout << "latency p50/p99 summed over nodes: base "
+            << latency_sum(comparison->base.nodes, false) << "/"
+            << latency_sum(comparison->base.nodes, true) << " ns, candidate "
+            << latency_sum(comparison->candidate.nodes, false) << "/"
+            << latency_sum(comparison->candidate.nodes, true) << " ns\n"
+            << "payload copies: base " << comparison->base.copies.copies << ", candidate "
+            << comparison->candidate.copies.copies << "\n"
+            << "result: outputs " << (comparison->equal ? "equal" : "differ") << "\n";
+  return comparison->equal ? kOk : kFailed;
+}
+
+int cmd_replay(const Args& args, const fe::NodeRegistry& registry) {
+  if (args.positional.size() != 2) {
+    return usage_error("usage: flowengine replay <recording> <graph-or-runplan.json> [options]");
+  }
+  std::string error;
+  const std::optional<Inputs> inputs = load_inputs(args, error);
+  if (!inputs.has_value()) {
+    return input_error(error);
+  }
+  fe::Result<std::unique_ptr<rec::RecordingReader>> reader =
+      rec::RecordingReader::open(args.positional[0]);
+  if (!reader.ok()) {
+    std::cerr << "flowengine: " << text::printable(reader.status().to_string()) << "\n";
+    return reader.status().code() == fe::StatusCode::NotFound ? kUsage : kFailed;
+  }
+  const rec::RecordingInfo& recording = (*reader)->info();
+  std::optional<rec::ReplayOptions> options = replay_options(args, recording, error);
+  if (!options.has_value()) {
+    return usage_error(error);
+  }
+  fe::Result<fe::GraphRevision> graph = load_replay_graph(args.positional[1], registry);
+  if (!graph.ok()) {
+    std::cerr << args.positional[1] << ": " << text::printable(graph.status().to_string()) << "\n";
+    return kFailed;
+  }
+  fe::EngineOptions engine_options;
+  if (inputs->deployment.has_value()) {
+    engine_options.domains = inputs->deployment->domains;
+    engine_options.default_domain_workers = inputs->deployment->default_domain_workers;
+    options->instance.deployment = inputs->deployment->profile;
+  }
+  if (inputs->run_config.has_value()) {
+    options->instance.run_config = inputs->run_config->params;
+  }
+  const std::string compare = args.option("--compare");
+  if (!compare.empty()) {
+    return replay_compare(args, **reader, *graph, *options, engine_options, registry);
+  }
+  // Its own counter: the global one also counts the reader's payload restores.
+  fe::CopyStats copies;
+  engine_options.hooks.copy_stats = &copies;
+  fe::Result<std::unique_ptr<fe::Engine>> engine = fe::Engine::create(std::move(engine_options));
+  if (!engine.ok()) {
+    std::cerr << "engine: " << text::printable(engine.status().to_string()) << "\n";
+    return kFailed;
+  }
+  fe::Result<std::unique_ptr<rec::Replay>> replay =
+      rec::Replay::create(**reader, **engine, *graph, *options);
+  if (!replay.ok()) {
+    std::cerr << "replay: " << text::printable(replay.status().to_string()) << "\n";
+    return kFailed;
+  }
+  const fe::Status started = (*replay)->start();
+  fe::Result<rec::ReplayResult> result =
+      started.ok() ? (*replay)->wait() : fe::Result<rec::ReplayResult>(started);
+  if (!result.ok()) {
+    std::cerr << "replay: " << text::printable(result.status().to_string()) << "\n";
+    return kFailed;
+  }
+  if (args.json()) {
+    text::JsonValue out = replay_info_json((*replay)->info());
+    out.set("recording", text::JsonValue::string(args.positional[0]));
+    out.set("timeMode",
+            text::JsonValue::string(std::string(rec::replay_time_mode_name(options->time_mode))));
+    out.set("result", replay_result_json(*result));
+    print_json(out);
+  } else {
+    std::cout << "replay: " << text::printable(args.positional[0]) << " ("
+              << rec::replay_time_mode_name(options->time_mode) << ")\n";
+    print_replay_info(recording, (*replay)->info());
+    print_replay_result(*result);
+  }
+  return result->status.ok() ? kOk : kFailed;
+}
 #endif
 
 // ---- types, capabilities ----
@@ -1063,6 +1511,13 @@ int run(int argc, char** argv) {
 #ifdef FE_CLI_RECORDING
   if (command == "recording") {
     return cmd_recording(*args);
+  }
+  if (command == "replay") {
+    return cmd_replay(*args, registry);
+  }
+#else
+  if (command == "replay") {
+    return usage_error("this flowengine was built without recording (FE_WITH_RECORDING=OFF)");
   }
 #endif
   if (command == "capabilities") {

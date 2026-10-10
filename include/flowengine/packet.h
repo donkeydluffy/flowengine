@@ -133,6 +133,14 @@ class Packet {
   std::vector<BufferView> payloads_;
 };
 
+// Content hash of a packet (64-bit FNV-1a), for comparing the results of two runs (replay
+// version comparison, node tests): the header's stream key, sequence, event time, schema ID
+// and version and flags (without Replay), the metadata in insertion order and the payload
+// bytes. Fields the engine stamps per run (packet and run IDs, graph revision, phase, Config
+// and Membership Epochs, ingest time, trace context) are left out, so the same data produced
+// by two runs or two graph revisions hashes the same. Stable across platforms.
+std::uint64_t packet_hash(const Packet& packet) noexcept;
+
 // ---- Control packets (FR-QUEUE-005) ----
 //
 // A control packet carries no payload and exactly one of the flags Watermark, EndOfStream or

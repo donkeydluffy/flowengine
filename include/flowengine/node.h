@@ -210,6 +210,22 @@ enum class StateKind : std::uint8_t {
   FinalizeCache = 5,
 };
 
+// External effects of a node type's work (FR-REPLAY-005). Replay
+// (flowengine/recording/replay.h) replaces nodes that declare one with inert stubs unless it
+// is explicitly authorized; nothing else in the engine treats them differently.
+enum class SideEffect : std::uint8_t {
+  // Effects stay inside the graph (outputs, state, artifacts).
+  None = 0,
+  // Writes to or commands a real device (actuators, cameras, PLCs).
+  DeviceWrite = 1,
+  // Delivers results to production systems (databases, message buses, files others read).
+  ProductionSink = 2,
+  // Performs actions that cannot be undone (including through its operations).
+  Irreversible = 3,
+};
+
+std::string_view side_effect_name(SideEffect effect) noexcept;
+
 // Static description of a node type (FR-NODE-001).
 struct NodeDescriptor {
   static constexpr std::size_t kNoPort = static_cast<std::size_t>(-1);
@@ -250,6 +266,9 @@ struct NodeDescriptor {
   std::vector<StateMigrator> state_migrators;
   // Delivery guarantee after a restore (FR-STATE-011).
   RecoveryCapability recovery = RecoveryCapability::None;
+  // External effects of process(), flush() and the operations (FR-REPLAY-005). After
+  // `recovery`, so aggregate initializers of the fields above keep their meaning.
+  SideEffect side_effect = SideEffect::None;
 
   // Index of the port with `id`, or kNoPort.
   std::size_t input_index(std::string_view id) const noexcept;
