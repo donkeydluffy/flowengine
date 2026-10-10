@@ -127,7 +127,7 @@ struct ReplayOptions {
   // channel is rejected by create() and a packet that lost payloads fails the replay.
   bool allow_partial_packets = false;
   // Options of the replayed graph's instance (deployment, run config, state store and
-  // restore).
+  // restore). Deployment and Run Config entries of removed nodes are ignored.
   InstanceOptions instance;
   // Graph output packets kept per output in ReplayResult (0 = only digested).
   std::size_t max_output_packets = 0;
@@ -232,7 +232,9 @@ struct ReplayResult {
   std::vector<ReplayOutput> outputs;
   // Node metrics (latency, activations) after the run, in graph order.
   std::vector<NodeMetrics> nodes;
-  // Payload copies counted by the engine's CopyStats during the replay.
+  // Payload copies counted by the engine's CopyStats (RuntimeHooks::copy_stats) during the
+  // replay. With the default global counter this includes the reader's payload restores
+  // (ReaderOptions::pool): give the engine its own counter to count the graph's copies only.
   CopyStatsSnapshot copies;
   ReplayProgress progress;
 

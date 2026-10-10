@@ -98,7 +98,13 @@ class ReplayCore {
     for (const GraphPortBinding& output : info_->graph.outputs()) {
       outputs_[output.name].name = output.name;
     }
-    FE_ASSIGN_OR_RETURN(instance_, engine_.instantiate(info_->graph, options_.instance));
+    // Overrides of removed nodes no longer apply.
+    InstanceOptions instance = options_.instance;
+    for (const std::string& removed : info_->removed_nodes) {
+      instance.deployment.params.erase(removed);
+      instance.run_config.erase(removed);
+    }
+    FE_ASSIGN_OR_RETURN(instance_, engine_.instantiate(info_->graph, std::move(instance)));
     return {};
   }
 

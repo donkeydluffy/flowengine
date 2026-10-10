@@ -354,6 +354,7 @@ class FileSink final : public Node {
     in.fan_in = FanIn::Merge;
     d.inputs.push_back(in);
     d.may_block = true;
+    d.side_effect = SideEffect::ProductionSink;  // replay stubs it unless allowed
     ParamSpec path;
     path.id = "path";
     path.type = ParamType::String;
