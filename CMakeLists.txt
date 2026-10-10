@@ -182,6 +182,8 @@ if(FE_WITH_RECORDING)
     src/recording/format.cpp
     src/recording/reader.cpp
     src/recording/recorder.cpp
+    src/recording/replay.cpp
+    src/recording/replay_graph.cpp
     src/recording/storage.cpp
     src/recording/writer.cpp
     src/platform/build_info.cpp
