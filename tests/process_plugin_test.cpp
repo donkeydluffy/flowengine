@@ -505,7 +505,11 @@ TEST_CASE("The handshake rejects incompatible hosts and libraries") {
     fe::ProcessPluginOptions allowlist = fe_test::process_options();
     allowlist.loader.sha256_allowlist = std::vector<std::string>{};
     const auto denied = loader.load(FE_TEST_PLUGIN_PATH, allowlist);
-    CHECK(denied.status().code() == fe::StatusCode::PermissionDenied);
+    // Without a platform SHA-256 (e.g. no AF_ALG in a container) the allowlist refuses
+    // every load with Unimplemented, as in process.
+    CHECK(denied.status().code() == (fe::sha256_file(FE_TEST_PLUGIN_PATH).ok()
+                                         ? fe::StatusCode::PermissionDenied
+                                         : fe::StatusCode::Unimplemented));
     fe::ProcessPluginOptions safe = fe_test::process_options();
     safe.loader.allow_dynamic_loading = false;
     CHECK(loader.load(FE_TEST_PLUGIN_PATH, safe).status().code() ==
