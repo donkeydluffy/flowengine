@@ -14,6 +14,9 @@ enum class CopyReason : std::uint8_t {
   Explicit = 1,
   // A payload spilled to disk by a SpillToDisk edge was restored into a new buffer.
   Spill = 2,
+  // A payload crossed a process boundary by copy (process plugins, FR-IPC-002): written to
+  // or read from the IPC channel of a plugin host process.
+  Ipc = 3,
 };
 
 struct CopyStatsSnapshot {
@@ -22,6 +25,7 @@ struct CopyStatsSnapshot {
   std::uint64_t cow_copies = 0;
   std::uint64_t explicit_copies = 0;
   std::uint64_t spill_copies = 0;
+  std::uint64_t ipc_copies = 0;
 };
 
 // Thread-safe counter of payload copies. Every engine code path that copies payload bytes
@@ -46,6 +50,7 @@ class CopyStats {
   std::atomic<std::uint64_t> cow_copies_{0};
   std::atomic<std::uint64_t> explicit_copies_{0};
   std::atomic<std::uint64_t> spill_copies_{0};
+  std::atomic<std::uint64_t> ipc_copies_{0};
 };
 
 // Process-wide default counter.
