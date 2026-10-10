@@ -19,7 +19,11 @@ Milestone A (this release) covers:
 - the optional `fe_text` module: JSON documents, static validation, compile report and
   semantic diff, and the `flowengine` CLI;
 - the optional `fe_plugins` module: dynamic library plugins through a versioned pure-C ABI
-  (Windows, macOS, Linux; see [docs/plugin-sdk.md](docs/plugin-sdk.md)).
+  (Windows, macOS, Linux; see [docs/plugin-sdk.md](docs/plugin-sdk.md));
+- the optional `fe_recording` module: recordings ([docs/recording-format.md](docs/recording-format.md))
+  and their replay into a graph with playback control, time modes, mid-graph injection,
+  side-effect isolation and version comparison ([docs/replay.md](docs/replay.md));
+- the Node Test Harness (`node_test_harness.h`) for testing one node type in isolation.
 
 Out of scope for milestone A: dynamic plugins, process/remote nodes, recording/replay, the
 web studio, CPU Restrict/Prefer placement (only Automatic; the capability query reports the
@@ -49,6 +53,7 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 | `FE_WITH_TEXT` | ON | optional `fe_text` module; `fe_core` never depends on it |
 | `FE_BUILD_CLI` | ON when top level and `FE_WITH_TEXT` | the `flowengine` CLI (needs `fe_text`, links the reference nodes) |
 | `FE_WITH_PLUGINS` | ON on Windows, macOS, Linux; OFF on Android, iOS | optional `fe_plugins` module (dynamic library plugins); `fe_core` never depends on it |
+| `FE_WITH_RECORDING` | ON | optional `fe_recording` module (recorder, reader, replay) and the CLI's `run --record`, `recording` and `replay`; `fe_core` never depends on it |
 | `FE_SANITIZE` | empty | `address`, `undefined` or `thread` for all targets |
 | `FE_DEBUG_BUFFER_TRACKING` | OFF | buffer allocation/reference tracking and leak reports |
 | `FE_NO_EXCEPTIONS` | OFF | build the libraries with exceptions disabled |
