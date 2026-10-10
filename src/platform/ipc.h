@@ -33,6 +33,10 @@ class IpcStream {
   // Reads what is available, up to `size` bytes, waiting for at least one; 0 at end of
   // stream. Unavailable on an error or after shutdown().
   Result<std::size_t> read_some(void* data, std::size_t size) const;
+  // Waits up to `timeout_ns` until a read would not block (data or end of stream): true
+  // then, false on timeout. For the readers of a child's output pipes, which must be able to
+  // stop while another process (one the child started) still holds the pipe open.
+  Result<bool> wait_readable(std::int64_t timeout_ns) const;
   // Wakes blocked reads and writes and makes later ones fail; the handle stays open until
   // close() so no other thread can see it reused.
   void shutdown() noexcept;

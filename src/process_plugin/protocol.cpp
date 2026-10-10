@@ -26,6 +26,7 @@
 #include "flowengine/state.h"
 #include "flowengine/status.h"
 
+#include "internal/clock.h"
 #include "internal/packet_codec.h"
 #include "platform/ipc.h"
 
@@ -446,6 +447,13 @@ bool Channel::try_send(const Outgoing& message, Status& status) {
 }
 
 Status Channel::write_locked(const Outgoing& message) {
+  writing_since_.store(detail::monotonic_ns());
+  const Status written = write_frame(message);
+  writing_since_.store(0);
+  return written;
+}
+
+Status Channel::write_frame(const Outgoing& message) {
   ByteWriter frame;
   std::uint64_t payload_size = 0;
   for (const BufferView& view : message.payloads) {
@@ -551,8 +559,9 @@ Status Channel::read_payloads(Incoming& message, const std::vector<std::uint64_t
       FE_RETURN_IF_ERROR(stream_.read_exact(lease.data() + done, n));
       done += n;
     }
-    if (stats_ != nullptr && size > 0) {
-      stats_->record(CopyReason::Ipc, size);
+    if (size > 0) {
+      // Copies into a pool are counted in that pool's CopyStats (flowengine/copy_stats.h).
+      pool.copy_stats().record(CopyReason::Ipc, size);
     }
     message.payloads.push_back(std::move(lease).publish());
   }

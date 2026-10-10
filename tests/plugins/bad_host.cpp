@@ -7,7 +7,10 @@
 //   malformed  answers the first activation with a truncated Reply
 //   badport    emits on an output port the node type does not have
 //   silent     stops answering (and heartbeats) after the handshake
+//   deaf       answers until a run starts, then keeps sending Pongs but stops reading
 //   exit       exits with code 7 on the first request
+//   stray      sends an Emit for its first (non-activation) request before replying
+//   hang       never replies to an activation (but keeps answering heartbeats)
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -90,6 +93,7 @@ int main(int argc, char** argv) {
     return fail("cannot answer");
   }
   if (mode == "silent") {
+    // Never answers; ends when the engine kills it.
     for (;;) {
       std::this_thread::sleep_for(std::chrono::seconds(1));
     }
@@ -115,6 +119,33 @@ int main(int argc, char** argv) {
     std::uint16_t kind = 0;
     in.get(kind);
     const bool activation = kind == static_cast<std::uint16_t>(pp::CallKind::Process);
+    if (mode == "deaf" && kind == static_cast<std::uint16_t>(pp::CallKind::Start)) {
+      pp::Outgoing started;
+      started.type = pp::MessageType::Reply;
+      started.call = message->call;
+      pp::put_status(started.head, fe::Status());
+      static_cast<void>(channel.send(started));
+      // Heartbeats keep coming; nothing is read any more. Ends with the engine.
+      for (;;) {
+        pp::Outgoing pong;
+        pong.type = pp::MessageType::Pong;
+        if (!channel.send(pong).ok()) {
+          return 0;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+    }
+    if (mode == "stray") {
+      pp::Outgoing emit;
+      emit.type = pp::MessageType::Emit;
+      emit.call = message->call;
+      emit.head.put(std::uint64_t{0});
+      pp::put_packet(emit, fe::Packet());
+      static_cast<void>(channel.send(emit));
+    }
+    if (activation && mode == "hang") {
+      continue;
+    }
     if (mode == "exit") {
       std::_Exit(7);
     }

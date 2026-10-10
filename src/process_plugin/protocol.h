@@ -24,11 +24,13 @@
 // call ID unique per connection) and the host answers each with Reply. While a Process or
 // Flush request runs the host sends Emit (credit-based: at most the negotiated window of
 // unacknowledged payload bytes per call; the engine acknowledges with EmitAck after the
-// packet reached the engine), Log, SourceDone and Position under that call's ID. Ping/Pong
+// packet reached the engine), Log, SourceDone and Position under that call's ID. Credits
+// are frame_cost() units (head, payload and a per-payload charge). Ping/Pong
 // carry heartbeats both ways; Cancel asks the host to cancel an instance's work; Shutdown
 // ends the host.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -126,6 +128,15 @@ struct Outgoing {
   std::vector<BufferView> payloads;
 };
 
+// What a frame costs the receiver's per-call credit: head bytes (with the payload length
+// table), payload bytes, and a fixed charge per payload buffer (zero-length payloads still
+// take a buffer). The host's Emit credit and the engine's acknowledgements use it.
+inline constexpr std::uint64_t kPayloadCharge = 4096;
+inline std::uint64_t frame_cost(std::uint64_t head_bytes, std::uint64_t payload_bytes,
+                                std::uint64_t payloads) noexcept {
+  return head_bytes + payload_bytes + (payloads * kPayloadCharge);
+}
+
 // ResourceExhausted when `message` would exceed `limits` (its head with the payload length
 // table, or its payload bytes): the peer would refuse the frame as a protocol violation.
 Status check_limits(const Outgoing& message, const FrameLimits& limits);
@@ -144,12 +155,16 @@ struct Incoming {
   detail::ByteReader reader() const noexcept {
     return {head.data() + fields, head.size() - fields};
   }
+  std::uint64_t cost() const noexcept {
+    return frame_cost(head.size(), payload_bytes, payloads.size());
+  }
 };
 
 // One end of a connection: thread-safe sends, one reader.
 class Channel {
  public:
-  // `chunk_bytes`: payload bytes per write; `stats` counts payload copies (CopyReason::Ipc).
+  // `chunk_bytes`: payload bytes per write; `stats` counts the payloads sent
+  // (CopyReason::Ipc). Received payloads count in the receiving pool's CopyStats.
   Channel(platform::IpcStream stream, std::size_t chunk_bytes, CopyStats* stats) noexcept;
 
   // Writes `message` as one frame. Unavailable once the stream failed or was shut down.
@@ -164,9 +179,13 @@ class Channel {
   // Wakes a blocked reader and writers; later calls fail.
   void shutdown() noexcept;
   void set_chunk_bytes(std::size_t bytes) noexcept;
+  // Monotonic time a frame write started and has not finished; 0 while no write is under
+  // way. A peer that stops reading leaves it set.
+  std::int64_t writing_since() const noexcept { return writing_since_.load(); }
 
  private:
   Status write_locked(const Outgoing& message);
+  Status write_frame(const Outgoing& message);
   // The payloads of a frame whose head was read, into buffers of `pool`.
   Status read_payloads(Incoming& message, const std::vector<std::uint64_t>& lengths,
                        const BufferPool& pool);
@@ -175,6 +194,7 @@ class Channel {
   std::mutex send_mutex_;
   std::size_t chunk_bytes_;
   CopyStats* stats_;
+  std::atomic<std::int64_t> writing_since_{0};
 };
 
 // ---- Field codecs (all decoders return false on malformed input) ----
@@ -236,7 +256,7 @@ struct Hello {
   std::vector<std::string> allowlist;
   bool require_matching_build_mode = true;
   // Limits of every later frame (head and payload bytes), payload bytes per write, and
-  // unacknowledged Emit payload bytes per call.
+  // unacknowledged Emit cost (frame_cost()) per call.
   std::uint64_t max_message_bytes = 0;
   std::uint64_t chunk_bytes = 0;
   std::uint64_t emit_window = 0;

@@ -1508,7 +1508,10 @@ int run(int argc, char** argv) {
   }
 #endif
 #ifdef FE_CLI_WITH_PROCESS_PLUGINS
-  // After the dynamic loader: its hosts stop before those libraries could be unloaded.
+  // Declared after the registry, like the dynamic loader: it unregisters its types first.
+  if (args->process_plugins.empty() && !args->option("--plugin-host").empty()) {
+    return usage_error("--plugin-host needs --process-plugin");
+  }
   fe::ProcessPluginLoader process_loader(registry);
   for (const std::string& path : args->process_plugins) {
     fe::ProcessPluginOptions options;

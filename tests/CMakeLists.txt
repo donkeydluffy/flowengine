@@ -252,6 +252,8 @@ if(TARGET fe_cli)
     fe_add_cli_test(process_plugin_bad_host 2
                     "types|${fe_process_args}|--plugin-host|no_such_plugin_host"
                     EXPECT "NotFound: plugin host executable 'no_such_plugin_host' does not exist")
+    fe_add_cli_test(process_plugin_host_alone 2 "types|--plugin-host|flowengine-plugin-host"
+                    EXPECT "--plugin-host needs --process-plugin")
     fe_add_cli_test(capabilities_process_plugins 0 "capabilities"
                     EXPECT "process plugins: supported")
     set_tests_properties(cli_process_plugin_types cli_process_plugin_run PROPERTIES TIMEOUT 120)

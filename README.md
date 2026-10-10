@@ -39,7 +39,7 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 |---|---|
 | `include/flowengine/` | public C++ API (`flowengine.h` is the core umbrella header) |
 | `include/flowengine/text/` | `fe_text` API: `json.h`, `documents.h`, `validation.h`, `diff.h` |
-| `include/flowengine/plugin/` | the plugin C ABI (`abi.h`); `plugin_loader.h` and `plugin_sdk.h` are the host and plugin-author C++ sides, `process_plugin.h` runs plugins out of process |
+| `include/flowengine/plugin/` | the plugin C ABI (`abi.h`); `include/flowengine/plugin_loader.h` and `plugin_sdk.h` are the host and plugin-author C++ sides, `include/flowengine/process_plugin.h` runs plugins out of process |
 | `src/` | `fe_core` implementation; `src/text/` is `fe_text`, `src/plugin/` is `fe_plugins`, `src/process_plugin/` is `fe_process_plugins`, `src/reference/` the reference nodes |
 | `tools/cli/` | the `flowengine` command-line tool |
 | `tools/plugin_host/` | `flowengine-plugin-host`, the process that runs a process plugin |

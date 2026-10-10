@@ -62,6 +62,10 @@ const char* signal_name(int signal) noexcept {
 
 // A pipe whose ends are not inherited (posix_spawn's dup2 gives the child its copy).
 bool make_pipe(std::array<int, 2>& fds) noexcept {
+#ifdef __linux__
+  // Atomic: a process spawned concurrently by another thread cannot inherit the ends.
+  return pipe2(fds.data(), O_CLOEXEC) == 0;
+#else
   if (pipe(fds.data()) != 0) {
     return false;
   }
@@ -69,6 +73,7 @@ bool make_pipe(std::array<int, 2>& fds) noexcept {
     fcntl(fd, F_SETFD, FD_CLOEXEC);  // NOLINT(cppcoreguidelines-pro-type-vararg): fcntl API
   }
   return true;
+#endif
 }
 
 void close_fd(int& fd) noexcept {

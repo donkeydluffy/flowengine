@@ -172,6 +172,20 @@ Result<std::size_t> IpcStream::read_some(void* data, std::size_t size) const {
   }
 }
 
+Result<bool> IpcStream::wait_readable(std::int64_t timeout_ns) const {
+  pollfd waiting{static_cast<int>(handle_), POLLIN, 0};
+  const std::int64_t ms = timeout_ns <= 0 ? 0 : (timeout_ns + 999'999) / 1'000'000;
+  for (;;) {
+    const int ready = poll(&waiting, 1, ms > 0x7fffffff ? 0x7fffffff : static_cast<int>(ms));
+    if (ready >= 0) {
+      return ready > 0;
+    }
+    if (errno != EINTR) {
+      return Status(StatusCode::Unavailable, os_error("poll", errno));
+    }
+  }
+}
+
 Status IpcStream::read_exact(void* data, std::size_t size) const {
   auto* bytes = static_cast<std::uint8_t*>(data);
   while (size > 0) {
@@ -268,7 +282,11 @@ Result<IpcStream> IpcListener::accept(std::int64_t timeout_ns, std::int64_t expe
   }
   int fd = -1;
   while (fd < 0) {
+#ifdef __linux__
+    fd = accept4(static_cast<int>(handle_), nullptr, nullptr, SOCK_CLOEXEC);
+#else
     fd = ::accept(static_cast<int>(handle_), nullptr, nullptr);
+#endif
     if (fd < 0 && errno != EINTR) {
       break;
     }

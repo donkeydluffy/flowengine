@@ -40,6 +40,7 @@ namespace {
 constexpr std::int64_t kShutdownGraceNs = 2'000'000'000;
 constexpr std::int64_t kExitStatusWaitNs = 1'000'000'000;
 constexpr std::int64_t kAcceptSliceNs = 50'000'000;
+constexpr std::int64_t kDrainSliceNs = 100'000'000;
 // Longest host output line kept (longer lines are split).
 constexpr std::size_t kMaxLine = 4096;
 
@@ -208,6 +209,8 @@ Status Connection::handshake(std::int64_t deadline, HelloReply& reply) {
     std::unique_lock lock(done_mutex);
     const std::int64_t left = std::max<std::int64_t>(0, deadline - detail::monotonic_ns());
     if (!done_cv.wait_for(lock, std::chrono::nanoseconds(left), [&] { return done; })) {
+      // Killing the host is not enough when another process holds its end of the stream.
+      channel_->shutdown();
       const std::scoped_lock child_lock(child_mutex_);
       child_.kill();
     }
@@ -287,6 +290,7 @@ Connection::~Connection() {
       static_cast<void>(child_.wait(-1));
     }
   }
+  draining_done_.store(true);
   for (std::thread* thread : {&reader_, &out_, &err_}) {
     if (thread->joinable()) {
       thread->join();
@@ -431,7 +435,9 @@ void Connection::route(Incoming message) {
           violation("malformed Log message");
           return;
         }
-        plugin_.log_line(static_cast<LogLevel>(level), component, text);
+        // The host names its own component under its plugin's, never an engine's.
+        plugin_.log_line(static_cast<LogLevel>(level),
+                         "plugin-host:" + plugin_.name() + "/" + component, text);
         return;
       }
       break;
@@ -444,6 +450,7 @@ void Connection::route(Incoming message) {
       violation(std::string("unexpected ") + message_type_name(message.type) + " message");
       return;
   }
+  const std::uint64_t call_id = message.call;
   std::shared_ptr<PendingCall> call;
   {
     const std::scoped_lock lock(mutex_);
@@ -457,34 +464,61 @@ void Connection::route(Incoming message) {
               std::to_string(message.call));
     return;
   }
+  const MessageType type = message.type;
+  const char* problem = nullptr;
   {
     const std::scoped_lock lock(call->mutex);
-    if (call->replied) {
-      violation(std::string(message_type_name(message.type)) + " after the reply of call " +
-                std::to_string(message.call));
-      return;
-    }
-    const bool activation_only = message.type == MessageType::Emit ||
-                                 message.type == MessageType::SourceDone ||
-                                 message.type == MessageType::Position;
-    if (activation_only && !call->activation) {
-      violation(std::string(message_type_name(message.type)) + " outside of an activation");
-      return;
-    }
-    if (message.type == MessageType::Emit) {
-      // The host may not exceed the window (one larger packet alone).
-      if (call->unacked != 0 && call->unacked + message.payload_bytes > emit_window_) {
-        violation("Emit beyond the credit window of " + std::to_string(emit_window_) + " bytes");
-        return;
-      }
-      call->unacked += message.payload_bytes;
-    }
-    if (message.type == MessageType::Reply) {
-      call->replied = true;
-    }
-    call->inbox.push_back(std::move(message));
+    problem = admit(*call, message);
+  }
+  if (problem != nullptr) {
+    // Outside of the call's lock: dying takes it to fail the call.
+    violation(std::string(message_type_name(type)) + " for call " + std::to_string(call_id) + ": " +
+              problem);
+    return;
   }
   call->ready.notify_all();
+}
+
+// Called with call.mutex held. Queues `message` for the calling thread, or says why the
+// host broke the protocol. Every frame counts against the call's inbox bound, so a host
+// cannot make the engine buffer more than the Emit window plus one largest message per
+// call (NFR-STAB-003).
+const char* Connection::admit(PendingCall& call, Incoming& message) const {
+  if (call.replied) {
+    return "it already replied";
+  }
+  const bool activation_only = message.type == MessageType::Emit ||
+                               message.type == MessageType::SourceDone ||
+                               message.type == MessageType::Position;
+  if (activation_only && !call.activation) {
+    return "not allowed outside of an activation";
+  }
+  if (message.type != MessageType::Emit && !message.payloads.empty()) {
+    return "only Emit carries payloads";
+  }
+  const std::uint64_t cost = message.cost();
+  if (message.type == MessageType::Emit) {
+    // The host may not exceed the window (one larger packet alone).
+    if (call.unacked != 0 && call.unacked + cost > emit_window_) {
+      return "beyond the credit window";
+    }
+    call.unacked += cost;
+  }
+  const std::uint64_t bound = emit_window_ + limits_.max_head + limits_.max_payload;
+  if (call.queued != 0 && call.queued + cost > bound) {
+    if (message.type == MessageType::Log || message.type == MessageType::Position) {
+      // A plugin logging faster than the engine takes its lines loses some, not the run.
+      ++call.dropped_logs;
+      return nullptr;
+    }
+    return "the call's inbox is full";
+  }
+  call.queued += cost;
+  if (message.type == MessageType::Reply) {
+    call.replied = true;
+  }
+  call.inbox.push_back(std::move(message));
+  return nullptr;
 }
 
 void Connection::heartbeat() {
@@ -499,7 +533,18 @@ void Connection::heartbeat() {
     lock.unlock();
     // Silence is checked first and the ping never waits: a frame stuck in a write to a
     // stalled host must not hide the stall (die() then unblocks that write).
-    const std::int64_t silent = detail::monotonic_ns() - last_heard_ns_.load();
+    const std::int64_t now = detail::monotonic_ns();
+    const std::int64_t writing = channel_->writing_since();
+    if (writing != 0 && now - writing > options.heartbeat_timeout_ns) {
+      // A host that stops reading would block every sender forever; dying shuts the
+      // stream down, which ends the stuck write.
+      die(Status(StatusCode::DeadlineExceeded, "plugin host '" + plugin_.name() + "' (pid " +
+                                                   std::to_string(pid_) + ") stopped reading for " +
+                                                   std::to_string((now - writing) / 1'000'000) +
+                                                   " ms and was killed"));
+      return;
+    }
+    const std::int64_t silent = now - last_heard_ns_.load();
     if (silent > options.heartbeat_timeout_ns) {
       die(Status(StatusCode::DeadlineExceeded,
                  "plugin host '" + plugin_.name() + "' (pid " + std::to_string(pid_) +
@@ -530,26 +575,46 @@ void Connection::drain(platform::IpcStream& pipe, bool is_stderr) {
     line.clear();
   };
   for (;;) {
-    Result<std::size_t> n = pipe.read_some(buffer.data(), buffer.size());
-    if (!n.ok() || *n == 0) {
+    const std::size_t n = read_output(pipe, buffer);
+    if (n == 0) {
       break;
     }
-    for (std::size_t i = 0; i < *n; ++i) {
+    for (std::size_t i = 0; i < n; ++i) {
       const char c = buffer.at(i);
-      if (c == '\n' || line.size() >= kMaxLine) {
-        if (!line.empty() && line.back() == '\r') {
-          line.pop_back();
-        }
-        emit();
-        if (c == '\n') {
-          continue;
-        }
+      if (c != '\n' && line.size() < kMaxLine) {
+        line.push_back(c);
+        continue;
       }
-      line.push_back(c);
+      if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+      }
+      emit();
+      if (c != '\n') {
+        line.push_back(c);
+      }
     }
   }
   if (!line.empty()) {
     emit();
+  }
+}
+
+std::size_t Connection::read_output(const platform::IpcStream& pipe,
+                                    std::array<char, 4096>& buffer) const {
+  for (;;) {
+    // Polled, so the destructor can end this reader once the host was reaped even when a
+    // process the host started still holds the pipe open.
+    Result<bool> readable = pipe.wait_readable(kDrainSliceNs);
+    if (!readable.ok()) {
+      return 0;
+    }
+    if (*readable) {
+      Result<std::size_t> n = pipe.read_some(buffer.data(), buffer.size());
+      return n.ok() ? *n : 0;
+    }
+    if (draining_done_.load()) {
+      return 0;
+    }
   }
 }
 
@@ -675,6 +740,11 @@ Result<std::shared_ptr<Connection>> Plugin::connection(bool restart) {
              ")",
          Status());
   return started;
+}
+
+bool Plugin::can_restart() const {
+  const std::scoped_lock lock(mutex_);
+  return restarts_ < options_.max_restarts;
 }
 
 std::shared_ptr<Connection> Plugin::current() const {

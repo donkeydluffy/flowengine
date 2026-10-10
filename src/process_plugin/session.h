@@ -9,6 +9,7 @@
 // activation's own thread and the reader never waits for a slow downstream.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -42,8 +43,13 @@ struct PendingCall {
   std::mutex mutex;
   std::condition_variable ready;
   std::deque<Incoming> inbox;
-  // Emit payload bytes received and not acknowledged yet (bounded by the window).
+  // Cost (frame_cost()) of the frames in `inbox`: bounded by the Emit window plus one
+  // largest message, whatever the host sends.
+  std::uint64_t queued = 0;
+  // Cost of the Emits received and not acknowledged yet (bounded by the window).
   std::uint64_t unacked = 0;
+  // Log lines dropped because the inbox was full.
+  std::uint64_t dropped_logs = 0;
   // Process/Flush: Emit, SourceDone and Position are allowed.
   bool activation = false;
   // The Reply arrived (nothing more may come for this call).
@@ -96,7 +102,10 @@ class Connection {
   void reader();
   void heartbeat();
   void drain(platform::IpcStream& pipe, bool is_stderr);
+  // The next output of the host's pipe into `buffer`; 0 at its end or once draining is done.
+  std::size_t read_output(const platform::IpcStream& pipe, std::array<char, 4096>& buffer) const;
   void route(Incoming message);
+  const char* admit(PendingCall& call, Incoming& message) const;
 
   Plugin& plugin_;
   const std::uint32_t generation_;
@@ -122,6 +131,8 @@ class Connection {
   std::thread heartbeat_;
   std::thread out_;
   std::thread err_;
+  // The host was reaped: the output readers stop at the next quiet moment.
+  std::atomic<bool> draining_done_{false};
 };
 
 // A loaded process plugin.
@@ -139,6 +150,8 @@ class Plugin {
   // The live connection. A dead host is restarted when `restart` and the restart budget
   // allows (after the backoff); otherwise Unavailable with why it ended.
   Result<std::shared_ptr<Connection>> connection(bool restart);
+  // Whether a restart is left in the budget.
+  bool can_restart() const;
   // The live connection, if any (never waits for a restart).
   std::shared_ptr<Connection> current() const;
   // Stops the host (unload, destruction).

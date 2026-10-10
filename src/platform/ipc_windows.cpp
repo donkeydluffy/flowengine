@@ -149,6 +149,25 @@ Result<std::size_t> IpcStream::read_some(void* data, std::size_t size) const {
   return static_cast<std::size_t>(read);
 }
 
+Result<bool> IpcStream::wait_readable(std::int64_t timeout_ns) const {
+  // Anonymous pipes have no wait primitive: peek until data, end of stream or timeout.
+  const ULONGLONG deadline =
+      GetTickCount64() + static_cast<ULONGLONG>(timeout_ns <= 0 ? 0 : timeout_ns / 1'000'000);
+  for (;;) {
+    DWORD available = 0;
+    if (!PeekNamedPipe(as_handle(handle_), nullptr, 0, nullptr, &available, nullptr)) {
+      return true;  // broken pipe: the next read reports the end of the stream
+    }
+    if (available > 0) {
+      return true;
+    }
+    if (GetTickCount64() >= deadline) {
+      return false;
+    }
+    Sleep(10);
+  }
+}
+
 Status IpcStream::read_exact(void* data, std::size_t size) const {
   auto* bytes = static_cast<std::uint8_t*>(data);
   while (size > 0) {

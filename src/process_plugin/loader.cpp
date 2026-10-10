@@ -31,6 +31,7 @@
 #include "flowengine/status.h"
 
 #include "internal/capabilities.h"
+#include "internal/clock.h"
 #include "internal/engine_access.h"
 #include "internal/packet_codec.h"
 #include "platform/process.h"
@@ -75,6 +76,8 @@ using detail::ByteWriter;
   detail::set_process_plugins_supported(true);
   return true;
 }();
+
+constexpr std::chrono::milliseconds kCancelPoll{50};
 
 std::atomic<std::uint64_t> next_instance{1};  // NOLINT(*-avoid-non-const-global-variables)
 
@@ -169,6 +172,7 @@ class ProxyNode final : public Node {
   Status start(LifecycleContext& ctx) override {
     remember(ctx);
     bypassed_.store(false);
+    cancelled_at_.store(0);
     {
       const std::scoped_lock lock(remote_mutex_);
       // A new run: a host lost in the previous one may be restarted.
@@ -254,6 +258,10 @@ class ProxyNode final : public Node {
 
   // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
   void on_cancel() noexcept override {
+    // A call still running a grace period after this is ended by killing the host (a
+    // process, unlike in-process plugin code, can be stopped).
+    std::int64_t expected = 0;
+    cancelled_at_.compare_exchange_strong(expected, detail::monotonic_ns());
     const std::shared_ptr<Connection> connection = plugin_->current();
     if (connection != nullptr && generation_.load() == connection->generation()) {
       Outgoing cancel;
@@ -363,9 +371,10 @@ class ProxyNode final : public Node {
     if (!replay) {
       return {};
     }
-    plugin_->log_line(LogLevel::Warn, "plugin-host:" + plugin_->name(),
-                      "re-creating node '" + config_.instance_id +
-                          "' on the restarted host (its state starts over)");
+    plugin_->report(LogLevel::Warn,
+                    "re-creating node '" + config_.instance_id +
+                        "' on the restarted plugin host (its state starts over)",
+                    Status());
     const auto step = [&](bool done, CallKind kind, auto&& fill) -> Status {
       if (!done) {
         return {};
@@ -432,13 +441,16 @@ class ProxyNode final : public Node {
       case PluginFailurePolicy::FailRun:
         return why;
       case PluginFailurePolicy::Restart:
-        if (!in_flight) {
-          return why;  // the restart failed or the budget is used up
+        if (!in_flight || !plugin_->can_restart()) {
+          return why;  // the restart failed or the budget is used up: FailRun
         }
         ctx.log(LogLevel::Error,
                 "activation lost with its plugin host (Restart policy): " + why.message());
         return {};
       case PluginFailurePolicy::Bypass:
+        if (!plugin_->can_restart()) {
+          return why;  // no restart left: FailRun
+        }
         if (!bypassed_.exchange(true)) {
           ctx.log(LogLevel::Error,
                   "plugin host lost; node bypassed until the run ends: " + why.message());
@@ -483,16 +495,31 @@ class ProxyNode final : public Node {
       emit_error = emitted;
     }
     packet.reset();
+    const std::uint64_t cost = message.cost();
     {
       const std::scoped_lock lock(pending.mutex);
-      pending.unacked -= std::min(pending.unacked, message.payload_bytes);
+      pending.unacked -= std::min(pending.unacked, cost);
     }
     Outgoing ack;
     ack.type = MessageType::EmitAck;
     ack.call = message.call;
-    ack.head.put(message.payload_bytes);
+    ack.head.put(cost);
     static_cast<void>(connection.send(ack));
     return true;
+  }
+
+  // The node was cancelled (run cancel, activation or lifecycle timeout) and its call has
+  // not returned within the heartbeat timeout since: the host is killed, which ends the call
+  // per the failure policy. A host that keeps answering heartbeats cannot hold a run.
+  void overdue(Connection& connection) const {
+    const std::int64_t cancelled = cancelled_at_.load();
+    const std::int64_t grace = plugin_->options().heartbeat_timeout_ns;
+    if (cancelled != 0 && detail::monotonic_ns() - cancelled > grace) {
+      connection.die(Status(StatusCode::DeadlineExceeded,
+                            "node '" + config_.instance_id + "' did not return within " +
+                                std::to_string(grace / 1'000'000) +
+                                " ms after it was cancelled; its plugin host was killed"));
+    }
   }
 
   // The host sent a malformed frame for a call: it is killed, the call is lost.
@@ -527,7 +554,12 @@ class ProxyNode final : public Node {
       Incoming message;
       {
         std::unique_lock lock(pending->mutex);
-        pending->ready.wait(lock, [&] { return !pending->inbox.empty() || pending->ended; });
+        while (!pending->ready.wait_for(
+            lock, kCancelPoll, [&] { return !pending->inbox.empty() || pending->ended; })) {
+          lock.unlock();
+          overdue(connection);
+          lock.lock();
+        }
         if (pending->inbox.empty()) {
           answer.status = connection.failure();
           answer.lost = true;
@@ -535,6 +567,7 @@ class ProxyNode final : public Node {
         }
         message = std::move(pending->inbox.front());
         pending->inbox.pop_front();
+        pending->queued -= std::min(pending->queued, message.cost());
       }
       if (message.type == MessageType::Reply) {
         connection.finish(id);
@@ -601,6 +634,8 @@ class ProxyNode final : public Node {
   // Generation of the host the remote instance lives on (0 = none yet).
   std::atomic<std::uint32_t> generation_{0};
   std::atomic<bool> bypassed_{false};
+  // When on_cancel() was first called in this run (0 = not cancelled).
+  std::atomic<std::int64_t> cancelled_at_{0};
 
   // What a re-created instance replays (guarded by remote_mutex_, which also serializes
   // re-creation).
@@ -648,6 +683,7 @@ Status validate_remote(Plugin& plugin, const std::string& type_id, const ParamSe
       }
       message = std::move(pending->inbox.front());
       pending->inbox.pop_front();
+      pending->queued -= std::min(pending->queued, message.cost());
     }
     ByteReader in = message.reader();
     if (message.type == MessageType::Log) {
@@ -747,7 +783,7 @@ Result<ProcessPluginInfo> ProcessPluginLoader::load(const std::string& path,
                   "dynamic plugin loading is disabled (safe mode): '" + path + "'");
   }
   if (options.max_message_bytes < 4096 || options.max_message_bytes > (std::size_t{256} << 20U) ||
-      options.chunk_bytes == 0 || options.max_inflight_bytes == 0 ||
+      options.chunk_bytes < 4096 || options.max_inflight_bytes == 0 ||
       options.heartbeat_interval_ns <= 0 || options.heartbeat_timeout_ns <= 0 ||
       options.start_timeout_ns <= 0 || options.restart_backoff_ns < 0 ||
       options.max_cpu_time_ns < 0) {

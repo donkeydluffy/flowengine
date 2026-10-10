@@ -32,7 +32,9 @@
 // What happens to node instances when their host fails (PluginFailurePolicy):
 //
 //   policy    activation in flight         later calls in the run        host restart
-//   FailRun   fails (Unavailable)          fail (Unavailable)            at the next run's
+//   FailRun   fails with why the host      fail (Unavailable)            at the next run's
+//             ended (Unavailable; DeadlineExceeded for missed heartbeats or a call
+//             overdue after a cancel; DataLoss for a protocol violation)
 //                                                                         start
 //   Restart   lost: returns OK without     run on the restarted host     at once (the next
 //             outputs, logged as Error     (instances re-created fresh:  call), at most
@@ -40,12 +42,15 @@
 //   Bypass    lost: returns OK without     return OK without outputs     at the next run's
 //             outputs, logged as Error     (the node is bypassed)        start
 //
-// A host is restarted at most max_restarts times over the loader's lifetime; after that
-// every policy behaves as FailRun. Restarted instances replay create, configure, prepare,
-// initialize_state (with the records the instance was initialized with), warmup and, during
-// a run, start. Buffers of an activation in flight are released when it ends, whatever the
-// host did. Calls other than activations fail with Unavailable when the host is down,
-// except stop(), abort_freeze() and abort_update(), which succeed (there is nothing left to
+// A host is restarted at most max_restarts times over the loader's lifetime; once none is
+// left every policy behaves as FailRun. A call that has not returned the heartbeat timeout
+// after its node was cancelled (run cancel, activation or lifecycle timeout) ends by
+// killing the host: unlike in-process code, a process can be stopped. Validating
+// parameters (graph builds) may restart a dead host under every policy. Restarted instances replay
+// create, configure, prepare, initialize_state (with the records the instance was initialized
+// with), warmup and, during a run, start. Buffers of an activation in flight are released when it
+// ends, whatever the host did. Calls other than activations fail with Unavailable when the host is
+// down, except stop(), abort_freeze() and abort_update(), which succeed (there is nothing left to
 // undo in a dead host).
 //
 // Not supported out of process: ExternalAsync node types (as for dynamic plugins), and
@@ -101,7 +106,7 @@ struct ProcessPluginOptions {
   // Largest message (head and payload bytes each); the host must accept it. 4 KiB to
   // 256 MiB.
   std::size_t max_message_bytes = std::size_t{64} << 20U;
-  // Payload bytes per write.
+  // Payload bytes per write (>= 4 KiB).
   std::size_t chunk_bytes = std::size_t{256} << 10U;
   // Per node instance: input payload bytes in the host at once, and per activation the
   // emitted payload bytes not yet taken by the engine (a single larger packet still
@@ -117,12 +122,13 @@ struct ProcessPluginOptions {
   // Receives the host's stdout/stderr lines and the loader's process messages; null = the
   // default sink.
   LogSink* log_sink = nullptr;
-  // Counts the payload bytes the engine sends to and receives from the host
-  // (CopyReason::Ipc); null = global_copy_stats().
+  // Counts the payloads the engine sends to the host (CopyReason::Ipc), and those it
+  // receives when receive_pool is invalid; null = global_copy_stats().
   CopyStats* copy_stats = nullptr;
-  // Pool the payloads received from the host are copied into. If invalid, the loader
-  // creates one with lazily allocated size classes up to 256 MiB per payload. A payload the
-  // pool cannot serve ends the host like a protocol violation (the stream cannot continue
+  // Pool the payloads received from the host are copied into; the copies count in its
+  // CopyStats, as for every pool. If invalid, the loader creates one with lazily allocated
+  // size classes up to 256 MiB per payload, counting in copy_stats. A payload the pool
+  // cannot serve ends the host like a protocol violation (the stream cannot continue
   // mid-frame).
   BufferPool receive_pool;
 

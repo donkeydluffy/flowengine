@@ -288,11 +288,15 @@ Status Host::emit(std::uint64_t call, std::size_t port, const PacketRef& packet)
   message.call = call;
   message.head.put(static_cast<std::uint64_t>(port));
   put_packet(message, *packet);
-  std::uint64_t bytes = 0;
-  for (const BufferView& view : message.payloads) {
-    bytes += view.length();
-  }
   FE_RETURN_IF_ERROR(check_limits(message, limits_));
+  std::uint64_t payload = 0;
+  for (const BufferView& view : message.payloads) {
+    payload += view.length();
+  }
+  // The engine counts the same cost when the frame arrives and acknowledges it.
+  const std::uint64_t bytes =
+      frame_cost((message.payloads.size() * sizeof(std::uint64_t)) + message.head.bytes().size(),
+                 payload, message.payloads.size());
   {
     // Bounded: at most the window's bytes are unacknowledged (one larger packet alone).
     std::unique_lock lock(credit->mutex);

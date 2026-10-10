@@ -434,6 +434,61 @@ TEST_CASE("Cancel crosses the boundary") {
   CHECK(std::chrono::steady_clock::now() - before < std::chrono::seconds(20));
 }
 
+TEST_CASE("A host that stops reading is detected even while a write to it blocks") {
+  fe::ProcessPluginOptions options = bad_host_options("deaf");
+  options.max_message_bytes = std::size_t{8} << 20U;
+  fe::NodeRegistry registry;
+  fe::ProcessPluginLoader loader(registry);
+  auto loaded = loader.load(FE_TEST_PLUGIN_PATH, options);
+  REQUIRE(loaded.ok());
+  const fe::BufferPool pool = fe_test::make_pool(std::size_t{4} << 20U, 2);
+  fe::GraphBuilder builder("deaf", registry);
+  builder.add_node("forward", "fe.bad.forward")
+      .add_input("in", {"forward", "in"})
+      .add_output("out", {"forward", "out"});
+  auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(fe_test::build(builder));
+  REQUIRE(instance.ok());
+  // 4 MiB cannot fit in the socket buffer: the write blocks until the host is killed.
+  fe::SingleShotRequest request;
+  fe::Packet packet;
+  REQUIRE(packet.add_payload(fe::BufferView(fe_test::make_filled(pool, 4 << 20U))).ok());
+  request.inputs["in"].push_back(std::move(packet));
+  const auto before = std::chrono::steady_clock::now();
+  const fe::Status status = (*instance)->run_single_shot(std::move(request)).status();
+  INFO(status.to_string());
+  CHECK(status.code() == fe::StatusCode::DeadlineExceeded);
+  CHECK(status.message().find("stopped reading") != std::string::npos);
+  CHECK(std::chrono::steady_clock::now() - before < std::chrono::seconds(20));
+}
+
+TEST_CASE("A call that ignores its cancel ends by killing the host") {
+  fe::NodeRegistry registry;
+  fe::ProcessPluginLoader loader(registry);
+  auto loaded = loader.load(FE_TEST_PLUGIN_PATH, bad_host_options("hang"));
+  REQUIRE(loaded.ok());
+  fe_test::Observed observed;
+  fe_test::SourceSpec spec;
+  fe_test::add_source_type(registry, "t.source", spec, observed);
+  fe::GraphBuilder builder("hang", registry);
+  builder.add_node("source", "t.source")
+      .add_node("forward", "fe.bad.forward")
+      .connect({"source", "out"}, {"forward", "in"});
+  auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(fe_test::build(builder));
+  REQUIRE(instance.ok());
+  REQUIRE((*instance)->start(fe_test::stream_options()).ok());
+  REQUIRE(fe_test::eventually([&] { return observed.emitted.load() >= 1; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const auto before = std::chrono::steady_clock::now();
+  (*instance)->cancel();
+  const fe::RunResult result = fe_test::wait_result(**instance);
+  CHECK(result.status.code() == fe::StatusCode::Cancelled);
+  CHECK(std::chrono::steady_clock::now() - before < std::chrono::seconds(20));
+  CHECK_FALSE(loader.info("fe.bad")->running);
+  CHECK(loader.info("fe.bad")->last_failure.find("after it was cancelled") != std::string::npos);
+}
+
 TEST_CASE("A slow plugin host applies backpressure with bounded buffering") {
   // The remote source produces 64 KiB packets as fast as it can; the engine-side sink takes
   // 2 ms per packet. The bytes received from the host but not yet consumed stay bounded by
@@ -568,6 +623,19 @@ TEST_CASE("A message beyond the negotiated limit is refused before it is sent") 
   CHECK(plugins.loader.info("fe.test")->restarts == 0);
 }
 
+TEST_CASE("A frame not allowed for its call is a protocol violation") {
+  // An Emit while the host creates an instance: the engine's reader must report it without
+  // blocking itself (the call's lock is not held while the host is killed).
+  fe::NodeRegistry registry;
+  fe::ProcessPluginLoader loader(registry);
+  auto loaded = loader.load(FE_TEST_PLUGIN_PATH, bad_host_options("stray"));
+  REQUIRE(loaded.ok());
+  const fe::Status status = run_bad_forward(registry);
+  INFO(status.to_string());
+  CHECK(status.code() == fe::StatusCode::DataLoss);
+  CHECK(status.message().find("not allowed outside of an activation") != std::string::npos);
+}
+
 TEST_CASE("A host that stops answering misses its heartbeats") {
   fe::NodeRegistry registry;
   fe::ProcessPluginLoader loader(registry);
@@ -659,7 +727,17 @@ TEST_CASE("A crashing host: each failure policy, the engine survives, buffers ar
     REQUIRE(instance.ok());
     const auto result = run(**instance, {0, 1, 2, 3, 4});
     CHECK(result.status().code() == fe::StatusCode::Unavailable);
-    CHECK(result.status().message().find("restart(s) are used up") != std::string::npos);
+    // The activation in flight fails with the crash itself.
+    CHECK(result.status().message().find("ended") != std::string::npos);
+    CHECK(plugins.loader.info("fe.test")->restarts == 0);
+  }
+  SUBCASE("Bypass with no restart left behaves as FailRun") {
+    fe::ProcessPluginOptions options = setup(fe::PluginFailurePolicy::Bypass);
+    options.max_restarts = 0;
+    fe_test::ProcessPlugins plugins(options, engine.get());
+    auto instance = engine->instantiate(graph(plugins.registry));
+    REQUIRE(instance.ok());
+    CHECK(run(**instance, {0, 1, 2, 3, 4}).status().code() == fe::StatusCode::Unavailable);
   }
   SUBCASE("Bypass: the node is skipped for the rest of the run") {
     fe_test::ProcessPlugins plugins(setup(fe::PluginFailurePolicy::Bypass), engine.get());

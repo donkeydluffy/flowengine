@@ -170,6 +170,8 @@ jobs:
         run: |
           test ! -e build/libfe_text.a
           test ! -e build/libfe_recording.a
+          test ! -e build/libfe_plugins.a
+          test ! -e build/libfe_process_plugins.a
 
   windows:
     name: windows (MSVC)

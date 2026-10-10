@@ -171,7 +171,10 @@ it ends. What happens next is `on_failure`:
 | `Restart` | dropped, logged as Error | run on the restarted host, instances re-created (state starts over) | at once, at most `max_restarts` |
 | `Bypass` | dropped, logged as Error | return without outputs | at the next run's start |
 
-After `max_restarts` restarts every policy behaves as `FailRun`.
+After `max_restarts` restarts every policy behaves as `FailRun`. A call that has not
+returned `heartbeat_timeout_ns` after its node was cancelled (run cancel, activation or
+lifecycle timeout) ends by killing the host, so a hung plugin cannot hold a run; a host that
+stops reading its channel is killed the same way.
 
 Not available out of process: `ExternalAsync` node types (as in process). A plugin's emit
 errors other than `Cancelled` surface when its activation completes.
