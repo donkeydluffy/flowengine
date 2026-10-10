@@ -539,6 +539,35 @@ TEST_CASE("Malformed or oversized messages from the host are rejected") {
   }
 }
 
+TEST_CASE("A message beyond the negotiated limit is refused before it is sent") {
+  fe::ProcessPluginOptions options = fe_test::process_options();
+  options.max_message_bytes = std::size_t{64} << 10U;
+  fe_test::ProcessPlugins plugins(options);
+  const fe::BufferPool pool = fe_test::make_pool(std::size_t{128} << 10U, 4);
+  fe::GraphBuilder builder("limit", plugins.registry);
+  builder.add_node("forward", "fe.test.forward")
+      .add_input("in", {"forward", "in"})
+      .add_output("out", {"forward", "out"});
+  auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(fe_test::build(builder));
+  REQUIRE(instance.ok());
+  fe::SingleShotRequest big;
+  fe::Packet packet;
+  REQUIRE(packet.add_payload(fe::BufferView(fe_test::make_filled(pool, 128 << 10U))).ok());
+  big.inputs["in"].push_back(std::move(packet));
+  const auto refused = (*instance)->run_single_shot(std::move(big));
+  CHECK(refused.status().code() == fe::StatusCode::ResourceExhausted);
+  CHECK(refused.status().message().find("message limit") != std::string::npos);
+  // The host was not involved: it still runs and serves the next run.
+  CHECK(plugins.loader.info("fe.test")->running);
+  fe::SingleShotRequest small;
+  small.inputs["in"].push_back(fe_test::seq_packet(3));
+  const auto served = (*instance)->run_single_shot(std::move(small));
+  REQUIRE(served.ok());
+  CHECK(served->outputs.at("out").size() == 1);
+  CHECK(plugins.loader.info("fe.test")->restarts == 0);
+}
+
 TEST_CASE("A host that stops answering misses its heartbeats") {
   fe::NodeRegistry registry;
   fe::ProcessPluginLoader loader(registry);

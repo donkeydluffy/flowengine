@@ -262,8 +262,18 @@ Connection::~Connection() {
     Outgoing shutdown;
     shutdown.type = MessageType::Shutdown;
     if (channel_->send(shutdown).ok()) {
-      const std::scoped_lock lock(child_mutex_);
-      static_cast<void>(child_.wait(kShutdownGraceNs));
+      Result<platform::ExitStatus> exited = [&] {
+        const std::scoped_lock lock(child_mutex_);
+        return child_.wait(kShutdownGraceNs);
+      }();
+      // A clean shutdown ends with code 0; anything else (a crash in the plugin's
+      // deinit, a sanitizer report in an instrumented host) is reported.
+      if (exited.ok() && (exited->code != 0 || exited->signal != 0)) {
+        plugin_.report(LogLevel::Warn,
+                       "plugin host '" + plugin_.name() + "' (pid " + std::to_string(pid_) +
+                           ") ended its shutdown with " + exited->to_string(),
+                       Status(StatusCode::Internal, exited->to_string()));
+      }
     }
   }
   if (channel_ != nullptr) {

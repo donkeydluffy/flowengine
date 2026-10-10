@@ -101,4 +101,7 @@ std::int64_t current_process_id() noexcept;
 // Absolute path of the running executable; empty when the platform cannot tell.
 std::string current_executable_path();
 
+// The file name of executable `stem` on this platform ("<stem>.exe" on Windows).
+std::string executable_file_name(const std::string& stem);
+
 }  // namespace fe::platform

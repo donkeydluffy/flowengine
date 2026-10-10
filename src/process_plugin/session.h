@@ -69,6 +69,8 @@ class Connection {
   // host's answer.
   Status start(HelloReply& reply);
 
+  // ResourceExhausted when `message` exceeds the negotiated message limit.
+  Status check_size(const Outgoing& message) const { return check_limits(message, limits_); }
   // Registers a call and sends its request. Unavailable when the connection is dead.
   Result<std::shared_ptr<PendingCall>> begin(Outgoing& request, bool activation);
   // Forgets a call (after its Reply or the connection's end).

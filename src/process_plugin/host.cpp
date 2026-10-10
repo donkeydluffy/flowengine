@@ -64,6 +64,8 @@ void say(const std::string& message) noexcept {
 }
 
 constexpr int kExitShutdown = 0;
+// Longest log message forwarded to the engine.
+constexpr std::size_t kMaxLogLine = std::size_t{16} << 10U;
 constexpr int kExitProtocol = 2;
 constexpr int kExitHeartbeat = 3;
 constexpr int kExitHandshake = 4;
@@ -161,6 +163,8 @@ class Host {
   std::int64_t heartbeat_timeout_ns_ = 0;
   std::atomic<std::int64_t> last_heard_ns_{0};
   std::atomic<bool> watching_{false};
+  // The HelloReply was sent: Log messages may follow.
+  std::atomic<bool> serving_{false};
   std::thread watchdog_;
 
   NodeRegistry registry_;
@@ -252,15 +256,19 @@ class RemoteSink final : public plugin_host::ActivationSink {
 // NOLINTNEXTLINE(bugprone-exception-escape, bugprone-easily-swappable-parameters)
 void Host::send_log(std::uint64_t call, LogLevel level, std::string_view component,
                     std::string_view message) noexcept {
-  if (channel_ == nullptr) {
+  if (!serving_.load()) {
+    // Before the handshake ended the engine expects nothing but the HelloReply.
+    say(std::string(component) + ": " + std::string(message));
     return;
   }
+  // Long lines are cut to stay well inside the message limit.
+  const std::size_t room = std::min<std::size_t>(kMaxLogLine, limits_.max_head / 2);
   Outgoing out;
   out.type = MessageType::Log;
   out.call = call;
   out.head.put(static_cast<std::uint8_t>(level));
-  out.head.put_text(std::string(component));
-  out.head.put_text(std::string(message));
+  out.head.put_text(std::string(component.substr(0, room / 4)));
+  out.head.put_text(std::string(message.substr(0, room)));
   static_cast<void>(channel_->send(out));
 }
 
@@ -284,12 +292,7 @@ Status Host::emit(std::uint64_t call, std::size_t port, const PacketRef& packet)
   for (const BufferView& view : message.payloads) {
     bytes += view.length();
   }
-  if (bytes > limits_.max_payload) {
-    return {StatusCode::ResourceExhausted,
-            "packet payloads of " + std::to_string(bytes) +
-                " bytes exceed the process plugin message limit of " +
-                std::to_string(limits_.max_payload)};
-  }
+  FE_RETURN_IF_ERROR(check_limits(message, limits_));
   {
     // Bounded: at most the window's bytes are unacknowledged (one larger packet alone).
     std::unique_lock lock(credit->mutex);
@@ -482,6 +485,12 @@ void Host::execute(const Incoming& request) {
   put_status(reply.head, status);
   if (status.ok()) {
     reply.head.put_raw(results.bytes().data(), results.bytes().size());
+    // A result too large for the channel (e.g. huge state records) fails the call.
+    const Status fits = check_limits(reply, limits_);
+    if (!fits.ok()) {
+      reply.head = ByteWriter();
+      put_status(reply.head, fits);
+    }
   }
   if (!channel_->send(reply).ok()) {
     end(kExitShutdown);
@@ -821,6 +830,7 @@ int Host::run(const std::string& endpoint) {
     stop_workers();
     return kExitHandshake;
   }
+  serving_.store(true);
   last_heard_ns_.store(detail::monotonic_ns());
   if (heartbeat_timeout_ns_ > 0) {
     watching_.store(true);

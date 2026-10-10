@@ -250,6 +250,10 @@ Result<ExitStatus> ChildProcess::wait(std::int64_t timeout_ns) {
   return exit_;
 }
 
+std::string executable_file_name(const std::string& stem) {
+  return stem;
+}
+
 std::int64_t current_process_id() noexcept {
   return static_cast<std::int64_t>(getpid());
 }

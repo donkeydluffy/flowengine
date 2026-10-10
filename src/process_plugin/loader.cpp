@@ -59,12 +59,9 @@ std::string default_plugin_host_path() {
   if (self.empty()) {
     return {};
   }
-#ifdef _WIN32
-  const char* name = "flowengine-plugin-host.exe";
-#else
-  const char* name = "flowengine-plugin-host";
-#endif
-  return (std::filesystem::u8path(self).parent_path() / name).u8string();
+  return (std::filesystem::u8path(self).parent_path() /
+          std::filesystem::u8path(platform::executable_file_name("flowengine-plugin-host")))
+      .u8string();
 }
 
 namespace process_plugin {
@@ -417,14 +414,7 @@ class ProxyNode final : public Node {
     for (const BufferView& view : request.payloads) {
       bytes += view.length();
     }
-    const ProcessPluginOptions& options = plugin_->options();
-    if (bytes > options.max_message_bytes ||
-        request.head.bytes().size() > options.max_message_bytes) {
-      return {StatusCode::ResourceExhausted,
-              "activation inputs of " + std::to_string(bytes) +
-                  " payload bytes exceed the process plugin message limit of " +
-                  std::to_string(options.max_message_bytes)};
-    }
+    FE_RETURN_IF_ERROR((*connection)->check_size(request));
     acquire(bytes, **connection);
     const Answer answer =
         call(**connection, request, &ctx,
@@ -518,6 +508,12 @@ class ProxyNode final : public Node {
   Answer call(Connection& connection, Outgoing& request, ProcessContext* activation,
               const LogFn& log) {
     Answer answer;
+    // Too large for the channel: refused here, the host never sees it (it would have to
+    // treat the frame as a protocol violation).
+    answer.status = connection.check_size(request);
+    if (!answer.status.ok()) {
+      return answer;
+    }
     Result<std::shared_ptr<PendingCall>> begun = connection.begin(request, activation != nullptr);
     if (!begun.ok()) {
       answer.status = begun.status();
@@ -639,6 +635,7 @@ Status validate_remote(Plugin& plugin, const std::string& type_id, const ParamSe
   request.head.put(std::uint64_t{0});
   request.head.put_text(type_id);
   put_params(request.head, values);
+  FE_RETURN_IF_ERROR(connection->check_size(request));
   FE_ASSIGN_OR_RETURN(const std::shared_ptr<PendingCall> pending,
                       connection->begin(request, false));
   for (;;) {

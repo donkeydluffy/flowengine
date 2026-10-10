@@ -400,6 +400,25 @@ const char* call_kind_name(CallKind kind) noexcept {
   return "unknown";
 }
 
+Status check_limits(const Outgoing& message, const FrameLimits& limits) {
+  std::uint64_t payload = 0;
+  for (const BufferView& view : message.payloads) {
+    payload += view.length();
+  }
+  const std::size_t head =
+      (message.payloads.size() * sizeof(std::uint64_t)) + message.head.bytes().size();
+  if (head > limits.max_head || payload > limits.max_payload ||
+      message.payloads.size() > kMaxPayloadsPerFrame) {
+    return {StatusCode::ResourceExhausted,
+            std::string(message_type_name(message.type)) + " of " + std::to_string(head) +
+                " head and " + std::to_string(payload) + " payload bytes (" +
+                std::to_string(message.payloads.size()) +
+                " payloads) exceeds the process plugin message limit of " +
+                std::to_string(limits.max_head) + " bytes"};
+  }
+  return {};
+}
+
 // ---- Channel ----
 
 Channel::Channel(platform::IpcStream stream, std::size_t chunk_bytes, CopyStats* stats) noexcept

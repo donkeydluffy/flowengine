@@ -126,6 +126,10 @@ struct Outgoing {
   std::vector<BufferView> payloads;
 };
 
+// ResourceExhausted when `message` would exceed `limits` (its head with the payload length
+// table, or its payload bytes): the peer would refuse the frame as a protocol violation.
+Status check_limits(const Outgoing& message, const FrameLimits& limits);
+
 // A received message. `payloads` hold the copied payload bytes.
 struct Incoming {
   MessageType type = MessageType::Ping;
