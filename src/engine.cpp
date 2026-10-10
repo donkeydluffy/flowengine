@@ -24,6 +24,7 @@
 #include "internal/clock.h"
 #include "internal/cpu_placement.h"
 #include "internal/domain.h"
+#include "internal/engine_access.h"
 #include "internal/engine_core.h"
 #include "internal/event_bus.h"
 #include "internal/identifiers.h"
@@ -211,20 +212,6 @@ Status create_domains(EngineOptions& options, EngineEnvironment& environment) {
   return {};
 }
 
-Result<BufferPool> default_spill_pool(const RuntimeHooks& hooks) {
-  BufferPoolOptions options;
-  options.name = "spill_restore";
-  // Blocks are allocated lazily, so max_blocks only caps how many restored payloads may
-  // be alive at once (edge queues, in-flight activations and downstream holders).
-  options.size_classes = {{std::size_t{64} << 10U, 4096, 0},
-                          {std::size_t{1} << 20U, 1024, 0},
-                          {std::size_t{16} << 20U, 256, 0},
-                          {std::size_t{64} << 20U, 64, 0},
-                          {std::size_t{256} << 20U, 16, 0}};
-  options.hooks = hooks;
-  return BufferPool::create(std::move(options));
-}
-
 }  // namespace
 }  // namespace detail
 
@@ -297,6 +284,28 @@ Engine::~Engine() {
   core_->shutdown();
 }
 
+namespace detail {
+
+std::shared_ptr<EventBus> EngineAccess::events(const Engine& engine) {
+  return engine.core_->environment().events;
+}
+
+Result<BufferPool> restore_pool(std::string name, const RuntimeHooks& hooks) {
+  BufferPoolOptions options;
+  options.name = std::move(name);
+  // Blocks are allocated lazily, so max_blocks only caps how many restored payloads may
+  // be alive at once (edge queues, in-flight activations and downstream holders).
+  options.size_classes = {{std::size_t{64} << 10U, 4096, 0},
+                          {std::size_t{1} << 20U, 1024, 0},
+                          {std::size_t{16} << 20U, 256, 0},
+                          {std::size_t{64} << 20U, 64, 0},
+                          {std::size_t{256} << 20U, 16, 0}};
+  options.hooks = hooks;
+  return BufferPool::create(std::move(options));
+}
+
+}  // namespace detail
+
 Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
   detail::EngineEnvironment environment;
   environment.hooks = options.hooks;
@@ -311,7 +320,8 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
   if (options.spill_pool.valid()) {
     environment.spill_pool = std::move(options.spill_pool);
   } else {
-    FE_ASSIGN_OR_RETURN(environment.spill_pool, detail::default_spill_pool(options.hooks));
+    FE_ASSIGN_OR_RETURN(environment.spill_pool,
+                        detail::restore_pool("spill_restore", options.hooks));
   }
   std::string artifact_directory = options.artifact_directory.empty()
                                        ? detail::engine_path({}, "fe-artifacts", environment)

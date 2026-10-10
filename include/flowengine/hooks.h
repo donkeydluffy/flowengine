@@ -7,6 +7,8 @@
 
 namespace fe {
 
+class PacketTap;  // flowengine/packet_tap.h
+
 // Services a subsystem uses instead of process globals. A null member selects the
 // process-wide default (default_allocator(), default_log_sink(), global_copy_stats()).
 // The pointed-to objects are not owned and must outlive every object configured with them,
@@ -15,6 +17,9 @@ struct RuntimeHooks {
   Allocator* allocator = nullptr;
   LogSink* log_sink = nullptr;
   CopyStats* copy_stats = nullptr;
+  // Observes the packets graph instances push into their edges (flowengine/packet_tap.h,
+  // e.g. a recording); null = none. Unlike the members above it has no default.
+  PacketTap* packet_tap = nullptr;
 
   Allocator& allocator_or_default() const noexcept {
     return allocator != nullptr ? *allocator : default_allocator();

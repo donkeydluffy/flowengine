@@ -1,5 +1,6 @@
-// flowengine: command-line front end of the fe_text module (validate, report, diff) and of
-// the engine (run), with the reference nodes statically linked in.
+// flowengine: command-line front end of the fe_text module (validate, report, diff), of
+// the engine (run) and, when built with fe_recording, of recordings (run --record,
+// recording info), with the reference nodes statically linked in.
 //
 // Exit codes: 0 success (validate/report: no errors; diff: identical; run: the Run
 // succeeded), 1 failure (errors found; documents differ; run: the plan does not load, the
@@ -29,6 +30,11 @@
 #include "flowengine/text/documents.h"
 #include "flowengine/text/json.h"
 #include "flowengine/text/validation.h"
+
+#ifdef FE_CLI_RECORDING
+#include "flowengine/recording/reader.h"
+#include "flowengine/recording/recording.h"
+#endif
 
 #ifdef __APPLE__
 #include <TargetConditionals.h>
@@ -69,6 +75,17 @@ exit codes: 0 success, 1 errors / differences / Run not succeeded, 2 usage or in
 run resolves SecretRef <name> from the environment variable FLOWENGINE_SECRET_<NAME>.
 )";
 
+#ifdef FE_CLI_RECORDING
+constexpr std::string_view kRecordingUsageText = R"(
+recording (fe_recording):
+  run <runplan.json> --record <dir>   also records the Run into <dir>: the packets of every
+                                      output port, the event/log timeline and the artifact
+                                      manifests (docs/recording-format.md)
+  --record-level header|metadata|payload   packet level of --record (default metadata)
+  recording info <path>               prints a recording's metadata, channels and index
+)";
+#endif
+
 struct Args {
   std::string command;
   std::vector<std::string> positional;
@@ -108,8 +125,9 @@ std::optional<Args> parse_args(int argc, char** argv, std::string& error) {
       args.positional.push_back(word);
       continue;
     }
-    static const std::vector<std::string> kValued = {"--profile", "--run-config", "--format",
-                                                     "--secrets", "--queue-budget"};
+    static const std::vector<std::string> kValued = {"--profile",     "--run-config",   "--format",
+                                                     "--secrets",     "--queue-budget", "--record",
+                                                     "--record-level"};
     if (std::find(kValued.begin(), kValued.end(), word) == kValued.end()) {
       error = "unknown option '" + word + "'";
       return std::nullopt;
@@ -530,6 +548,110 @@ text::JsonValue run_json(const fe::RunPlan& plan, const fe::PlanRunResult& resul
   return out;
 }
 
+#ifdef FE_CLI_RECORDING
+namespace rec = fe::recording;
+#endif
+
+// --record / --record-level of run: records the Run with fe_recording when it is built in.
+class RunRecording {
+ public:
+  // Checks the options and creates the recorder (before the engine, which it must outlive),
+  // hooking it into `options`. An exit code on failure.
+  std::optional<int> prepare(const Args& args, const fe::RunPlan& plan,
+                             fe::EngineOptions& options) {
+    const bool record = args.options.count("--record") != 0;
+    const bool level = args.options.count("--record-level") != 0;
+#ifdef FE_CLI_RECORDING
+    if (!record) {
+      return level ? std::optional<int>(usage_error("--record-level needs --record"))
+                   : std::nullopt;
+    }
+    fe::Result<std::unique_ptr<rec::Recorder>> created = create(args);
+    if (!created.ok()) {
+      return created.status().code() == fe::StatusCode::InvalidArgument
+                 ? usage_error(created.status().message())
+                 : input_error("recording: " + created.status().to_string());
+    }
+    recorder_ = std::move(created).value();
+    options.hooks.packet_tap = recorder_->tap();
+    options.hooks.log_sink = recorder_->log_sink();
+    (void)recorder_->describe(plan);
+#else
+    (void)plan;
+    (void)options;
+    if (record || level) {
+      return usage_error("this flowengine was built without recording (FE_WITH_RECORDING=OFF)");
+    }
+#endif
+    return std::nullopt;
+  }
+
+  fe::Status attach([[maybe_unused]] fe::Engine& engine) {
+#ifdef FE_CLI_RECORDING
+    if (recorder_ != nullptr) {
+      return recorder_->attach(engine);
+    }
+#endif
+    return {};
+  }
+
+  // Stops the recording (the engine is gone) and reports it.
+  void finish([[maybe_unused]] text::JsonValue* json) {
+#ifdef FE_CLI_RECORDING
+    if (recorder_ == nullptr) {
+      return;
+    }
+    const fe::Status stopped = recorder_->stop();
+    const rec::RecorderStats stats = recorder_->stats();
+    if (json != nullptr) {
+      text::JsonValue out = text::JsonValue::object();
+      out.set("directory", text::JsonValue::string(recorder_->directory()));
+      out.set("packetsRecorded", text::JsonValue::unsigned_integer(stats.packets_recorded));
+      out.set("packetsDropped", text::JsonValue::unsigned_integer(stats.packets_dropped));
+      out.set("timelineRecorded", text::JsonValue::unsigned_integer(stats.timeline_recorded));
+      out.set("bytesWritten", text::JsonValue::unsigned_integer(stats.bytes_written));
+      if (!stopped.ok()) {
+        out.set("error", text::JsonValue::string(stopped.to_string()));
+      }
+      json->set("recording", std::move(out));
+      return;
+    }
+    std::cout << "recording: " << text::printable(recorder_->directory()) << " ("
+              << stats.packets_recorded << " packets, " << stats.timeline_recorded
+              << " timeline entries, " << stats.packets_dropped << " dropped, "
+              << stats.bytes_written << " bytes)"
+              << (stopped.ok() ? "" : " error: " + text::printable(stopped.to_string())) << "\n";
+#endif
+  }
+
+ private:
+#ifdef FE_CLI_RECORDING
+  static fe::Result<std::unique_ptr<rec::Recorder>> create(const Args& args) {
+    rec::RecordLevel level = rec::RecordLevel::HeaderMetadata;
+    const std::string name = args.option("--record-level");
+    if (name == "header") {
+      level = rec::RecordLevel::HeaderOnly;
+    } else if (name == "payload") {
+      level = rec::RecordLevel::FullPayload;
+    } else if (!name.empty() && name != "metadata") {
+      return fe::invalid_argument_error("--record-level must be header, metadata or payload");
+    }
+    rec::RecordingPolicy policy;
+    policy.directory = args.option("--record");
+    for (const rec::RecordLevel point_level :
+         {level, rec::RecordLevel::Timeline, rec::RecordLevel::ArtifactManifest}) {
+      rec::RecordingPoint point;
+      point.kind = rec::PointKind::Run;
+      point.level = point_level;
+      policy.points.push_back(point);
+    }
+    return rec::Recorder::create(std::move(policy));
+  }
+
+  std::unique_ptr<rec::Recorder> recorder_;
+#endif
+};
+
 int cmd_run(const Args& args, const fe::NodeRegistry& registry) {
   std::string error;
   const std::optional<Document> document = read_document(args, 1, error);
@@ -568,23 +690,206 @@ int cmd_run(const Args& args, const fe::NodeRegistry& registry) {
     }
     return std::string(value);
   };
-  fe::Result<std::unique_ptr<fe::Engine>> engine = fe::Engine::create(std::move(engine_options));
-  if (!engine.ok()) {
-    std::cerr << "engine: " << text::printable(engine.status().to_string()) << "\n";
-    return kFailed;
+  RunRecording recording;
+  if (const std::optional<int> code = recording.prepare(args, *plan, engine_options)) {
+    return *code;
   }
-  fe::Result<fe::PlanRunResult> result = (*engine)->run_plan(*plan, std::move(request));
+  fe::Result<fe::PlanRunResult> result = fe::internal_error("not run");
+  {
+    fe::Result<std::unique_ptr<fe::Engine>> engine = fe::Engine::create(std::move(engine_options));
+    if (!engine.ok()) {
+      std::cerr << "engine: " << text::printable(engine.status().to_string()) << "\n";
+      return kFailed;
+    }
+    const fe::Status attached = recording.attach(**engine);
+    if (!attached.ok()) {
+      std::cerr << "recording: " << text::printable(attached.to_string()) << "\n";
+      return kFailed;
+    }
+    result = (*engine)->run_plan(*plan, std::move(request));
+  }
   if (!result.ok()) {
     std::cerr << "run: " << text::printable(result.status().to_string()) << "\n";
     return kFailed;
   }
   if (args.json()) {
-    print_json(run_json(*plan, *result));
+    text::JsonValue out = run_json(*plan, *result);
+    recording.finish(&out);
+    print_json(out);
   } else {
     print_run_text(*plan, *result);
+    recording.finish(nullptr);
   }
   return result->outcome == fe::RunOutcome::Succeeded ? kOk : kFailed;
 }
+
+#ifdef FE_CLI_RECORDING
+// ---- recording ----
+
+std::string time_range(std::int64_t from, std::int64_t to) {
+  return std::to_string(from) + ".." + std::to_string(to) + " ns";
+}
+
+std::string channel_text(const rec::RecordedChannel& channel) {
+  std::string text = "#" + std::to_string(channel.id) + " point " + std::to_string(channel.point) +
+                     " " + std::string(rec::point_kind_name(channel.point_kind)) + " " +
+                     std::string(rec::record_level_name(channel.level)) + " " + channel.graph +
+                     "@" + std::to_string(channel.graph_revision);
+  if (channel.phase.has_value()) {
+    text += " " + std::string(fe::phase_kind_name(*channel.phase));
+  }
+  return text + " edge " + channel.edge;
+}
+
+text::JsonValue recording_info_json(const std::string& path, const rec::RecordingInfo& info) {
+  text::JsonValue out = text::JsonValue::object();
+  out.set("path", text::JsonValue::string(path));
+  out.set("format", text::JsonValue::string(std::to_string(info.format_major) + "." +
+                                            std::to_string(info.format_minor)));
+  out.set("truncated", text::JsonValue::boolean(info.truncated));
+  text::JsonValue metadata = text::JsonValue::object();
+  for (const auto& [key, value] : info.metadata) {
+    metadata.set(key, text::JsonValue::string(value));
+  }
+  out.set("metadata", std::move(metadata));
+  text::JsonValue segments = text::JsonValue::array();
+  for (const rec::SegmentInfo& segment : info.segments) {
+    text::JsonValue item = text::JsonValue::object();
+    item.set("path", text::JsonValue::string(segment.path));
+    item.set("bytes", text::JsonValue::unsigned_integer(segment.size));
+    item.set("complete", text::JsonValue::boolean(segment.complete));
+    if (!segment.complete) {
+      item.set("truncation", text::JsonValue::string(segment.truncation));
+      item.set("ignoredBytes", text::JsonValue::unsigned_integer(segment.ignored_bytes));
+    }
+    segments.push_back(std::move(item));
+  }
+  out.set("segments", std::move(segments));
+  text::JsonValue graphs = text::JsonValue::array();
+  for (const rec::RecordedGraph& graph : info.graphs) {
+    text::JsonValue item = text::JsonValue::object();
+    item.set("name", text::JsonValue::string(graph.name));
+    item.set("revision", text::JsonValue::unsigned_integer(graph.revision));
+    text::JsonValue nodes = text::JsonValue::array();
+    for (const rec::RecordedNode& node : graph.nodes) {
+      text::JsonValue entry = text::JsonValue::object();
+      entry.set("id", text::JsonValue::string(node.id));
+      entry.set("type", text::JsonValue::string(node.type_id));
+      entry.set("version", text::JsonValue::string(node.version.to_string()));
+      entry.set("implementation", text::JsonValue::string(node.implementation_version));
+      nodes.push_back(std::move(entry));
+    }
+    item.set("nodes", std::move(nodes));
+    graphs.push_back(std::move(item));
+  }
+  out.set("graphs", std::move(graphs));
+  text::JsonValue plans = text::JsonValue::array();
+  for (const rec::RecordedPlan& plan : info.plans) {
+    text::JsonValue item = text::JsonValue::object();
+    item.set("name", text::JsonValue::string(plan.name));
+    item.set("revision", text::JsonValue::unsigned_integer(plan.revision));
+    plans.push_back(std::move(item));
+  }
+  out.set("plans", std::move(plans));
+  text::JsonValue channels = text::JsonValue::array();
+  for (const rec::RecordedChannel& channel : info.channels) {
+    text::JsonValue item = text::JsonValue::object();
+    item.set("id", text::JsonValue::unsigned_integer(channel.id));
+    item.set("point", text::JsonValue::unsigned_integer(channel.point));
+    item.set("kind",
+             text::JsonValue::string(std::string(rec::point_kind_name(channel.point_kind))));
+    item.set("level", text::JsonValue::string(std::string(rec::record_level_name(channel.level))));
+    item.set("graph", text::JsonValue::string(channel.graph));
+    item.set("edge", text::JsonValue::string(channel.edge));
+    if (channel.phase.has_value()) {
+      item.set("phase", text::JsonValue::string(std::string(fe::phase_kind_name(*channel.phase))));
+    }
+    channels.push_back(std::move(item));
+  }
+  out.set("channels", std::move(channels));
+  text::JsonValue index = text::JsonValue::object();
+  index.set("chunks", text::JsonValue::unsigned_integer(info.chunks.size()));
+  index.set("entries", text::JsonValue::unsigned_integer(info.entries));
+  index.set("packets", text::JsonValue::unsigned_integer(info.packets));
+  index.set("firstSequence", text::JsonValue::unsigned_integer(info.first_sequence));
+  index.set("lastSequence", text::JsonValue::unsigned_integer(info.last_sequence));
+  index.set("minTimeNs", text::JsonValue::integer(info.min_time_ns));
+  index.set("maxTimeNs", text::JsonValue::integer(info.max_time_ns));
+  out.set("index", std::move(index));
+  text::JsonValue statistics = text::JsonValue::object();
+  for (const auto& [key, value] : info.statistics) {
+    statistics.set(key, text::JsonValue::unsigned_integer(value));
+  }
+  out.set("statistics", std::move(statistics));
+  return out;
+}
+
+void print_recording_info(const std::string& path, const rec::RecordingInfo& info) {
+  std::size_t complete = 0;
+  for (const rec::SegmentInfo& segment : info.segments) {
+    complete += segment.complete ? 1 : 0;
+  }
+  std::cout << "recording: " << text::printable(path) << "\n"
+            << "format: " << info.format_major << "." << info.format_minor << "\n"
+            << "segments: " << info.segments.size() << " (" << complete << " complete)"
+            << (info.truncated ? ", truncated" : "") << "\n";
+  for (const rec::SegmentInfo& segment : info.segments) {
+    if (!segment.complete) {
+      std::cout << "  " << text::printable(segment.path) << ": " << segment.truncation << " ("
+                << segment.ignored_bytes << " bytes ignored)\n";
+    }
+  }
+  std::cout << "metadata:\n";
+  for (const auto& [key, value] : info.metadata) {
+    std::cout << "  " << text::printable(key) << " = " << text::printable(value) << "\n";
+  }
+  std::cout << "graphs:\n";
+  for (const rec::RecordedGraph& graph : info.graphs) {
+    std::cout << "  " << text::printable(graph.name) << "@" << graph.revision << ": "
+              << graph.nodes.size() << " nodes, " << graph.edges.size() << " edges\n";
+    for (const rec::RecordedNode& node : graph.nodes) {
+      std::cout << "    " << text::printable(node.id) << " " << text::printable(node.type_id) << " "
+                << node.version.to_string() << " " << text::printable(node.implementation_version)
+                << "\n";
+    }
+  }
+  for (const rec::RecordedPlan& plan : info.plans) {
+    std::cout << "plan: " << text::printable(plan.name) << "@" << plan.revision << "\n";
+  }
+  std::cout << "channels:\n";
+  for (const rec::RecordedChannel& channel : info.channels) {
+    std::cout << "  " << text::printable(channel_text(channel)) << "\n";
+  }
+  std::cout << "index: " << info.chunks.size() << " chunks, " << info.entries << " entries, "
+            << info.packets << " packets, sequence " << info.first_sequence << ".."
+            << info.last_sequence << ", time " << time_range(info.min_time_ns, info.max_time_ns)
+            << "\n";
+  if (!info.statistics.empty()) {
+    std::cout << "statistics:\n";
+    for (const auto& [key, value] : info.statistics) {
+      std::cout << "  " << text::printable(key) << " = " << value << "\n";
+    }
+  }
+}
+
+int cmd_recording(const Args& args) {
+  if (args.positional.size() != 2 || args.positional[0] != "info") {
+    return usage_error("usage: flowengine recording info <path>");
+  }
+  const std::string& path = args.positional[1];
+  fe::Result<std::unique_ptr<rec::RecordingReader>> reader = rec::RecordingReader::open(path);
+  if (!reader.ok()) {
+    std::cerr << "flowengine: " << text::printable(reader.status().to_string()) << "\n";
+    return reader.status().code() == fe::StatusCode::NotFound ? kUsage : kFailed;
+  }
+  if (args.json()) {
+    print_json(recording_info_json(path, (*reader)->info()));
+  } else {
+    print_recording_info(path, (*reader)->info());
+  }
+  return kOk;
+}
+#endif
 
 // ---- types, capabilities ----
 
@@ -696,6 +1001,9 @@ int run(int argc, char** argv) {
   const std::string& command = args->command;
   if (command == "help" || command == "--help" || command == "-h") {
     std::cout << kUsageText;
+#ifdef FE_CLI_RECORDING
+    std::cout << kRecordingUsageText;
+#endif
     return kOk;
   }
   if (command == "version" || command == "--version") {
@@ -725,6 +1033,11 @@ int run(int argc, char** argv) {
   if (command == "types") {
     return cmd_types(*args, registry);
   }
+#ifdef FE_CLI_RECORDING
+  if (command == "recording") {
+    return cmd_recording(*args);
+  }
+#endif
   if (command == "capabilities") {
     return cmd_capabilities(*args);
   }

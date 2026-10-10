@@ -1,6 +1,6 @@
-// Binary encoding of packets and plain values, shared by SpillToDisk files and checkpoint
-// records. Native byte order: every supported platform is little-endian, and checkpoint
-// records carry a format tag that is checked on read.
+// Binary encoding of packets and plain values, shared by SpillToDisk files, checkpoint
+// records and recordings (src/recording/). Native byte order: every supported platform is
+// little-endian, and checkpoint records carry a format tag that is checked on read.
 #pragma once
 
 #include <array>
@@ -52,6 +52,7 @@ class ByteReader {
  public:
   explicit ByteReader(const std::vector<std::uint8_t>& bytes) noexcept
       : data_(bytes.data()), size_(bytes.size()) {}
+  ByteReader(const std::uint8_t* data, std::size_t size) noexcept : data_(data), size_(size) {}
 
   template <typename T>
   bool get(T& value) noexcept {
@@ -68,6 +69,8 @@ class ByteReader {
   // Points `out` at the next `size` bytes (no copy).
   bool get_raw(std::size_t size, const std::uint8_t*& out) noexcept;
   bool at_end() const noexcept { return offset_ == size_; }
+  std::size_t offset() const noexcept { return offset_; }
+  std::size_t remaining() const noexcept { return size_ - offset_; }
 
  private:
   const std::uint8_t* data_;
