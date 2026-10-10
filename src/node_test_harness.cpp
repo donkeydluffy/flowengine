@@ -48,9 +48,8 @@ Status write_state(StateStore& store, const NodeDescriptor& descriptor, const No
   node.info.version = descriptor.version;
   node.info.implementation_version = descriptor.implementation_version;
   node.info.state = descriptor.state;
-  node.info.state_schema_version = test.state_schema_version != 0
-                                       ? test.state_schema_version
-                                       : descriptor.state_schema_version;
+  node.info.state_schema_version =
+      test.state_schema_version != 0 ? test.state_schema_version : descriptor.state_schema_version;
   node.info.recovery = descriptor.recovery;
   node.info.records = test.state.size();
   for (std::size_t i = 0; i < test.state.size(); ++i) {
@@ -107,8 +106,8 @@ std::string first_difference(const Packet& actual, const Packet& expected) {
       return "unexpected metadata '" + got[i].first + "'";
     }
     if (got[i] != want[i]) {
-      return "metadata '" + got[i].first + "' = " + describe_value(got[i].second) +
-             ", expected '" + want[i].first + "' = " + describe_value(want[i].second);
+      return "metadata '" + got[i].first + "' = " + describe_value(got[i].second) + ", expected '" +
+             want[i].first + "' = " + describe_value(want[i].second);
     }
   }
   if (actual.payload_count() != expected.payload_count()) {
@@ -133,7 +132,9 @@ const std::vector<PacketRef>& NodeTestResult::output(std::string_view port) cons
 
 NodeTestHarness::NodeTestHarness(NodeDescriptor descriptor, NodeFactory factory,
                                  EngineOptions engine)
-    : descriptor_(std::move(descriptor)), factory_(std::move(factory)), engine_(std::move(engine)) {}
+    : descriptor_(std::move(descriptor)),
+      factory_(std::move(factory)),
+      engine_(std::move(engine)) {}
 
 Result<NodeTestHarness> NodeTestHarness::of(const NodeRegistry& registry, std::string_view type_id,
                                             EngineOptions engine) {

@@ -132,10 +132,10 @@ class DeviceNode final : public fe::Node {
 
 template <typename T>
 void register_type(fe::NodeRegistry& registry, fe::NodeDescriptor descriptor) {
-  REQUIRE(registry
-              .register_node(std::move(descriptor),
-                             [] { return std::unique_ptr<fe::Node>(new T()); })
-              .ok());
+  REQUIRE(
+      registry
+          .register_node(std::move(descriptor), [] { return std::unique_ptr<fe::Node>(new T()); })
+          .ok());
 }
 
 inline void register_line_types(fe::NodeRegistry& registry) {
@@ -186,10 +186,10 @@ inline fe::GraphRevision line_graph(const fe::NodeRegistry& registry,
 
 // Records one SingleShot run of `graph` (every output port at `level`, a FakeClock as the
 // recorder clock) into `directory`; returns the run's "out" packets.
-inline std::vector<fe::PacketRef> record_line(const fe::GraphRevision& graph,
-                                              const std::string& directory, FakeClock& clock,
-                                              rec::RecordLevel level = rec::RecordLevel::FullPayload,
-                                              std::size_t chunk_bytes = std::size_t{1} << 20U) {
+inline std::vector<fe::PacketRef> record_line(
+    const fe::GraphRevision& graph, const std::string& directory, FakeClock& clock,
+    rec::RecordLevel level = rec::RecordLevel::FullPayload,
+    std::size_t chunk_bytes = std::size_t{1} << 20U) {
   rec::RecordingPolicy policy;
   policy.directory = directory;
   policy.points = {point(rec::PointKind::Run, level)};

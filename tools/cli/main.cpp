@@ -158,9 +158,9 @@ std::optional<Args> parse_args(int argc, char** argv, std::string& error) {
       continue;
     }
     static const std::vector<std::string> kValued = {
-        "--profile", "--run-config", "--format", "--secrets", "--queue-budget",
-        "--plugin",  "--record",     "--record-level", "--speed", "--from",
-        "--to",      "--inject",     "--compare", "--time-mode", "--loop"};
+        "--profile", "--run-config", "--format",       "--secrets",   "--queue-budget",
+        "--plugin",  "--record",     "--record-level", "--speed",     "--from",
+        "--to",      "--inject",     "--compare",      "--time-mode", "--loop"};
     static const std::vector<std::string> kFlags = {"--fast", "--allow-side-effects"};
     if (std::find(kFlags.begin(), kFlags.end(), word) != kFlags.end()) {
       args.flags.insert(word);
@@ -1021,11 +1021,8 @@ fe::Result<rec::ReplayInjection> parse_injection(const rec::RecordingInfo& info,
   return injection;
 }
 
-
-// The replay options from the command line; a usage message on error.
-std::optional<rec::ReplayOptions> replay_options(const Args& args, const rec::RecordingInfo& info,
-                                                 std::string& error) {
-  rec::ReplayOptions options;
+// --time-mode, --speed / --fast into `options`; false with a usage message on error.
+bool parse_pacing(const Args& args, rec::ReplayOptions& options, std::string& error) {
   const std::string mode = args.option("--time-mode");
   if (mode.empty()) {
     options.time_mode = args.options.count("--compare") != 0
@@ -1041,13 +1038,13 @@ std::optional<rec::ReplayOptions> replay_options(const Args& args, const rec::Re
     options.time_mode = rec::ReplayTimeMode::DeterministicStep;
   } else {
     error = "--time-mode must be original, remap, virtual or deterministic";
-    return std::nullopt;
+    return false;
   }
   const bool fast = args.flags.count("--fast") != 0;
   const std::string speed = args.option("--speed");
   if (fast && !speed.empty()) {
     error = "--speed and --fast exclude each other";
-    return std::nullopt;
+    return false;
   }
   if (fast) {
     options.speed = 0.0;
@@ -1057,12 +1054,23 @@ std::optional<rec::ReplayOptions> replay_options(const Args& args, const rec::Re
     double factor = 0.0;
     if (!(in >> factor) || !in.eof() || !(factor > 0.0) || factor > 1e9) {
       error = "--speed must be a factor > 0 (use --fast for no pacing)";
-      return std::nullopt;
+      return false;
     }
     options.speed = factor;
   }
-  for (const auto& [name, field] : {std::pair<const char*, std::int64_t*>{"--from", &options.from_time_ns},
-                                    std::pair<const char*, std::int64_t*>{"--to", &options.to_time_ns}}) {
+  return true;
+}
+
+// The replay options from the command line; a usage message on error.
+std::optional<rec::ReplayOptions> replay_options(const Args& args, const rec::RecordingInfo& info,
+                                                 std::string& error) {
+  rec::ReplayOptions options;
+  if (!parse_pacing(args, options, error)) {
+    return std::nullopt;
+  }
+  for (const auto& [name, field] :
+       {std::pair<const char*, std::int64_t*>{"--from", &options.from_time_ns},
+        std::pair<const char*, std::int64_t*>{"--to", &options.to_time_ns}}) {
     const std::string value = args.option(name);
     if (value.empty()) {
       continue;
@@ -1119,6 +1127,7 @@ text::JsonValue replay_info_json(const rec::ReplayInfo& info) {
     text::JsonValue item = text::JsonValue::object();
     item.set("channel", text::JsonValue::unsigned_integer(injection.channel));
     std::vector<std::string> targets;
+    targets.reserve(injection.targets.size());
     for (const fe::InputPortRef& target : injection.targets) {
       targets.push_back(target.node + "." + target.port);
     }
@@ -1138,6 +1147,7 @@ void print_replay_info(const rec::RecordingInfo& recording, const rec::ReplayInf
   for (const rec::ReplayInjectionInfo& injection : info.injections) {
     const rec::RecordedChannel* channel = recording.channel(injection.channel);
     std::vector<std::string> targets;
+    targets.reserve(injection.targets.size() + injection.outputs.size());
     for (const fe::InputPortRef& target : injection.targets) {
       targets.push_back(target.node + "." + target.port);
     }
@@ -1191,8 +1201,8 @@ void print_replay_result(const rec::ReplayResult& result) {
   if (!result.status.ok()) {
     std::cout << "status: " << text::printable(result.status.to_string()) << "\n";
   }
-  std::cout << "replayed: " << result.progress.packets << " packets, "
-            << result.progress.watermarks << " watermarks, " << result.progress.pass
+  std::cout << "replayed: " << result.progress.packets << " packets, " << result.progress.watermarks
+            << " watermarks, " << result.progress.pass
             << (result.progress.pass == 1 ? " pass\n" : " passes\n");
   for (const rec::ReplayOutput& output : result.outputs) {
     std::cout << "output " << text::printable(output.name) << ": " << output.digest.packets
@@ -1238,16 +1248,15 @@ int replay_compare(const Args& args, const rec::RecordingReader& reader,
     print_json(out);
     return comparison->equal ? kOk : kFailed;
   }
-  std::cout << "compare: " << text::printable(args.positional[1]) << " vs "
-            << text::printable(path) << " (" << rec::replay_time_mode_name(options.time_mode)
-            << ")\n";
+  std::cout << "compare: " << text::printable(args.positional[1]) << " vs " << text::printable(path)
+            << " (" << rec::replay_time_mode_name(options.time_mode) << ")\n";
   for (const rec::OutputComparison& output : comparison->outputs) {
     std::cout << "output " << text::printable(output.name) << ": ";
     if (!output.in_base || !output.in_candidate) {
       std::cout << "only in " << (output.in_base ? "base" : "candidate") << "\n";
     } else if (output.equal) {
-      std::cout << "equal (" << output.base.packets << " packets, digest "
-                << hex(output.base.hash) << ")\n";
+      std::cout << "equal (" << output.base.packets << " packets, digest " << hex(output.base.hash)
+                << ")\n";
     } else {
       std::cout << "differs: base " << output.base.packets << " packets, digest "
                 << hex(output.base.hash) << "; candidate " << output.candidate.packets

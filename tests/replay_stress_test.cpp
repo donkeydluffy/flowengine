@@ -1,7 +1,5 @@
 // Replay control under concurrency (TSan target): pause / resume / step / seek / inject from
 // several threads racing stop(), cancel() and destruction.
-#include "flowengine/recording/replay.h"
-
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -18,6 +16,7 @@
 #include "flowengine/packet.h"
 #include "flowengine/recording/reader.h"
 #include "flowengine/recording/recording.h"
+#include "flowengine/recording/replay.h"
 #include "flowengine/status.h"
 
 #include "doctest/doctest.h"
@@ -69,8 +68,8 @@ TEST_CASE("pause, step, seek and inject racing stop, cancel and destruction") {
   for (int iteration = 0; iteration < iterations; ++iteration) {
     rec::ReplayOptions options;
     const int mode = iteration % 3;
-    options.time_mode = mode == 0 ? rec::ReplayTimeMode::DeterministicStep
-                                  : rec::ReplayTimeMode::VirtualClock;
+    options.time_mode =
+        mode == 0 ? rec::ReplayTimeMode::DeterministicStep : rec::ReplayTimeMode::VirtualClock;
     options.speed = mode == 2 ? 20.0 : 0.0;
     options.loops = 0;
     options.start_paused = iteration % 2 == 0;
@@ -127,6 +126,8 @@ TEST_CASE("pause, step, seek and inject racing stop, cancel and destruction") {
       fe::Result<rec::ReplayResult> result = replay->wait();
       REQUIRE(result.ok());
       const fe::StatusCode code = result->status.code();
+      INFO(result->status.to_string());
+      INFO("ending " << ending);
       CHECK((code == fe::StatusCode::Ok || code == fe::StatusCode::Cancelled));
       CHECK(result->progress.state == rec::ReplayState::Finished);
     }

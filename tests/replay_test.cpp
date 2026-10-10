@@ -331,11 +331,12 @@ TEST_CASE("interval, loop, seek bounds, step past the end and stop") {
     CHECK(result.run.state == fe::RunState::Completed);
     CHECK(result.output("out")->digest.packets == result.progress.packets);
   }
-  CHECK(rec::Replay::create(*f.reader, *f.engine, *f.graph, [] {
-          rec::ReplayOptions bad;
-          bad.speed = -1;
-          return bad;
-        }())
+  CHECK(rec::Replay::create(*f.reader, *f.engine, *f.graph,
+                            [] {
+                              rec::ReplayOptions bad;
+                              bad.speed = -1;
+                              return bad;
+                            }())
             .status()
             .code() == fe::StatusCode::InvalidArgument);
 }
@@ -399,7 +400,9 @@ TEST_CASE("mid-graph injection into a compatible input port; incompatible ports 
           fe::StatusCode::NotFound);
     options.injections.clear();
     fe::GraphBuilder builder("other", f.registry);
-    builder.add_node("tag", "t.tag").add_input("in", {"tag", "in"}).add_output("out", {"tag", "out"});
+    builder.add_node("tag", "t.tag")
+        .add_input("in", {"tag", "in"})
+        .add_output("out", {"tag", "out"});
     CHECK(rec::Replay::create(*f.reader, *f.engine, fe_test::build(builder), options)
               .status()
               .code() == fe::StatusCode::NotFound);
@@ -411,8 +414,7 @@ TEST_CASE("channels recorded below FullPayload need allow_partial_packets") {
   rec::ReplayOptions options;
   options.speed = 0;
   options.max_output_packets = 64;
-  const fe::Status rejected =
-      rec::Replay::create(*f.reader, *f.engine, *f.graph, options).status();
+  const fe::Status rejected = rec::Replay::create(*f.reader, *f.engine, *f.graph, options).status();
   CHECK(rejected.code() == fe::StatusCode::InvalidArgument);
   CHECK(rejected.message().find("HeaderMetadata") != std::string::npos);
   options.allow_partial_packets = true;

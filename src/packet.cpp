@@ -136,8 +136,8 @@ std::uint64_t packet_hash(const Packet& packet) noexcept {
       std::uint64_t bits = 0;
       std::memcpy(&bits, d, sizeof(bits));
       fnv.u64(bits);
-    } else {
-      fnv.text(std::get<std::string>(value));
+    } else if (const auto* text = std::get_if<std::string>(&value)) {
+      fnv.text(*text);
     }
   }
   fnv.u64(packet.payload_count());

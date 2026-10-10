@@ -31,7 +31,7 @@ namespace {
 constexpr std::string_view kGraphInputPrefix = "input:";
 constexpr std::string_view kGraphOutputPrefix = "output:";
 
-bool starts_with(std::string_view text, std::string_view prefix) noexcept {
+bool starts_with(std::string_view text, std::string_view prefix) {
   return text.substr(0, prefix.size()) == prefix;
 }
 
@@ -57,10 +57,10 @@ class SideEffectStub final : public Node {
     return {};
   }
   Status invoke(OperationContext& ctx) override {
-    return Status(StatusCode::PermissionDenied, "replay: operation '" + std::string(ctx.operation()) +
-                                   "' is disabled: the node declares side effects (" +
-                                   std::string(side_effect_name(effect_)) +
-                                   "); replay with side effects allowed to run it");
+    return {StatusCode::PermissionDenied, "replay: operation '" + std::string(ctx.operation()) +
+                                              "' is disabled: the node declares side effects (" +
+                                              std::string(side_effect_name(effect_)) +
+                                              "); replay with side effects allowed to run it"};
   }
 
  private:
@@ -122,10 +122,10 @@ Status check_compatible(const RecordedChannel& channel, const RecordedType& type
                         const InputPortRef& target, const PortDescriptor& port) {
   const bool types = type.data_type == kAnyDataType || port.data_type == kAnyDataType ||
                      type.data_type == port.data_type;
-  const bool schemas = type.schema_id == 0 || port.schema_id == 0 ||
-                       (type.schema_id == port.schema_id &&
-                        (type.schema_version == 0 || port.schema_version == 0 ||
-                         type.schema_version == port.schema_version));
+  const bool schemas =
+      type.schema_id == 0 || port.schema_id == 0 ||
+      (type.schema_id == port.schema_id && (type.schema_version == 0 || port.schema_version == 0 ||
+                                            type.schema_version == port.schema_version));
   if (!types || !schemas) {
     return invalid_argument_error(
         "replay: channel " + std::to_string(channel.id) + " (" +
@@ -143,36 +143,33 @@ Status check_compatible(const RecordedChannel& channel, const RecordedType& type
 }
 
 // The working topology: what remains of the graph's edges, bindings and nodes.
-class Topology {
-  const GraphRevision& graph_;
-
- public:
-  explicit Topology(const GraphRevision& graph)
-      : graph_(graph),
-        nodes(graph.nodes().size(), true),
-        edges(graph.edges().size(), true),
-        inputs(graph.inputs().size(), true),
-        outputs(graph.outputs().size(), true) {}
+struct Topology {
+  explicit Topology(const GraphRevision& revision)
+      : graph(&revision),
+        nodes(revision.nodes().size(), true),
+        edges(revision.edges().size(), true),
+        inputs(revision.inputs().size(), true),
+        outputs(revision.outputs().size(), true) {}
 
   std::size_t node_index(std::string_view id) const {
-    for (std::size_t i = 0; i < graph_.nodes().size(); ++i) {
-      if (graph_.nodes()[i].id == id) {
+    for (std::size_t i = 0; i < graph->nodes().size(); ++i) {
+      if (graph->nodes()[i].id == id) {
         return i;
       }
     }
-    return graph_.nodes().size();
+    return graph->nodes().size();
   }
 
   // Removes every edge and graph input binding into `port`.
   void cut(const InputPortRef& port) {
     for (std::size_t e = 0; e < edges.size(); ++e) {
-      const GraphEdge& edge = graph_.edges()[e];
+      const GraphEdge& edge = graph->edges()[e];
       if (edge.to.node == port.node && edge.to.port == port.port) {
         edges[e] = false;
       }
     }
     for (std::size_t i = 0; i < inputs.size(); ++i) {
-      const GraphPortBinding& binding = graph_.inputs()[i];
+      const GraphPortBinding& binding = graph->inputs()[i];
       if (binding.node == port.node && binding.port == port.port) {
         inputs[i] = false;
       }
@@ -182,10 +179,10 @@ class Topology {
   // Removes the nodes that lost every consumer they had, repeatedly (header comment, 3).
   void prune() {
     std::vector<bool> had_consumer(nodes.size(), false);
-    for (const GraphEdge& edge : graph_.edges()) {
+    for (const GraphEdge& edge : graph->edges()) {
       had_consumer[node_index(edge.from.node)] = true;
     }
-    for (const GraphPortBinding& binding : graph_.outputs()) {
+    for (const GraphPortBinding& binding : graph->outputs()) {
       had_consumer[node_index(binding.node)] = true;
     }
     for (bool changed = true; changed;) {
@@ -196,12 +193,12 @@ class Topology {
         }
         nodes[n] = false;
         changed = true;
-        const std::string& id = graph_.nodes()[n].id;
+        const std::string& id = graph->nodes()[n].id;
         for (std::size_t e = 0; e < edges.size(); ++e) {
-          edges[e] = edges[e] && graph_.edges()[e].to.node != id;
+          edges[e] = edges[e] && graph->edges()[e].to.node != id;
         }
         for (std::size_t i = 0; i < inputs.size(); ++i) {
-          inputs[i] = inputs[i] && graph_.inputs()[i].node != id;
+          inputs[i] = inputs[i] && graph->inputs()[i].node != id;
         }
       }
     }
@@ -212,21 +209,21 @@ class Topology {
     return n < nodes.size() && nodes[n];
   }
 
+  const GraphRevision* graph;
   std::vector<bool> nodes;
   std::vector<bool> edges;
   std::vector<bool> inputs;
   std::vector<bool> outputs;
 
- private:
   bool has_consumer(std::size_t n) const {
-    const std::string& id = graph_.nodes()[n].id;
+    const std::string& id = graph->nodes()[n].id;
     for (std::size_t e = 0; e < edges.size(); ++e) {
-      if (edges[e] && graph_.edges()[e].from.node == id) {
+      if (edges[e] && graph->edges()[e].from.node == id) {
         return true;
       }
     }
     for (std::size_t i = 0; i < outputs.size(); ++i) {
-      if (outputs[i] && graph_.outputs()[i].node == id) {
+      if (outputs[i] && graph->outputs()[i].node == id) {
         return true;
       }
     }
@@ -263,10 +260,10 @@ EdgeOptions target_options(const GraphRevision& graph, const InputPortRef& targe
 class Deriver {
  public:
   Deriver(const RecordingInfo& recording, const GraphRevision& graph, const ReplayOptions& options)
-      : recording_(recording), graph_(graph), options_(options), topology_(graph) {}
+      : recording_(&recording), graph_(&graph), options_(&options), topology_(graph) {}
 
   Result<ReplayInfo> derive(const NodeFactory& source) {
-    std::vector<ReplayInjection> injections = options_.injections;
+    std::vector<ReplayInjection> injections = options_->injections;
     if (injections.empty()) {
       FE_ASSIGN_OR_RETURN(injections, default_injections());
     }
@@ -293,8 +290,8 @@ class Deriver {
       const bool per_port = c.point_kind != PointKind::InputPort && c.point_kind != PointKind::Edge;
       return std::make_tuple(static_cast<int>(c.level), per_port, c.graph_revision);
     };
-    for (const RecordedChannel& channel : recording_.channels) {
-      if (channel.graph != graph_.name() || !is_source(channel)) {
+    for (const RecordedChannel& channel : recording_->channels) {
+      if (channel.graph != graph_->name() || !is_source(channel)) {
         continue;
       }
       const std::string key = port_name(channel.from_node, channel.from_port);
@@ -305,9 +302,10 @@ class Deriver {
     }
     if (best.empty()) {
       return not_found_error("replay: the recording has no channel from a source of graph '" +
-                             graph_.name() + "'; name the channels to inject");
+                             graph_->name() + "'; name the channels to inject");
     }
     std::vector<ReplayInjection> injections;
+    injections.reserve(best.size());
     for (const auto& entry : best) {
       injections.push_back(ReplayInjection{entry.second->id, {}, {}});
     }
@@ -320,48 +318,37 @@ class Deriver {
     if (starts_with(channel.from_node, kGraphInputPrefix)) {
       const std::string_view name =
           std::string_view(channel.from_node).substr(kGraphInputPrefix.size());
-      return std::any_of(graph_.inputs().begin(), graph_.inputs().end(),
+      return std::any_of(graph_->inputs().begin(), graph_->inputs().end(),
                          [name](const GraphPortBinding& binding) { return binding.name == name; });
     }
-    const RecordedNode* recorded = recorded_node(recording_, channel, channel.from_node);
-    const GraphNode* node = graph_.find_node(channel.from_node);
+    const RecordedNode* recorded = recorded_node(*recording_, channel, channel.from_node);
+    const GraphNode* node = graph_->find_node(channel.from_node);
     return recorded != nullptr && recorded->inputs.empty() && node != nullptr &&
            node->descriptor.output_index(channel.from_port) != NodeDescriptor::kNoPort;
   }
 
   Status resolve(const ReplayInjection& injection) {
-    const RecordedChannel* channel = recording_.channel(injection.channel);
+    const RecordedChannel* channel = recording_->channel(injection.channel);
     if (channel == nullptr) {
       return not_found_error("replay: the recording has no channel " +
                              std::to_string(injection.channel));
     }
     const std::string where = "replay: channel " + std::to_string(channel->id) + " (" +
                               port_name(channel->from_node, channel->from_port) + ")";
-    if (channel->level < RecordLevel::FullPayload && !options_.allow_partial_packets) {
+    if (channel->level < RecordLevel::FullPayload && !options_->allow_partial_packets) {
       return invalid_argument_error(where + " was recorded at level " +
                                     std::string(record_level_name(channel->level)) +
                                     ": its packets lack data; allow partial packets to replay it");
     }
     Planned planned;
     planned.info.channel = channel->id;
-    if (!injection.node.empty() || !injection.port.empty()) {
-      FE_RETURN_IF_ERROR(add_target(planned, {injection.node, injection.port}, where));
-    } else if (channel->point_kind == PointKind::InputPort ||
-               channel->point_kind == PointKind::Edge) {
-      if (starts_with(channel->to_node, kGraphOutputPrefix)) {
-        return invalid_argument_error(where + " was recorded into graph output '" +
-                                      channel->to_node + "'; name an input port to inject it");
-      }
-      FE_RETURN_IF_ERROR(add_target(planned, {channel->to_node, channel->to_port}, where));
-    } else {
-      FE_RETURN_IF_ERROR(add_producer_targets(planned, *channel, where));
-    }
-    const RecordedType type = recorded_type(recording_, *channel);
+    FE_RETURN_IF_ERROR(add_targets(planned, injection, *channel, where));
+    const RecordedType type = recorded_type(*recording_, *channel);
     for (const InputPortRef& target : planned.info.targets) {
-      const GraphNode* node = graph_.find_node(target.node);
-      FE_RETURN_IF_ERROR(check_compatible(
-          *channel, type, target,
-          node->descriptor.inputs[node->descriptor.input_index(target.port)]));
+      const GraphNode* node = graph_->find_node(target.node);
+      FE_RETURN_IF_ERROR(
+          check_compatible(*channel, type, target,
+                           node->descriptor.inputs[node->descriptor.input_index(target.port)]));
     }
     planned.info.data_type = type.data_type;
     planned.info.schema_id = type.schema_id;
@@ -370,12 +357,28 @@ class Deriver {
     return {};
   }
 
+  // The named input port, else where the channel was recorded (header comment, 1).
+  Status add_targets(Planned& planned, const ReplayInjection& injection,
+                     const RecordedChannel& channel, const std::string& where) {
+    if (!injection.node.empty() || !injection.port.empty()) {
+      return add_target(planned, {injection.node, injection.port}, where);
+    }
+    if (channel.point_kind != PointKind::InputPort && channel.point_kind != PointKind::Edge) {
+      return add_producer_targets(planned, channel, where);
+    }
+    if (starts_with(channel.to_node, kGraphOutputPrefix)) {
+      return invalid_argument_error(where + " was recorded into graph output '" + channel.to_node +
+                                    "'; name an input port to inject it");
+    }
+    return add_target(planned, {channel.to_node, channel.to_port}, where);
+  }
+
   Status add_target(Planned& planned, const InputPortRef& target, const std::string& where) {
-    const GraphNode* node = graph_.find_node(target.node);
+    const GraphNode* node = graph_->find_node(target.node);
     const std::size_t port =
         node != nullptr ? node->descriptor.input_index(target.port) : NodeDescriptor::kNoPort;
     if (port == NodeDescriptor::kNoPort) {
-      return not_found_error(where + ": graph '" + graph_.name() + "' has no input port '" +
+      return not_found_error(where + ": graph '" + graph_->name() + "' has no input port '" +
                              port_name(target.node, target.port) + "'");
     }
     const PortDescriptor& descriptor = node->descriptor.inputs[port];
@@ -383,7 +386,7 @@ class Deriver {
       planned.traffic = descriptor.traffic_class;
     }
     planned.info.targets.push_back(target);
-    planned.target_options.push_back(target_options(graph_, target, descriptor));
+    planned.target_options.push_back(target_options(*graph_, target, descriptor));
     return {};
   }
 
@@ -394,28 +397,28 @@ class Deriver {
     if (starts_with(channel.from_node, kGraphInputPrefix)) {
       const std::string_view name =
           std::string_view(channel.from_node).substr(kGraphInputPrefix.size());
-      for (const GraphPortBinding& binding : graph_.inputs()) {
+      for (const GraphPortBinding& binding : graph_->inputs()) {
         if (binding.name == name) {
           return add_target(planned, {binding.node, binding.port}, where);
         }
       }
-      return not_found_error(where + ": graph '" + graph_.name() + "' has no input '" +
+      return not_found_error(where + ": graph '" + graph_->name() + "' has no input '" +
                              std::string(name) + "'");
     }
-    const GraphNode* node = graph_.find_node(channel.from_node);
+    const GraphNode* node = graph_->find_node(channel.from_node);
     if (node == nullptr ||
         node->descriptor.output_index(channel.from_port) == NodeDescriptor::kNoPort) {
-      return not_found_error(where + ": graph '" + graph_.name() + "' has no output port '" +
+      return not_found_error(where + ": graph '" + graph_->name() + "' has no output port '" +
                              port_name(channel.from_node, channel.from_port) + "'");
     }
-    for (const GraphEdge& edge : graph_.edges()) {
+    for (const GraphEdge& edge : graph_->edges()) {
       if (edge.from.node == channel.from_node && edge.from.port == channel.from_port) {
         FE_RETURN_IF_ERROR(add_target(planned, edge.to, where));
         planned.target_options.back() = edge.options;
       }
     }
-    for (std::size_t i = 0; i < graph_.outputs().size(); ++i) {
-      const GraphPortBinding& binding = graph_.outputs()[i];
+    for (std::size_t i = 0; i < graph_->outputs().size(); ++i) {
+      const GraphPortBinding& binding = graph_->outputs()[i];
       if (binding.node == channel.from_node && binding.port == channel.from_port) {
         topology_.outputs[i] = false;
         planned.info.outputs.push_back(binding.name);
@@ -424,7 +427,7 @@ class Deriver {
     }
     if (planned.info.targets.empty() && planned.info.outputs.empty()) {
       return invalid_argument_error(where + ": the producer port has no consumer in graph '" +
-                                    graph_.name() + "'");
+                                    graph_->name() + "'");
     }
     return {};
   }
@@ -435,8 +438,7 @@ class Deriver {
     for (Planned& planned : planned_) {
       for (std::size_t i = planned.info.targets.size(); i-- > 0;) {
         if (!topology_.kept(planned.info.targets[i].node)) {
-          planned.info.targets.erase(planned.info.targets.begin() +
-                                     static_cast<std::ptrdiff_t>(i));
+          planned.info.targets.erase(planned.info.targets.begin() + static_cast<std::ptrdiff_t>(i));
           planned.target_options.erase(planned.target_options.begin() +
                                        static_cast<std::ptrdiff_t>(i));
         }
@@ -472,9 +474,10 @@ class Deriver {
       port.traffic_class = planned.traffic;
       if (!planned.info.targets.empty()) {
         // An unknown recorded type takes the target's, so the builder's check passes.
-        const GraphNode* node = graph_.find_node(planned.info.targets.front().node);
+        const GraphNode* node = graph_->find_node(planned.info.targets.front().node);
         const PortDescriptor& target =
-            node->descriptor.inputs[node->descriptor.input_index(planned.info.targets.front().port)];
+            node->descriptor
+                .inputs[node->descriptor.input_index(planned.info.targets.front().port)];
         if (port.data_type == kAnyDataType) {
           port.data_type = target.data_type;
         }
@@ -490,7 +493,7 @@ class Deriver {
 
   std::string source_id() const {
     std::string id(kReplaySourceId);
-    for (std::size_t n = 2; graph_.find_node(id) != nullptr; ++n) {
+    for (std::size_t n = 2; graph_->find_node(id) != nullptr; ++n) {
       id = std::string(kReplaySourceId) + "-" + std::to_string(n);
     }
     return id;
@@ -501,9 +504,31 @@ class Deriver {
     info.source_node = source_id();
     NodeRegistry registry;
     FE_RETURN_IF_ERROR(registry.register_node(source_descriptor(), source));
-    const ::fe::detail::GraphData& data = ::fe::detail::GraphAccess::data(graph_);
-    GraphBuilder builder(graph_.name(), registry);
+    GraphBuilder builder(graph_->name(), registry);
     builder.add_node(info.source_node, std::string(kReplaySourceType));
+    FE_RETURN_IF_ERROR(add_nodes(registry, builder, info));
+    add_connections(builder, info);
+    builder.set_matcher_budget(graph_->matcher_budget());
+    Result<GraphRevision> built = builder.build();
+    if (!built.ok()) {
+      return Status{built.status().code(), "replay: " + built.status().message()};
+    }
+    return ReplayInfo{std::move(built).value(),      std::move(info.source_node),
+                      std::move(info.injections),    std::move(info.removed_nodes),
+                      std::move(info.stubbed_nodes), recording_->truncated};
+  }
+
+  // ReplayInfo without the graph, which exists only once built.
+  struct Pieces {
+    std::string source_node;
+    std::vector<ReplayInjectionInfo> injections;
+    std::vector<std::string> removed_nodes;
+    std::vector<std::string> stubbed_nodes;
+  };
+
+  // The kept nodes, with their types (or side-effect stubs) registered in `registry`.
+  Status add_nodes(NodeRegistry& registry, GraphBuilder& builder, Pieces& info) const {
+    const ::fe::detail::GraphData& data = ::fe::detail::GraphAccess::data(*graph_);
     for (std::size_t n = 0; n < data.nodes.size(); ++n) {
       const GraphNode& node = data.nodes[n];
       if (!topology_.nodes[n]) {
@@ -511,26 +536,32 @@ class Deriver {
         continue;
       }
       const SideEffect effect = node.descriptor.side_effect;
-      const bool stub = effect != SideEffect::None && !options_.allow_side_effects;
+      const bool stub = effect != SideEffect::None && !options_->allow_side_effects;
       if (stub) {
         info.stubbed_nodes.push_back(node.id);
       }
-      if (!registry.contains(node.type_id)) {
-        NodeFactory factory = data.factories[n];
-        if (stub) {
-          const bool is_source = node.descriptor.inputs.empty();
-          factory = [effect, is_source] {
-            return std::unique_ptr<Node>(new SideEffectStub(effect, is_source));
-          };
-        }
-        const Status registered = registry.register_node(node.descriptor, std::move(factory));
-        if (!registered.ok()) {
-          return Status(registered.code(),
-                        "replay: node '" + node.id + "': " + registered.message());
-        }
-      }
       builder.add_node(node.id, node.type_id, node.options);
+      if (registry.contains(node.type_id)) {
+        continue;
+      }
+      NodeFactory factory = data.factories[n];
+      if (stub) {
+        const bool is_source = node.descriptor.inputs.empty();
+        factory = [effect, is_source] {
+          return std::unique_ptr<Node>(new SideEffectStub(effect, is_source));
+        };
+      }
+      const Status registered = registry.register_node(node.descriptor, std::move(factory));
+      if (!registered.ok()) {
+        return {registered.code(), "replay: node '" + node.id + "': " + registered.message()};
+      }
     }
+    return {};
+  }
+
+  // The kept edges and bindings, and the replay source's edges and graph outputs.
+  void add_connections(GraphBuilder& builder, Pieces& info) const {
+    const ::fe::detail::GraphData& data = ::fe::detail::GraphAccess::data(*graph_);
     for (std::size_t e = 0; e < data.edges.size(); ++e) {
       if (topology_.edges[e]) {
         builder.connect(data.edges[e].from, data.edges[e].to, data.edges[e].options);
@@ -548,6 +579,7 @@ class Deriver {
         builder.add_output(binding.name, {binding.node, binding.port}, binding.options);
       }
     }
+    info.injections.reserve(planned_.size());
     for (const Planned& planned : planned_) {
       for (std::size_t t = 0; t < planned.info.targets.size(); ++t) {
         builder.connect({info.source_node, planned.info.port}, planned.info.targets[t],
@@ -559,27 +591,11 @@ class Deriver {
       }
       info.injections.push_back(planned.info);
     }
-    builder.set_matcher_budget(graph_.matcher_budget());
-    Result<GraphRevision> built = builder.build();
-    if (!built.ok()) {
-      return Status(built.status().code(), "replay: " + built.status().message());
-    }
-    return ReplayInfo{std::move(built).value(),     std::move(info.source_node),
-                      std::move(info.injections),   std::move(info.removed_nodes),
-                      std::move(info.stubbed_nodes), recording_.truncated};
   }
 
-  // ReplayInfo without the graph, which exists only once built.
-  struct Pieces {
-    std::string source_node;
-    std::vector<ReplayInjectionInfo> injections;
-    std::vector<std::string> removed_nodes;
-    std::vector<std::string> stubbed_nodes;
-  };
-
-  const RecordingInfo& recording_;
-  const GraphRevision& graph_;
-  const ReplayOptions& options_;
+  const RecordingInfo* recording_;
+  const GraphRevision* graph_;
+  const ReplayOptions* options_;
   Topology topology_;
   std::vector<Planned> planned_;
 };

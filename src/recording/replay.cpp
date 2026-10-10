@@ -57,17 +57,6 @@ bool engine_control(const Packet& packet) noexcept {
 
 }  // namespace
 
-class ReplaySourceNode final : public Node {
- public:
-  explicit ReplaySourceNode(std::weak_ptr<ReplayCore> core) noexcept : core_(std::move(core)) {}
-
-  Status process(ProcessContext& ctx) override;
-  void on_cancel() noexcept override;
-
- private:
-  std::weak_ptr<ReplayCore> core_;
-};
-
 class ReplayCore {
  public:
   ReplayCore(const RecordingReader& reader, Engine& engine, ReplayOptions options)
@@ -81,7 +70,7 @@ class ReplayCore {
   // ---- creation ----
 
   Status setup(ReplayInfo info) {
-    info_.emplace(std::move(info));
+    info_ = std::make_unique<ReplayInfo>(std::move(info));
     std::set<std::uint32_t> channels;
     for (std::size_t port = 0; port < info_->injections.size(); ++port) {
       const std::uint32_t channel = info_->injections[port].channel;
@@ -108,6 +97,7 @@ class ReplayCore {
     return {};
   }
 
+  const ReplayOptions& options() const noexcept { return options_; }
   const ReplayInfo& info() const noexcept { return *info_; }
   GraphInstance& instance() noexcept { return *instance_; }
 
@@ -126,7 +116,7 @@ class ReplayCore {
     }
     AsyncCompletion handle = ctx.defer();
     std::unique_lock lock(mutex_);
-    if (finished_) {
+    if (finished_ || run_cancelled_) {
       const Status error = error_;
       lock.unlock();
       handle.complete(error);
@@ -138,13 +128,21 @@ class ReplayCore {
     return {};
   }
 
+  // The run was cancelled or failed: it waits for the deferred activation the driver may hold,
+  // so complete it here (the driver may be waiting for a barrier that only aborts once the
+  // run ended).
   void on_cancel() noexcept {
+    AsyncCompletion handle;
     {
       const std::scoped_lock lock(mutex_);
       run_cancelled_ = true;
+      handle = std::move(handle_);
     }
     wake_.notify_all();
     changed_.notify_all();
+    if (handle.valid()) {
+      handle.complete();
+    }
   }
 
   void on_output(std::string_view name, const PacketRef& packet) {
@@ -178,7 +176,7 @@ class ReplayCore {
     run.on_output = [this](std::string_view name, const PacketRef& packet) {
       on_output(name, packet);
     };
-    const Status started = instance_->start(std::move(run));
+    Status started = instance_->start(std::move(run));
     if (!started.ok()) {
       const std::scoped_lock lock(mutex_);
       started_ = false;
@@ -238,6 +236,7 @@ class ReplayCore {
     return wait_ticket_locked(lock, injects_done_, ticket, timeout_ns);
   }
 
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): sequence, then timeout.
   Status inject_sequence(std::uint64_t sequence, std::int64_t timeout_ns) {
     ReadQuery query = query_;
     query.from_time_ns = std::numeric_limits<std::int64_t>::min();
@@ -357,23 +356,26 @@ class ReplayCore {
     if (!started_) {
       return failed_precondition_error("replay: " + std::string(what) + " before start()");
     }
-    if (finished_) {
-      return failed_precondition_error("replay: " + std::string(what) + " after the replay ended");
+    if (finished_ || stopping_locked()) {
+      return failed_precondition_error("replay: " + std::string(what) +
+                                       " after the replay ended or while it ends");
     }
     return {};
   }
 
   // Waits until `done` reaches `ticket` (OK), the replay ends first, or the timeout.
+  // NOLINTBEGIN(bugprone-easily-swappable-parameters): counter, ticket, then timeout.
   Status wait_ticket_locked(std::unique_lock<std::mutex>& lock, const std::uint64_t& done,
                             std::uint64_t ticket, std::int64_t timeout_ns) {
+    // NOLINTEND(bugprone-easily-swappable-parameters)
     const auto ready = [&] {
       return done >= ticket || finished_ || cancel_requested_ || run_cancelled_;
     };
     if (timeout_ns == kWaitForever) {
       changed_.wait(lock, ready);
     } else if (!changed_.wait_for(lock, std::chrono::nanoseconds(timeout_ns), ready)) {
-      return Status(StatusCode::DeadlineExceeded, "replay: timed out after " + std::to_string(timeout_ns) +
-                                     " ns");
+      return {StatusCode::DeadlineExceeded,
+              "replay: timed out after " + std::to_string(timeout_ns) + " ns"};
     }
     if (done >= ticket) {
       return {};
@@ -389,10 +391,13 @@ class ReplayCore {
 
   ReplayProgress progress_locked() const {
     ReplayProgress progress = progress_;
-    progress.state = !started_     ? ReplayState::Ready
-                     : finished_   ? ReplayState::Finished
-                     : playing_    ? ReplayState::Playing
-                                   : ReplayState::Paused;
+    if (!started_) {
+      progress.state = ReplayState::Ready;
+    } else if (finished_) {
+      progress.state = ReplayState::Finished;
+    } else {
+      progress.state = playing_ ? ReplayState::Playing : ReplayState::Paused;
+    }
     const bool virtual_clock = options_.time_mode == ReplayTimeMode::VirtualClock ||
                                options_.time_mode == ReplayTimeMode::DeterministicStep;
     progress.clock_ns = virtual_clock ? progress.last_event_time_ns : now();
@@ -421,14 +426,14 @@ class ReplayCore {
     return failed_precondition_error(
         "replay: packet " + std::to_string(entry.sequence) + " of channel " +
         std::to_string(packet.channel) + " was recorded at level " +
-        std::string(record_level_name(packet.level)) +
-        (packet.degraded ? " (degraded)" : "") + "; allow partial packets to replay it");
+        std::string(record_level_name(packet.level)) + (packet.degraded ? " (degraded)" : "") +
+        "; allow partial packets to replay it");
   }
 
   // ---- driver thread ----
 
   void drive() {
-    cursor_.emplace(reader_.cursor(query_));
+    cursor_ = std::make_unique<RecordingCursor>(reader_.cursor(query_));
     pass_released_ = 0;
     {
       const std::scoped_lock lock(mutex_);
@@ -444,47 +449,59 @@ class ReplayCore {
     std::unique_lock lock(mutex_);
     wake_.wait(lock, [this] {
       return stopping_locked() || seek_pending_ ||
-             (handle_.valid() &&
-              (!injections_.empty() || playing_ || !steps_.empty()));
+             (handle_.valid() && (!injections_.empty() || playing_ || !steps_.empty()));
     });
     if (stopping_locked()) {
       return false;
     }
     if (seek_pending_) {
-      ReadQuery query = query_;
-      if (seek_time_.has_value()) {
-        query.from_time_ns = *seek_time_;
-      }
-      if (seek_sequence_.has_value()) {
-        query.from_sequence = *seek_sequence_;
-      }
-      seek_pending_ = false;
-      reanchor_ = true;
-      lock.unlock();
-      cursor_.emplace(reader_.cursor(std::move(query)));
-      lookahead_.reset();
-      rebase_ = true;
+      apply_seek(lock);
       return true;
     }
     if (!injections_.empty()) {
-      Injection injection = std::move(injections_.front());
-      injections_.pop_front();
-      AsyncCompletion handle = std::move(handle_);
-      lock.unlock();
-      Packet packet = std::move(injection.packet);
-      if (injection.recorded) {
-        transform(packet);
-      } else {
-        packet.header().flags |= PacketFlags::Replay;
-      }
-      const Status released = release(handle, injection.ports, packet);
-      lock.lock();
-      ++progress_.injected;
-      ++injects_done_;
-      return settle_locked(released);
+      return release_injection(lock);
     }
+    return release_recorded(lock);
+  }
+
+  void apply_seek(std::unique_lock<std::mutex>& lock) {
+    ReadQuery query = query_;
+    if (seek_time_.has_value()) {
+      query.from_time_ns = *seek_time_;
+    }
+    if (seek_sequence_.has_value()) {
+      query.from_sequence = *seek_sequence_;
+    }
+    seek_pending_ = false;
+    reanchor_ = true;
     lock.unlock();
-    if (!lookahead_.has_value()) {
+    cursor_ = std::make_unique<RecordingCursor>(reader_.cursor(std::move(query)));
+    has_lookahead_ = false;
+    rebase_ = true;
+  }
+
+  bool release_injection(std::unique_lock<std::mutex>& lock) {
+    Injection injection = std::move(injections_.front());
+    injections_.pop_front();
+    AsyncCompletion handle = std::move(handle_);
+    lock.unlock();
+    Packet packet = std::move(injection.packet);
+    if (injection.recorded) {
+      transform(packet);
+    } else {
+      packet.header().flags |= PacketFlags::Replay;
+    }
+    const Status released = release(handle, injection.ports, packet);
+    lock.lock();
+    ++progress_.injected;
+    ++injects_done_;
+    return settle_locked(released);
+  }
+
+  // The next recorded packet, when playing or stepping and once it is due.
+  bool release_recorded(std::unique_lock<std::mutex>& lock) {
+    if (!has_lookahead_) {
+      lock.unlock();
       Result<bool> more = read_next();
       if (!more.ok()) {
         lock.lock();
@@ -493,56 +510,40 @@ class ReplayCore {
       if (!*more) {
         return next_pass();
       }
+      lock.lock();
     }
-    lock.lock();
-    const RecordingEntry& entry = *lookahead_;
-    const bool data = !entry.packet.control;
-    const std::uint64_t frame = entry.packet.packet->header().sequence;
+    const bool data = !lookahead_.packet.control;
+    const std::uint64_t frame = lookahead_.packet.packet->header().sequence;
     if (data && !steps_.empty() && steps_.front() && in_frame_ && frame != frame_) {
       // The frame step ends before the first packet of the next frame.
       complete_step_locked();
       return true;
     }
     const bool stepping = !steps_.empty();
-    if (!playing_ && !stepping) {
-      return true;
+    if ((!playing_ && !stepping) || (!stepping && wait_until_due_locked(lock))) {
+      return true;  // re-evaluate: paused, a seek, an injection or the due time
     }
-    if (!stepping && paced()) {
-      if (reanchor_ || !anchored_) {
-        anchor_ns_ = fe::detail::monotonic_ns();
-        anchor_record_ns_ = entry.time_ns;
-        anchored_ = true;
-        reanchor_ = false;
-      }
-      const auto delay = static_cast<std::int64_t>(
-          static_cast<double>(entry.time_ns - anchor_record_ns_) / options_.speed);
-      const std::int64_t due = fe::detail::saturating_add(anchor_ns_, std::max<std::int64_t>(0, delay));
-      if (fe::detail::monotonic_ns() < due) {
-        wake_.wait_until(lock, steady_at(due));
-        return true;  // re-evaluate: paused, a seek, an injection or the due time
-      }
+    // The lock was released above: a cancel may have ended the run (and taken the handle).
+    if (stopping_locked() || !handle_.valid()) {
+      return !stopping_locked();
     }
     AsyncCompletion handle = std::move(handle_);
     lock.unlock();
-    RecordingEntry released_entry = std::move(*lookahead_);
-    lookahead_.reset();
-    Status released = check_partial(released_entry);
-    Packet packet = *released_entry.packet.packet;
+    const RecordingEntry entry = std::move(lookahead_);
+    has_lookahead_ = false;
+    Status released = check_partial(entry);
+    Packet packet = *entry.packet.packet;
     if (released.ok()) {
       transform(packet);
-      released = release(handle, channel_ports_[released_entry.packet.channel], packet);
+      released = release(handle, channel_ports_[entry.packet.channel], packet);
     } else {
       handle_return(handle);
     }
     lock.lock();
     ++pass_released_;
-    if (data) {
-      ++progress_.packets;
-    } else {
-      ++progress_.watermarks;
-    }
-    progress_.last_sequence = released_entry.sequence;
-    progress_.last_record_time_ns = released_entry.time_ns;
+    ++(data ? progress_.packets : progress_.watermarks);
+    progress_.last_sequence = entry.sequence;
+    progress_.last_record_time_ns = entry.time_ns;
     progress_.last_event_time_ns = packet.header().event_time_ns;
     if (data && !steps_.empty()) {
       if (steps_.front()) {
@@ -553,6 +554,28 @@ class ReplayCore {
       }
     }
     return settle_locked(released);
+  }
+
+  // Paced playback: waits (true) until the lookahead packet is due, or false when it is.
+  bool wait_until_due_locked(std::unique_lock<std::mutex>& lock) {
+    if (!paced()) {
+      return false;
+    }
+    if (reanchor_ || !anchored_) {
+      anchor_ns_ = fe::detail::monotonic_ns();
+      anchor_record_ns_ = lookahead_.time_ns;
+      anchored_ = true;
+      reanchor_ = false;
+    }
+    const auto delay = static_cast<std::int64_t>(
+        static_cast<double>(lookahead_.time_ns - anchor_record_ns_) / options_.speed);
+    const std::int64_t due =
+        fe::detail::saturating_add(anchor_ns_, std::max<std::int64_t>(0, delay));
+    if (fe::detail::monotonic_ns() >= due) {
+      return false;
+    }
+    wake_.wait_until(lock, steady_at(due));
+    return true;
   }
 
   // Gives an unused handle back for the next release.
@@ -605,7 +628,8 @@ class ReplayCore {
         ++progress_.skipped_control;
         continue;
       }
-      lookahead_.emplace(std::move(entry));
+      lookahead_ = std::move(entry);
+      has_lookahead_ = true;
       return true;
     }
   }
@@ -624,7 +648,7 @@ class ReplayCore {
     reanchor_ = true;
     lock.unlock();
     pass_released_ = 0;
-    cursor_.emplace(reader_.cursor(query_));
+    cursor_ = std::make_unique<RecordingCursor>(reader_.cursor(query_));
     rebase_ = true;
     return true;
   }
@@ -706,7 +730,7 @@ class ReplayCore {
   const RecordingReader& reader_;
   Engine& engine_;
   const ReplayOptions options_;
-  std::optional<ReplayInfo> info_;
+  std::unique_ptr<ReplayInfo> info_;
   std::unique_ptr<GraphInstance> instance_;
   // Replay source output ports per injected channel.
   std::map<std::uint32_t, std::vector<std::size_t>> channel_ports_;
@@ -745,8 +769,10 @@ class ReplayCore {
   Status error_;
 
   // Driver thread only.
-  std::optional<RecordingCursor> cursor_;
-  std::optional<RecordingEntry> lookahead_;
+  std::unique_ptr<RecordingCursor> cursor_;
+  // The next entry to release, read ahead to find frame boundaries and pace.
+  RecordingEntry lookahead_;
+  bool has_lookahead_ = false;
   std::uint64_t pass_released_ = 0;
   bool in_frame_ = false;
   std::uint64_t frame_ = 0;
@@ -762,20 +788,31 @@ class ReplayCore {
   std::map<std::string, ReplayOutput, std::less<>> outputs_;
 };
 
-Status ReplaySourceNode::process(ProcessContext& ctx) {
-  const std::shared_ptr<ReplayCore> core = core_.lock();
-  if (core == nullptr) {
-    ctx.source_done();
-    return {};
-  }
-  return core->on_activation(ctx);
-}
+namespace {
 
-void ReplaySourceNode::on_cancel() noexcept {
-  if (const std::shared_ptr<ReplayCore> core = core_.lock()) {
-    core->on_cancel();
+class ReplaySourceNode final : public Node {
+ public:
+  explicit ReplaySourceNode(std::weak_ptr<ReplayCore> core) noexcept : core_(std::move(core)) {}
+
+  Status process(ProcessContext& ctx) override {
+    const std::shared_ptr<ReplayCore> core = core_.lock();
+    if (core == nullptr) {
+      ctx.source_done();
+      return {};
+    }
+    return core->on_activation(ctx);
   }
-}
+  void on_cancel() noexcept override {
+    if (const std::shared_ptr<ReplayCore> core = core_.lock()) {
+      core->on_cancel();
+    }
+  }
+
+ private:
+  std::weak_ptr<ReplayCore> core_;
+};
+
+}  // namespace
 
 }  // namespace detail
 
@@ -850,13 +887,13 @@ Replay::~Replay() {
 Result<std::unique_ptr<Replay>> Replay::create(const RecordingReader& reader, Engine& engine,
                                                const GraphRevision& graph, ReplayOptions options) {
   FE_RETURN_IF_ERROR(check_options(options));
-  auto core = std::make_shared<detail::ReplayCore>(reader, engine, options);
+  auto core = std::make_shared<detail::ReplayCore>(reader, engine, std::move(options));
   const std::weak_ptr<detail::ReplayCore> weak = core;
   const NodeFactory source = [weak] {
     return std::unique_ptr<Node>(new detail::ReplaySourceNode(weak));
   };
   FE_ASSIGN_OR_RETURN(ReplayInfo info,
-                      detail::derive_replay_graph(reader.info(), graph, options, source));
+                      detail::derive_replay_graph(reader.info(), graph, core->options(), source));
   FE_RETURN_IF_ERROR(core->setup(std::move(info)));
   return std::unique_ptr<Replay>(new Replay(std::move(core)));
 }

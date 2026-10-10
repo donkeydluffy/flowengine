@@ -127,8 +127,8 @@ TEST_CASE("harness: constructed inputs and configuration layers, outputs asserte
 
   // Type default.
   fe::NodeTestResult result = run_ok(harness, test);
-  CHECK(fe::expect_packets(result.output("out"), {value_packet(0, 1.0), value_packet(1, 2.5)})
-            .ok());
+  CHECK(
+      fe::expect_packets(result.output("out"), {value_packet(0, 1.0), value_packet(1, 2.5)}).ok());
   CHECK(result.metrics.id == "node");
   CHECK(result.metrics.inputs == 2);
   CHECK(result.metrics.outputs == 2);
@@ -197,8 +197,7 @@ TEST_CASE("harness: state is restored into initialize_state, through the type's 
 TEST_CASE("harness: bad test cases and node failures are reported") {
   fe::NodeRegistry registry;
   REQUIRE(registry.register_node<ScaleNode>().ok());
-  CHECK(fe::NodeTestHarness::of(registry, "t.unknown").status().code() ==
-        fe::StatusCode::NotFound);
+  CHECK(fe::NodeTestHarness::of(registry, "t.unknown").status().code() == fe::StatusCode::NotFound);
   fe::Result<fe::NodeTestHarness> harness = fe::NodeTestHarness::of(registry, "t.scale");
   REQUIRE(harness.ok());
   CHECK(harness->descriptor().type_id == "t.scale");

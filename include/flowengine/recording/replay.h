@@ -340,10 +340,10 @@ struct ReplayComparison {
 
 // Replays the same recording into `base` and then `candidate`, each on its own engine
 // created from `engine` (with a private CopyStats), and compares the digests of their graph
-// outputs (the results keep digests, not packets: max_output_packets is ignored). Replays that do not complete fail the comparison with their status.
-// InvalidArgument for RemapToNow, whose event times differ between the two runs; use
-// DeterministicStep for graphs whose output order depends on timing. Numeric tolerances and
-// point cloud distances are not compared in this release.
+// outputs (the results keep digests, not packets: max_output_packets is ignored). Replays that do
+// not complete fail the comparison with their status. InvalidArgument for RemapToNow, whose event
+// times differ between the two runs; use DeterministicStep for graphs whose output order depends on
+// timing. Numeric tolerances and point cloud distances are not compared in this release.
 Result<ReplayComparison> compare_replays(const RecordingReader& reader, const GraphRevision& base,
                                          const GraphRevision& candidate,
                                          const ReplayOptions& options = {},
