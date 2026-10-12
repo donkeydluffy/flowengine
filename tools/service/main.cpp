@@ -3,6 +3,7 @@
 //
 //   flowengine-service [--data-dir <dir>] [--host <address>] [--port <n>] [--allow-remote]
 //                      [--profile <deployment.json>] [--plugin <library>]...
+//                      [--allow-remote-peer <host>[:<port>]]...
 //
 // <dir> (default ./flowengine-data) holds the token file (tokens), the audit log
 // (audit.jsonl), the document repository (repository/) and recordings (recordings/). On
@@ -63,6 +64,11 @@ options:
   --profile <deployment.json>   execution domains of the engine; its remote peers are
                                 connected at start and serve node types (FE_WITH_REMOTE)
   --plugin <library>            loads a dynamic plugin's node types (repeatable)
+  --allow-remote-peer <host>[:<port>]
+                                a non-loopback remote peer that published profiles may
+                                connect (repeatable; [<IPv6>] in brackets; no port = any
+                                port). Loopback peers and the peers of --profile are
+                                always allowed
 
 On the first start an admin token is written to <dir>/tokens. Every request but GET
 /v1/health needs "Authorization: Bearer <token>". Stops on SIGINT or SIGTERM.
@@ -81,6 +87,7 @@ struct Options {
   bool allow_remote = false;
   std::string profile;
   std::vector<std::string> plugins;
+  std::vector<std::string> allowed_remote_peers;
 };
 
 int usage_error(const std::string& message) {
@@ -122,6 +129,8 @@ std::optional<Options> parse(int argc, char** argv, std::string& error) {
       options.profile = value;
     } else if (word == "--plugin") {
       options.plugins.push_back(value);
+    } else if (word == "--allow-remote-peer") {
+      options.allowed_remote_peers.push_back(value);
     } else {
       error = "unknown option '" + word + "'";
       return std::nullopt;
@@ -169,6 +178,10 @@ int serve(const Options& options, const fe::NodeRegistry& registry, const PeerCo
   fe::control::ControlOptions control;
   control.registry = &registry;
   control.connect_remote_peers = peers;
+  // Token holders publish profiles: they may make the service connect to loopback peers,
+  // the operator's --allow-remote-peer endpoints and those of --profile only.
+  control.restrict_remote_peers = true;
+  control.allowed_remote_peers = options.allowed_remote_peers;
   control.repository_directory = (fs::path(options.data_dir) / "repository").string();
   control.audit_log = (fs::path(options.data_dir) / "audit.jsonl").string();
   control.token_file = (fs::path(options.data_dir) / "tokens").string();
@@ -183,6 +196,9 @@ int serve(const Options& options, const fe::NodeRegistry& registry, const PeerCo
     }
     control.engine.domains = profile->domains;
     control.engine.default_domain_workers = profile->default_domain_workers;
+    for (const fe::text::RemotePeerSpec& peer : profile->remote_peers) {
+      control.allowed_remote_peers.push_back(peer.endpoint);
+    }
   }
   fe::Result<std::unique_ptr<fe::control::ControlPlane>> plane =
       fe::control::ControlPlane::create(std::move(control));

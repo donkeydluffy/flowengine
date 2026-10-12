@@ -29,7 +29,8 @@ callers behave the same.
 neither module.
 
 ```bash
-flowengine-service --data-dir ./flowengine-data --port 8410 [--profile deployment.json]
+flowengine-service --data-dir ./flowengine-data --port 8410 [--profile deployment.json] \
+                   [--allow-remote-peer <host>[:<port>]]...
 ```
 
 The data directory holds `tokens` (owner read/write only), `audit.jsonl`,
@@ -42,7 +43,9 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8410/v1/snaps
 
 `--profile` sets the engine's execution domains (they are fixed while the engine runs) and
 connects its remote peers, whose node types documents may then use
-([remote-nodes.md](remote-nodes.md)).
+([remote-nodes.md](remote-nodes.md)). `--allow-remote-peer` (repeatable) lists the
+non-loopback remote peers that profiles published through the API may connect
+([remote peer allow-list](remote-nodes.md#remote-peer-allow-list)).
 Secrets referenced as `{"secretRef": "a/b"}` resolve from the environment variable
 `FLOWENGINE_SECRET_A_B`.
 
@@ -180,8 +183,12 @@ Notes:
   peer that cannot be connected fails that call; the endpoints are in the call's audit
   record. When the service starts with a repository, the current profiles connect their
   peers again (an unreachable peer is logged). A build without remote nodes refuses such a
-  profile with `412 FailedPrecondition`. The endpoints and their `trustedNetwork` come from the profile, so the
-  `publish` role decides which remote hosts the service connects to.
+  profile with `412 FailedPrecondition`. The endpoints and their `trustedNetwork` come from
+  the profile, but the service connects a non-loopback peer only if the operator listed it
+  (`--allow-remote-peer`, or the service's own `--profile`). Any other peer fails the call
+  with `403 PermissionDenied` before anything is connected, and an `Access` audit record
+  names it ([remote-nodes.md](remote-nodes.md#remote-peer-allow-list)). The `flowengine` CLI
+  applies no allow-list: its caller is the operator.
 - A build without `fe_recording` (`FE_WITH_RECORDING=OFF`) answers `recording.start`,
   `recording.validate` and `recording.timeline` with `501 Unimplemented`, before it reads
   their arguments; `recording.stop` is `412 FailedPrecondition` (no recording is active),
@@ -340,7 +347,7 @@ skipped):
 | `Debug` | `recording.start` (with a summary of the policy), `recording.stop` |
 | `Export` | `diagnostics.export` |
 | `Permission` | `tokens.create`, `tokens.revoke` |
-| `Access` | calls refused for lack of permission, failed authentications |
+| `Access` | calls refused for lack of permission, failed authentications, remote peers refused by the allow-list |
 
 Successful and failed attempts are both recorded (`outcome` is the status code). Details
 show parameter values the way `param_value_to_string` does (SecretRefs by name) and are

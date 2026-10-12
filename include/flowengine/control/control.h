@@ -367,6 +367,17 @@ struct ControlOptions {
   // is audited with it). Empty: a profile with remotePeers fails there with
   // FailedPrecondition.
   std::function<Status(const std::vector<text::RemotePeerSpec>& peers)> connect_remote_peers;
+  // The remote peer allow-list (flowengine-service sets it; docs/remote-nodes.md). With
+  // restrict_remote_peers, a profile's peers are connected only if each endpoint is loopback
+  // or matches an entry of allowed_remote_peers: "<host>" (any port), "<host>:<port>",
+  // "[<IPv6 address>]" or "[<IPv6 address>]:<port>". Hosts compare as text, ignoring case
+  // (no wildcards, no name resolution). Otherwise the call fails with PermissionDenied before
+  // anything is connected, and an Access audit record names the endpoint. trustedNetwork is
+  // still required for a non-loopback peer. create() refuses a malformed entry
+  // (InvalidArgument). Off by default: in a program whose caller is its operator (the
+  // flowengine CLI), the profile decides.
+  bool restrict_remote_peers = false;
+  std::vector<std::string> allowed_remote_peers;
   // Log records, audit records and finished Runs kept in memory.
   std::size_t log_history = 1000;
   std::size_t audit_history = 1000;

@@ -212,6 +212,9 @@ Status ControlCore::init() {
         "ControlOptions::engine.hooks.packet_tap must be null (the control plane taps for "
         "recordings)");
   }
+  for (const std::string& pattern : options_.allowed_remote_peers) {
+    FE_RETURN_IF_ERROR(check_peer_pattern(pattern));
+  }
   FE_RETURN_IF_ERROR(repository_.open(options_.repository_directory));
   FE_RETURN_IF_ERROR(audit_.open(options_.audit_log, options_.audit_history));
   FE_RETURN_IF_ERROR(tokens_.open(options_.token_file));
@@ -325,8 +328,8 @@ PlanRunInfo ControlCore::describe(const PlanRunEntry& entry) {
   return info;
 }
 
-Status ControlCore::connect_peers(const text::DeploymentDocument& profile,
-                                  std::string& detail) const {
+Status ControlCore::connect_peers(const Principal* caller, std::string_view action,
+                                  const text::DeploymentDocument& profile, std::string& detail) {
   if (profile.remote_peers.empty()) {
     return {};
   }
@@ -335,6 +338,18 @@ Status ControlCore::connect_peers(const text::DeploymentDocument& profile,
     endpoints += (endpoints.empty() ? "" : ", ") + peer.endpoint;
   }
   detail += "; remote peers " + endpoints;
+  // The allow-list bounds which hosts a caller's profile makes this program connect to.
+  for (const text::RemotePeerSpec& peer : profile.remote_peers) {
+    const Status allowed = options_.restrict_remote_peers
+                               ? remote_peer_allowed(peer.endpoint, options_.allowed_remote_peers)
+                               : Status();
+    if (!allowed.ok()) {
+      return caller != nullptr && allowed.code() == StatusCode::PermissionDenied
+                 ? audit(*caller, AuditClass::Access, action, "remote peer " + peer.endpoint,
+                         allowed)
+                 : allowed;
+    }
+  }
   if (!options_.connect_remote_peers) {
     return failed_precondition_error(
         "the profile lists remote peers (" + endpoints +
@@ -441,7 +456,7 @@ Result<std::unique_ptr<ControlPlane>> ControlPlane::create(ControlOptions option
     std::string detail;
     const Result<text::DeploymentDocument> profile = core->load_profile(document.name);
     const Status connected =
-        profile.ok() ? core->connect_peers(*profile, detail) : profile.status();
+        profile.ok() ? core->connect_peers(nullptr, {}, *profile, detail) : profile.status();
     if (!connected.ok()) {
       const std::string message = "deployment profile '" + document.name +
                                   "': remote peers not connected at start: " + connected.message();
@@ -546,7 +561,7 @@ Result<std::uint64_t> ControlPlane::publish(const Principal& caller, text::Docum
   if (canonical.ok() && kind == text::DocumentKind::Deployment) {
     const Result<text::DeploymentDocument> profile = text::load_deployment(*canonical);
     const Status connected =
-        profile.ok() ? core_->connect_peers(*profile, peers) : profile.status();
+        profile.ok() ? core_->connect_peers(&caller, kAction, *profile, peers) : profile.status();
     if (!connected.ok()) {
       canonical = connected;
     }
@@ -606,7 +621,7 @@ Result<std::uint64_t> ControlPlane::deploy(const Principal& caller, const Deploy
   if (!profile.ok()) {
     return fail(profile.status());
   }
-  const Status connected = core_->connect_peers(*profile, detail);
+  const Status connected = core_->connect_peers(&caller, kAction, *profile, detail);
   if (!connected.ok()) {
     return fail(connected);
   }
@@ -841,7 +856,7 @@ Result<std::uint64_t> ControlPlane::start_run(const Principal& caller,
   if (!profile.ok()) {
     return fail(profile.status());
   }
-  const Status connected = core_->connect_peers(*profile, detail);
+  const Status connected = core_->connect_peers(&caller, kAction, *profile, detail);
   if (!connected.ok()) {
     return fail(connected);
   }

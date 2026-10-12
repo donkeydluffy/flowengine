@@ -48,6 +48,14 @@ Result<text::DocumentKind> parse_kind(std::string_view name);
 // Letters, digits, '_', '-' and '.', 1..128 characters, not starting with '.'.
 bool valid_name(std::string_view name) noexcept;
 
+// The remote peer allow-list (ControlOptions::allowed_remote_peers). check_peer_pattern():
+// InvalidArgument unless `pattern` is "<host>", "<host>:<port>", "[<IPv6>]" or
+// "[<IPv6>]:<port>". remote_peer_allowed(): Ok for a loopback endpoint or one an entry
+// matches (the host as text, ignoring case; the port if the entry has one), PermissionDenied
+// otherwise, InvalidArgument for an endpoint that is not "<host>:<port>".
+Status check_peer_pattern(const std::string& pattern);
+Status remote_peer_allowed(const std::string& endpoint, const std::vector<std::string>& allowed);
+
 // Values to redact: resolved secrets and tokens (at least kMinSecretLength characters;
 // shorter values would mangle unrelated text and are not redacted).
 class Secrets {
@@ -248,8 +256,11 @@ class ControlCore {
 
   // Records an audited action with `status` as its outcome; returns `status`.
   // Connects the remote peers of `profile` (ControlOptions::connect_remote_peers) and adds
-  // them to `detail` (audit).
-  Status connect_peers(const text::DeploymentDocument& profile, std::string& detail) const;
+  // them to `detail` (audit). With ControlOptions::restrict_remote_peers, a peer the
+  // allow-list refuses fails it first (nothing is connected) and, when `caller` is given, is
+  // audited as an Access refusal of `action`.
+  Status connect_peers(const Principal* caller, std::string_view action,
+                       const text::DeploymentDocument& profile, std::string& detail);
   Status audit(const Principal& caller, AuditClass audit_class, std::string_view action,
                std::string target, const Status& status, std::string detail = {});
   Status authorize(const Principal& caller, Permission permission, std::string_view action);

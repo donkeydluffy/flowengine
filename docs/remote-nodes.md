@@ -67,7 +67,9 @@ deployment profile can list the peers that serve the node types of its graphs:
 `flowengine --profile <deployment.json>` and `flowengine-service --profile <deployment.json>`
 connect these peers before they load any document. A profile published through the Control
 API, deployed or used for a Run connects its peers too (peers connected already stay), with
-the call's permission check and audit record ([control-api.md](control-api.md)).
+the call's permission check and audit record ([control-api.md](control-api.md)). In
+`flowengine-service`, such a profile may name non-loopback peers only from the service's
+allow-list ([Remote peer allow-list](#remote-peer-allow-list)).
 `maxBandwidthBytesPerS` sets `RemoteNodeOptions::max_bandwidth_bytes_per_s`, and the compile
 report uses it as the expected rate across the boundary. Graphs name node types only, as they
 name execution domains and never CPUs.
@@ -205,6 +207,42 @@ address unless they are told that the network is trusted:
 
 Loopback means `localhost`, `127.0.0.0/8` and `::1`. Any other address, and any host name,
 counts as non-loopback.
+
+### Remote peer allow-list
+
+A profile published through `flowengine-service` comes from a token holder with the
+`publish` role (or is deployed or run by one with `publish` or `operate`). Its `remotePeers`
+would otherwise choose which hosts the service connects to. The service therefore connects
+a peer of such a profile only when its endpoint is loopback or is on the allow-list that the
+operator gives on the command line:
+
+```bash
+flowengine-service --allow-remote-peer 10.0.0.5 --allow-remote-peer gpu.lab:7000 \
+                   --allow-remote-peer '[fd00::5]:7000'
+```
+
+| Entry | Allows |
+|---|---|
+| `<host>` | that host on any port |
+| `<host>:<port>` | that host on that port |
+| `[<IPv6 address>]`, `[<IPv6 address>]:<port>` | the same for an IPv6 address |
+
+Hosts compare as text, ignoring case: no wildcards, no address ranges, no name resolution
+(`gpu.lab` does not allow the address it resolves to, and `10.0.0.5` does not allow
+`10.0.0.50`). The service refuses a malformed entry at start. The peers of the service's own
+`--profile` are on the list too. A non-loopback peer needs both the allow-list and
+`trustedNetwork`.
+
+A refused peer fails `documents.publish`, `deployments.create` or `runs.start` with
+`403 PermissionDenied` before anything is connected or published. The audit log gets an
+`Access` record (the action, target `remote peer <endpoint>`) next to the call's own failed
+record. At start, a stored profile with a refused peer is logged ("remote peers not
+connected at start") and stays refused until its endpoint is listed.
+
+The `flowengine` CLI does not apply an allow-list (`ControlOptions::restrict_remote_peers` is
+false there). Its caller is the operator, who chooses the `--profile` file and the
+repository, as when starting the service with `--profile`. Programs that embed the Control
+API set `ControlOptions::restrict_remote_peers` and `allowed_remote_peers` themselves.
 
 Across a network you do not trust, keep the remote host on loopback and let a gateway carry
 the traffic:
