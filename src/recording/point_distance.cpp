@@ -106,7 +106,7 @@ class Grid {
     for (std::size_t axis = 0; axis < 3; ++axis) {
       const double at = std::floor((coordinate(q, axis) - min_[axis]) / cell_);
       const auto dims = static_cast<double>(dims_[axis]);
-      if (!(at >= -dims && at < 2.0 * dims)) {
+      if (at < -dims || at >= 2.0 * dims) {
         return scan(q);
       }
     }

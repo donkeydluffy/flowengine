@@ -46,6 +46,7 @@ using Clock = std::chrono::steady_clock;
 
 // The deadline of the comparison running on this thread, read by the point cloud comparator
 // so that one large pair cannot overrun it (comparators run on the caller's thread).
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): set per comparison.
 thread_local Clock::time_point t_compare_deadline = Clock::time_point::max();
 
 // Equal header content and metadata, as packet_hash() covers them (payloads aside).
@@ -674,8 +675,8 @@ struct Planned {
 };
 
 // The i-th base packet with the i-th candidate packet.
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): base, then candidate.
 // False once the deadline passed (the pairing is incomplete).
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): base, then candidate.
 bool pair_by_order(OutputComparator& comparator, const std::vector<PacketRef>& base,
                    const std::vector<PacketRef>& candidate, const Deadline& deadline,
                    OutputPairing& pairing) {
@@ -693,8 +694,8 @@ bool pair_by_order(OutputComparator& comparator, const std::vector<PacketRef>& b
 }
 
 // The k-th base packet of a (stream key, frame) with the k-th candidate packet of it.
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): base, then candidate.
 // False once the deadline passed (the pairing is incomplete).
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): base, then candidate.
 bool pair_by_frame(OutputComparator& comparator, const std::vector<PacketRef>& base,
                    const std::vector<PacketRef>& candidate, const Deadline& deadline,
                    OutputPairing& pairing) {
