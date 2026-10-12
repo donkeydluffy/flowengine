@@ -244,9 +244,12 @@ Result<Inspection> ControlPlane::debug_inspect(const Principal& caller, const De
     inspection = !node.empty() ? (*session)->inspect_node(node, options)
                                : (*session)->inspect(stop, options);
   }
+  std::string what = "node " + node;
+  if (node.empty()) {
+    what = stop == 0 ? "oldest stop" : "stop " + std::to_string(stop);
+  }
   (void)core_->audit(caller, AuditClass::Debug, kAction, target_name(target), inspection.status(),
-                     !node.empty() ? "node " + node
-                                   : (stop == 0 ? "oldest stop" : "stop " + std::to_string(stop)));
+                     what);
   FE_RETURN_IF_ERROR(inspection.status());
   redact_inspection(*this, *inspection);
   return inspection;

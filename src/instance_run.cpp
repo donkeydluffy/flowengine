@@ -1022,9 +1022,7 @@ Status InstanceCore::stop(const StopRequest& request) {
     const std::int64_t now = monotonic_ns();
     if (!stopping_) {
       stopping_ = true;
-      if (debug_ != nullptr) {
-        debug_release_all_locked();  // the graceful stop must be able to drain
-      }
+      debug_stop_hook_locked();             // the graceful stop must be able to drain
       paused_ = paused_ && reconfiguring_;  // a Warm update unpauses once nodes applied
       draining_ = false;
       escalate_to_ = request.escalate_to;

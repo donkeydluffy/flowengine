@@ -363,6 +363,19 @@ class ConditionParser {
       literal.boolean = text_[pos_ - 1] == 'e' && text_[pos_ - 2] == 'u';  // "true", not "false"
       return {};
     }
+    return parse_number(literal);
+  }
+
+  // Whether text_[pos_] continues a number literal.
+  bool number_char() const {
+    const char c = text_[pos_];
+    if (digit(c) || c == '.' || c == 'e' || c == 'E') {
+      return true;
+    }
+    return (c == '+' || c == '-') && (text_[pos_ - 1] == 'e' || text_[pos_ - 1] == 'E');
+  }
+
+  Status parse_number(DebugCondition::Literal& literal) {
     const std::size_t start = pos_;
     if (text_[pos_] == '-') {
       literal.negative = true;
@@ -370,35 +383,16 @@ class ConditionParser {
     }
     if (pos_ == text_.size() || !digit(text_[pos_])) {
       pos_ = start;
-      return error("expected a number, a \"string\", true or false");
+      return error(R"(expected a number, a "string", true or false)");
     }
     bool integer = true;
-    while (pos_ < text_.size() &&
-           (digit(text_[pos_]) || text_[pos_] == '.' || text_[pos_] == 'e' || text_[pos_] == 'E' ||
-            ((text_[pos_] == '+' || text_[pos_] == '-') &&
-             (text_[pos_ - 1] == 'e' || text_[pos_ - 1] == 'E')))) {
+    while (pos_ < text_.size() && number_char()) {
       integer = integer && digit(text_[pos_]);
       ++pos_;
     }
     const std::string number(text_.substr(start, pos_ - start));
     if (integer) {
-      literal.kind = DebugCondition::LiteralKind::Integer;
-      std::uint64_t value = 0;
-      for (std::size_t i = literal.negative ? 1 : 0; i < number.size(); ++i) {
-        const auto d = static_cast<std::uint64_t>(number[i] - '0');
-        if (value > (std::numeric_limits<std::uint64_t>::max() - d) / 10) {
-          pos_ = start;
-          return error("integer out of range");
-        }
-        value = value * 10 + d;
-      }
-      if (literal.negative && value > std::uint64_t{1} << 63U) {
-        pos_ = start;
-        return error("integer out of range");
-      }
-      literal.magnitude = value;
-      literal.number = literal.negative ? -static_cast<double>(value) : static_cast<double>(value);
-      return {};
+      return parse_integer(literal, number, start);
     }
     char* end = nullptr;
     literal.kind = DebugCondition::LiteralKind::Number;
@@ -410,6 +404,28 @@ class ConditionParser {
     return {};
   }
 
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): literal, text, offset.
+  Status parse_integer(DebugCondition::Literal& literal, const std::string& number,
+                       std::size_t start) {
+    literal.kind = DebugCondition::LiteralKind::Integer;
+    std::uint64_t value = 0;
+    for (std::size_t i = literal.negative ? 1 : 0; i < number.size(); ++i) {
+      const auto d = static_cast<std::uint64_t>(number[i] - '0');
+      if (value > (std::numeric_limits<std::uint64_t>::max() - d) / 10) {
+        pos_ = start;
+        return error("integer out of range");
+      }
+      value = (value * 10) + d;
+    }
+    if (literal.negative && value > std::uint64_t{1} << 63U) {
+      pos_ = start;
+      return error("integer out of range");
+    }
+    literal.magnitude = value;
+    literal.number = literal.negative ? -static_cast<double>(value) : static_cast<double>(value);
+    return {};
+  }
+
   Status parse_string(DebugCondition::Literal& literal) {
     ++pos_;  // opening quote
     literal.kind = DebugCondition::LiteralKind::String;
@@ -417,7 +433,7 @@ class ConditionParser {
       if (text_[pos_] == '\\') {
         ++pos_;
         if (pos_ == text_.size() || (text_[pos_] != '"' && text_[pos_] != '\\')) {
-          return error("only \\\" and \\\\ escapes are allowed in a string");
+          return error(R"(only \" and \\ escapes are allowed in a string)");
         }
       }
       literal.text.push_back(text_[pos_]);
@@ -447,7 +463,10 @@ namespace {
 // -1, 0 or 1.
 template <typename T>
 int order(const T& a, const T& b) noexcept {
-  return a < b ? -1 : (b < a ? 1 : 0);
+  if (a < b) {
+    return -1;
+  }
+  return b < a ? 1 : 0;
 }
 
 bool apply(DebugCondition::Op op, int cmp) noexcept {
@@ -503,97 +522,103 @@ bool DebugCondition::matches(const Packet& packet) const {
   return nodes_.empty() || eval(root_, packet);
 }
 
+namespace {
+
+using Field = DebugCondition::Field;
+using LiteralKind = DebugCondition::LiteralKind;
+
+bool compare_metadata(const DebugCondition::Node& node, const MetadataValue& value) {
+  const DebugCondition::Literal& literal = node.literal;
+  const bool number = literal.kind == LiteralKind::Number;
+  if (const auto* i = std::get_if<std::int64_t>(&value)) {
+    if (literal.kind == LiteralKind::Integer) {
+      return apply(node.op, order_signed(*i, literal));
+    }
+    return number && compare_number(static_cast<double>(*i), node.op, literal);
+  }
+  if (const auto* d = std::get_if<double>(&value)) {
+    return (number || literal.kind == LiteralKind::Integer) && compare_number(*d, node.op, literal);
+  }
+  if (const auto* text = std::get_if<std::string>(&value)) {
+    return literal.kind == LiteralKind::String &&
+           apply(node.op, order(std::string_view(*text), std::string_view(literal.text)));
+  }
+  const bool flag = std::get<bool>(value);
+  return literal.kind == LiteralKind::Bool && apply(node.op, flag == literal.boolean ? 0 : 1);
+}
+
+// An unsigned header field (every field but the times and metadata).
+std::uint64_t unsigned_field(Field field, const Packet& packet) noexcept {
+  const PacketHeader& h = packet.header();
+  switch (field) {
+    case Field::PacketId:
+      return h.packet_id;
+    case Field::RunId:
+      return h.run_id;
+    case Field::GraphRevision:
+      return h.graph_revision;
+    case Field::PhaseId:
+      return h.phase_id;
+    case Field::ConfigEpoch:
+      return h.config_epoch;
+    case Field::MembershipEpoch:
+      return h.membership_epoch;
+    case Field::StreamKey:
+      return h.stream_key;
+    case Field::Sequence:
+      return h.sequence;
+    case Field::SchemaId:
+      return h.schema_id;
+    case Field::SchemaVersion:
+      return h.schema_version;
+    case Field::Flags:
+      return static_cast<std::uint32_t>(h.flags);
+    case Field::PayloadCount:
+      return packet.payload_count();
+    case Field::PayloadBytes:
+      return payload_bytes(packet);
+    case Field::EventTime:
+    case Field::IngestTime:
+    case Field::Metadata:
+      break;
+  }
+  return 0;
+}
+
+bool compare(const DebugCondition::Node& node, const Packet& packet) {
+  const DebugCondition::Literal& literal = node.literal;
+  const bool number = literal.kind == LiteralKind::Number;
+  if (node.field == Field::Metadata) {
+    const MetadataValue* value = packet.metadata().find(node.key);
+    return value != nullptr && compare_metadata(node, *value);
+  }
+  if (node.field == Field::EventTime || node.field == Field::IngestTime) {
+    const std::int64_t value = node.field == Field::EventTime ? packet.header().event_time_ns
+                                                              : packet.header().ingest_time_ns;
+    return number ? compare_number(static_cast<double>(value), node.op, literal)
+                  : apply(node.op, order_signed(value, literal));
+  }
+  const std::uint64_t value = unsigned_field(node.field, packet);
+  return number ? compare_number(static_cast<double>(value), node.op, literal)
+                : apply(node.op, order_unsigned(value, literal));
+}
+
+}  // namespace
+
 // NOLINTNEXTLINE(misc-no-recursion): bounded by the parser's depth limit.
-bool DebugCondition::eval(std::size_t index, const Packet& packet) const {
-  const Node& node = nodes_[index];
-  switch (node.kind) {
+bool DebugCondition::eval(std::size_t node, const Packet& packet) const {
+  const Node& current = nodes_[node];
+  switch (current.kind) {
     case NodeKind::And:
-      return eval(node.left, packet) && eval(node.right, packet);
+      return eval(current.left, packet) && eval(current.right, packet);
     case NodeKind::Or:
-      return eval(node.left, packet) || eval(node.right, packet);
+      return eval(current.left, packet) || eval(current.right, packet);
     case NodeKind::Not:
-      return !eval(node.left, packet);
+      return !eval(current.left, packet);
     case NodeKind::Compare:
       break;
   }
-  const PacketHeader& h = packet.header();
-  const Literal& literal = node.literal;
-  const bool number = literal.kind == LiteralKind::Number;
-  std::uint64_t unsigned_value = 0;
-  switch (node.field) {
-    case Field::EventTime:
-    case Field::IngestTime: {
-      const std::int64_t value =
-          node.field == Field::EventTime ? h.event_time_ns : h.ingest_time_ns;
-      return number ? compare_number(static_cast<double>(value), node.op, literal)
-                    : apply(node.op, order_signed(value, literal));
-    }
-    case Field::Metadata: {
-      const MetadataValue* value = packet.metadata().find(node.key);
-      if (value == nullptr) {
-        return false;
-      }
-      if (const auto* i = std::get_if<std::int64_t>(value)) {
-        if (literal.kind == LiteralKind::Integer) {
-          return apply(node.op, order_signed(*i, literal));
-        }
-        return number && compare_number(static_cast<double>(*i), node.op, literal);
-      }
-      if (const auto* d = std::get_if<double>(value)) {
-        return (number || literal.kind == LiteralKind::Integer) &&
-               compare_number(*d, node.op, literal);
-      }
-      if (const auto* s = std::get_if<std::string>(value)) {
-        return literal.kind == LiteralKind::String &&
-               apply(node.op, order(std::string_view(*s), std::string_view(literal.text)));
-      }
-      if (const auto* b = std::get_if<bool>(value)) {
-        return literal.kind == LiteralKind::Bool && apply(node.op, *b == literal.boolean ? 0 : 1);
-      }
-      return false;
-    }
-    case Field::PacketId:
-      unsigned_value = h.packet_id;
-      break;
-    case Field::RunId:
-      unsigned_value = h.run_id;
-      break;
-    case Field::GraphRevision:
-      unsigned_value = h.graph_revision;
-      break;
-    case Field::PhaseId:
-      unsigned_value = h.phase_id;
-      break;
-    case Field::ConfigEpoch:
-      unsigned_value = h.config_epoch;
-      break;
-    case Field::MembershipEpoch:
-      unsigned_value = h.membership_epoch;
-      break;
-    case Field::StreamKey:
-      unsigned_value = h.stream_key;
-      break;
-    case Field::Sequence:
-      unsigned_value = h.sequence;
-      break;
-    case Field::SchemaId:
-      unsigned_value = h.schema_id;
-      break;
-    case Field::SchemaVersion:
-      unsigned_value = h.schema_version;
-      break;
-    case Field::Flags:
-      unsigned_value = static_cast<std::uint32_t>(h.flags);
-      break;
-    case Field::PayloadCount:
-      unsigned_value = packet.payload_count();
-      break;
-    case Field::PayloadBytes:
-      unsigned_value = payload_bytes(packet);
-      break;
-  }
-  return number ? compare_number(static_cast<double>(unsigned_value), node.op, literal)
-                : apply(node.op, order_unsigned(unsigned_value, literal));
+  return compare(current, packet);
 }
 
 // ---- Inspection views ----
@@ -807,59 +832,59 @@ void DebugCore::publish_opened() const {
   publish(std::move(event));
 }
 
-Result<std::uint64_t> DebugCore::add_breakpoint(const BreakpointSpec& spec) {
-  if (!intrusive_allowed()) {
-    return safe_mode_error("breakpoint");
+Status DebugCore::check_name(bool node, const std::string& name) const {
+  const std::set<std::string>& names = node ? nodes_ : edges_;
+  if (name.empty() || names.count(name) != 0) {
+    return {};
   }
-  const auto bad = [&spec](const std::string& what) {
-    return invalid_argument_error(std::string(breakpoint_kind_name(spec.kind)) +
-                                  " breakpoint: " + what);
-  };
-  const auto unknown_node = [this](const std::string& node) {
-    return nodes_.count(node) == 0 ? not_found_error("no node '" + node + "' in '" + graph_ + "'")
-                                   : Status();
-  };
-  const auto unknown_edge = [this](const std::string& edge) {
-    return edges_.count(edge) == 0 ? not_found_error("no edge '" + edge + "' in '" + graph_ + "'")
-                                   : Status();
-  };
+  return not_found_error(std::string(node ? "no node '" : "no edge '") + name + "' in '" + graph_ +
+                         "'");
+}
+
+Status DebugCore::check_spec(const BreakpointSpec& spec) const {
+  const std::string kind(breakpoint_kind_name(spec.kind));
+  const bool has_node = !spec.node.empty();
+  const bool has_edge = !spec.edge.empty();
+  const bool has_packet = spec.packet_id != 0;
+  const bool has_phase = spec.phase.has_value();
+  std::string problem;
   switch (spec.kind) {
     case BreakpointKind::BeforeActivation:
     case BreakpointKind::AfterActivation:
-      if (spec.node.empty() || !spec.edge.empty() || spec.packet_id != 0 ||
-          spec.phase.has_value()) {
-        return bad("needs a node (and no edge, packet ID or phase)");
+      if (!has_node || has_edge || has_packet || has_phase) {
+        problem = "needs a node (and no edge, packet ID or phase)";
       }
-      FE_RETURN_IF_ERROR(unknown_node(spec.node));
       break;
     case BreakpointKind::Edge:
-      if (spec.edge.empty() || !spec.node.empty() || spec.packet_id != 0 ||
-          spec.phase.has_value()) {
-        return bad("needs an edge (and no node, packet ID or phase)");
+      if (!has_edge || has_node || has_packet || has_phase) {
+        problem = "needs an edge (and no node, packet ID or phase)";
       }
-      FE_RETURN_IF_ERROR(unknown_edge(spec.edge));
       break;
     case BreakpointKind::PacketId:
-      if (spec.packet_id == 0 || spec.phase.has_value()) {
-        return bad("needs a non-zero packet ID (and no phase)");
-      }
-      if (!spec.node.empty()) {
-        FE_RETURN_IF_ERROR(unknown_node(spec.node));
-      }
-      if (!spec.edge.empty()) {
-        FE_RETURN_IF_ERROR(unknown_edge(spec.edge));
+      if (!has_packet || has_phase) {
+        problem = "needs a non-zero packet ID (and no phase)";
       }
       break;
     case BreakpointKind::Phase:
       if (!run_session_) {
-        return bad("applies to Run sessions only");
-      }
-      if (!spec.node.empty() || !spec.edge.empty() || spec.packet_id != 0 ||
-          !spec.condition.empty()) {
-        return bad("takes a phase only");
+        problem = "applies to Run sessions only";
+      } else if (has_node || has_edge || has_packet || !spec.condition.empty()) {
+        problem = "takes a phase only";
       }
       break;
   }
+  if (!problem.empty()) {
+    return invalid_argument_error(kind + " breakpoint: " + problem);
+  }
+  FE_RETURN_IF_ERROR(check_name(true, spec.node));
+  return check_name(false, spec.edge);
+}
+
+Result<std::uint64_t> DebugCore::add_breakpoint(const BreakpointSpec& spec) {
+  if (!intrusive_allowed()) {
+    return safe_mode_error("breakpoint");
+  }
+  FE_RETURN_IF_ERROR(check_spec(spec));
   FE_ASSIGN_OR_RETURN(DebugCondition condition, DebugCondition::parse(spec.condition));
   std::uint64_t id = 0;
   {
@@ -914,6 +939,7 @@ Status DebugCore::remove_breakpoint(std::uint64_t id) {
 std::vector<BreakpointInfo> DebugCore::breakpoints() const {
   const std::scoped_lock lock(mutex_);
   std::vector<BreakpointInfo> out;
+  out.reserve(breakpoints_.size());
   for (const auto& entry : breakpoints_) {
     out.push_back(entry.second.info);
   }
@@ -923,6 +949,7 @@ std::vector<BreakpointInfo> DebugCore::breakpoints() const {
 std::vector<DebugStop> DebugCore::stops() const {
   const std::scoped_lock lock(mutex_);
   std::vector<DebugStop> out;
+  out.reserve(stops_.size());
   for (const auto& entry : stops_) {
     out.push_back(entry.second.stop);
   }
@@ -955,50 +982,55 @@ bool DebugCore::find_stop_locked(std::uint64_t id, StopEntry& out) const {
   return true;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): stop, step, then the label.
+Result<std::vector<DebugCore::StopEntry>> DebugCore::take_targets(std::uint64_t stop,
+                                                                  std::optional<StepKind> step,
+                                                                  const std::string& what) {
+  const std::scoped_lock lock(mutex_);
+  if (closed_) {
+    return closed_error();
+  }
+  const bool phase = step == StepKind::Phase;
+  if (phase && !run_session_) {
+    return failed_precondition_error("Phase steps apply to Run sessions only");
+  }
+  std::vector<StopEntry> targets;
+  if (phase || (stop == 0 && !step.has_value())) {
+    targets.reserve(stops_.size());
+    for (const auto& entry : stops_) {
+      targets.push_back(entry.second);
+    }
+    phase_step_ = phase_step_ || phase;
+  } else {
+    StopEntry entry;
+    if (!find_stop_locked(stop, entry)) {
+      if (stop == 0) {
+        return failed_precondition_error(what + ": no debug stop is open");
+      }
+      return not_found_error("no open debug stop " + std::to_string(stop));
+    }
+    if (step.has_value() && entry.stop.point == StopPoint::PhaseStart) {
+      return failed_precondition_error(what + ": a phase stop steps by Phase or resumes only");
+    }
+    targets.push_back(std::move(entry));
+  }
+  // Phase stops end here; their driver wakes and reports the resume.
+  for (const StopEntry& entry : targets) {
+    if (entry.stop.point == StopPoint::PhaseStart) {
+      stops_.erase(entry.stop.id);
+    }
+  }
+  cv_.notify_all();
+  return targets;
+}
+
 Status DebugCore::resume(std::uint64_t stop, std::optional<StepKind> step) {
   const std::string what =
       step.has_value() ? std::string(step_kind_name(*step)) + " step" : std::string("resume");
   if (!intrusive_allowed()) {
     return safe_mode_error(what);
   }
-  std::vector<StopEntry> targets;
-  {
-    const std::scoped_lock lock(mutex_);
-    if (closed_) {
-      return closed_error();
-    }
-    const bool phase = step == StepKind::Phase;
-    if (phase && !run_session_) {
-      return failed_precondition_error("Phase steps apply to Run sessions only");
-    }
-    if (phase || (stop == 0 && !step.has_value())) {
-      for (const auto& entry : stops_) {
-        targets.push_back(entry.second);
-      }
-      phase_step_ = phase_step_ || phase;
-    } else {
-      StopEntry entry;
-      if (!find_stop_locked(stop, entry)) {
-        return stop == 0 ? failed_precondition_error(what + ": no debug stop is open")
-                         : not_found_error("no open debug stop " + std::to_string(stop));
-      }
-      if (step.has_value() && entry.stop.point == StopPoint::PhaseStart) {
-        return failed_precondition_error(what + ": a phase stop steps by Phase or resumes only");
-      }
-      targets.push_back(std::move(entry));
-    }
-    // Phase stops end here; their driver wakes and reports the resume.
-    bool woke = false;
-    for (const StopEntry& entry : targets) {
-      if (entry.stop.point == StopPoint::PhaseStart) {
-        stops_.erase(entry.stop.id);
-        woke = true;
-      }
-    }
-    if (woke) {
-      cv_.notify_all();
-    }
-  }
+  FE_ASSIGN_OR_RETURN(const std::vector<StopEntry> targets, take_targets(stop, step, what));
   // Resuming every stop tolerates stops that ended meanwhile; one named stop does not.
   const bool every = step == StepKind::Phase || (stop == 0 && !step.has_value());
   const std::optional<StepKind> node_step = step == StepKind::Phase ? std::nullopt : step;
@@ -1332,6 +1364,7 @@ void DebugCore::release_phase_stops() {
 DebugSession::DebugSession(std::shared_ptr<detail::DebugCore> core) noexcept
     : core_(std::move(core)) {}
 
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
 DebugSession::~DebugSession() {
   core_->close();
 }

@@ -1,5 +1,6 @@
 // Debug hooks of a graph instance (flowengine/debug.h, internal/debug.h): stops hold one
 // node in the scheduler (NodeRuntime::debug_stop), never a worker thread.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -115,66 +116,69 @@ Status InstanceCore::debug_resume(const DebugCore* core, std::uint64_t stop, Sto
   return not_found_error("debug stop " + std::to_string(stop) + " has ended");
 }
 
-Result<NodeSnapshot> InstanceCore::debug_snapshot(std::string_view id,
+namespace {
+
+void snapshot_bundle(const MatchBundle& bundle, std::size_t max_packets, NodeSnapshot& out) {
+  for (const std::vector<PacketRef>& port : bundle.inputs) {
+    std::vector<PacketRef> shown(port.begin(), port.begin() + static_cast<std::ptrdiff_t>(std::min(
+                                                                  port.size(), max_packets)));
+    out.truncated += port.size() - shown.size();
+    out.bundle.push_back(std::move(shown));
+  }
+  out.bundle_group = std::string(bundle.info.group_id);
+  out.bundle_reason = std::string(match_reason_name(bundle.info.reason));
+  out.bundle_key = bundle.info.key;
+}
+
+void snapshot_group(const InputGroupRuntime& group, std::size_t max_packets, NodeSnapshot& out) {
+  std::size_t shown = 0;
+  group.visit_buffered([&](const std::string& port, const GroupPacket& packet) {
+    if (shown < max_packets) {
+      ++shown;
+      out.candidates.push_back({group.id(), port, packet.used, packet.packet});
+    } else {
+      ++out.truncated;
+    }
+    return true;
+  });
+}
+
+void snapshot_edge(const EdgeQueue& edge, std::size_t max_packets, NodeSnapshot& out) {
+  NodeSnapshot::Input input;
+  input.edge = edge.id();
+  input.depth = edge.data_size();
+  input.bytes = edge.bytes();
+  input.staged = edge.staged();
+  const std::size_t shown = std::min(edge.size(), max_packets);
+  for (std::size_t i = 0; i < shown; ++i) {
+    input.head.push_back(edge.at(i).packet);
+  }
+  out.truncated += edge.size() - shown;
+  out.inputs.push_back(std::move(input));
+}
+
+}  // namespace
+
+Result<NodeSnapshot> InstanceCore::debug_snapshot(std::string_view node,
                                                   std::size_t max_packets) const {
   const std::scoped_lock lock(mutex_);
-  const NodeRuntime* found = nullptr;
-  for (const auto& node : nodes_) {
-    if (node->id == id) {
-      found = node.get();
-    }
+  const auto found = std::find_if(nodes_.begin(), nodes_.end(),
+                                  [node](const auto& runtime) { return runtime->id == node; });
+  if (found == nodes_.end()) {
+    return not_found_error("graph '" + graph_.name() + "' has no node '" + std::string(node) + "'");
   }
-  if (found == nullptr) {
-    return not_found_error("graph '" + graph_.name() + "' has no node '" + std::string(id) + "'");
-  }
-  const NodeRuntime& node = *found;
+  const NodeRuntime& runtime = **found;
   NodeSnapshot out;
-  out.node = node.id;
-  if (node.parked != nullptr) {
-    for (const std::vector<PacketRef>& port : node.parked->inputs) {
-      std::vector<PacketRef> shown;
-      for (const PacketRef& packet : port) {
-        if (shown.size() < max_packets) {
-          shown.push_back(packet);
-        } else {
-          ++out.truncated;
-        }
-      }
-      out.bundle.push_back(std::move(shown));
-    }
-    const MatchInfo& info = node.parked->info;
-    out.bundle_group = std::string(info.group_id);
-    out.bundle_reason = std::string(match_reason_name(info.reason));
-    out.bundle_key = info.key;
+  out.node = runtime.id;
+  if (runtime.parked != nullptr) {
+    snapshot_bundle(*runtime.parked, max_packets, out);
   }
-  for (const auto& group : node.groups) {
-    std::size_t shown = 0;
-    group->visit_buffered([&](const std::string& port, const GroupPacket& packet) {
-      if (shown < max_packets) {
-        ++shown;
-        out.candidates.push_back({group->id(), port, packet.used, packet.packet});
-      } else {
-        ++out.truncated;
-      }
-      return true;
-    });
+  for (const auto& group : runtime.groups) {
+    snapshot_group(*group, max_packets, out);
   }
-  for (const auto& port : node.input_edges) {
+  for (const auto& port : runtime.input_edges) {
     for (const std::size_t e : port) {
-      const EdgeQueue& edge = *edges_[e];
-      NodeSnapshot::Input input;
-      input.edge = edge.id();
-      input.depth = edge.data_size();
-      input.bytes = edge.bytes();
-      input.staged = edge.staged();
-      for (std::size_t i = 0; i < edge.size(); ++i) {
-        if (i < max_packets) {
-          input.head.push_back(edge.at(i).packet);
-        } else {
-          ++out.truncated;
-        }
-      }
-      out.inputs.push_back(std::move(input));
+      snapshot_edge(*edges_[e], max_packets, out);
     }
   }
   return out;

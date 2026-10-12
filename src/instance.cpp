@@ -1122,9 +1122,7 @@ Status InstanceCore::emit_checked_locked(ActivationState& state, std::size_t por
   if (node.is_source) {
     config_after_emit_locked(state.node, *packet);
   }
-  if (debug_ != nullptr) {
-    debug_emitted_locked(state, port, packet);
-  }
+  debug_emit_hook_locked(state, port, packet);
   drain_locked();
   return {};
 }

@@ -750,6 +750,18 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // A packet the activation emitted on `port` (after it was pushed).
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): state, port, packet.
   void debug_emitted_locked(ActivationState& state, std::size_t port, const PacketRef& packet);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): state, port, packet.
+  void debug_emit_hook_locked(ActivationState& state, std::size_t port, const PacketRef& packet) {
+    if (debug_ != nullptr) {
+      debug_emitted_locked(state, port, packet);
+    }
+  }
+  // A graceful stop releases the stops so the run can drain.
+  void debug_stop_hook_locked() {
+    if (debug_ != nullptr) {
+      debug_release_all_locked();
+    }
+  }
   // A data packet pushed into edge `edge`.
   void debug_pushed_locked(std::size_t edge, const PacketRef& packet);
   // Holds node `node` by a new stop.

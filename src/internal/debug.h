@@ -211,7 +211,14 @@ class DebugCore : public std::enable_shared_from_this<DebugCore> {
     StopCapture capture;
   };
 
+  // InvalidArgument / NotFound for a breakpoint that does not fit the kind or the graph(s).
+  Status check_spec(const BreakpointSpec& spec) const;
+  // NotFound for a node (`node`) or edge name the graph(s) do not have; empty passes.
+  Status check_name(bool node, const std::string& name) const;
   bool find_stop_locked(std::uint64_t id, StopEntry& out) const;
+  // The stops resume(stop, step) acts on (phase stops among them are ended already).
+  Result<std::vector<StopEntry>> take_targets(std::uint64_t stop, std::optional<StepKind> step,
+                                              const std::string& what);
   Result<Inspection> build(const StopEntry* entry, const NodeSnapshot& snapshot,
                            const PreviewOptions& options) const;
   std::vector<std::shared_ptr<InstanceCore>> live_instances_locked();
