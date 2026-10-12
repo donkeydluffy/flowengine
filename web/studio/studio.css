@@ -205,6 +205,8 @@ table.t { width: 100%; border-collapse: collapse; }
 .cvtools .box .btn { border: 0; background: transparent; }
 @media (hover: hover) { .cvtools .box .btn:hover { background: var(--s3); } }
 .legend { position: absolute; left: 12px; bottom: 12px; right: 200px; display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 11px; color: var(--ink-2); z-index: 2; align-items: center; pointer-events: none; }
+/* `display: flex` above would override the `hidden` attribute the canvas toggles. */
+.legend[hidden] { display: none; }
 .legend > span { display: inline-flex; align-items: center; gap: 6px; background: var(--s1); padding: 2px 6px; border-radius: var(--r1); }
 .legend svg { width: 28px; height: 10px; display: block; }
 .mini { position: absolute; right: 12px; bottom: 12px; width: 168px; height: 92px; background: var(--s1); border: 1px solid var(--line); border-radius: var(--r2); z-index: 2; overflow: hidden; }

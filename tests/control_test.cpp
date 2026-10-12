@@ -25,6 +25,7 @@
 #include "flowengine/status.h"
 #include "flowengine/text/json.h"
 
+#include "control/json_forms.h"
 #include "control_support.h"
 #include "doctest/doctest.h"
 
@@ -574,6 +575,138 @@ TEST_CASE("session reports the caller's role; engine.info lists node types and C
   const JsonValue& cpus = *info.find("topology")->find("cpus");
   CHECK(cpus.size() >= 1);
   CHECK(cpus.items()[0].find("coreClass")->is_string());
+}
+
+std::string peer_profile(const std::string& endpoint) {
+  return R"({"schemaVersion": 1, "kind": "flowengine.deployment", "name": "lab",
+             "remotePeers": [{"endpoint": ")" +
+         endpoint + R"(", "trustedNetwork": true}]})";
+}
+
+TEST_CASE("The remote peer allow-list bounds the hosts a published profile connects") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  std::vector<std::string> connected;
+  const auto options = [&](bool restrict, std::vector<std::string> allowed) {
+    fe::control::ControlOptions out = fe_test::control_options(registry);
+    out.connect_remote_peers = [&connected](const std::vector<fe::text::RemotePeerSpec>& peers) {
+      for (const fe::text::RemotePeerSpec& peer : peers) {
+        connected.push_back(peer.endpoint);
+      }
+      return fe::Status();
+    };
+    out.restrict_remote_peers = restrict;
+    out.allowed_remote_peers = std::move(allowed);
+    return out;
+  };
+  // Whether publishing a profile with `endpoint` is allowed; a refusal connects nothing,
+  // publishes nothing and is audited as an Access refusal naming the endpoint.
+  const auto publishes = [&](fe::control::ControlPlane& plane, const std::string& endpoint) {
+    connected.clear();
+    REQUIRE(plane.put_draft(kAdmin, DocumentKind::Deployment, "lab", peer_profile(endpoint)).ok());
+    const fe::Result<std::uint64_t> published =
+        plane.publish(kAdmin, DocumentKind::Deployment, "lab");
+    INFO(endpoint << ": " << published.status().to_string());
+    if (published.ok()) {
+      CHECK(connected == std::vector<std::string>{endpoint});
+      return true;
+    }
+    CHECK(published.status().code() == fe::StatusCode::PermissionDenied);
+    CHECK(published.status().message().find("--allow-remote-peer") != std::string::npos);
+    CHECK(connected.empty());
+    const auto records = plane.audit(kAdmin, 0, 10'000);
+    REQUIRE(records.ok());
+    const auto access = std::find_if(records->rbegin(), records->rend(), [](const auto& r) {
+      return r.audit_class == fe::control::AuditClass::Access;
+    });
+    REQUIRE(access != records->rend());
+    CHECK(access->action == "documents.publish");
+    CHECK(access->target == "remote peer " + endpoint);
+    CHECK(access->outcome == fe::StatusCode::PermissionDenied);
+    return false;
+  };
+
+  SUBCASE("off by default: the profile decides (the CLI)") {
+    auto plane = fe_test::make_control(options(false, {}));
+    CHECK(publishes(*plane, "10.0.0.5:7000"));
+  }
+  SUBCASE("loopback is always allowed, other hosts only when listed") {
+    auto plane = fe_test::make_control(
+        options(true, {"10.0.0.5", "gpu.LAB:7000", "[fd00::5]:7000", "[fd00::6]"}));
+    CHECK(publishes(*plane, "127.0.0.1:7000"));
+    CHECK(publishes(*plane, "localhost:7001"));
+    CHECK(publishes(*plane, "[::1]:7002"));
+    CHECK(publishes(*plane, "10.0.0.5:7000"));  // a host entry allows any port
+    CHECK(publishes(*plane, "10.0.0.5:7123"));
+    CHECK(publishes(*plane, "gpu.lab:7000"));  // host names ignore case
+    CHECK_FALSE(publishes(*plane, "gpu.lab:7001"));
+    CHECK(publishes(*plane, "[fd00::5]:7000"));
+    CHECK_FALSE(publishes(*plane, "[fd00::5]:7001"));
+    CHECK(publishes(*plane, "[FD00::6]:9000"));
+    CHECK_FALSE(publishes(*plane, "10.0.0.6:7000"));
+    CHECK_FALSE(publishes(*plane, "10.0.0.50:7000"));  // text match, not a prefix
+  }
+  SUBCASE("deploying a stored profile is checked too") {
+    TempDir dir("fe-control-peer-allow");
+    {
+      fe::control::ControlOptions open = options(false, {});
+      open.repository_directory = dir.file("repository");
+      auto plane = fe_test::make_control(std::move(open));
+      fe_test::publish_control_documents(*plane);
+      CHECK(publishes(*plane, "10.0.0.5:7000"));
+    }
+    connected.clear();
+    fe::control::ControlOptions restricted = options(true, {});
+    restricted.repository_directory = dir.file("repository");
+    auto plane = fe_test::make_control(std::move(restricted));
+    CHECK(connected.empty());  // not reconnected at start (logged)
+    fe::control::DeployRequest request;
+    request.graph = "scan";
+    request.profile = "lab";
+    const fe::Result<std::uint64_t> deployed = plane->deploy(kAdmin, request);
+    CHECK(deployed.status().code() == fe::StatusCode::PermissionDenied);
+    CHECK(connected.empty());
+    const auto records = plane->audit(kAdmin, 0, 10'000);
+    REQUIRE(records.ok());
+    CHECK(std::any_of(records->begin(), records->end(), [](const auto& r) {
+      return r.audit_class == fe::control::AuditClass::Access && r.action == "deployments.create" &&
+             r.target == "remote peer 10.0.0.5:7000";
+    }));
+  }
+  SUBCASE("a malformed entry is refused at creation") {
+    for (const char* entry : {"", "fe80::1", "[fd00::5", "[]", "host:", "host:port", "a b"}) {
+      INFO(entry);
+      const auto plane = fe::control::ControlPlane::create(options(true, {entry}));
+      CHECK(plane.status().code() == fe::StatusCode::InvalidArgument);
+    }
+  }
+}
+
+TEST_CASE("Redaction replaces every value under a credential key but SecretRefs") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  auto plane = fe_test::make_control(fe_test::control_options(registry));
+  const JsonValue redacted = fe::control::detail::redact_json(*plane, parse(R"({
+    "password": 1234, "token": true, "secret": {"inner": "x"}, "apiKey": [1, "two"],
+    "sessionToken": null, "dbPassword": "hunter22",
+    "credential": {"password": {"secretRef": "db/password"}},
+    "lookalike": {"password": {"secretRef": "db/password", "value": "hunter22"}},
+    "nested": [{"clientSecret": 7}], "count": 3, "name": "plain"
+  })"));
+  for (const char* key : {"password", "token", "secret", "apiKey", "sessionToken", "dbPassword"}) {
+    INFO(key);
+    REQUIRE(redacted.find(key) != nullptr);
+    CHECK(redacted.find(key)->as_string() == "[REDACTED]");
+  }
+  CHECK(redacted.find("nested")->items()[0].find("clientSecret")->as_string() == "[REDACTED]");
+  // A SecretRef names a secret; it is kept.
+  const JsonValue* ref = redacted.find("credential")->find("password");
+  REQUIRE(ref->is_object());
+  CHECK(ref->find("secretRef")->as_string() == "db/password");
+  // An object with more than a SecretRef's one member is not one: replaced whole.
+  CHECK(redacted.find("lookalike")->find("password")->as_string() == "[REDACTED]");
+  CHECK(redacted.find("count")->as_int() == 3);
+  CHECK(redacted.find("name")->as_string() == "plain");
 }
 
 #ifdef FE_TEST_CLI_SCRIPT

@@ -175,6 +175,7 @@ endif()
 # fe_control tests (Control API: permissions, audit, diagnostics, repository, run control).
 if(TARGET fe_control)
   fe_add_test(control_test fe_control)
+  target_include_directories(control_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
   target_compile_definitions(control_test PRIVATE
     FE_TEST_CLI_SCRIPT="${CMAKE_CURRENT_SOURCE_DIR}/cli/control_script.json")
   set_tests_properties(control_test PROPERTIES TIMEOUT 300)
@@ -285,6 +286,9 @@ if(TARGET fe_cli)
   fe_add_cli_test(control_script 0 "control|--script|control_script.json"
                   EXPECT "\"command\": \"audit\.list\""
                   REJECT "\"outcome\": \"Internal\"")
+  # "expect" may list codes: an outcome that is none of them fails the script.
+  fe_add_cli_test(control_expect_mismatch 1 "control|--script|control_expect_mismatch.json"
+                  EXPECT "\"command\": \"engine\\.info\"|\"outcome\": \"Ok\"")
   fe_add_cli_test(control_commands 0 "control|commands" EXPECT "deployments\.config")
   fe_add_cli_test(control_unknown 1 "control|no.such" EXPECT "unknown command")
   fe_add_cli_test(usage_control 2 "control" EXPECT "takes one command")

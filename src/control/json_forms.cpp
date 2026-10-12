@@ -412,7 +412,12 @@ JsonValue redact_json(const ControlPlane& plane, const JsonValue& value) {
     case text::JsonType::Object: {
       JsonValue out = JsonValue::object();
       for (const auto& [key, member] : value.members()) {
-        out.set(plane.redact(key), credential_key(key) && member.is_string()
+        // Any value under a credential key (a number, an object, null included) but a
+        // SecretRef ({"secretRef": "<name>"} and nothing else), which names a secret without
+        // holding it.
+        const JsonValue* ref = member.is_object() ? member.find("secretRef") : nullptr;
+        const bool secret_ref = ref != nullptr && ref->is_string() && member.size() == 1;
+        out.set(plane.redact(key), credential_key(key) && !secret_ref
                                        ? JsonValue::string("[REDACTED]")
                                        : redact_json(plane, member));
       }

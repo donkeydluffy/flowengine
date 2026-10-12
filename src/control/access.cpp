@@ -1,6 +1,7 @@
 // Roles and permissions, tokens, secrets and the audit log (FR-SEC-001/002/004/007).
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -24,6 +25,7 @@
 #include "flowengine/text/json.h"
 
 #include "control/control_core.h"
+#include "internal/endpoint.h"
 
 namespace fe::control {
 
@@ -119,6 +121,81 @@ bool valid_name(std::string_view name) noexcept {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
            c == '-' || c == '.';
   });
+}
+
+// ---- Remote peer allow-list ----
+
+namespace {
+
+std::string lower(std::string text) {
+  std::transform(text.begin(), text.end(), text.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return text;
+}
+
+// An allow-list entry: the host as text (no brackets, lower case) and the port (0 = any).
+struct PeerPattern {
+  std::string host;
+  std::uint16_t port = 0;
+};
+
+Result<PeerPattern> parse_peer_pattern(const std::string& pattern) {
+  const auto bad = [&pattern]() {
+    return invalid_argument_error("remote peer allow-list entry '" + pattern +
+                                  "': expected <host>, <host>:<port>, [<IPv6 address>] or "
+                                  "[<IPv6 address>]:<port>");
+  };
+  PeerPattern out;
+  const bool bracketed = !pattern.empty() && pattern.front() == '[';
+  const std::size_t close = pattern.rfind(']');
+  const std::size_t colon = pattern.rfind(':');
+  // A port follows the last ':' outside the brackets.
+  if (colon != std::string::npos && (!bracketed || (close != std::string::npos && colon > close))) {
+    if (!fe::detail::split_endpoint(pattern, false, out.host, out.port).ok()) {
+      return bad();
+    }
+  } else if (bracketed) {
+    if (close != pattern.size() - 1) {
+      return bad();
+    }
+    out.host = pattern.substr(1, pattern.size() - 2);
+  } else {
+    out.host = pattern;
+  }
+  const bool odd = std::any_of(out.host.begin(), out.host.end(), [](unsigned char c) {
+    return std::isspace(c) != 0 || c == '[' || c == ']' || c == '/';
+  });
+  if (out.host.empty() || odd) {
+    return bad();
+  }
+  out.host = lower(std::move(out.host));
+  return out;
+}
+
+}  // namespace
+
+Status check_peer_pattern(const std::string& pattern) {
+  return parse_peer_pattern(pattern).status();
+}
+
+Status remote_peer_allowed(const std::string& endpoint, const std::vector<std::string>& allowed) {
+  std::string host;
+  std::uint16_t port = 0;
+  FE_RETURN_IF_ERROR(fe::detail::split_endpoint(endpoint, false, host, port));
+  if (fe::detail::is_loopback_host(host)) {
+    return {};
+  }
+  host = lower(std::move(host));
+  for (const std::string& entry : allowed) {
+    const Result<PeerPattern> pattern = parse_peer_pattern(entry);
+    if (pattern.ok() && pattern->host == host && (pattern->port == 0 || pattern->port == port)) {
+      return {};
+    }
+  }
+  return {StatusCode::PermissionDenied,
+          "remote peer '" + endpoint +
+              "' is not loopback and not on the remote peer allow-list "
+              "(flowengine-service --allow-remote-peer)"};
 }
 
 // ---- Secrets ----

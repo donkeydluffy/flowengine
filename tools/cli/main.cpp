@@ -87,7 +87,8 @@ commands:
                                   'control commands' lists them
   control --script <steps.json>   runs [{"command", "args", "as": role, "expect": code}]
                                   steps in one process and prints their outcomes; an
-                                  argument "$<n>.<member>" takes step n's result member
+                                  argument "$<n>.<member>" takes step n's result member;
+                                  "expect" may list several codes (any one passes)
   help, version
 
 options:
@@ -910,6 +911,22 @@ text::JsonValue substitute(const text::JsonValue& args, const text::JsonValue& r
   return out;
 }
 
+// Whether `outcome` is what a step's "expect" names: a code, or an array of codes of which
+// any one passes (for a command a build may leave out: ["InvalidArgument", "Unimplemented"]).
+// Without "expect" the outcome must be Ok.
+bool expected_outcome(const text::JsonValue* expect, const std::string& outcome) {
+  if (expect == nullptr) {
+    return outcome == "Ok";
+  }
+  if (expect->is_array()) {
+    return std::any_of(expect->items().begin(), expect->items().end(),
+                       [&](const text::JsonValue& code) {
+                         return code.is_string() && code.as_string() == outcome;
+                       });
+  }
+  return expect->is_string() && expect->as_string() == outcome;
+}
+
 // One step of a --script: {"command": ..., "args": {...}, "as": "<role>", "expect": "<code>"}.
 // Returns whether its outcome is the expected one (default Ok); appends its report to `out`.
 bool run_step(fe::control::ControlPlane& control, const text::JsonValue& step,
@@ -921,7 +938,7 @@ bool run_step(fe::control::ControlPlane& control, const text::JsonValue& step,
   const text::JsonValue* expect = step.find("expect");
   fe::control::Principal caller = local_user();
   fe::Result<text::JsonValue> result = fe::invalid_argument_error(
-      R"(a step is {"command": name, "args": {...}, "as": role, "expect": code})");
+      R"(a step is {"command": name, "args": {...}, "as": role, "expect": code or [codes]})");
   if (command != nullptr && command->is_string()) {
     fe::Result<fe::control::Role> parsed = role != nullptr && role->is_string()
                                                ? fe::control::parse_role(role->as_string())
@@ -944,7 +961,7 @@ bool run_step(fe::control::ControlPlane& control, const text::JsonValue& step,
     report.set("error", text::JsonValue::string(result.status().message()));
   }
   out.push_back(std::move(report));
-  return outcome == (expect != nullptr && expect->is_string() ? expect->as_string() : "Ok");
+  return expected_outcome(expect, outcome);
 }
 
 int cmd_control(const Args& args, const fe::NodeRegistry& registry, const PeerConnector& peers) {
