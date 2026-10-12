@@ -1332,6 +1332,10 @@ std::optional<rec::ReplayOptions> replay_options(const Args& args, const rec::Re
       error = "--loop must be a number of passes (0 = until interrupted)";
       return std::nullopt;
     }
+    if (*passes == 0 && !args.compares.empty()) {
+      error = "--loop 0 (until interrupted) never completes; give a number of passes with --compare";
+      return std::nullopt;
+    }
     options.loops = *passes;
   }
   for (const std::string& spec : args.injections) {

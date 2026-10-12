@@ -109,8 +109,11 @@ base revision and N candidate revisions, one after the other, each on its own en
 from `CompareOptions::engine` with a private `CopyStats` and an allocator that tracks its
 peak, and compares every graph output of each candidate with the base's. `RemapToNow` is
 refused (event times differ between runs); use `DeterministicStep` when the output order
-depends on timing. The two-revision `compare_replays()` of `replay.h` forwards to it (exact
-digests only) and keeps its result type.
+depends on timing. `ReplayOptions::loops = 0` and `start_paused` are refused too
+(`InvalidArgument`, before any replay runs), whatever `timeout_ns` is: nothing inside a
+comparison stops a loop or resumes a paused replay, so such a replay could only end at the
+deadline with `DeadlineExceeded`, never with a result. The two-revision `compare_replays()` of
+`replay.h` forwards to it (exact digests only) and keeps its result type.
 
 **Comparators.** Each output is compared by an `OutputComparator`, chosen by the first
 `ComparatorRule` that names the output, else the first that names the schema ID of the port
@@ -194,7 +197,7 @@ flowengine replay <recording> <graph-or-runplan.json>
 A run plan contributes its Main phase graph (else its first phase's); Prepare and Finalize
 are not executed. `<channel>` is a channel ID (`flowengine recording info`) or the recorded
 producer port `<node>.<port>`. `--compare` (repeatable: one candidate each) defaults to
-`deterministic`, prints a table of every candidate's outputs (comparator, packet counts,
+`deterministic`, refuses `--loop 0` (usage error), prints a table of every candidate's outputs (comparator, packet counts,
 pairs, result, detail and metrics) and a cost table (latency, copies, allocator and queue
 peaks, deltas against the base), and exits with 1 when an output differs. `--comparator`
 selects an output's comparator: `exact`, `float[:abs=<x>,rel=<x>,element=f32|f64]` or

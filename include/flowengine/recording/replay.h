@@ -349,7 +349,7 @@ struct ReplayComparison {
 // created from `engine` (with a private CopyStats), and compares the digests of their graph
 // outputs (the results keep digests, not packets: max_output_packets is ignored). Replays that do
 // not complete fail the comparison with their status. InvalidArgument for RemapToNow, whose event
-// times differ between the two runs; use DeterministicStep for graphs whose output order depends on
+// times differ between the two runs, and for loops 0 or start_paused (they never complete); use DeterministicStep for graphs whose output order depends on
 // timing. The two-revision form of compare_revisions() (flowengine/recording/compare.h), which
 // adds N candidates, numeric tolerances, point cloud distances and memory peaks.
 Result<ReplayComparison> compare_replays(const RecordingReader& reader, const GraphRevision& base,

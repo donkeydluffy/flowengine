@@ -306,6 +306,10 @@ engine's, but each replay has its own in-memory state store), and compares every
 | `pairing` | `order` (default) or `frame` (by stream key and frame ID) |
 | `timeMode` | `deterministic` (default), `original` or `virtual`; replays run unpaced |
 
+Every replay of a comparison runs one pass and starts running: the request has no loop or
+pause member, as `compare_revisions()` refuses an endless loop and a paused start (nothing
+would end them before `timeoutNs`).
+
 The result has, for the base and each candidate, `graph`, `revision` (the repository
 revision), `packets` replayed, `runState`, `status` and `cost` (`latencyP50SumNs`,
 `latencyP99SumNs`, `payloadCopies`, `copiedBytes`, `allocatorPeakBytes`, `queuePeakBytes`);

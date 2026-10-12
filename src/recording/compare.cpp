@@ -644,6 +644,16 @@ Status check_compare_options(const CompareOptions& options, std::size_t candidat
         "replay comparison: RemapToNow gives each replay other event times; use "
         "DeterministicStep, OriginalEventTime or VirtualClock");
   }
+  // Nothing in a comparison stops a loop or resumes a paused replay: either would only end at
+  // the deadline, without a result.
+  if (options.replay.loops == 0) {
+    return invalid_argument_error(
+        "replay comparison: loops 0 (until stopped) never completes; give a number of passes");
+  }
+  if (options.replay.start_paused) {
+    return invalid_argument_error(
+        "replay comparison: start_paused never completes (nothing resumes the replays)");
+  }
   if (options.max_compared_packets == 0) {
     return invalid_argument_error("replay comparison: max_compared_packets must be at least 1");
   }

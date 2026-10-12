@@ -401,6 +401,11 @@ if(TARGET fe_cli)
     fe_add_cli_test(usage_replay_comparator 2
                     "${fe_replay}|${fe_examples}/basic_plan.json|--compare|${fe_examples}/basic_graph.json|--comparator|sum=float:abs=-1"
                     EXPECT "--comparator sum: abs must be a finite number >= 0")
+    # A comparison never stops an endless loop: refused before anything replays.
+    fe_add_cli_test(usage_replay_compare_loop 2
+                    "${fe_replay}|${fe_examples}/basic_plan.json|--compare|${fe_examples}/basic_graph.json|--loop|0"
+                    EXPECT "--loop 0 .* --compare")
+    set_tests_properties(cli_usage_replay_compare_loop PROPERTIES TIMEOUT 30)
     fe_add_cli_test(usage_replay_comparator_alone 2
                     "${fe_replay}|${fe_examples}/basic_plan.json|--comparator|sum=exact"
                     EXPECT "need --compare")
@@ -410,6 +415,7 @@ if(TARGET fe_cli)
     set_tests_properties(cli_replay_plan cli_replay_compare_equal cli_replay_compare_differs
                          cli_replay_compare_many_json cli_replay_compare_unknown_layout
                          cli_usage_replay_comparator cli_usage_replay_comparator_alone
+                         cli_usage_replay_compare_loop
                          cli_replay_inject_json PROPERTIES FIXTURES_REQUIRED cli_recording)
     fe_add_cli_test(usage_replay_inject 2 "${fe_replay}|replay_changed_graph.json|--inject|99"
                     EXPECT "the recording has no channel 99")

@@ -208,7 +208,8 @@ std::string_view packet_pairing_name(PacketPairing pairing) noexcept;
 struct CompareOptions {
   // Options of every replay. max_output_packets is ignored (the comparison keeps what its
   // comparators need); on_output still receives every output packet of every replay.
-  // RemapToNow is refused: it gives each replay other event times.
+  // RemapToNow is refused: it gives each replay other event times. loops 0 and start_paused
+  // are refused whatever timeout_ns is: nothing stops or resumes the replays.
   ReplayOptions replay;
   // Each replay runs on its own engine created from these options, with a private CopyStats
   // and an allocator that tracks the peak (wrapping hooks.allocator).
@@ -294,7 +295,7 @@ struct RevisionComparison {
 
 // Replays the recording into `base` and then into each candidate, one at a time, each on its
 // own engine, and compares every candidate's graph outputs with the base's. InvalidArgument
-// without candidates, for RemapToNow, a bad rule or options, or an output a comparator refuses
+// without candidates, for RemapToNow, loops 0 or start_paused, a bad rule or options, or an output a comparator refuses
 // (before any replay runs); a replay that cannot be created or does not complete fails the call
 // with its status, naming the revision; DeadlineExceeded after timeout_ns.
 Result<RevisionComparison> compare_revisions(const RecordingReader& reader,

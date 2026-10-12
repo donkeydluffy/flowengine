@@ -554,3 +554,38 @@ TEST_CASE("the two-revision compare_replays forwards to compare_revisions") {
   CHECK_FALSE(differs->equal);
   CHECK(differs->candidate.outputs[0].digest.packets == 8);
 }
+
+TEST_CASE("replays that end only when stopped or resumed are refused up front") {
+  const VectorFixture f;
+  // Nothing in a comparison stops an endless loop or resumes a paused replay: with or without
+  // a timeout they are InvalidArgument before any replay runs. (The bounded timeout comes
+  // first so that a missing check fails here instead of hanging.)
+  for (const std::int64_t timeout_ns : {std::int64_t{2'000'000'000}, fe::kWaitForever}) {
+    rec::CompareOptions endless;
+    endless.replay.time_mode = rec::ReplayTimeMode::DeterministicStep;
+    endless.replay.loops = 0;
+    endless.timeout_ns = timeout_ns;
+    const fe::Status looped =
+        rec::compare_revisions(*f.reader, f.revision(), {f.revision()}, endless).status();
+    CHECK(looped.code() == fe::StatusCode::InvalidArgument);
+    CHECK(looped.message().find("loops") != std::string::npos);
+
+    rec::CompareOptions paused;
+    paused.replay.time_mode = rec::ReplayTimeMode::DeterministicStep;
+    paused.replay.start_paused = true;
+    paused.timeout_ns = timeout_ns;
+    const fe::Status held =
+        rec::compare_revisions(*f.reader, f.revision(), {f.revision()}, paused).status();
+    CHECK(held.code() == fe::StatusCode::InvalidArgument);
+    CHECK(held.message().find("start_paused") != std::string::npos);
+  }
+  rec::ReplayOptions replay;
+  replay.time_mode = rec::ReplayTimeMode::DeterministicStep;
+  replay.loops = 0;
+  CHECK(rec::compare_replays(*f.reader, f.revision(), f.revision(), replay).status().code() ==
+        fe::StatusCode::InvalidArgument);
+  replay.loops = 1;
+  replay.start_paused = true;
+  CHECK(rec::compare_replays(*f.reader, f.revision(), f.revision(), replay).status().code() ==
+        fe::StatusCode::InvalidArgument);
+}
