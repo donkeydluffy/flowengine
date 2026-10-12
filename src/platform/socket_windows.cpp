@@ -142,6 +142,7 @@ TcpStream TcpStream::adopt(std::intptr_t handle, std::string peer) noexcept {
   return stream;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): buffer, size, then a timeout.
 Result<std::size_t> TcpStream::read_some(void* data, std::size_t size,
                                          std::int64_t timeout_ns) const {
   const SOCKET socket = as_socket(handle_);
@@ -162,6 +163,7 @@ Result<std::size_t> TcpStream::read_some(void* data, std::size_t size,
   }
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): buffer, size, then a timeout.
 Status TcpStream::write_all(const void* data, std::size_t size, std::int64_t timeout_ns) const {
   const SOCKET socket = as_socket(handle_);
   const auto* bytes = static_cast<const char*>(data);
@@ -185,12 +187,13 @@ Status TcpStream::write_all(const void* data, std::size_t size, std::int64_t tim
   return {};
 }
 
-void TcpStream::shutdown() noexcept {
+void TcpStream::shutdown() const noexcept {
   if (handle_ != kInvalid) {
     ::shutdown(as_socket(handle_), SD_BOTH);
   }
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): host, port, then a timeout.
 Result<TcpStream> TcpStream::connect(const std::string& host, std::uint16_t port,
                                      std::int64_t timeout_ns) {
   FE_RETURN_IF_ERROR(init_sockets());
@@ -249,6 +252,7 @@ void TcpListener::close() noexcept {
   }
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): host, port, then the backlog.
 Result<TcpListener> TcpListener::listen(const std::string& host, std::uint16_t port, int backlog) {
   FE_RETURN_IF_ERROR(init_sockets());
   AddressList list;

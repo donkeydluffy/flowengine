@@ -624,7 +624,9 @@ namespace rec = fe::recording;
 
 // The CLI calls the engine through the Control API in local trust mode (FR-SEC-001): the
 // local user is an administrator.
-const fe::control::Principal kLocalUser{"cli", fe::control::Role::Admin};
+fe::control::Principal local_user() {
+  return {"cli", fe::control::Role::Admin};
+}
 
 fe::SecretResolver environment_secrets() {
   return [](std::string_view name) -> fe::Result<std::string> {
@@ -674,8 +676,8 @@ fe::Result<std::string> publish_profile(fe::control::ControlPlane& control, cons
     name = "profile";
   }
   FE_ASSIGN_OR_RETURN(const std::string json, text::save_deployment(deployment));
-  FE_RETURN_IF_ERROR(control.put_draft(kLocalUser, text::DocumentKind::Deployment, name, json));
-  FE_RETURN_IF_ERROR(control.publish(kLocalUser, text::DocumentKind::Deployment, name).status());
+  FE_RETURN_IF_ERROR(control.put_draft(local_user(), text::DocumentKind::Deployment, name, json));
+  FE_RETURN_IF_ERROR(control.publish(local_user(), text::DocumentKind::Deployment, name).status());
   return name;
 }
 
@@ -711,7 +713,7 @@ class RunRecording {
     if (!request_.has_value()) {
       return std::nullopt;
     }
-    const fe::Status started = control.start_recording(kLocalUser, *request_);
+    const fe::Status started = control.start_recording(local_user(), *request_);
     if (!started.ok()) {
       return started.code() == fe::StatusCode::InvalidArgument
                  ? usage_error(started.message())
@@ -725,7 +727,7 @@ class RunRecording {
     if (!request_.has_value()) {
       return;
     }
-    const fe::Result<fe::control::RecordingInfo> info = control.stop_recording(kLocalUser);
+    const fe::Result<fe::control::RecordingInfo> info = control.stop_recording(local_user());
     if (!info.ok()) {
       std::cerr << "recording: " << text::printable(info.status().to_string()) << "\n";
       return;
@@ -786,10 +788,11 @@ int cmd_run(const Args& args, const fe::NodeRegistry& registry) {
   // Draft -> publish -> Run, as every Control API client does.
   fe::control::PlanRunRequest request;
   request.plan = plan->name();
-  fe::Status published = (*control)->put_draft(kLocalUser, text::DocumentKind::RunPlan,
+  fe::Status published = (*control)->put_draft(local_user(), text::DocumentKind::RunPlan,
                                                request.plan, document->content);
   if (published.ok()) {
-    published = (*control)->publish(kLocalUser, text::DocumentKind::RunPlan, request.plan).status();
+    published =
+        (*control)->publish(local_user(), text::DocumentKind::RunPlan, request.plan).status();
   }
   fe::Result<std::string> profile =
       published.ok() ? publish_profile(**control, *inputs) : fe::Result<std::string>(published);
@@ -803,8 +806,8 @@ int cmd_run(const Args& args, const fe::NodeRegistry& registry) {
   if (const std::optional<int> code = recording.start(**control)) {
     return *code;
   }
-  fe::Result<std::uint64_t> run = (*control)->start_run(kLocalUser, request);
-  fe::Result<fe::PlanRunResult> result = run.ok() ? (*control)->wait_run(kLocalUser, *run)
+  fe::Result<std::uint64_t> run = (*control)->start_run(local_user(), request);
+  fe::Result<fe::PlanRunResult> result = run.ok() ? (*control)->wait_run(local_user(), *run)
                                                   : fe::Result<fe::PlanRunResult>(run.status());
   if (!result.ok()) {
     std::cerr << "run: " << text::printable(result.status().to_string()) << "\n";
@@ -851,6 +854,7 @@ text::JsonValue command_list_json() {
 
 // `args` with top-level string values "$<step>.<member>" replaced by that member of an
 // earlier step's result (e.g. "$3.id", the ID a deployments.create step returned).
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): arguments, then earlier reports.
 text::JsonValue substitute(const text::JsonValue& args, const text::JsonValue& reports) {
   text::JsonValue out = args;
   if (!args.is_object()) {
@@ -884,9 +888,9 @@ bool run_step(fe::control::ControlPlane& control, const text::JsonValue& step,
       step.find("args") != nullptr ? substitute(*step.find("args"), out) : text::JsonValue();
   const text::JsonValue* role = step.find("as");
   const text::JsonValue* expect = step.find("expect");
-  fe::control::Principal caller = kLocalUser;
+  fe::control::Principal caller = local_user();
   fe::Result<text::JsonValue> result = fe::invalid_argument_error(
-      "a step is {\"command\": name, \"args\": {...}, \"as\": role, \"expect\": code}");
+      R"(a step is {"command": name, "args": {...}, "as": role, "expect": code})");
   if (command != nullptr && command->is_string()) {
     fe::Result<fe::control::Role> parsed = role != nullptr && role->is_string()
                                                ? fe::control::parse_role(role->as_string())
@@ -937,7 +941,7 @@ int cmd_control(const Args& args, const fe::NodeRegistry& registry) {
       return input_error("--args: " + command_args.status().message());
     }
     fe::Result<text::JsonValue> result =
-        fe::control::dispatch(**control, kLocalUser, args.positional[0], *command_args);
+        fe::control::dispatch(**control, local_user(), args.positional[0], *command_args);
     if (!result.ok()) {
       std::cerr << "control: " << text::printable(result.status().to_string()) << "\n";
       return kFailed;

@@ -244,7 +244,7 @@ class ControlCore {
 
   Result<std::shared_ptr<Deployment>> find_deployment(std::uint64_t id) const;
   Result<std::shared_ptr<PlanRunEntry>> find_run(std::uint64_t id) const;
-  DeploymentInfo describe(Deployment& deployment) const;
+  static DeploymentInfo describe(Deployment& deployment);
   static PlanRunInfo describe(const PlanRunEntry& entry);
   RecordingInfo recording_info() const;
 

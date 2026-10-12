@@ -41,9 +41,9 @@ struct ServiceOptions {
   std::size_t max_connections = 64;
   std::size_t max_event_streams = 16;
   // Request bounds: request line and headers, header count, body (413 / 431 beyond).
-  std::size_t max_header_bytes = 16 * 1024;
+  std::size_t max_header_bytes = std::size_t{16} * 1024;
   std::size_t max_headers = 64;
-  std::size_t max_body_bytes = 16 * 1024 * 1024;
+  std::size_t max_body_bytes = std::size_t{16} * 1024 * 1024;
   // Time to receive a whole request (408 after it) and to send a response.
   std::int64_t request_timeout_ns = 10'000'000'000;
   // An event stream without events sends a comment this often (detects dead clients).

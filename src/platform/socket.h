@@ -40,7 +40,7 @@ class TcpStream {
   Status write_all(const void* data, std::size_t size, std::int64_t timeout_ns) const;
   // Ends both directions: blocked and later reads and writes fail. The handle stays open
   // until destruction.
-  void shutdown() noexcept;
+  void shutdown() const noexcept;
   // "address:port" of the peer.
   const std::string& peer() const noexcept { return peer_; }
 

@@ -92,48 +92,38 @@ JsonValue retained_events(ControlPlane& plane, const Principal& caller) {
   return out;
 }
 
-}  // namespace
-
-Result<text::JsonValue> ControlPlane::export_diagnostics(const Principal& caller,
-                                                         const DiagnosticOptions& options) {
-  constexpr std::string_view kAction = "diagnostics.export";
-  FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
-  // Debug includes the read permission the parts below need.
-  const Principal& reader = caller;
-  JsonValue bundle = JsonValue::object();
-  bundle.set("kind", JsonValue::string("flowengine.diagnostics"));
-  bundle.set("createdNs", JsonValue::integer(detail::wall_ns()));
-  bundle.set("version", version_json());
-  bundle.set("system", system_json(core_->engine_->capabilities()));
-
+// Execution domains and every document with its current revision.
+JsonValue config_json(detail::ControlCore& core, const DiagnosticOptions& options) {
   JsonValue config = JsonValue::object();
   JsonValue domains = JsonValue::array();
-  for (const DomainMetrics& domain : core_->engine_->domain_metrics()) {
+  for (const DomainMetrics& domain : core.engine_->domain_metrics()) {
     domains.push_back(detail::domain_metrics_json(domain));
   }
   config.set("domains", std::move(domains));
   JsonValue documents = JsonValue::array();
-  for (const DocumentInfo& info : core_->repository_.list()) {
+  for (const DocumentInfo& info : core.repository_.list()) {
     JsonValue item = detail::document_info_json(info);
-    if (options.include_documents && info.current != 0) {
-      Result<std::string> current = core_->repository_.get(info.kind, info.name, 0);
-      Result<JsonValue> parsed =
-          current.ok() ? text::parse_json(*current) : Result<JsonValue>(current.status());
-      if (parsed.ok()) {
-        item.set("document", std::move(parsed).value());
-      }
+    Result<std::string> current = options.include_documents && info.current != 0
+                                      ? core.repository_.get(info.kind, info.name, 0)
+                                      : Result<std::string>(not_found_error("not included"));
+    Result<JsonValue> parsed =
+        current.ok() ? text::parse_json(*current) : Result<JsonValue>(current.status());
+    if (parsed.ok()) {
+      item.set("document", std::move(parsed).value());
     }
     documents.push_back(std::move(item));
   }
   config.set("documents", std::move(documents));
-  bundle.set("config", std::move(config));
+  return config;
+}
 
-  // Topology and metrics of every deployment, and the Run Plan runs.
+// Each deployment's status with its node and edge metrics.
+Result<JsonValue> deployments_json(ControlPlane& plane, const Principal& caller) {
+  FE_ASSIGN_OR_RETURN(const std::vector<DeploymentInfo> infos, plane.deployments(caller));
   JsonValue deployments = JsonValue::array();
-  FE_ASSIGN_OR_RETURN(const std::vector<DeploymentInfo> infos, this->deployments(reader));
   for (const DeploymentInfo& info : infos) {
     JsonValue item = detail::deployment_json(info);
-    Result<DeploymentMetrics> metrics = deployment_metrics(reader, info.id);
+    Result<DeploymentMetrics> metrics = plane.deployment_metrics(caller, info.id);
     if (metrics.ok()) {
       JsonValue nodes = JsonValue::array();
       for (const NodeMetrics& node : metrics->nodes) {
@@ -148,22 +138,38 @@ Result<text::JsonValue> ControlPlane::export_diagnostics(const Principal& caller
     }
     deployments.push_back(std::move(item));
   }
+  return deployments;
+}
+
+}  // namespace
+
+Result<text::JsonValue> ControlPlane::export_diagnostics(const Principal& caller,
+                                                         const DiagnosticOptions& options) {
+  constexpr std::string_view kAction = "diagnostics.export";
+  FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
+  // Debug includes the read permission the parts below need.
+  JsonValue bundle = JsonValue::object();
+  bundle.set("kind", JsonValue::string("flowengine.diagnostics"));
+  bundle.set("createdNs", JsonValue::integer(detail::wall_ns()));
+  bundle.set("version", version_json());
+  bundle.set("system", system_json(core_->engine_->capabilities()));
+  bundle.set("config", config_json(*core_, options));
+  FE_ASSIGN_OR_RETURN(JsonValue deployments, deployments_json(*this, caller));
   bundle.set("deployments", std::move(deployments));
   JsonValue runs = JsonValue::array();
-  FE_ASSIGN_OR_RETURN(const std::vector<PlanRunInfo> run_infos, this->runs(reader));
+  FE_ASSIGN_OR_RETURN(const std::vector<PlanRunInfo> run_infos, this->runs(caller));
   for (const PlanRunInfo& info : run_infos) {
     runs.push_back(detail::plan_run_json(info));
   }
   bundle.set("runs", std::move(runs));
   bundle.set("recording", detail::recording_json(core_->recording_info()));
-
   if (options.include_logs) {
     JsonValue logs = JsonValue::array();
     for (const detail::LoggedRecord& record : core_->logs_.records()) {
       logs.push_back(log_json(record));
     }
     bundle.set("logs", std::move(logs));
-    bundle.set("events", retained_events(*this, reader));
+    bundle.set("events", retained_events(*this, caller));
   }
   JsonValue redaction = JsonValue::object();
   redaction.set("policy",

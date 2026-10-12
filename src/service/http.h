@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -20,9 +21,9 @@ namespace fe::service::detail {
 
 struct HttpLimits {
   // Request line and headers together, including line ends.
-  std::size_t max_header_bytes = 16 * 1024;
+  std::size_t max_header_bytes = std::size_t{16} * 1024;
   std::size_t max_headers = 64;
-  std::size_t max_body_bytes = 16 * 1024 * 1024;
+  std::size_t max_body_bytes = std::size_t{16} * 1024 * 1024;
 };
 
 struct HttpRequest {
@@ -43,7 +44,7 @@ struct HttpRequest {
 
 class RequestParser {
  public:
-  enum class State {
+  enum class State : std::uint8_t {
     // More bytes are needed.
     NeedMore,
     Complete,

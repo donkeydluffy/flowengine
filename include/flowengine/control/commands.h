@@ -30,7 +30,7 @@ struct CommandInfo {
 // Every command, by name.
 const std::vector<CommandInfo>& commands();
 // nullptr for an unknown name.
-const CommandInfo* find_command(std::string_view name) noexcept;
+const CommandInfo* find_command(std::string_view name);
 
 // Runs `command` for `caller` with `args` (an object; null = no arguments). NotFound for an
 // unknown command, PermissionDenied, InvalidArgument for bad arguments, the method's error

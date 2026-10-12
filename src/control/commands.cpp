@@ -43,7 +43,7 @@ constexpr std::size_t kMaxEventsPerCall = 1000;
 // finish() rejects members nobody read.
 class Args {
  public:
-  Args(const JsonValue& value, std::string_view command) : value_(value), command_(command) {
+  Args(const JsonValue& value, std::string_view command) : value_(&value), command_(command) {
     if (!value.is_null() && !value.is_object()) {
       fail("arguments must be a JSON object");
     }
@@ -51,7 +51,7 @@ class Args {
 
   const JsonValue* member(std::string_view key) {
     read_.insert(std::string(key));
-    const JsonValue* found = value_.find(key);
+    const JsonValue* found = value_->find(key);
     return found != nullptr && !found->is_null() ? found : nullptr;
   }
 
@@ -78,8 +78,9 @@ class Args {
       }
       return fallback;
     }
-    if (found->type() != text::JsonType::UInt &&
-        !(found->type() == text::JsonType::Int && found->as_int() >= 0)) {
+    const bool non_negative = found->type() == text::JsonType::UInt ||
+                              (found->type() == text::JsonType::Int && found->as_int() >= 0);
+    if (!non_negative) {
       fail("\"" + std::string(key) + "\" must be a non-negative integer");
       return fallback;
     }
@@ -115,7 +116,7 @@ class Args {
     const JsonValue* found = member(key);
     if (found != nullptr && found->is_string()) {
       if (found->as_string() != "draft") {
-        fail("\"" + std::string(key) + "\" must be a revision number or \"draft\"");
+        fail("\"" + std::string(key) + R"(" must be a revision number or "draft")");
       }
       return kDraft;
     }
@@ -159,8 +160,8 @@ class Args {
 
   // The first problem, or InvalidArgument naming a member nobody read.
   Status finish() {
-    if (status_.ok() && value_.is_object()) {
-      for (const auto& [key, member] : value_.members()) {
+    if (status_.ok() && value_->is_object()) {
+      for (const auto& [key, member] : value_->members()) {
         if (read_.count(key) == 0) {
           fail("unknown argument \"" + key + "\"");
           break;
@@ -171,7 +172,7 @@ class Args {
   }
 
  private:
-  const JsonValue& value_;
+  const JsonValue* value_;
   std::string_view command_;
   std::set<std::string, std::less<>> read_;
   Status status_;
@@ -211,7 +212,9 @@ Result<ParamSet> param_set(const JsonValue& value, const std::string& where) {
   for (const auto& [id, item] : value.members()) {
     Result<ParamValue> parsed = text::param_value_from_json(item);
     if (!parsed.ok()) {
-      return invalid_argument_error(where + "." + id + ": " + parsed.status().message());
+      std::string message = where;
+      message += "." + id + ": " + parsed.status().message();
+      return invalid_argument_error(std::move(message));
     }
     params.set(id, std::move(parsed).value());
   }
@@ -704,7 +707,7 @@ const std::vector<Command>& command_table() {
   return kCommands;
 }
 
-const Command* find(std::string_view name) noexcept {
+const Command* find(std::string_view name) {
   const std::vector<Command>& table = command_table();
   const auto it = std::find_if(table.begin(), table.end(), [name](const Command& command) {
     return command.info.name == name;
@@ -726,7 +729,7 @@ const std::vector<CommandInfo>& commands() {
   return kInfos;
 }
 
-const CommandInfo* find_command(std::string_view name) noexcept {
+const CommandInfo* find_command(std::string_view name) {
   const Command* command = find(name);
   return command != nullptr ? &command->info : nullptr;
 }

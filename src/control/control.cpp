@@ -63,13 +63,14 @@ std::string transaction_summary(const ConfigTransaction& transaction) {
   std::string out;
   for (const auto& [node, params] : transaction.set) {
     for (const auto& [param, value] : params.entries()) {
-      out += (out.empty() ? "set " : ", set ") + node + "." + param + "=" +
-             param_value_to_string(value);
+      out += out.empty() ? "set " : ", set ";
+      out.append(node).append(".").append(param).append("=").append(param_value_to_string(value));
     }
   }
   for (const auto& [node, params] : transaction.reset) {
     for (const std::string& param : params) {
-      out += (out.empty() ? "reset " : ", reset ") + node + "." + param;
+      out += out.empty() ? "reset " : ", reset ";
+      out.append(node).append(".").append(param);
     }
   }
   out += "; boundary " + std::string(effect_boundary_name(transaction.boundary)) +
@@ -107,14 +108,14 @@ std::vector<std::string> operation_permissions(const Principal& caller,
 // ---- LogRing / RecordingTap ----
 
 // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
-void LogRing::write(const LogRecord& original) noexcept {
-  const std::string message = secrets_.redact(original.message);
-  LogRecord record = original;
-  record.message = message;
-  downstream_.write(record);
+void LogRing::write(const LogRecord& record) noexcept {
+  const std::string message = secrets_.redact(record.message);
+  LogRecord redacted = record;
+  redacted.message = message;
+  downstream_.write(redacted);
   const std::scoped_lock lock(mutex_);
   if (recording_ != nullptr) {
-    recording_->write(record);
+    recording_->write(redacted);
   }
   if (capacity_ == 0) {
     return;
@@ -278,7 +279,7 @@ Result<std::shared_ptr<PlanRunEntry>> ControlCore::find_run(std::uint64_t id) co
   return it->second;
 }
 
-DeploymentInfo ControlCore::describe(Deployment& deployment) const {
+DeploymentInfo ControlCore::describe(Deployment& deployment) {
   DeploymentInfo info;
   info.id = deployment.id;
   info.graph = deployment.graph;
@@ -452,7 +453,7 @@ Status ControlPlane::put_draft(const Principal& caller, text::DocumentKind kind,
   constexpr std::string_view kAction = "documents.put";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Publish, kAction));
   const std::string target = detail::target_of(kind, name);
-  const auto fail = [&](Status status) {
+  const auto fail = [&](const Status& status) {
     return core_->audit(caller, AuditClass::Publish, kAction, target, status, "draft");
   };
   if (!detail::valid_name(name)) {
@@ -609,7 +610,7 @@ Result<std::vector<DeploymentInfo>> ControlPlane::deployments(const Principal& c
   std::vector<DeploymentInfo> out;
   out.reserve(all.size());
   for (const auto& deployment : all) {
-    out.push_back(core_->describe(*deployment));
+    out.push_back(detail::ControlCore::describe(*deployment));
   }
   return out;
 }
@@ -617,7 +618,7 @@ Result<std::vector<DeploymentInfo>> ControlPlane::deployments(const Principal& c
 Result<DeploymentInfo> ControlPlane::deployment(const Principal& caller, std::uint64_t id) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "deployments.get"));
   FE_ASSIGN_OR_RETURN(const std::shared_ptr<Deployment> deployment, core_->find_deployment(id));
-  return core_->describe(*deployment);
+  return detail::ControlCore::describe(*deployment);
 }
 
 Result<DeploymentMetrics> ControlPlane::deployment_metrics(const Principal& caller,
@@ -663,7 +664,7 @@ namespace {
 // Runs `control` on deployment `id`'s instance and audits it.
 template <typename Control>
 Status control_deployment(detail::ControlCore& core, const Principal& caller, std::uint64_t id,
-                          AuditClass audit_class, std::string_view action, Control&& control,
+                          AuditClass audit_class, std::string_view action, const Control& control,
                           std::string detail = {}) {
   FE_RETURN_IF_ERROR(core.authorize(caller, Permission::Operate, action));
   Result<std::shared_ptr<Deployment>> found = core.find_deployment(id);
@@ -744,6 +745,7 @@ Result<OperationRecord> ControlPlane::invoke_operation(const Principal& caller, 
   return record;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): IDs, then a timeout.
 Result<OperationRecord> ControlPlane::watch_operation(const Principal& caller, std::uint64_t id,
                                                       std::uint64_t operation,
                                                       std::int64_t timeout_ns) {
@@ -830,6 +832,7 @@ Status ControlPlane::cancel_run(const Principal& caller, std::uint64_t id) {
                       entry.ok() ? Status() : entry.status());
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): IDs, then a timeout.
 Status ControlPlane::stop_phase(const Principal& caller, std::uint64_t id,
                                 std::int64_t timeout_ns) {
   constexpr std::string_view kAction = "runs.stopPhase";
@@ -862,6 +865,7 @@ Result<PlanRunInfo> ControlPlane::run(const Principal& caller, std::uint64_t id)
   return detail::ControlCore::describe(*entry);
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): IDs, then a timeout.
 Result<PlanRunResult> ControlPlane::wait_run(const Principal& caller, std::uint64_t id,
                                              std::int64_t timeout_ns) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "runs.wait"));

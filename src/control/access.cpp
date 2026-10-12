@@ -156,7 +156,7 @@ namespace {
 // The sequence of the last record of an existing audit log (0 = none), so sequences keep
 // increasing across restarts.
 std::uint64_t last_audit_sequence(const std::string& path) {
-  constexpr std::streamoff kTail = 64 * 1024;
+  constexpr std::streamoff kTail = std::streamoff{64} * 1024;
   std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in) {
     return 0;
@@ -219,6 +219,7 @@ void AuditLog::append(AuditRecord record, LogSink& sink) {
   }
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): sequence, then count.
 std::vector<AuditRecord> AuditLog::after(std::uint64_t after, std::size_t limit) const {
   const std::scoped_lock lock(mutex_);
   std::vector<AuditRecord> out;
@@ -369,11 +370,11 @@ Status TokenStore::revoke(const std::string& name) {
   if (it == entries_.end()) {
     return not_found_error("no token named '" + name + "'");
   }
-  const Entry removed = *it;
+  Entry removed = std::move(*it);
   entries_.erase(it);
   const Status saved = save_locked();
   if (!saved.ok()) {
-    entries_.push_back(removed);
+    entries_.push_back(std::move(removed));
   }
   return saved;
 }

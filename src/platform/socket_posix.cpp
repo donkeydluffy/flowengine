@@ -1,5 +1,6 @@
 // POSIX: non-blocking BSD sockets waited on with poll().
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -61,6 +62,7 @@ int timeout_ms(std::int64_t timeout_ns) noexcept {
 }
 
 // Waits for `events` on `fd`: true when ready (or in error, which the next call reports).
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): descriptor, events, then a timeout.
 Result<bool> wait_for(int fd, short events, std::int64_t timeout_ns) {
   pollfd entry{fd, events, 0};
   for (;;) {
@@ -74,17 +76,30 @@ Result<bool> wait_for(int fd, short events, std::int64_t timeout_ns) {
   }
 }
 
+// NOLINTBEGIN(cppcoreguidelines-pro-type-reinterpret-cast): the sockaddr API.
 std::string address_text(const sockaddr_storage& address) {
-  char host[NI_MAXHOST] = {};
-  char port[NI_MAXSERV] = {};
+  std::array<char, NI_MAXHOST> host{};
+  std::array<char, NI_MAXSERV> port{};
   // NOLINTNEXTLINE(*-signed-bitwise): flag constants of the getnameinfo API.
-  if (getnameinfo(reinterpret_cast<const sockaddr*>(&address), sizeof(address), host, sizeof(host),
-                  port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
+  if (getnameinfo(reinterpret_cast<const sockaddr*>(&address), sizeof(address), host.data(),
+                  host.size(), port.data(), port.size(), NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
     return "unknown";
   }
-  return address.ss_family == AF_INET6 ? "[" + std::string(host) + "]:" + port
-                                       : std::string(host) + ":" + port;
+  return address.ss_family == AF_INET6
+             ? "[" + std::string(host.data()) + "]:" + std::string(port.data())
+             : std::string(host.data()) + ":" + std::string(port.data());
 }
+
+std::uint16_t port_of(const sockaddr_storage& address) {
+  return address.ss_family == AF_INET6
+             ? ntohs(reinterpret_cast<const sockaddr_in6*>(&address)->sin6_port)
+             : ntohs(reinterpret_cast<const sockaddr_in*>(&address)->sin_port);
+}
+
+sockaddr* as_address(sockaddr_storage& address) {
+  return reinterpret_cast<sockaddr*>(&address);
+}
+// NOLINTEND(cppcoreguidelines-pro-type-reinterpret-cast)
 
 struct AddressList {
   addrinfo* head = nullptr;
@@ -158,6 +173,7 @@ TcpStream TcpStream::adopt(std::intptr_t handle, std::string peer) noexcept {
   return stream;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): buffer, size, then a timeout.
 Result<std::size_t> TcpStream::read_some(void* data, std::size_t size,
                                          std::int64_t timeout_ns) const {
   const int fd = static_cast<int>(handle_);
@@ -179,6 +195,7 @@ Result<std::size_t> TcpStream::read_some(void* data, std::size_t size,
   }
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): buffer, size, then a timeout.
 Status TcpStream::write_all(const void* data, std::size_t size, std::int64_t timeout_ns) const {
   const int fd = static_cast<int>(handle_);
   const auto* bytes = static_cast<const char*>(data);
@@ -203,12 +220,13 @@ Status TcpStream::write_all(const void* data, std::size_t size, std::int64_t tim
   return {};
 }
 
-void TcpStream::shutdown() noexcept {
+void TcpStream::shutdown() const noexcept {
   if (handle_ != kInvalid) {
     ::shutdown(static_cast<int>(handle_), SHUT_RDWR);
   }
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): host, port, then a timeout.
 Result<TcpStream> TcpStream::connect(const std::string& host, std::uint16_t port,
                                      std::int64_t timeout_ns) {
   AddressList list;
@@ -264,6 +282,7 @@ void TcpListener::close() noexcept {
   }
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): host, port, then the backlog.
 Result<TcpListener> TcpListener::listen(const std::string& host, std::uint16_t port, int backlog) {
   AddressList list;
   FE_RETURN_IF_ERROR(resolve(host, port, true, list));
@@ -287,10 +306,8 @@ Result<TcpListener> TcpListener::listen(const std::string& host, std::uint16_t p
     }
     sockaddr_storage bound{};
     socklen_t length = sizeof(bound);
-    if (getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &length) == 0) {
-      listener.port_ = bound.ss_family == AF_INET6
-                           ? ntohs(reinterpret_cast<const sockaddr_in6*>(&bound)->sin6_port)
-                           : ntohs(reinterpret_cast<const sockaddr_in*>(&bound)->sin_port);
+    if (getsockname(fd, as_address(bound), &length) == 0) {
+      listener.port_ = port_of(bound);
     }
     return listener;
   }
@@ -305,7 +322,7 @@ Result<TcpStream> TcpListener::accept(std::int64_t timeout_ns) const {
   }
   sockaddr_storage address{};
   socklen_t length = sizeof(address);
-  const int client = ::accept(fd, reinterpret_cast<sockaddr*>(&address), &length);
+  const int client = ::accept(fd, as_address(address), &length);
   if (client < 0) {
     // The peer may have given up between poll() and accept().
     return errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED || errno == EINTR

@@ -118,6 +118,38 @@ Status Repository::open(const std::string& directory) {
   return {};
 }
 
+namespace {
+
+// Reads index.json and the revision files it lists into `revisions` / `current`.
+template <typename Revision>
+Status load_index(const fs::path& dir, std::vector<Revision>& revisions, std::uint64_t& current) {
+  const fs::path path = dir / "index.json";
+  FE_ASSIGN_OR_RETURN(const std::string index_text, read_text(path));
+  const Result<text::JsonValue> index = text::parse_json(index_text);
+  const text::JsonValue* listed = index.ok() ? index->find("revisions") : nullptr;
+  const text::JsonValue* current_value = index.ok() ? index->find("current") : nullptr;
+  Status corrupt(StatusCode::DataLoss, "corrupt repository index '" + path.string() + "'");
+  if (listed == nullptr || !listed->is_array() || current_value == nullptr ||
+      !current_value->is_integer()) {
+    return corrupt;
+  }
+  for (const text::JsonValue& item : listed->items()) {
+    Revision revision;
+    revision.info.revision = revisions.size() + 1;
+    const text::JsonValue* published = item.find("publishedNs");
+    const text::JsonValue* publisher = item.find("publisher");
+    revision.info.published_ns = published != nullptr ? published->as_int() : 0;
+    revision.info.publisher = publisher != nullptr ? publisher->as_string() : std::string();
+    const fs::path file = dir / ("r" + std::to_string(revision.info.revision) + ".json");
+    FE_ASSIGN_OR_RETURN(revision.text, read_text(file));
+    revisions.push_back(std::move(revision));
+  }
+  current = current_value->as_uint();
+  return current <= revisions.size() ? Status() : corrupt;
+}
+
+}  // namespace
+
 Status Repository::load_document(text::DocumentKind kind, const std::string& name) {
   const Key key{kind, name};
   const fs::path dir = document_directory(key);
@@ -127,31 +159,7 @@ Status Repository::load_document(text::DocumentKind kind, const std::string& nam
     FE_ASSIGN_OR_RETURN(document.draft, read_text(dir / "draft.json"));
   }
   if (fs::exists(dir / "index.json", error)) {
-    FE_ASSIGN_OR_RETURN(const std::string index_text, read_text(dir / "index.json"));
-    const Result<text::JsonValue> index = text::parse_json(index_text);
-    const text::JsonValue* revisions = index.ok() ? index->find("revisions") : nullptr;
-    const text::JsonValue* current = index.ok() ? index->find("current") : nullptr;
-    if (revisions == nullptr || !revisions->is_array() || current == nullptr ||
-        !current->is_integer()) {
-      return {StatusCode::DataLoss,
-              "corrupt repository index '" + (dir / "index.json").string() + "'"};
-    }
-    for (const text::JsonValue& item : revisions->items()) {
-      Revision revision;
-      revision.info.revision = document.revisions.size() + 1;
-      const text::JsonValue* published = item.find("publishedNs");
-      const text::JsonValue* publisher = item.find("publisher");
-      revision.info.published_ns = published != nullptr ? published->as_int() : 0;
-      revision.info.publisher = publisher != nullptr ? publisher->as_string() : std::string();
-      const fs::path file = dir / ("r" + std::to_string(revision.info.revision) + ".json");
-      FE_ASSIGN_OR_RETURN(revision.text, read_text(file));
-      document.revisions.push_back(std::move(revision));
-    }
-    document.current = current->as_uint();
-    if (document.current > document.revisions.size()) {
-      return {StatusCode::DataLoss,
-              "corrupt repository index '" + (dir / "index.json").string() + "'"};
-    }
+    FE_RETURN_IF_ERROR(load_index(dir, document.revisions, document.current));
   }
   if (document.draft.has_value() || !document.revisions.empty()) {
     documents_[key] = std::move(document);
@@ -220,6 +228,7 @@ Result<std::string> Repository::get(text::DocumentKind kind, const std::string& 
   return document.revisions[wanted - 1].text;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): kind, name, then the text.
 Status Repository::put_draft(text::DocumentKind kind, const std::string& name,
                              const std::string& json) {
   const std::scoped_lock lock(mutex_);
@@ -237,6 +246,7 @@ Status Repository::put_draft(text::DocumentKind kind, const std::string& name,
   return {};
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): kind, name, text, publisher.
 Result<std::uint64_t> Repository::add_revision(text::DocumentKind kind, const std::string& name,
                                                const std::string& canonical,
                                                const std::string& publisher) {

@@ -88,7 +88,7 @@ std::string_view code_of(int http_status) {
   }
 }
 
-bool starts_with(std::string_view text, std::string_view prefix) noexcept {
+bool starts_with(std::string_view text, std::string_view prefix) {
   return text.substr(0, prefix.size()) == prefix;
 }
 
