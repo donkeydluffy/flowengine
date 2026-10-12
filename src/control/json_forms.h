@@ -36,8 +36,8 @@ text::JsonValue provenance_json(const ParamProvenance& provenance);
 text::JsonValue param_set_json(const ParamSet& params);
 
 // `value` with every string (keys included) passed through `plane.redact()`, and the
-// values of members whose key names a credential ("token", "password", "secret", "key";
-// any case) replaced unless they are SecretRef objects.
+// values of members whose key names a credential ("token", "password", "secret", "apiKey";
+// any case) replaced by "[REDACTED]" whatever their type, unless they are SecretRef objects.
 text::JsonValue redact_json(const ControlPlane& plane, const text::JsonValue& value);
 
 }  // namespace fe::control::detail
