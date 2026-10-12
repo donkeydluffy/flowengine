@@ -104,15 +104,67 @@ only event times are virtual.
 
 ## Version comparison (FR-REPLAY-004)
 
-`compare_replays()` replays one recording into two graph revisions, each on its own engine
-with a private `CopyStats`, one after the other, and compares the `PacketDigest` of every
-graph output (`packet_hash()` of each packet in order: header content, metadata, payload
-bytes; not the identity the engine stamps per run). The results also carry node latency
-summaries and payload copy counts of both runs. `RemapToNow` is refused (event times differ
-between runs); use `DeterministicStep` when the output order depends on timing.
+`compare_revisions()` (`include/flowengine/recording/compare.h`) replays one recording into a
+base revision and N candidate revisions, one after the other, each on its own engine created
+from `CompareOptions::engine` with a private `CopyStats` and an allocator that tracks its
+peak, and compares every graph output of each candidate with the base's. `RemapToNow` is
+refused (event times differ between runs); use `DeterministicStep` when the output order
+depends on timing. The two-revision `compare_replays()` of `replay.h` forwards to it (exact
+digests only) and keeps its result type.
 
-Not compared in this release: numeric tolerances (NFR-DET-002 comparison tolerances), point
-cloud distances and memory peaks.
+**Comparators.** Each output is compared by an `OutputComparator`, chosen by the first
+`ComparatorRule` that names the output, else the first that names the schema ID of the port
+the output is bound to, else the first that names its data type, else `exact_comparator()`.
+A comparator sees the output's port type in both replayed graphs (`OutputDescription`) and
+may refuse it in `begin()`: every comparator is resolved and begun before any replay runs, so
+an unknown payload layout fails the call at once with `InvalidArgument` naming the output, its
+data type and schema. Built-ins:
+
+| Comparator | Payload layout | Pass | Metrics |
+|---|---|---|---|
+| `exact_comparator()` | any (keeps no packets) | equal `PacketDigest`s (header content, metadata, payload bytes) | — |
+| `float_tolerance_comparator()` | every payload a packed float32 / float64 array in host byte order: data type `fe.float32[]` / `fe.float64[]`, or `FloatToleranceOptions::element` declared | every element within `abs_tolerance` or `rel_tolerance × max(|a|, |b|)`; NaN only equals NaN, an infinity the same infinity; equal payload and element counts | `elements`, `max_abs_error`, `max_rel_error` (finite elements), `over_tolerance`, `mismatched_packets` |
+| `point_cloud_comparator()` | xyz float32 points, all payloads of a packet concatenated (each a whole number of 12-byte points): data type `fe.points.xyz_f32`, or `PointCloudOptions::declared_layout` | per packet, Chamfer ≤ `max_chamfer` and Hausdorff ≤ `max_hausdorff`; no non-finite coordinate; both clouds empty or both not | `points`, `max_chamfer`, `mean_chamfer`, `max_hausdorff`, `over_threshold`, `mismatched_packets` |
+
+The float and point cloud comparators also require each pair's header content and metadata
+(the `packet_hash()` fields other than payloads) to be equal unless
+`compare_header_and_metadata` is off. With `d(p, S)` the distance from `p` to the nearest
+point of `S`, Chamfer(A, B) = (mean over A of d(a, B) + mean over B of d(b, A)) / 2 and
+Hausdorff(A, B) = the larger of the two maxima.
+
+**Nearest neighbours.** Clouds with |A| × |B| ≤ `kPointCloudBruteForcePairs` (2²² ≈ 4.2 M
+point pairs, a few milliseconds) are compared by brute force, O(|A| |B|). Larger ones use a
+uniform grid over each target cloud: cells sized for about one point each over the axes the
+cloud extends along (at most 4 cells per point, built in O(n) as sorted index ranges); a query
+visits rings of cells of growing Chebyshev distance around its cell and stops once the best
+distance found is within the nearest unvisited ring, so the result is exact. For evenly spread
+clouds a query visits O(1) cells; for strongly clustered clouds, or queries far outside the
+target's bounding box, it degrades towards O(cells) = O(n) per query. No third-party
+spatial index is used.
+
+**Pairing.** Packet comparators get the packets of an output in pairs: `PacketPairing::Order`
+(the i-th base packet with the i-th candidate packet, as the digest compares) or
+`StreamFrame` (by stream key and `PacketHeader::sequence`, the k-th occurrence of a key with
+the k-th, in base order). Packets without a partner (different counts, or keys only one side
+has) are counted per side (`unpaired_base`, `unpaired_candidate`) and fail the output,
+whatever the comparator says; the exact comparator reports the difference of the packet
+counts the same way. An output only one side has fails with comparator `missing`.
+
+**Packets kept.** Only outputs with a packet comparator are kept, up to
+`max_compared_packets` (default 100 000) per output and replay; an output with more fails
+with a detail saying so. The base's packets are kept until the last candidate ran; each
+candidate's are released after its comparison. Results hold digests, not packets.
+
+**Cost.** Per replay (`ReplayCost`): node latency p50 / p99 summed over nodes, payload copies
+and bytes, the allocator peak (high-water mark of bytes held from the engine's
+`RuntimeHooks::allocator`, i.e. the buffer pools of the engine and of the nodes that create
+them from their context's hooks; not the reader's restore pool, nor memory nodes allocate
+otherwise) and the queue peak (the sum of every edge's `EdgeMetrics::peak_bytes`, an upper
+bound of the payload bytes queued at once; a payload shared by several edges counts once per
+edge). Each candidate carries its delta against the base (`ReplayCostDelta`).
+
+`CompareOptions::timeout_ns` bounds the whole comparison: the replay running at the deadline
+is cancelled and the call returns `DeadlineExceeded`.
 
 ## Node Test Harness (FR-DEBUG-001)
 
@@ -128,13 +180,20 @@ flowengine replay <recording> <graph-or-runplan.json>
     [--speed <factor> | --fast] [--from <ns>] [--to <ns>] [--loop <passes>]
     [--time-mode original|remap|virtual|deterministic]
     [--inject <channel>[=<node>.<port>]]... [--allow-side-effects]
-    [--compare <graph-or-runplan.json>] [--profile ...] [--run-config ...] [--format json]
+    [--compare <graph-or-runplan.json>]... [--comparator <output>=<spec>]... [--pairing order|frame]
+    [--profile ...] [--run-config ...] [--format json]
 ```
 
 A run plan contributes its Main phase graph (else its first phase's); Prepare and Finalize
 are not executed. `<channel>` is a channel ID (`flowengine recording info`) or the recorded
-producer port `<node>.<port>`. `--compare` defaults to `deterministic` and exits with 1 when
-an output differs.
+producer port `<node>.<port>`. `--compare` (repeatable: one candidate each) defaults to
+`deterministic`, prints a table of every candidate's outputs (comparator, packet counts,
+pairs, result, detail and metrics) and a cost table (latency, copies, allocator and queue
+peaks, deltas against the base), and exits with 1 when an output differs. `--comparator`
+selects an output's comparator: `exact`, `float[:abs=<x>,rel=<x>,element=f32|f64]` or
+`pointcloud[:chamfer=<x>,hausdorff=<x>,declared]`. `--format json` gives
+`{recording, timeMode, pairing, pass, base, candidates}` with the fields of the C++ result.
+The Control API offers the same as `replay.compare` (`docs/control-api.md`).
 
 ## Limitations
 
@@ -143,3 +202,7 @@ an output differs.
 - Side effects are declared per node type; individual irreversible operations of an
   otherwise side-effect-free node are not modelled.
 - The harness restores node state records, not Input Group buffers.
+- Version comparison replays the revisions one after the other, not concurrently; the
+  allocator peak covers buffer pools created with the engine's hooks only (not heap memory
+  nodes allocate otherwise, nor the reader's restore pool). Float and point cloud payloads
+  are read in host byte order. The Web comparison view is milestone C9.

@@ -1,7 +1,8 @@
 // Replay (PRD §16.2, FR-REPLAY-001..005, NFR-DET-003): plays the packets of a recording
 // (flowengine/recording/reader.h) into a graph revision, from its sources or into any
 // compatible input port, with playback control, time modes, side-effect isolation and the
-// comparison of two graph revisions. Part of the optional fe_recording module.
+// digest comparison of two graph revisions (N revisions with output comparators:
+// flowengine/recording/compare.h). Part of the optional fe_recording module.
 //
 //   auto reader = fe::recording::RecordingReader::open(dir).value();
 //   fe::recording::ReplayOptions options;
@@ -322,7 +323,8 @@ class Replay {
 Result<ReplayResult> replay(const RecordingReader& reader, Engine& engine,
                             const GraphRevision& graph, ReplayOptions options = {});
 
-// Version comparison (FR-REPLAY-004, minimum): one graph output of either revision.
+// Version comparison of two revisions by digest (FR-REPLAY-004; see compare.h for more): one
+// graph output of either revision.
 struct OutputComparison {
   std::string name;
   bool in_base = false;
@@ -348,7 +350,8 @@ struct ReplayComparison {
 // outputs (the results keep digests, not packets: max_output_packets is ignored). Replays that do
 // not complete fail the comparison with their status. InvalidArgument for RemapToNow, whose event
 // times differ between the two runs; use DeterministicStep for graphs whose output order depends on
-// timing. Numeric tolerances and point cloud distances are not compared in this release.
+// timing. The two-revision form of compare_revisions() (flowengine/recording/compare.h), which
+// adds N candidates, numeric tolerances, point cloud distances and memory peaks.
 Result<ReplayComparison> compare_replays(const RecordingReader& reader, const GraphRevision& base,
                                          const GraphRevision& candidate,
                                          const ReplayOptions& options = {},

@@ -158,6 +158,7 @@ prints this list from the binary.
 | `recording.validate` | read | `policy`, `level` | the policy's canonical form, or the error `recording.start` would return; creates nothing |
 | `recordings.list` | read | — | `[{name, active, segments, bytes}]`: the recordings under the recording root |
 | `recording.timeline` | read | `recording` (a name; absent = the active or last one), `kinds`, `after`, `limit` (1..1000, default 200), `fromTimeNs`, `toTimeNs`, `buckets` (≤ 2000) | `{recording, entries, next, complete, scanned, overview}` (see [Recording timeline](#recording-timeline)) |
+| `replay.compare` | debug | `recording` (a name; absent = the active or last one), `base` and `candidates` (1..8 of `{graph, revision}`, published revisions), `comparators` (≤ 64), `pairing`, `timeMode`, `allowPartialPackets`, `timeoutNs` (≤ 30 s; 0 = 30 s) | `{recording, timeMode, pairing, pass, base, candidates}` (see [Version comparison](#version-comparison)) |
 | `diagnostics.export` | debug | `includeDocuments`, `includeLogs` | the diagnostic bundle |
 | `tokens.list` | admin | — | `[{name, role}]` |
 | `tokens.create` | admin | `name`, `role` | `{name, role, token}` (the token is shown once) |
@@ -269,6 +270,46 @@ written. With a recording root (the service) `recording` is a name, never a path
 
 Reading needs only `read`, like `events.list`; pages are not audited.
 
+## Version comparison
+
+`replay.compare` replays a recording into published graph revisions with
+`fe::recording::compare_revisions()` (`include/flowengine/recording/compare.h`,
+[replay.md](replay.md#version-comparison-fr-replay-004)): the base first, then each
+candidate, each on an engine of its own created with the service's engine options (domains,
+secret resolver), and compares every graph output of each candidate with the base's.
+
+```json
+{"recording": "scan-0412",
+ "base": {"graph": "scan", "revision": 3},
+ "candidates": [{"graph": "scan", "revision": 4}, {"graph": "scan"}],
+ "comparators": [{"output": "depth", "kind": "float", "absTolerance": 1e-4},
+                 {"output": "cloud", "kind": "pointcloud", "maxChamfer": 0.002,
+                  "maxHausdorff": 0.01}],
+ "pairing": "order", "timeMode": "deterministic"}
+```
+
+| Member | Values |
+|---|---|
+| `comparators[]` | `output` (required), `kind`: `exact` (default for every output without a comparator), `float` (`absTolerance`, `relTolerance`, `element`: `f32` / `f64` to declare the layout of a data type other than `fe.float32[]` / `fe.float64[]`), `pointcloud` (`maxChamfer`, `maxHausdorff`, `declaredLayout`: outputs of a data type other than `fe.points.xyz_f32` hold xyz float32 points) |
+| `pairing` | `order` (default) or `frame` (by stream key and frame ID) |
+| `timeMode` | `deterministic` (default), `original` or `virtual`; replays run unpaced |
+
+The result has, for the base and each candidate, `graph`, `revision` (the repository
+revision), `packets` replayed, `runState`, `status` and `cost` (`latencyP50SumNs`,
+`latencyP99SumNs`, `payloadCopies`, `copiedBytes`, `allocatorPeakBytes`, `queuePeakBytes`);
+each candidate also has `pass`, `delta` (the cost minus the base's) and `outputs`: per output
+`name`, `comparator` (`missing` when only one side has it), `pass`, `base` and `candidate`
+digests (`{packets, digest}`, null when absent), `pairs`, `unpairedBase`, `unpairedCandidate`,
+`metrics` (the comparator's figures) and `detail` (why it failed). Packets never appear.
+
+Bounds: 8 candidates, 64 comparators, 256 outputs per candidate (`truncatedOutputs` counts the
+rest), details cut at 512 characters, and the whole call at `timeoutNs` (≤ 30 s, the bound of
+every waiting command): the replay running at the deadline is cancelled and the call fails
+with `504 DeadlineExceeded`. It runs on the request's connection. An output a comparator
+cannot read (an unknown payload layout) is refused with `400 InvalidArgument` before any
+replay runs. Every call, successful or not, is audited as `Debug` with the revisions, the
+number of comparators and the outcome.
+
 ## Events
 
 `GET /v1/events` streams the engine's event stream (`include/flowengine/event.h`):
@@ -333,7 +374,7 @@ skipped):
 | `RunStop` | `deployments.pause`, `deployments.drain`, `deployments.stop`, `runs.cancel`, `runs.stopPhase` |
 | `Config` | `deployments.config` |
 | `Operation` | `deployments.operation` |
-| `Debug` | `recording.start` (with a summary of the policy), `recording.stop` |
+| `Debug` | `recording.start` (with a summary of the policy), `recording.stop`, `replay.compare` |
 | `Export` | `diagnostics.export` |
 | `Permission` | `tokens.create`, `tokens.revoke` |
 | `Access` | calls refused for lack of permission, failed authentications |
