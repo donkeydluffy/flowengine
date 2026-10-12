@@ -38,6 +38,7 @@ constexpr std::size_t kMaxLine = 4096;
 
 Result<std::shared_ptr<Connection>> ProcessConnection::launch(Plugin& plugin,
                                                               std::uint32_t generation,
+                                                              std::uint64_t /*resume*/,
                                                               HelloReply& reply) {
   auto connection = std::make_shared<ProcessConnection>(plugin, generation);
   const Status started = connection->start(reply);

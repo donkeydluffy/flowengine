@@ -36,9 +36,9 @@ class ProcessConnection final : public Connection {
   Status start(HelloReply& reply) override;
   std::string describe() const override;
 
-  // Plugin::Launcher of process plugins.
+  // Plugin::Launcher of process plugins (a plugin host has no session to resume).
   static Result<std::shared_ptr<Connection>> launch(Plugin& plugin, std::uint32_t generation,
-                                                    HelloReply& reply);
+                                                    std::uint64_t resume, HelloReply& reply);
 
  protected:
   void kill() noexcept override;

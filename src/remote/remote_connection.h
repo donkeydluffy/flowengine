@@ -26,8 +26,10 @@ struct Endpoint {
 
 class RemoteConnection final : public process_plugin::Connection {
  public:
-  RemoteConnection(process_plugin::Plugin& plugin, std::uint32_t generation, Endpoint endpoint)
-      : Connection(plugin, generation), endpoint_(std::move(endpoint)) {}
+  // `resume`: the token of the session to resume (0 = a new session).
+  RemoteConnection(process_plugin::Plugin& plugin, std::uint32_t generation, Endpoint endpoint,
+                   std::uint64_t resume)
+      : Connection(plugin, generation), endpoint_(std::move(endpoint)), resume_(resume) {}
   RemoteConnection(const RemoteConnection&) = delete;
   RemoteConnection& operator=(const RemoteConnection&) = delete;
   RemoteConnection(RemoteConnection&&) = delete;
@@ -35,8 +37,9 @@ class RemoteConnection final : public process_plugin::Connection {
   // Asks a live host to end the session and joins the threads.
   ~RemoteConnection() override;
 
-  // Connects the control connection, runs the handshake, then connects the data connection
-  // with the session token.
+  // Connects the control connection, runs the handshake (presenting the token of the session
+  // to resume, if any: the host answers with the same token when it resumes it, with a new
+  // one for a new session), then connects the data connection with the session token.
   Status start(process_plugin::HelloReply& reply) override;
   std::string describe() const override;
   const char* dropped() const noexcept override { return "disconnected"; }
@@ -55,6 +58,7 @@ class RemoteConnection final : public process_plugin::Connection {
   Status handshake_failure(const Status& read, bool answered, const char* role) const;
 
   const Endpoint endpoint_;
+  const std::uint64_t resume_;
 };
 
 }  // namespace fe::remote

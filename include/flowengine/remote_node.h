@@ -25,12 +25,25 @@
 // sent at once on the control connection; a call still running heartbeat_timeout_ns later
 // ends the session, so a remote host cannot hold a run.
 //
-// Failures: there is no reconnection yet. When the session ends (the peer disconnects or is
-// killed, misses its heartbeats, breaks the protocol, or a cancelled call does not return)
-// the activation in flight and every later call fail with the reason (Unavailable for a lost
-// connection, DeadlineExceeded for missed heartbeats or an overdue call, DataLoss for a
-// protocol violation), as the FailRun policy of process plugins; disconnect() (once no graph
-// uses the peer) and connect() again for a new session. Session events are published as
+// Reconnection (FR-REMOTE-003): when the session is lost (the peer disconnects or is killed,
+// misses its heartbeats, or a cancelled call does not return), the next call reconnects per
+// RemoteReconnectPolicy and presents the session token. The host resumes the same session
+// when it still holds it (node instances and their state are kept) or starts a new one (it
+// restarted, or the session expired): the engine reports which (RemotePeerInfo, an
+// EventKind::PluginProcess event). On a new session a Stateless node instance is created again
+// and goes on; any other node fails the run in progress ("its state is gone"), like a process
+// plugin restarted under FailRun. A protocol violation (DataLoss) is reconnected too. When the
+// attempts are used up, calls fail with Unavailable; the next run tries again.
+//
+// Resend (FR-REMOTE-004): never exactly-once. An activation in flight when the session is
+// lost is resent after the reconnection only if the node type declares
+// RecoveryCapability::TransactionalIdempotent (a remote Source also needs a recoverable
+// source_recovery, since its position lives in the remote host) and its instance goes on;
+// the engine still holds its inputs. Packets it emitted before the loss were delivered and are
+// not taken back, so a resend may deliver some again (at-least-once: the declaration says that
+// is harmless). Any other activation in flight is lost: its inputs are not resent
+// (at-most-once), RemotePeerInfo counts it, and on_failure decides: FailRun fails the run
+// with the loss, Continue logs it and the run goes on. Session events are published as
 // EventKind::PluginProcess.
 //
 // Security (FR-REMOTE-005): the connections are not encrypted and not authenticated. An
@@ -55,6 +68,26 @@
 #include "flowengine/status.h"
 
 namespace fe {
+
+// How a lost session is re-established (FR-REMOTE-003).
+struct RemoteReconnectPolicy {
+  // Attempts per loss; 0 = never reconnect (calls fail until disconnect() and connect()).
+  std::uint32_t max_attempts = 5;
+  // Wait before the second attempt, doubled before each later one up to max_backoff_ns.
+  std::int64_t backoff_ns = 200'000'000;
+  std::int64_t max_backoff_ns = 2'000'000'000;
+  // No attempt starts later than this after the first one.
+  std::int64_t deadline_ns = 10'000'000'000;
+};
+
+// What an activation lost with its session does to the run (FR-REMOTE-004).
+enum class RemoteFailurePolicy : std::uint8_t {
+  // The run fails with why the session was lost.
+  FailRun = 0,
+  // The loss is logged and counted (RemotePeerInfo::activations_lost); the activation returns
+  // without outputs and the run goes on (at-most-once).
+  Continue = 1,
+};
 
 // Protocol version of the engine/remote host session (the process plugin protocol, which
 // gained the session fields in this version) and the oldest one a remote host speaks.
@@ -88,6 +121,12 @@ struct RemoteNodeOptions {
   // Per session: input payload bytes in flight across every node instance (a single larger
   // activation still passes alone); 0 = only the per-instance credit.
   std::size_t max_inflight_bytes = std::size_t{256} << 20U;
+  // Reconnection after the session is lost, and what a lost activation does to the run.
+  RemoteReconnectPolicy reconnect;
+  RemoteFailurePolicy on_failure = RemoteFailurePolicy::FailRun;
+  // Payload bytes per second each way that the engine sends and takes (FR-SEC-009); the remote
+  // host may apply a lower limit of its own (RemotePeerInfo::limits_applied); 0 = unlimited.
+  std::uint64_t max_bandwidth_bytes_per_s = 0;
   // The remote host's worker threads (`workers`, >= 1), placed by the remote host on its own
   // CPUs (FR-CPU-009: CPU selectors are resolved there, not here).
   ExecutionDomainOptions host_domain = default_host_domain();
@@ -123,16 +162,31 @@ struct RemotePeerInfo {
   // Negotiated capabilities: "cancel", "checkpoint", "operations", "config-update",
   // "freeze".
   std::vector<std::string> capabilities;
-  // Requested limits the remote host does not apply.
+  // The limits the remote host applies (FR-SEC-009), each with whether it holds per host or
+  // per session ("bandwidth: 4194304 bytes/s each way (per session)"), and requested or
+  // configured limits it could not apply.
+  std::vector<std::string> limits_applied;
   std::vector<std::string> limits_unsupported;
   // Placement of the remote host's workers.
   CpuMetrics host_cpu;
   // Input payload bytes in flight now, and the most the session ever had.
   std::uint64_t inflight_bytes = 0;
   std::uint64_t peak_inflight_bytes = 0;
-  // Why the session ended (empty while it lasts).
+  // Why the session ended last (kept after a reconnection).
   std::string last_failure;
   bool connected = false;
+  // Reconnections (FR-REMOTE-003): how many, how many resumed the session or started a new one
+  // or gave up, and the outcome of the last: "resumed", "new", "failed" (empty: none yet).
+  std::uint64_t reconnects = 0;
+  std::uint64_t sessions_resumed = 0;
+  std::uint64_t sessions_new = 0;
+  std::uint64_t reconnects_failed = 0;
+  std::string last_reconnect;
+  // Activations in flight when a session was lost (FR-REMOTE-004): resent after a
+  // reconnection, or lost with their input packets.
+  std::uint64_t activations_resent = 0;
+  std::uint64_t activations_lost = 0;
+  std::uint64_t packets_lost = 0;
 };
 
 // Connects to remote hosts and registers the node types they serve into `registry`, which

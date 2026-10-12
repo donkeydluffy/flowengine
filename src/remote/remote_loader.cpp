@@ -42,10 +42,13 @@ namespace {
 }();
 
 // The options of the shared engine side (process_plugin::Plugin) for a remote peer: no
-// process to start, limit or restart; FailRun when the session ends.
+// process to start, limit or restart. A lost activation fails the run (FailRun) or is dropped
+// and the run goes on (Restart: the node continues on the reconnected session).
 ProcessPluginOptions session_options(const RemoteNodeOptions& options) {
   ProcessPluginOptions out;
-  out.on_failure = PluginFailurePolicy::FailRun;
+  out.on_failure = options.on_failure == RemoteFailurePolicy::Continue
+                       ? PluginFailurePolicy::Restart
+                       : PluginFailurePolicy::FailRun;
   out.max_restarts = 0;
   out.heartbeat_interval_ns = options.heartbeat_interval_ns;
   out.heartbeat_timeout_ns = options.heartbeat_timeout_ns;
@@ -80,6 +83,7 @@ RemotePeerInfo peer_info(const Peer& peer) {
   info.pid = reply.pid;
   info.protocol_version = reply.version;
   info.capabilities = reply.capabilities;
+  info.limits_applied = reply.limits_applied;
   info.limits_unsupported = reply.limits_unsupported;
   info.host_cpu = reply.cpu;
   if (const std::shared_ptr<process_plugin::Connection> connection = peer.plugin->latest()) {
@@ -88,6 +92,15 @@ RemotePeerInfo peer_info(const Peer& peer) {
     info.peak_inflight_bytes = connection->peak_inflight_bytes();
   }
   info.last_failure = peer.plugin->last_failure();
+  const process_plugin::RemoteCounters counters = peer.plugin->counters();
+  info.reconnects = counters.reconnects;
+  info.sessions_resumed = counters.sessions_resumed;
+  info.sessions_new = counters.sessions_new;
+  info.reconnects_failed = counters.reconnects_failed;
+  info.last_reconnect = counters.last_reconnect;
+  info.activations_resent = counters.activations_resent;
+  info.activations_lost = counters.activations_lost;
+  info.packets_lost = counters.packets_lost;
   return info;
 }
 
@@ -131,7 +144,9 @@ Result<RemotePeerInfo> RemoteNodeLoader::connect(const std::string& endpoint,
       options.chunk_bytes < 4096 || options.credit_window_bytes == 0 ||
       options.heartbeat_interval_ns <= 0 || options.heartbeat_timeout_ns <= 0 ||
       options.connect_timeout_ns <= 0 || options.handshake_timeout_ns <= 0 ||
-      options.call_timeout_ns < 0) {
+      options.call_timeout_ns < 0 || options.reconnect.backoff_ns < 0 ||
+      options.reconnect.max_backoff_ns < options.reconnect.backoff_ns ||
+      options.reconnect.deadline_ns < 0) {
     return invalid_argument_error("remote node options out of range for '" + endpoint + "'");
   }
   FE_RETURN_IF_ERROR(validate_execution_domain(options.host_domain));
@@ -158,7 +173,12 @@ Result<RemotePeerInfo> RemoteNodeLoader::connect(const std::string& endpoint,
   process_plugin::RemoteSettings settings;
   settings.call_timeout_ns = options.call_timeout_ns;
   settings.session_inflight_bytes = options.max_inflight_bytes;
-  settings.no_restart = true;
+  settings.remote = true;
+  settings.reconnect_attempts = options.reconnect.max_attempts;
+  settings.reconnect_backoff_ns = options.reconnect.backoff_ns;
+  settings.reconnect_max_backoff_ns = options.reconnect.max_backoff_ns;
+  settings.reconnect_deadline_ns = options.reconnect.deadline_ns;
+  settings.bandwidth_bytes_per_s = options.max_bandwidth_bytes_per_s;
   auto plugin = std::make_shared<process_plugin::Plugin>(
       endpoint, endpoint, session_options(options), impl_->bus,
       remote::RemoteConnection::launcher(std::move(target)),

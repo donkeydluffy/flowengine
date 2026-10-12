@@ -545,7 +545,12 @@ Plugin::Plugin(std::string library, std::string name, ProcessPluginOptions optio
       bus_(std::move(bus)),
       launcher_(std::move(launcher)),
       labels_(std::move(labels)),
-      remote_(remote) {}
+      remote_(remote) {
+  if (remote_.bandwidth_bytes_per_s != 0) {
+    send_rate_ = std::make_unique<RateLimiter>(remote_.bandwidth_bytes_per_s);
+    receive_rate_ = std::make_unique<RateLimiter>(remote_.bandwidth_bytes_per_s);
+  }
+}
 
 std::string Plugin::name() const {
   const std::scoped_lock lock(mutex_);
@@ -561,7 +566,7 @@ Plugin::~Plugin() {
 }
 
 Result<std::shared_ptr<Connection>> Plugin::launch(std::uint32_t generation, HelloReply& reply) {
-  return launcher_(*this, generation, reply);
+  return launcher_(*this, generation, 0, reply);
 }
 
 Status Plugin::start() {
@@ -598,7 +603,10 @@ Result<std::shared_ptr<Connection>> Plugin::connection(bool restart) {
   const Status down = connection_ != nullptr ? connection_->failure()
                                              : Status(StatusCode::Unavailable,
                                                       labels_.noun + " '" + label + "' is stopped");
-  if (!restart || remote_.no_restart) {
+  if (remote_.remote) {
+    return connection_ != nullptr ? reconnect(lock, restart) : down;
+  }
+  if (!restart) {
     return down;
   }
   if (restarts_ >= options_.max_restarts) {
@@ -655,9 +663,150 @@ Result<std::shared_ptr<Connection>> Plugin::connection(bool restart) {
   return started;
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): one bounded loop of attempts.
+Result<std::shared_ptr<Connection>> Plugin::reconnect(std::unique_lock<std::mutex>& lock,
+                                                      bool restart) {
+  const Status down = connection_->failure();
+  if (remote_.reconnect_attempts == 0) {
+    return down;
+  }
+  if (gave_up_ && !restart) {
+    return gave_up_status_;
+  }
+  restarting_ = true;
+  gave_up_ = false;
+  const std::uint64_t token = current_.session;
+  const std::uint32_t old_generation = generation_;
+  const std::vector<RemoteType> types = first_.types;
+  // The old connection is released outside of the lock (joining its threads).
+  std::shared_ptr<Connection> old = std::move(connection_);
+  lock.unlock();
+  old.reset();
+  report(LogLevel::Warn, labels_.who + " reconnecting after: " + down.message(), Status());
+  lock.lock();
+  const std::int64_t began = detail::monotonic_ns();
+  const std::int64_t deadline = detail::saturating_add(began, remote_.reconnect_deadline_ns);
+  std::int64_t backoff = remote_.reconnect_backoff_ns;
+  Status last = down;
+  Result<std::shared_ptr<Connection>> started = last;
+  HelloReply reply;
+  std::uint32_t attempt = 0;
+  while (attempt < remote_.reconnect_attempts && !stopping_) {
+    if (attempt > 0) {
+      if (detail::monotonic_ns() + backoff > deadline || !pause(lock, backoff)) {
+        break;
+      }
+      backoff = std::min(backoff * 2, remote_.reconnect_max_backoff_ns);
+    }
+    ++attempt;
+    lock.unlock();
+    reply = HelloReply();
+    started = launcher_(*this, old_generation + 1, token, reply);
+    if (started.ok()) {
+      // The host must serve the same node types (a new session may come from another host).
+      bool same = reply.types.size() == types.size();
+      for (std::size_t i = 0; same && i < types.size(); ++i) {
+        same = reply.types[i].descriptor.type_id == types[i].descriptor.type_id;
+      }
+      if (!same) {
+        started = Status(StatusCode::FailedPrecondition,
+                         labels_.who + " came back serving other node types");
+      }
+    }
+    lock.lock();
+    if (started.ok()) {
+      break;
+    }
+    last = started.status();
+  }
+  restarting_ = false;
+  const std::int64_t took_ms = (detail::monotonic_ns() - began) / 1'000'000;
+  ++counters_.reconnects;
+  std::string message;
+  Status outcome;
+  LogLevel level = LogLevel::Warn;
+  if (started.ok() && stopping_) {
+    started = Status(StatusCode::Unavailable, labels_.who + " was disconnected");
+  }
+  if (started.ok()) {
+    const bool resumed = token != 0 && reply.session == token;
+    if (resumed) {
+      // The node instances live on: same generation.
+      (*started)->set_generation(old_generation);
+      ++counters_.sessions_resumed;
+      counters_.last_reconnect = "resumed";
+      message = labels_.who + " reconnected and resumed its session (attempt " +
+                std::to_string(attempt) + ", " + std::to_string(took_ms) +
+                " ms): node instances and their state are kept";
+    } else {
+      generation_ = old_generation + 1;
+      ++counters_.sessions_new;
+      counters_.last_reconnect = "new";
+      message = labels_.who + " reconnected with a new session (attempt " +
+                std::to_string(attempt) + ", " + std::to_string(took_ms) +
+                " ms): the host restarted or the session expired; node instances are created "
+                "again and their state starts over";
+    }
+    connection_ = *started;
+    current_ = std::move(reply);
+  } else {
+    ++counters_.reconnects_failed;
+    counters_.last_reconnect = "failed";
+    gave_up_ = true;
+    gave_up_status_ =
+        Status(StatusCode::Unavailable,
+               labels_.who + " did not come back: " + std::to_string(attempt) +
+                   " reconnection attempt(s) in " + std::to_string(took_ms) +
+                   " ms failed (reconnect policy: " + std::to_string(remote_.reconnect_attempts) +
+                   " attempts within " + std::to_string(remote_.reconnect_deadline_ns / 1'000'000) +
+                   " ms); first lost: " + down.message() + "; last: " + last.message());
+    outcome = gave_up_status_;
+    level = LogLevel::Error;
+    message = labels_.who + " gave up reconnecting";
+  }
+  lock.unlock();
+  restarted_.notify_all();
+  report(level, message, outcome);
+  lock.lock();
+  if (!started.ok()) {
+    return gave_up_status_;
+  }
+  return started;
+}
+
+bool Plugin::pause(std::unique_lock<std::mutex>& lock, std::int64_t ns) {
+  return !restarted_.wait_for(lock, std::chrono::nanoseconds(std::max<std::int64_t>(ns, 0)),
+                              [this] { return stopping_; });
+}
+
 bool Plugin::can_restart() const {
   const std::scoped_lock lock(mutex_);
+  if (remote_.remote) {
+    return remote_.reconnect_attempts != 0 && !gave_up_;
+  }
   return restarts_ < options_.max_restarts;
+}
+
+bool Plugin::pace(std::uint64_t bytes, bool outbound, const Connection& connection) {
+  RateLimiter* rate = outbound ? send_rate_.get() : receive_rate_.get();
+  return rate == nullptr || bytes == 0 ||
+         rate->take(bytes, [&connection] { return !connection.alive(); });
+}
+
+RemoteCounters Plugin::counters() const {
+  const std::scoped_lock lock(mutex_);
+  return counters_;
+}
+
+void Plugin::count_resent() noexcept {
+  const std::scoped_lock lock(mutex_);
+  ++counters_.activations_resent;
+}
+
+void Plugin::count_lost(std::uint64_t packets) noexcept {
+  const std::scoped_lock lock(mutex_);
+  ++counters_.activations_lost;
+  counters_.packets_lost += packets;
 }
 
 std::shared_ptr<Connection> Plugin::current() const {
@@ -673,7 +822,11 @@ std::shared_ptr<Connection> Plugin::latest() const {
 void Plugin::stop() noexcept {
   std::shared_ptr<Connection> connection;
   {
-    const std::scoped_lock lock(mutex_);
+    std::unique_lock lock(mutex_);
+    stopping_ = true;
+    restarted_.notify_all();
+    // A reconnection in progress gives up first (it may otherwise publish a connection).
+    restarted_.wait(lock, [this] { return !restarting_; });
     connection = std::move(connection_);
   }
   connection.reset();
@@ -685,10 +838,12 @@ void Plugin::on_death(const Connection& connection, const Status& reason) noexce
     const std::scoped_lock lock(mutex_);
     last_failure_ = reason.message();
   }
-  report(LogLevel::Error,
-         connection.describe() + " is down; policy " +
-             std::string(plugin_failure_policy_name(options_.on_failure)),
-         reason);
+  // A remote peer's policies are RemoteFailurePolicy's (Restart stands for Continue).
+  const std::string policy = !remote_.remote
+                                 ? std::string(plugin_failure_policy_name(options_.on_failure))
+                             : options_.on_failure == PluginFailurePolicy::Restart ? "Continue"
+                                                                                   : "FailRun";
+  report(LogLevel::Error, connection.describe() + " is down; policy " + policy, reason);
 }
 
 // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).

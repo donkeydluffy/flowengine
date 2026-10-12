@@ -597,7 +597,13 @@ class Stash : public sdk::Node {
 class Slow : public sdk::Node {
  public:
   static Status describe(const fe_host_api& api, fe_descriptor_builder* b) {
-    Status s = set_info(b, sdk::node_info("fe.test.slow", 1, 0, 0));
+    return describe_as(api, b, sdk::node_info("fe.test.slow", 1, 0, 0));
+  }
+
+ protected:
+  static Status describe_as(const fe_host_api& api, fe_descriptor_builder* b,
+                            const fe_node_info& info) {
+    Status s = set_info(b, info);
     if (s.ok()) {
       s = add_port(b, FE_PORT_INPUT, "in");
     }
@@ -617,6 +623,7 @@ class Slow : public sdk::Node {
     return s;
   }
 
+ public:
   Status configure(const char* /*id*/, const fe_params* values, std::uint64_t /*epoch*/) override {
     delay_ms_ = sdk::get_int(values, "delay_ms", 0);
     crash_at_ = sdk::get_int(values, "crash_at", -1);
@@ -665,9 +672,22 @@ class Slow : public sdk::Node {
   std::atomic<bool> cancelled_{false};
 };
 
+// ---- fe.test.slow-idempotent ----
+
+// fe.test.slow declared TransactionalIdempotent: processing a packet again has no visible
+// effect, so an activation lost with a remote session is resent (FR-REMOTE-004).
+class SlowIdempotent : public Slow {
+ public:
+  static Status describe(const fe_host_api& api, fe_descriptor_builder* b) {
+    fe_node_info info = sdk::node_info("fe.test.slow-idempotent", 1, 0, 0);
+    info.recovery = 3;  // TransactionalIdempotent
+    return describe_as(api, b, info);
+  }
+};
+
 }  // namespace
 
 FE_PLUGIN_ENTRY {
-  return fe::plugin::manifest<Forward, Hold, Annotate, Produce, Counter, Throw, Join, Stash, Slow>(
-      "fe.test", "1.0.0", "FlowEngine tests");
+  return fe::plugin::manifest<Forward, Hold, Annotate, Produce, Counter, Throw, Join, Stash, Slow,
+                              SlowIdempotent>("fe.test", "1.0.0", "FlowEngine tests");
 }

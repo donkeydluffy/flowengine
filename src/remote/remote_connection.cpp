@@ -24,9 +24,9 @@ namespace pp = process_plugin;
 
 pp::Plugin::Launcher RemoteConnection::launcher(Endpoint endpoint) {
   return [endpoint = std::move(endpoint)](
-             pp::Plugin& plugin, std::uint32_t generation,
+             pp::Plugin& plugin, std::uint32_t generation, std::uint64_t resume,
              pp::HelloReply& reply) -> Result<std::shared_ptr<pp::Connection>> {
-    auto connection = std::make_shared<RemoteConnection>(plugin, generation, endpoint);
+    auto connection = std::make_shared<RemoteConnection>(plugin, generation, endpoint, resume);
     const Status started = connection->start(reply);
     if (!started.ok()) {
       connection->die(started, false);
@@ -97,7 +97,7 @@ Status RemoteConnection::start(pp::HelloReply& reply) {
   FE_ASSIGN_OR_RETURN(std::unique_ptr<pp::Channel> control, open());
   bool answered = false;
   Result<pp::HelloReply> answer = exchange_hello(
-      *control, hello(pp::ChannelRole::Control, 0),
+      *control, hello(pp::ChannelRole::Control, resume_),
       detail::saturating_add(detail::monotonic_ns(), endpoint_.handshake_timeout_ns), answered);
   if (!answer.ok()) {
     return handshake_failure(answer.status(), answered, "control");
