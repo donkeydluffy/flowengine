@@ -480,7 +480,8 @@ TEST_CASE("A remote host serves one session at a time and exits cleanly after it
     fe::RemoteNodeLoader other(registry);
     const auto refused = other.connect(host.endpoint(), remote_options());
     CHECK(refused.status().code() == fe::StatusCode::Unavailable);
-    CHECK(refused.status().message().find("one session at a time") != std::string::npos);
+    CHECK(refused.status().message().find("at most 1 engine session(s) at once") !=
+          std::string::npos);
     // Connected twice from one loader: refused before connecting.
     CHECK(first.loader.connect(host.endpoint(), remote_options()).status().code() ==
           fe::StatusCode::AlreadyExists);
