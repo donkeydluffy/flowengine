@@ -689,6 +689,7 @@ TEST_CASE("Redaction replaces every value under a credential key but SecretRefs"
     "password": 1234, "token": true, "secret": {"inner": "x"}, "apiKey": [1, "two"],
     "sessionToken": null, "dbPassword": "hunter22",
     "credential": {"password": {"secretRef": "db/password"}},
+    "lookalike": {"password": {"secretRef": "db/password", "value": "hunter22"}},
     "nested": [{"clientSecret": 7}], "count": 3, "name": "plain"
   })"));
   for (const char* key : {"password", "token", "secret", "apiKey", "sessionToken", "dbPassword"}) {
@@ -701,6 +702,8 @@ TEST_CASE("Redaction replaces every value under a credential key but SecretRefs"
   const JsonValue* ref = redacted.find("credential")->find("password");
   REQUIRE(ref->is_object());
   CHECK(ref->find("secretRef")->as_string() == "db/password");
+  // An object with more than a SecretRef's one member is not one: replaced whole.
+  CHECK(redacted.find("lookalike")->find("password")->as_string() == "[REDACTED]");
   CHECK(redacted.find("count")->as_int() == 3);
   CHECK(redacted.find("name")->as_string() == "plain");
 }
