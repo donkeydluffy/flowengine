@@ -3,6 +3,7 @@
 // pages read through flowengine/recording/reader.h. Without fe_recording every call that
 // needs a recorder or a reader is Unimplemented.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -98,8 +99,8 @@ class Reader {
   }
   void fail_member(std::string_view key, const std::string& message) {
     if (status_->ok()) {
-      *status_ = invalid_argument_error("recording policy: " + path_ + std::string(key) + " " +
-                                        message);
+      *status_ =
+          invalid_argument_error("recording policy: " + path_ + std::string(key) + " " + message);
     }
   }
 
@@ -234,6 +235,107 @@ Result<RecordLevel> packet_level(const std::string& level) {
   return invalid_argument_error("recording level must be header, metadata or payload");
 }
 
+void parse_points(Reader& root, Status& status, RecordLevel default_level,
+                  std::vector<recording::RecordingPoint>& out) {
+  const JsonValue::Array* points = root.array("points");
+  if (points == nullptr) {
+    return;
+  }
+  for (std::size_t i = 0; i < points->size(); ++i) {
+    Reader in(&(*points)[i], "points[" + std::to_string(i) + "].", status);
+    recording::RecordingPoint point;
+    point.level = default_level;
+    in.enumeration("kind", kPointKindCount, recording::point_kind_name, point.kind);
+    in.string("graph", point.graph);
+    in.string("node", point.node);
+    in.string("port", point.port);
+    in.string("edge", point.edge);
+    in.enumeration("phase", kPhaseCount, phase_kind_name, point.phase);
+    in.enumeration("level", kLevelCount, recording::record_level_name, point.level);
+    in.finish();
+    out.push_back(std::move(point));
+  }
+}
+
+// Unimplemented for an expression (FR-REC-003: not implemented by the engine).
+Status parse_filter(Reader& root, Status& status, recording::RecordFilter& filter) {
+  Reader in(root.member("filter"), "filter.", status);
+  if (const JsonValue::Array* keys = in.array("streamKeys")) {
+    for (const JsonValue& key : *keys) {
+      if (!key.is_integer() || (key.type() == text::JsonType::Int && key.as_int() < 0)) {
+        in.fail_member("streamKeys", "must hold non-negative integers");
+        break;
+      }
+      filter.stream_keys.push_back(key.as_uint());
+    }
+  }
+  in.string("deviceKey", filter.device_key);
+  in.strings("devices", filter.devices);
+  in.unsigned_value("minFrame", filter.min_frame);
+  in.unsigned_value("maxFrame", filter.max_frame);
+  in.integer("minEventTimeNs", filter.min_event_time_ns);
+  in.integer("maxEventTimeNs", filter.max_event_time_ns);
+  in.unsigned_value("sampleEvery", filter.sample_every);
+  std::string expression;
+  in.string("expression", expression);
+  in.finish();
+  if (status.ok() && !expression.empty()) {
+    return {StatusCode::Unimplemented,
+            "recording policy: expression filters are not implemented (FR-REC-003)"};
+  }
+  return {};
+}
+
+void parse_trigger(Reader& root, Status& status, recording::TriggerOptions& trigger) {
+  Reader in(root.member("trigger"), "trigger.", status);
+  in.integer("preWindowNs", trigger.pre_window_ns);
+  in.integer("postWindowNs", trigger.post_window_ns);
+  in.unsigned_value("ringPackets", trigger.ring_packets);
+  in.unsigned_value("ringBytes", trigger.ring_bytes);
+  in.boolean("onErrorEvents", trigger.on_error_events);
+  std::vector<std::string> codes;
+  in.strings("errorCodes", codes);
+  for (const std::string& name : codes) {
+    StatusCode code = StatusCode::Ok;
+    if (!parse_enum(name, kStatusCodeCount, status_code_name, code) || code == StatusCode::Ok) {
+      in.fail_member("errorCodes", "'" + name + "' is not an error code");
+      break;
+    }
+    trigger.error_codes.push_back(code);
+  }
+  in.finish();
+}
+
+void parse_limits(Reader& root, Status& status, recording::RecordingLimits& limits) {
+  Reader in(root.member("limits"), "limits.", status);
+  in.unsigned_value("queueRecords", limits.queue_records);
+  in.unsigned_value("queueBytes", limits.queue_bytes);
+  in.enumeration("overflow", kOverflowCount, recording::overflow_policy_name, limits.overflow);
+  in.unsigned_value("chunkBytes", limits.chunk_bytes);
+  in.integer("chunkIntervalNs", limits.chunk_interval_ns);
+  in.unsigned_value("segmentBytes", limits.segment_bytes);
+  in.unsigned_value("maxTotalBytes", limits.max_total_bytes);
+  in.enumeration("diskFull", kDiskFullCount, recording::disk_full_policy_name, limits.disk_full);
+  in.unsigned_value("maxSegments", limits.max_segments);
+  in.integer("retentionNs", limits.retention_ns);
+  in.unsigned_value("writeBytesPerSecond", limits.write_bytes_per_second);
+  in.finish();
+}
+
+// Unimplemented for any codec but "none" (FR-REC-005: no codec ships with this release).
+Status parse_codecs(Reader& root, const Status& status) {
+  for (const std::string_view codec : {"compression", "encryption"}) {
+    std::string name;
+    root.string(codec, name);
+    if (status.ok() && !name.empty() && name != "none") {
+      return {StatusCode::Unimplemented, "recording policy: no " + std::string(codec) +
+                                             " codec ships with this release (FR-REC-005); \"" +
+                                             name + "\" is not available"};
+    }
+  }
+  return {};
+}
+
 // The policy of a RecordingRequest (directory left empty). `policy` null: every packet of
 // every graph at `level`, the timeline and artifact manifests.
 Result<recording::RecordingPolicy> parse_policy(const JsonValue& policy, const std::string& level) {
@@ -251,98 +353,14 @@ Result<recording::RecordingPolicy> parse_policy(const JsonValue& policy, const s
   }
   Status status;
   Reader root(&policy, "", status);
-  if (const JsonValue::Array* points = root.array("points")) {
-    for (std::size_t i = 0; i < points->size(); ++i) {
-      Reader in(&(*points)[i], "points[" + std::to_string(i) + "].", status);
-      recording::RecordingPoint point;
-      point.level = default_level;
-      in.enumeration("kind", kPointKindCount, recording::point_kind_name, point.kind);
-      in.string("graph", point.graph);
-      in.string("node", point.node);
-      in.string("port", point.port);
-      in.string("edge", point.edge);
-      in.enumeration("phase", kPhaseCount, phase_kind_name, point.phase);
-      in.enumeration("level", kLevelCount, recording::record_level_name, point.level);
-      in.finish();
-      out.points.push_back(std::move(point));
-    }
-  }
-  {
-    Reader in(root.member("filter"), "filter.", status);
-    recording::RecordFilter& filter = out.filter;
-    if (const JsonValue::Array* keys = in.array("streamKeys")) {
-      for (const JsonValue& key : *keys) {
-        if (!key.is_integer() || (key.type() == text::JsonType::Int && key.as_int() < 0)) {
-          in.fail_member("streamKeys", "must hold non-negative integers");
-          break;
-        }
-        filter.stream_keys.push_back(key.as_uint());
-      }
-    }
-    in.string("deviceKey", filter.device_key);
-    in.strings("devices", filter.devices);
-    in.unsigned_value("minFrame", filter.min_frame);
-    in.unsigned_value("maxFrame", filter.max_frame);
-    in.integer("minEventTimeNs", filter.min_event_time_ns);
-    in.integer("maxEventTimeNs", filter.max_event_time_ns);
-    in.unsigned_value("sampleEvery", filter.sample_every);
-    std::string expression;
-    in.string("expression", expression);
-    in.finish();
-    if (status.ok() && !expression.empty()) {
-      return Status(StatusCode::Unimplemented,
-                    "recording policy: expression filters are not implemented (FR-REC-003)");
-    }
-  }
+  parse_points(root, status, default_level, out.points);
+  FE_RETURN_IF_ERROR(parse_filter(root, status, out.filter));
   root.boolean("recordControl", out.record_control);
   root.enumeration("mode", kModeCount, mode_name, out.mode);
-  {
-    Reader in(root.member("trigger"), "trigger.", status);
-    recording::TriggerOptions& trigger = out.trigger;
-    in.integer("preWindowNs", trigger.pre_window_ns);
-    in.integer("postWindowNs", trigger.post_window_ns);
-    in.unsigned_value("ringPackets", trigger.ring_packets);
-    in.unsigned_value("ringBytes", trigger.ring_bytes);
-    in.boolean("onErrorEvents", trigger.on_error_events);
-    std::vector<std::string> codes;
-    in.strings("errorCodes", codes);
-    for (const std::string& name : codes) {
-      StatusCode code = StatusCode::Ok;
-      if (!parse_enum(name, kStatusCodeCount, status_code_name, code) || code == StatusCode::Ok) {
-        in.fail_member("errorCodes", "'" + name + "' is not an error code");
-        break;
-      }
-      trigger.error_codes.push_back(code);
-    }
-    in.finish();
-  }
-  {
-    Reader in(root.member("limits"), "limits.", status);
-    recording::RecordingLimits& limits = out.limits;
-    in.unsigned_value("queueRecords", limits.queue_records);
-    in.unsigned_value("queueBytes", limits.queue_bytes);
-    in.enumeration("overflow", kOverflowCount, recording::overflow_policy_name, limits.overflow);
-    in.unsigned_value("chunkBytes", limits.chunk_bytes);
-    in.integer("chunkIntervalNs", limits.chunk_interval_ns);
-    in.unsigned_value("segmentBytes", limits.segment_bytes);
-    in.unsigned_value("maxTotalBytes", limits.max_total_bytes);
-    in.enumeration("diskFull", kDiskFullCount, recording::disk_full_policy_name,
-                   limits.disk_full);
-    in.unsigned_value("maxSegments", limits.max_segments);
-    in.integer("retentionNs", limits.retention_ns);
-    in.unsigned_value("writeBytesPerSecond", limits.write_bytes_per_second);
-    in.finish();
-  }
+  parse_trigger(root, status, out.trigger);
+  parse_limits(root, status, out.limits);
   root.strings("redactMetadataKeys", out.redact_metadata_keys);
-  for (const std::string_view codec : {"compression", "encryption"}) {
-    std::string name;
-    root.string(codec, name);
-    if (status.ok() && !name.empty() && name != "none") {
-      return Status(StatusCode::Unimplemented,
-                    "recording policy: no " + std::string(codec) + " codec ships with this " +
-                        "release (FR-REC-005); \"" + name + "\" is not available");
-    }
-  }
+  FE_RETURN_IF_ERROR(parse_codecs(root, status));
   root.finish();
   FE_RETURN_IF_ERROR(status);
   return out;
@@ -418,7 +436,8 @@ JsonValue policy_json(const recording::RecordingPolicy& policy) {
   JsonValue limits_json = JsonValue::object();
   limits_json.set("queueRecords", JsonValue::unsigned_integer(limits.queue_records));
   limits_json.set("queueBytes", JsonValue::unsigned_integer(limits.queue_bytes));
-  limits_json.set("overflow", detail::string_json(recording::overflow_policy_name(limits.overflow)));
+  limits_json.set("overflow",
+                  detail::string_json(recording::overflow_policy_name(limits.overflow)));
   limits_json.set("chunkBytes", JsonValue::unsigned_integer(limits.chunk_bytes));
   limits_json.set("chunkIntervalNs", JsonValue::integer(limits.chunk_interval_ns));
   limits_json.set("segmentBytes", JsonValue::unsigned_integer(limits.segment_bytes));
@@ -427,12 +446,27 @@ JsonValue policy_json(const recording::RecordingPolicy& policy) {
                   detail::string_json(recording::disk_full_policy_name(limits.disk_full)));
   limits_json.set("maxSegments", JsonValue::unsigned_integer(limits.max_segments));
   limits_json.set("retentionNs", JsonValue::integer(limits.retention_ns));
-  limits_json.set("writeBytesPerSecond", JsonValue::unsigned_integer(limits.write_bytes_per_second));
+  limits_json.set("writeBytesPerSecond",
+                  JsonValue::unsigned_integer(limits.write_bytes_per_second));
   out.set("limits", std::move(limits_json));
   out.set("redactMetadataKeys", strings_json(policy.redact_metadata_keys));
   out.set("compression", JsonValue::string("none"));
   out.set("encryption", JsonValue::string("none"));
   return out;
+}
+
+// Where a point observes: the edge, the phase, "node.port", or nothing for a whole run.
+std::string point_where(const recording::RecordingPoint& point) {
+  switch (point.kind) {
+    case PointKind::Edge:
+      return point.edge;
+    case PointKind::Phase:
+      return std::string(phase_kind_name(point.phase));
+    case PointKind::Run:
+      return {};
+    default:
+      return point.node + "." + point.port;
+  }
 }
 
 // Audit detail: "points Run:HeaderMetadata, Edge a.out->b.in:FullPayload; Continuous;
@@ -443,11 +477,7 @@ std::string policy_summary(const recording::RecordingPolicy& policy) {
     const recording::RecordingPoint& point = policy.points[i];
     out += i == 0 ? "" : ", ";
     out += std::string(recording::point_kind_name(point.kind));
-    const std::string where = point.kind == PointKind::Edge ? point.edge
-                              : point.kind == PointKind::Phase
-                                  ? std::string(phase_kind_name(point.phase))
-                              : point.kind == PointKind::Run ? std::string()
-                                                             : point.node + "." + point.port;
+    const std::string where = point_where(point);
     if (!where.empty()) {
       out += " " + where;
     }
@@ -483,19 +513,20 @@ RecordingInfo active_info(const detail::ControlCore& core) {
 
 // ---- Timeline ----
 
-enum TimelineKind : std::uint8_t {
-  kPacket = 0,
-  kBarrier = 1,
-  kError = 2,
-  kConfig = 3,
-  kPhase = 4,
-  kOperation = 5,
-  kEvent = 6,
-  kMarker = 7,
-  kTimelineKindCount = 8,
+enum class TimelineKind : std::uint8_t {
+  Packet = 0,
+  Barrier = 1,
+  Error = 2,
+  Config = 3,
+  Phase = 4,
+  Operation = 5,
+  Event = 6,
+  Marker = 7,
 };
 
-constexpr std::string_view kTimelineKindNames[kTimelineKindCount] = {
+constexpr std::size_t kTimelineKindCount = 8;
+
+constexpr std::array<std::string_view, kTimelineKindCount> kTimelineKindNames = {
     "packet", "barrier", "error", "config", "phase", "operation", "event", "marker"};
 
 constexpr std::uint32_t kind_bit(TimelineKind kind) {
@@ -504,7 +535,7 @@ constexpr std::uint32_t kind_bit(TimelineKind kind) {
 
 // The kind of a recorded entry and whether it carries an error.
 struct Classified {
-  TimelineKind kind = kEvent;
+  TimelineKind kind = TimelineKind::Event;
   bool error = false;
 };
 
@@ -513,31 +544,31 @@ Classified classify(const recording::RecordingEntry& entry) {
     case recording::EntryKind::Packet:
       return {entry.packet.packet != nullptr &&
                       control_kind(*entry.packet.packet) == ControlKind::Barrier
-                  ? kBarrier
-                  : kPacket,
+                  ? TimelineKind::Barrier
+                  : TimelineKind::Packet,
               false};
     case recording::EntryKind::Timeline: {
       const Event& event = entry.timeline.event;
       const bool error = !event.error.ok() || event.severity >= LogLevel::Error;
       if (entry.timeline.log) {
-        return {error ? kError : kEvent, error};
+        return {error ? TimelineKind::Error : TimelineKind::Event, error};
       }
       switch (event.kind) {
         case EventKind::ConfigCommitted:
-          return {kConfig, error};
+          return {TimelineKind::Config, error};
         case EventKind::Operation:
-          return {kOperation, error};
+          return {TimelineKind::Operation, error};
         case EventKind::RunPlan:
         case EventKind::RunStateChanged:
-          return {kPhase, error};
+          return {TimelineKind::Phase, error};
         case EventKind::Checkpoint:
-          return {kBarrier, error};
+          return {TimelineKind::Barrier, error};
         default:
-          return {error ? kError : kEvent, error};
+          return {error ? TimelineKind::Error : TimelineKind::Event, error};
       }
     }
     default:
-      return {kMarker, false};
+      return {TimelineKind::Marker, false};
   }
 }
 
@@ -549,7 +580,8 @@ JsonValue metadata_value_json(const MetadataValue& value) {
     return JsonValue::integer(*number);
   }
   if (const double* real = std::get_if<double>(&value)) {
-    return std::isfinite(*real) ? JsonValue::number(*real) : JsonValue::string(std::to_string(*real));
+    return std::isfinite(*real) ? JsonValue::number(*real)
+                                : JsonValue::string(std::to_string(*real));
   }
   return JsonValue::string(std::get<std::string>(value));
 }
@@ -591,7 +623,8 @@ JsonValue entry_json(const ControlPlane& plane, const recording::RecordingEntry&
   JsonValue out = JsonValue::object();
   out.set("sequence", JsonValue::unsigned_integer(entry.sequence));
   out.set("timeNs", JsonValue::integer(entry.time_ns));
-  out.set("kind", detail::string_json(kTimelineKindNames[classified.kind]));
+  out.set("kind",
+          detail::string_json(kTimelineKindNames[static_cast<std::size_t>(classified.kind)]));
   out.set("error", JsonValue::boolean(classified.error));
   switch (entry.kind) {
     case recording::EntryKind::Packet:
@@ -731,6 +764,7 @@ JsonValue header_json(const ControlPlane& plane, const std::string& name,
 
 // Overview of [from, to] in `bins` bins: packets and other entries per bin, spread over
 // each chunk's time range in proportion (an estimate from the index; no chunk is read).
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the window, then the bins.
 JsonValue overview_json(const recording::RecordingInfo& info, std::int64_t from, std::int64_t to,
                         std::size_t bins) {
   const std::int64_t lo = std::max(from, info.min_time_ns);
@@ -751,11 +785,11 @@ JsonValue overview_json(const recording::RecordingInfo& info, std::int64_t from,
       if (chunk.max_time_ns < lo || chunk.min_time_ns > hi) {
         continue;
       }
-      const double c0 = static_cast<double>(chunk.min_time_ns);
+      const auto c0 = static_cast<double>(chunk.min_time_ns);
       const double c1 = static_cast<double>(chunk.max_time_ns) + 1.0;
       const double chunk_span = c1 - c0;
       const double chunk_packets = chunk.packets;
-      const double chunk_others = static_cast<double>(chunk.entries - chunk.packets);
+      const auto chunk_others = static_cast<double>(chunk.entries - chunk.packets);
       const std::size_t first = bin_of(std::max(c0, static_cast<double>(lo)));
       const std::size_t last = bin_of(std::min(c1 - 1.0, static_cast<double>(hi)));
       for (std::size_t b = first; b <= last; ++b) {
@@ -770,12 +804,112 @@ JsonValue overview_json(const recording::RecordingInfo& info, std::int64_t from,
   JsonValue packet_bins = JsonValue::array();
   JsonValue other_bins = JsonValue::array();
   for (std::size_t b = 0; b < bins; ++b) {
-    packet_bins.push_back(JsonValue::unsigned_integer(static_cast<std::uint64_t>(std::llround(packets[b]))));
-    other_bins.push_back(JsonValue::unsigned_integer(static_cast<std::uint64_t>(std::llround(others[b]))));
+    packet_bins.push_back(
+        JsonValue::unsigned_integer(static_cast<std::uint64_t>(std::llround(packets[b]))));
+    other_bins.push_back(
+        JsonValue::unsigned_integer(static_cast<std::uint64_t>(std::llround(others[b]))));
   }
   out.set("packets", std::move(packet_bins));
   out.set("other", std::move(other_bins));
   return out;
+}
+
+struct Target {
+  std::string name;
+  std::string path;
+  // The active recording's directory (empty = none).
+  std::string active_directory;
+};
+
+// The recording a timeline query reads: a name under the root (never a path from a remote
+// caller), or the active or last recording.
+Result<Target> resolve_recording(detail::ControlCore& core, const std::string& requested) {
+  Target target;
+  target.name = requested;
+  {
+    const std::scoped_lock lock(core.recording_mutex_);
+    if (core.recording_active_) {
+      target.active_directory = core.recorder_->directory();
+    }
+    if (requested.empty()) {
+      const RecordingInfo last = core.recording_active_ ? active_info(core) : core.last_recording_;
+      if (last.directory.empty()) {
+        return not_found_error("no recording has been made");
+      }
+      target.name = last.name;
+      target.path = last.directory;
+      return target;
+    }
+  }
+  const std::string& root = core.options_.recording_root;
+  if (!root.empty() && !detail::valid_name(requested)) {
+    return invalid_argument_error("recording must be a name under the recording root");
+  }
+  target.path = root.empty() ? requested : root + "/" + requested;
+  return target;
+}
+
+// The kinds of a timeline query as a mask of kind_bit()s (empty = every kind).
+Result<std::uint32_t> kind_mask(const std::vector<std::string>& kinds) {
+  std::uint32_t mask = 0;
+  for (const std::string& kind : kinds) {
+    const auto* found = std::find(kTimelineKindNames.begin(), kTimelineKindNames.end(), kind);
+    if (found == kTimelineKindNames.end()) {
+      return invalid_argument_error("unknown timeline kind '" + kind +
+                                    "' (packet, barrier, error, config, phase, operation, "
+                                    "event, marker)");
+    }
+    mask |= 1U << static_cast<unsigned>(found - kTimelineKindNames.begin());
+  }
+  return mask == 0 ? (1U << kTimelineKindCount) - 1U : mask;
+}
+
+struct Page {
+  JsonValue entries = JsonValue::array();
+  std::uint64_t last = 0;
+  std::size_t scanned = 0;
+  bool complete = false;
+};
+
+// One page of matching entries after query.after, looking at no more than
+// kTimelineScanLimit entries. `open`: the recording may still grow (active or truncated).
+Result<Page> read_page(const ControlPlane& plane, const recording::RecordingReader& reader,
+                       const TimelineQuery& query, std::uint32_t mask, bool open) {
+  const recording::RecordingInfo& info = reader.info();
+  recording::ReadQuery read;
+  read.from_time_ns = query.from_time_ns;
+  read.to_time_ns = query.to_time_ns;
+  constexpr std::uint64_t kLast = std::numeric_limits<std::uint64_t>::max();
+  read.from_sequence = query.after == kLast ? kLast : query.after + 1;
+  read.packets = (mask & (kind_bit(TimelineKind::Packet) | kind_bit(TimelineKind::Barrier))) != 0;
+  read.timeline = (mask & ~(kind_bit(TimelineKind::Packet) | kind_bit(TimelineKind::Marker))) != 0;
+  read.markers = (mask & kind_bit(TimelineKind::Marker)) != 0;
+  recording::RecordingCursor cursor = reader.cursor(read);
+  Page page;
+  page.last = query.after;
+  page.complete = query.after == kLast;
+  std::size_t matched = 0;
+  recording::RecordingEntry entry;
+  while (!page.complete && matched < query.limit && page.scanned < kTimelineScanLimit) {
+    FE_ASSIGN_OR_RETURN(const bool more, cursor.next(entry));
+    if (!more) {
+      page.complete = true;
+      break;
+    }
+    ++page.scanned;
+    page.last = entry.sequence;
+    const Classified classified = classify(entry);
+    const bool wanted = (mask & kind_bit(classified.kind)) != 0 ||
+                        (classified.error && (mask & kind_bit(TimelineKind::Error)) != 0);
+    if (wanted) {
+      page.entries.push_back(entry_json(plane, entry, classified));
+      ++matched;
+    }
+  }
+  if (!page.complete && !open && info.entries > 0 && page.last >= info.last_sequence) {
+    page.complete = true;  // The last entry of a closed recording was the last one read.
+  }
+  return page;
 }
 
 #endif  // FE_CONTROL_RECORDING
@@ -932,9 +1066,8 @@ Result<std::vector<RecordingListing>> ControlPlane::recordings(const Principal& 
     error.clear();
     out.push_back(std::move(listing));
   }
-  std::sort(out.begin(), out.end(), [](const RecordingListing& a, const RecordingListing& b) {
-    return a.name < b.name;
-  });
+  std::sort(out.begin(), out.end(),
+            [](const RecordingListing& a, const RecordingListing& b) { return a.name < b.name; });
   return out;
 }
 
@@ -946,100 +1079,28 @@ Result<JsonValue> ControlPlane::recording_timeline(const Principal& caller,
     return invalid_argument_error("limit must be 1.." + std::to_string(kMaxTimelinePage));
   }
   if (query.buckets > kMaxTimelineBuckets) {
-    return invalid_argument_error("buckets must be at most " +
-                                  std::to_string(kMaxTimelineBuckets));
+    return invalid_argument_error("buckets must be at most " + std::to_string(kMaxTimelineBuckets));
   }
   if (query.from_time_ns > query.to_time_ns) {
     return invalid_argument_error("fromTimeNs is after toTimeNs");
   }
-  std::uint32_t mask = 0;
-  for (const std::string& kind : query.kinds) {
-    const auto* found = std::find(std::begin(kTimelineKindNames), std::end(kTimelineKindNames), kind);
-    if (found == std::end(kTimelineKindNames)) {
-      return invalid_argument_error("unknown timeline kind '" + kind +
-                                    "' (packet, barrier, error, config, phase, operation, "
-                                    "event, marker)");
-    }
-    mask |= 1U << static_cast<unsigned>(found - std::begin(kTimelineKindNames));
-  }
-  if (mask == 0) {
-    mask = (1U << kTimelineKindCount) - 1U;
-  }
-  // Resolve the recording: a name under the root (never a path from a remote caller).
-  std::string name = query.recording;
-  std::string path;
-  std::string active_directory;
-  {
-    const std::scoped_lock lock(core_->recording_mutex_);
-    if (core_->recording_active_) {
-      active_directory = core_->recorder_->directory();
-    }
-    if (name.empty()) {
-      const RecordingInfo last =
-          core_->recording_active_ ? active_info(*core_) : core_->last_recording_;
-      if (last.directory.empty()) {
-        return not_found_error("no recording has been made");
-      }
-      name = last.name;
-      path = last.directory;
-    }
-  }
-  const std::string& root = core_->options_.recording_root;
-  if (path.empty()) {
-    if (!root.empty() && !detail::valid_name(name)) {
-      return invalid_argument_error("recording must be a name under the recording root");
-    }
-    path = root.empty() ? name : root + "/" + name;
-  }
+  FE_ASSIGN_OR_RETURN(const std::uint32_t mask, kind_mask(query.kinds));
+  FE_ASSIGN_OR_RETURN(const Target target, resolve_recording(*core_, query.recording));
   FE_ASSIGN_OR_RETURN(const std::unique_ptr<recording::RecordingReader> reader,
-                      recording::RecordingReader::open(path));
+                      recording::RecordingReader::open(target.path));
   const recording::RecordingInfo& info = reader->info();
 
-  recording::ReadQuery read;
-  read.from_time_ns = query.from_time_ns;
-  read.to_time_ns = query.to_time_ns;
-  read.from_sequence = query.after == std::numeric_limits<std::uint64_t>::max()
-                           ? query.after
-                           : query.after + 1;
-  read.packets = (mask & (kind_bit(kPacket) | kind_bit(kBarrier))) != 0;
-  read.timeline = (mask & ~(kind_bit(kPacket) | kind_bit(kMarker))) != 0;
-  read.markers = (mask & kind_bit(kMarker)) != 0;
-  recording::RecordingCursor cursor = reader->cursor(read);
-  JsonValue entries = JsonValue::array();
-  std::size_t matched = 0;
-  std::size_t scanned = 0;
-  std::uint64_t last_sequence = query.after;
-  bool complete = query.after == std::numeric_limits<std::uint64_t>::max();
-  recording::RecordingEntry entry;
-  while (!complete && matched < query.limit && scanned < kTimelineScanLimit) {
-    FE_ASSIGN_OR_RETURN(const bool more, cursor.next(entry));
-    if (!more) {
-      complete = true;
-      break;
-    }
-    ++scanned;
-    last_sequence = entry.sequence;
-    const Classified classified = classify(entry);
-    const bool wanted = (mask & kind_bit(classified.kind)) != 0 ||
-                        (classified.error && (mask & kind_bit(kError)) != 0);
-    if (wanted) {
-      entries.push_back(entry_json(*this, entry, classified));
-      ++matched;
-    }
-  }
-  if (!complete && last_sequence >= info.last_sequence && info.entries > 0 && !info.truncated &&
-      active_directory != path) {
-    complete = true;  // The last entry of a closed recording was the last one read.
-  }
+  const bool active = target.path == target.active_directory;
+  FE_ASSIGN_OR_RETURN(Page page, read_page(*this, *reader, query, mask, active || info.truncated));
   JsonValue out = JsonValue::object();
-  out.set("recording", header_json(*this, name, *reader, path == active_directory));
-  out.set("entries", std::move(entries));
-  out.set("next", complete ? JsonValue::null() : JsonValue::unsigned_integer(last_sequence));
-  out.set("complete", JsonValue::boolean(complete));
-  out.set("scanned", JsonValue::unsigned_integer(scanned));
-  out.set("overview", query.buckets > 0 ? overview_json(info, query.from_time_ns,
-                                                        query.to_time_ns, query.buckets)
-                                        : JsonValue::null());
+  out.set("recording", header_json(*this, target.name, *reader, active));
+  out.set("entries", std::move(page.entries));
+  out.set("next", page.complete ? JsonValue::null() : JsonValue::unsigned_integer(page.last));
+  out.set("complete", JsonValue::boolean(page.complete));
+  out.set("scanned", JsonValue::unsigned_integer(page.scanned));
+  out.set("overview", query.buckets > 0
+                          ? overview_json(info, query.from_time_ns, query.to_time_ns, query.buckets)
+                          : JsonValue::null());
   return out;
 #else
   (void)query;

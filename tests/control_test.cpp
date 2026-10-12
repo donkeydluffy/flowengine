@@ -659,8 +659,8 @@ TEST_CASE("A recording policy round-trips through the Control API and is audited
   CHECK(call(*plane, kAdmin, "recording.validate", fe::text::write_json(again)) == canonical);
 
   // Applied: recording.status reports the policy in effect and the recording's name.
-  call(*plane, kAdmin, "recording.start", R"({"directory": "studio-1", "policy": )" +
-                                              std::string(kStudioPolicy) + "}");
+  call(*plane, kAdmin, "recording.start",
+       R"({"directory": "studio-1", "policy": )" + std::string(kStudioPolicy) + "}");
   const JsonValue status = call(*plane, fe_test::as(Role::ReadOnly), "recording.status");
   CHECK(status.find("active")->as_bool());
   CHECK(status.find("name")->as_string() == "studio-1");
@@ -696,8 +696,7 @@ TEST_CASE("A recording policy round-trips through the Control API and is audited
   CHECK(code_of(R"({"points": []})") == fe::StatusCode::InvalidArgument);
   CHECK(code_of(R"({"points": [{"kind": "Edge", "level": "Timeline"}]})") ==
         fe::StatusCode::InvalidArgument);
-  CHECK(code_of(R"({"points": [{"kind": "Run"}], "bogus": 1})") ==
-        fe::StatusCode::InvalidArgument);
+  CHECK(code_of(R"({"points": [{"kind": "Run"}], "bogus": 1})") == fe::StatusCode::InvalidArgument);
   CHECK(code_of(R"({"points": [{"kind": "Run", "level": "Everything"}]})") ==
         fe::StatusCode::InvalidArgument);
   CHECK(code_of(R"({"points": [{"kind": "Run"}], "limits": {"diskFull": "Panic"}})") ==
@@ -760,12 +759,10 @@ TEST_CASE("The timeline of a recording is paged by cursor and filtered by kind")
   options.recording_root = dir.file("recordings");
   auto plane = fe_test::make_control(std::move(options));
   fe_test::publish_control_documents(*plane);
-  CHECK(fe::control::dispatch(*plane, kAdmin, "recording.timeline", parse("{}"))
-            .status()
-            .code() != fe::StatusCode::Ok);  // Nothing recorded yet.
+  CHECK(fe::control::dispatch(*plane, kAdmin, "recording.timeline", parse("{}")).status().code() !=
+        fe::StatusCode::Ok);  // Nothing recorded yet.
   const fe::Result<JsonValue> started = fe::control::dispatch(
-      *plane, kAdmin, "recording.start",
-      parse(R"({"directory": "tl", "policy": {"points": [
+      *plane, kAdmin, "recording.start", parse(R"({"directory": "tl", "policy": {"points": [
         {"kind": "Edge", "graph": "scan", "edge": "source.out->sink.in", "level": "HeaderMetadata"},
         {"kind": "Run", "level": "Timeline"}],
         "limits": {"chunkBytes": 4096}}})"));
@@ -775,7 +772,8 @@ TEST_CASE("The timeline of a recording is paged by cursor and filtered by kind")
   REQUIRE(started.ok());
   // A deployment created after the recording started: packets, run states, a config
   // commit at a frame barrier (a Barrier control packet) and an Operation.
-  const std::uint64_t id = id_of(call(*plane, kAdmin, "deployments.create", R"({"graph": "scan"})"));
+  const std::uint64_t id =
+      id_of(call(*plane, kAdmin, "deployments.create", R"({"graph": "scan"})"));
   const std::string target = R"({"id": )" + std::to_string(id);
   call(*plane, kAdmin, "deployments.start", target + "}");
   wait_state(*plane, id, fe::RunState::Running);
@@ -797,9 +795,8 @@ TEST_CASE("The timeline of a recording is paged by cursor and filtered by kind")
   call(*plane, kAdmin, "recording.stop");
 
   // Every entry once, in order, across pages of 7.
-  const JsonValue first =
-      call(*plane, fe_test::as(Role::ReadOnly), "recording.timeline",
-           R"({"recording": "tl", "limit": 7, "buckets": 40})");
+  const JsonValue first = call(*plane, fe_test::as(Role::ReadOnly), "recording.timeline",
+                               R"({"recording": "tl", "limit": 7, "buckets": 40})");
   const JsonValue& header = *first.find("recording");
   CHECK_FALSE(header.find("active")->as_bool());
   CHECK(header.find("name")->as_string() == "tl");
@@ -855,14 +852,13 @@ TEST_CASE("The timeline of a recording is paged by cursor and filtered by kind")
     std::size_t count = 0;
     std::uint64_t after = 0;
     for (;;) {
-      const JsonValue result =
-          call(*plane, kAdmin, "recording.timeline",
-               R"({"recording": "tl", "limit": 3, "kinds": )" + filter +
-                   R"(, "after": )" + std::to_string(after) + "}");
+      const JsonValue result = call(*plane, kAdmin, "recording.timeline",
+                                    R"({"recording": "tl", "limit": 3, "kinds": )" + filter +
+                                        R"(, "after": )" + std::to_string(after) + "}");
       for (const JsonValue& entry : result.find("entries")->items()) {
         const std::string kind = entry.find("kind")->as_string();
-        CHECK((allowed.count(kind) == 1 || (allowed.count("error") == 1 &&
-                                            entry.find("error")->as_bool())));
+        CHECK((allowed.count(kind) == 1 ||
+               (allowed.count("error") == 1 && entry.find("error")->as_bool())));
         ++count;
       }
       if (result.find("complete")->as_bool()) {
@@ -878,9 +874,9 @@ TEST_CASE("The timeline of a recording is paged by cursor and filtered by kind")
 
   // A time window narrows the page; the cursor past the end is complete.
   const std::int64_t min_ns = header.find("minTimeNs")->as_int();
-  const JsonValue window = call(*plane, kAdmin, "recording.timeline",
-                                R"({"recording": "tl", "limit": 1000, "toTimeNs": )" +
-                                    std::to_string(min_ns) + "}");
+  const JsonValue window =
+      call(*plane, kAdmin, "recording.timeline",
+           R"({"recording": "tl", "limit": 1000, "toTimeNs": )" + std::to_string(min_ns) + "}");
   for (const JsonValue& entry : window.find("entries")->items()) {
     CHECK(entry.find("timeNs")->as_int() <= min_ns);
   }
@@ -892,16 +888,13 @@ TEST_CASE("The timeline of a recording is paged by cursor and filtered by kind")
 
   // Bounds: page size, bins, kinds, names (never a path).
   const auto code_of = [&](const std::string& args) {
-    return fe::control::dispatch(*plane, kAdmin, "recording.timeline", parse(args))
-        .status()
-        .code();
+    return fe::control::dispatch(*plane, kAdmin, "recording.timeline", parse(args)).status().code();
   };
   CHECK(code_of(R"({"recording": "tl", "limit": 0})") == fe::StatusCode::InvalidArgument);
   CHECK(code_of(R"({"recording": "tl", "limit": 1001})") == fe::StatusCode::InvalidArgument);
   CHECK(code_of(R"({"recording": "tl", "limit": 1000})") == fe::StatusCode::Ok);
   CHECK(code_of(R"({"recording": "tl", "buckets": 2001})") == fe::StatusCode::InvalidArgument);
-  CHECK(code_of(R"({"recording": "tl", "kinds": ["payload"]})") ==
-        fe::StatusCode::InvalidArgument);
+  CHECK(code_of(R"({"recording": "tl", "kinds": ["payload"]})") == fe::StatusCode::InvalidArgument);
   CHECK(code_of(R"({"recording": "../tl"})") == fe::StatusCode::InvalidArgument);
   CHECK(code_of(R"({"recording": "missing"})") == fe::StatusCode::NotFound);
   CHECK(code_of(R"({"recording": "tl", "fromTimeNs": 5, "toTimeNs": 4})") ==
