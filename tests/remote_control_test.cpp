@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
@@ -22,6 +23,7 @@
 #include "control_support.h"
 #include "doctest/doctest.h"
 #include "engine_support.h"
+#include "platform/process.h"
 #include "remote_support.h"
 
 namespace {
@@ -165,4 +167,35 @@ TEST_CASE("A profile with remote peers needs a program that can connect them") {
   REQUIRE(records.size() == 1);
   CHECK(records[0].outcome == fe::StatusCode::FailedPrecondition);
   CHECK(records[0].detail.find("remote peers 127.0.0.1:7") != std::string::npos);
+}
+
+TEST_CASE("A stored profile connects its remote peers when the control plane starts") {
+  fe_test::RemoteHost host({"--max-concurrent-sessions", "2"});
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() /
+      ("fe-remote-control-" + std::to_string(fe::platform::current_process_id()));
+  std::filesystem::remove_all(dir);
+  const auto start = [&](fe::NodeRegistry& registry, fe::RemoteNodeLoader& loader) {
+    fe::control::ControlOptions options = fe_test::control_options(registry);
+    options.repository_directory = dir.string();
+    options.connect_remote_peers = [&loader](const std::vector<fe::text::RemotePeerSpec>& peers) {
+      return connect_specs(loader, peers);
+    };
+    return fe_test::make_control(std::move(options));
+  };
+  {
+    fe::NodeRegistry registry;
+    fe::RemoteNodeLoader loader(registry);
+    auto plane = start(registry, loader);
+    REQUIRE(plane->put_draft(kAdmin, DocumentKind::Deployment, "lab", lab_profile(host.endpoint()))
+                .ok());
+    REQUIRE(plane->publish(kAdmin, DocumentKind::Deployment, "lab").ok());
+  }
+  // A restarted program: the profile in the repository connects its peer again.
+  fe::NodeRegistry registry;
+  fe::RemoteNodeLoader loader(registry);
+  auto plane = start(registry, loader);
+  CHECK(registry.contains("fe.test.forward"));
+  plane.reset();
+  std::filesystem::remove_all(dir);
 }

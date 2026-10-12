@@ -379,10 +379,13 @@ Result<JsonValue> documents_validate(ControlPlane& plane, const Principal& calle
 Result<JsonValue> documents_report(ControlPlane& plane, const Principal& caller, Args& args) {
   const text::DocumentKind kind = args.kind();
   const std::string name = args.string("name", true);
+  // The draft unless a revision is named (0 = current).
+  const std::uint64_t revision =
+      args.member("revision") != nullptr ? args.revision("revision") : kDraft;
   const std::string profile = args.string("profile", false);
   FE_RETURN_IF_ERROR(args.finish());
   FE_ASSIGN_OR_RETURN(const text::CompileReport report,
-                      plane.report_draft(caller, kind, name, profile));
+                      plane.compile_report(caller, kind, name, revision, profile));
   return text::report_to_json(report);
 }
 
@@ -711,7 +714,7 @@ const std::vector<Command>& command_table() {
       {{"documents.get", P::Read, "a revision or the draft of a document"}, documents_get},
       {{"documents.put", P::Publish, "saves a draft"}, documents_put},
       {{"documents.validate", P::Read, "static validation of a draft"}, documents_validate},
-      {{"documents.report", P::Read, "compile report of a draft (boundaries, copies, budgets)"},
+      {{"documents.report", P::Read, "compile report of a revision or the draft (boundaries)"},
        documents_report},
       {{"documents.publish", P::Publish, "publishes the draft as the next revision"},
        documents_publish},

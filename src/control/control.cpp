@@ -450,6 +450,27 @@ ControlPlane::~ControlPlane() = default;
 Result<std::unique_ptr<ControlPlane>> ControlPlane::create(ControlOptions options) {
   auto core = std::make_unique<detail::ControlCore>(std::move(options));
   FE_RETURN_IF_ERROR(core->init());
+  // The current deployment profiles of a stored repository connect their remote peers, as
+  // when they were published, so that graphs using their node types load after a restart. A
+  // peer that is not reachable now is logged; deploying the profile tries again.
+  for (const DocumentInfo& document : core->repository_.list()) {
+    if (document.kind != text::DocumentKind::Deployment || document.current == 0) {
+      continue;
+    }
+    std::string detail;
+    const Result<text::DeploymentDocument> profile = core->load_profile(document.name);
+    const Status connected =
+        profile.ok() ? core->connect_peers(*profile, detail) : profile.status();
+    if (!connected.ok()) {
+      LogRecord record;
+      record.level = LogLevel::Warn;
+      record.component = "control";
+      record.message = "deployment profile '" + document.name +
+                       "': remote peers not connected at start: " + connected.message();
+      record.code = connected.code();
+      core->logs_.write(record);
+    }
+  }
   return std::unique_ptr<ControlPlane>(new ControlPlane(std::move(core)));
 }
 
@@ -514,12 +535,13 @@ Result<text::ValidationReport> ControlPlane::validate_draft(const Principal& cal
   return text::validate_document(draft, options);
 }
 
-Result<text::CompileReport> ControlPlane::report_draft(const Principal& caller,
-                                                       text::DocumentKind kind,
-                                                       const std::string& name,
-                                                       const std::string& profile) {
+Result<text::CompileReport> ControlPlane::compile_report(const Principal& caller,
+                                                         text::DocumentKind kind,
+                                                         const std::string& name,
+                                                         std::uint64_t revision,
+                                                         const std::string& profile) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "documents.report"));
-  FE_ASSIGN_OR_RETURN(const std::string draft, core_->repository_.get(kind, name, kDraft));
+  FE_ASSIGN_OR_RETURN(const std::string draft, core_->repository_.get(kind, name, revision));
   FE_ASSIGN_OR_RETURN(const text::DeploymentDocument deployment, core_->load_profile(profile));
   text::ValidationOptions options = core_->validation_options();
   options.deployment = profile.empty() ? nullptr : &deployment;

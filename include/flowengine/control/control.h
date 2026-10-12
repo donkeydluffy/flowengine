@@ -360,11 +360,13 @@ class ControlPlane {
   Result<text::ValidationReport> validate_draft(const Principal& caller, text::DocumentKind kind,
                                                 const std::string& name,
                                                 const std::string& profile = {});
-  // Compile report of the draft (text/validation.h; execution boundaries, copies, budgets,
-  // bandwidth), with `profile` as for validate_draft().
-  Result<text::CompileReport> report_draft(const Principal& caller, text::DocumentKind kind,
-                                           const std::string& name,
-                                           const std::string& profile = {});
+  // Compile report (text/validation.h: execution boundaries, copies, budgets, bandwidth) of
+  // revision `revision` (kDraft = the draft, 0 = current), with `profile` as for
+  // validate_draft().
+  Result<text::CompileReport> compile_report(const Principal& caller, text::DocumentKind kind,
+                                             const std::string& name,
+                                             std::uint64_t revision = kDraft,
+                                             const std::string& profile = {});
   // Loads the draft through the builders and stores it as the next revision, which becomes
   // current. The loader's error otherwise (InvalidArgument, NotFound, ...). A deployment
   // document's remote peers are connected first (ControlOptions::connect_remote_peers).
