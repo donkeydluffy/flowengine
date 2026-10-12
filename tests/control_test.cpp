@@ -25,6 +25,7 @@
 #include "flowengine/status.h"
 #include "flowengine/text/json.h"
 
+#include "control/json_forms.h"
 #include "control_support.h"
 #include "doctest/doctest.h"
 
@@ -573,6 +574,30 @@ TEST_CASE("session reports the caller's role; engine.info lists node types and C
   const JsonValue& cpus = *info.find("topology")->find("cpus");
   CHECK(cpus.size() >= 1);
   CHECK(cpus.items()[0].find("coreClass")->is_string());
+}
+
+TEST_CASE("Redaction replaces every value under a credential key but SecretRefs") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  auto plane = fe_test::make_control(fe_test::control_options(registry));
+  const JsonValue redacted = fe::control::detail::redact_json(*plane, parse(R"({
+    "password": 1234, "token": true, "secret": {"inner": "x"}, "apiKey": [1, "two"],
+    "sessionToken": null, "dbPassword": "hunter22",
+    "credential": {"password": {"secretRef": "db/password"}},
+    "nested": [{"clientSecret": 7}], "count": 3, "name": "plain"
+  })"));
+  for (const char* key : {"password", "token", "secret", "apiKey", "sessionToken", "dbPassword"}) {
+    INFO(key);
+    REQUIRE(redacted.find(key) != nullptr);
+    CHECK(redacted.find(key)->as_string() == "[REDACTED]");
+  }
+  CHECK(redacted.find("nested")->items()[0].find("clientSecret")->as_string() == "[REDACTED]");
+  // A SecretRef names a secret; it is kept.
+  const JsonValue* ref = redacted.find("credential")->find("password");
+  REQUIRE(ref->is_object());
+  CHECK(ref->find("secretRef")->as_string() == "db/password");
+  CHECK(redacted.find("count")->as_int() == 3);
+  CHECK(redacted.find("name")->as_string() == "plain");
 }
 
 #ifdef FE_TEST_CLI_SCRIPT

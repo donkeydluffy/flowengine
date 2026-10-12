@@ -173,6 +173,7 @@ endif()
 # fe_control tests (Control API: permissions, audit, diagnostics, repository, run control).
 if(TARGET fe_control)
   fe_add_test(control_test fe_control)
+  target_include_directories(control_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
   target_compile_definitions(control_test PRIVATE
     FE_TEST_CLI_SCRIPT="${CMAKE_CURRENT_SOURCE_DIR}/cli/control_script.json")
   set_tests_properties(control_test PROPERTIES TIMEOUT 300)

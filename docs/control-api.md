@@ -365,8 +365,9 @@ JSON document:
 
 Redaction (FR-SEC-004): documents hold only SecretRefs; every value the secret resolver
 returned and every token are replaced by `[REDACTED]` wherever they appear (log messages,
-event messages, audit details, any string of the bundle); string members whose name contains
-`token`, `password` or `secret` are replaced as well. Log records are redacted before they
+event messages, audit details, any string of the bundle); members whose name contains
+`token`, `password` or `secret` are replaced as well, whatever their type (a number, a
+boolean, an object, an array or `null` becomes `"[REDACTED]"`), except SecretRef objects. Log records are redacted before they
 reach the configured log sink. Values shorter than four characters are not treated as
 secrets (they would mangle unrelated text).
 
