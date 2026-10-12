@@ -14,10 +14,13 @@
 #include <vector>
 
 #include "flowengine/config.h"
+#include "flowengine/cpu.h"
 #include "flowengine/engine.h"
 #include "flowengine/event.h"
 #include "flowengine/graph.h"
 #include "flowengine/log.h"
+#include "flowengine/node.h"
+#include "flowengine/node_registry.h"
 #include "flowengine/operation.h"
 #include "flowengine/packet.h"
 #include "flowengine/packet_tap.h"
@@ -1015,6 +1018,15 @@ Result<EngineInfo> ControlPlane::engine_info(const Principal& caller) {
   EngineInfo info;
   info.capabilities = core_->engine_->capabilities();
   info.domains = core_->engine_->domain_metrics();
+  info.topology = cpu_topology();
+  const NodeRegistry& registry =
+      core_->options_.registry != nullptr ? *core_->options_.registry : NodeRegistry::global();
+  for (const std::string& id : registry.type_ids()) {
+    Result<NodeDescriptor> descriptor = registry.descriptor(id);
+    if (descriptor.ok()) {  // Unregistered since type_ids() (a plugin was unloaded).
+      info.node_types.push_back(std::move(descriptor).value());
+    }
+  }
   return info;
 }
 

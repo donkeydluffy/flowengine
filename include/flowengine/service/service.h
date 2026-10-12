@@ -8,6 +8,9 @@
 //   GET  /v1/events            text/event-stream of the event stream (Bearer token, or
 //                              ?token= for clients that cannot set headers); resumes after
 //                              the Last-Event-ID header or ?after=<sequence>.
+//   GET  / and /<file>         Web Studio (docs/web-studio.md), embedded in the library; no
+//                              authentication (it signs in with a token itself), served with
+//                              a Content-Security-Policy that allows this origin only.
 //
 // Security (FR-SEC-001/003). Binds to the loopback interface by default; another address
 // needs ServiceOptions::allow_remote, and then belongs behind a trusted gateway that
@@ -50,6 +53,8 @@ struct ServiceOptions {
   std::int64_t keepalive_interval_ns = 15'000'000'000;
   // Events an event stream may queue before the oldest are dropped (a gap event follows).
   std::size_t event_queue = 1024;
+  // Serves Web Studio at /; false answers 404 there.
+  bool studio = true;
 };
 
 namespace detail {

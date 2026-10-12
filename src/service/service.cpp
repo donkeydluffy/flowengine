@@ -30,6 +30,7 @@
 
 #include "platform/socket.h"
 #include "service/http.h"
+#include "service/studio_assets.h"
 
 namespace fe::service {
 
@@ -92,6 +93,52 @@ bool starts_with(std::string_view text, std::string_view prefix) {
   return text.substr(0, prefix.size()) == prefix;
 }
 
+bool ends_with(std::string_view text, std::string_view suffix) {
+  return text.size() >= suffix.size() && text.substr(text.size() - suffix.size()) == suffix;
+}
+
+// Web Studio's response headers (PRD §18.8): scripts, styles and requests from this origin
+// only (no inline script or style), no framing, no referrer.
+constexpr std::string_view kStudioHeaders =
+    "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; "
+    "img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'none'\r\n"
+    "X-Frame-Options: DENY\r\n"
+    "Referrer-Policy: no-referrer\r\n"
+    "Cross-Origin-Opener-Policy: same-origin\r\n"
+    "Cross-Origin-Resource-Policy: same-origin\r\n";
+
+std::string_view content_type_of(std::string_view name) {
+  if (ends_with(name, ".html")) {
+    return "text/html; charset=utf-8";
+  }
+  if (ends_with(name, ".css")) {
+    return "text/css; charset=utf-8";
+  }
+  if (ends_with(name, ".js")) {
+    return "text/javascript; charset=utf-8";
+  }
+  if (ends_with(name, ".svg")) {
+    return "image/svg+xml";
+  }
+  return "application/octet-stream";
+}
+
+// The embedded file "/" or "/<name>" names exactly; nullptr otherwise. Nothing is decoded
+// or normalized, so "..", "%2e" or "//" never match.
+const StudioAsset* find_studio_asset(std::string_view path) {
+  if (!starts_with(path, "/")) {
+    return nullptr;
+  }
+  const std::string_view name = path == "/" ? std::string_view("index.html") : path.substr(1);
+  for (const StudioAsset& asset : studio_assets()) {
+    if (asset.name == name) {
+      return &asset;
+    }
+  }
+  return nullptr;
+}
+
 // Parses a decimal sequence; nullopt when `text` is not one.
 std::optional<std::uint64_t> parse_sequence(const std::string& text) {
   constexpr std::size_t kMaxDigits = 19;
@@ -151,6 +198,7 @@ class ServiceCore {
   // 401 and audits when there is none.
   std::optional<control::Principal> authenticate(const HttpRequest& request,
                                                  platform::TcpStream& stream, bool allow_query);
+  void studio(const HttpRequest& request, platform::TcpStream& stream);
   void command(const HttpRequest& request, const control::Principal& caller,
                const std::string& name, platform::TcpStream& stream);
   void events(const HttpRequest& request, const control::Principal& caller,
@@ -322,7 +370,7 @@ void ServiceCore::handle(const HttpRequest& request,
     return;
   }
   if (!starts_with(path, "/v1/")) {
-    send(stream, error_response(404, "NotFound", "no such resource"));
+    studio(request, stream);
     return;
   }
   if (!caller.has_value()) {
@@ -346,6 +394,21 @@ void ServiceCore::handle(const HttpRequest& request,
     return;
   }
   command(request, *caller, name, stream);
+}
+
+void ServiceCore::studio(const HttpRequest& request, platform::TcpStream& stream) {
+  const StudioAsset* asset = options_.studio ? find_studio_asset(request.path) : nullptr;
+  if (asset == nullptr) {
+    send(stream, error_response(404, "NotFound", "no such resource"));
+    return;
+  }
+  if (request.method != "GET") {
+    send(stream, error_response(405, "InvalidArgument", "use GET", "Allow: GET\r\n"));
+    return;
+  }
+  // NOLINTNEXTLINE(*-reinterpret-cast): the embedded bytes are the file's text.
+  const std::string_view body(reinterpret_cast<const char*>(asset->data), asset->size);
+  send(stream, http_response(200, content_type_of(asset->name), body, kStudioHeaders));
 }
 
 namespace {

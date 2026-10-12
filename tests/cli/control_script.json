@@ -44,5 +44,6 @@
   {"command": "tokens.list"},
   {"command": "tokens.revoke", "args": {"name": "viewer"}},
   {"command": "deployments.delete", "args": {"id": "$16.id"}},
-  {"command": "audit.list", "args": {"limit": 1000}}
+  {"command": "audit.list", "args": {"limit": 1000}},
+  {"command": "session"}
 ]

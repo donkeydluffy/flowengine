@@ -133,6 +133,7 @@ TEST_CASE("Every command is allowed or denied per role, and denials are audited"
   // The permission each command needs: a change here is a security decision.
   const std::map<std::string, Permission> needs = {
       {"engine.info", Permission::Read},
+      {"session", Permission::Read},
       {"snapshot", Permission::Read},
       {"events.list", Permission::Read},
       {"documents.list", Permission::Read},
@@ -544,6 +545,29 @@ TEST_CASE("Recording control starts and stops a recording of new instances") {
                               parse(R"({"directory": "x", "level": "everything"})"))
             .status()
             .code() == fe::StatusCode::InvalidArgument);
+}
+
+TEST_CASE("session reports the caller's role; engine.info lists node types and CPUs") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  auto plane = fe_test::make_control(fe_test::control_options(registry));
+  const JsonValue viewer = call(*plane, fe_test::as(Role::ReadOnly), "session", "{}");
+  CHECK(viewer.find("role")->as_string() == "read-only");
+  REQUIRE(viewer.find("permissions")->size() == 1);
+  CHECK(viewer.find("permissions")->items()[0].as_string() == "read");
+  const JsonValue admin = call(*plane, kAdmin, "session", "{}");
+  CHECK(admin.find("name")->as_string() == kAdmin.name);
+  CHECK(admin.find("permissions")->size() == fe::control::kPermissionCount);
+
+  const JsonValue info = call(*plane, fe_test::as(Role::ReadOnly), "engine.info", "{}");
+  const JsonValue& types = *info.find("nodeTypes");
+  REQUIRE(types.size() == 2);
+  CHECK(types.items()[0].find("type")->as_string() == "c.sink");
+  CHECK(types.items()[0].find("inputs")->items()[0].find("id")->as_string() == "in");
+  CHECK(types.items()[1].find("outputs")->items()[0].find("id")->as_string() == "out");
+  const JsonValue& cpus = *info.find("topology")->find("cpus");
+  CHECK(cpus.size() >= 1);
+  CHECK(cpus.items()[0].find("coreClass")->is_string());
 }
 
 #ifdef FE_TEST_CLI_SCRIPT

@@ -243,6 +243,25 @@ Result<JsonValue> engine_info(ControlPlane& plane, const Principal& caller, Args
                                           std::to_string(kApiVersionPatch)));
   out.set("capabilities", detail::capabilities_json(info.capabilities));
   out.set("domains", list_json(info.domains, detail::domain_metrics_json));
+  out.set("topology", detail::topology_json(info.topology));
+  out.set("nodeTypes", list_json(info.node_types, detail::node_type_json));
+  return out;
+}
+
+// The caller's principal and the permissions its role grants (clients gate their controls).
+Result<JsonValue> session(ControlPlane& /*plane*/, const Principal& caller, Args& args) {
+  FE_RETURN_IF_ERROR(args.finish());
+  JsonValue permissions = JsonValue::array();
+  for (std::size_t i = 0; i < kPermissionCount; ++i) {
+    const auto permission = static_cast<Permission>(i);
+    if (role_allows(caller.role, permission)) {
+      permissions.push_back(JsonValue::string(std::string(permission_name(permission))));
+    }
+  }
+  JsonValue out = JsonValue::object();
+  out.set("name", JsonValue::string(caller.name));
+  out.set("role", JsonValue::string(std::string(role_name(caller.role))));
+  out.set("permissions", std::move(permissions));
   return out;
 }
 
@@ -672,7 +691,9 @@ const std::vector<Command>& command_table() {
   using P = Permission;
   // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): built once, read-only.
   static const std::vector<Command> kCommands = {
-      {{"engine.info", P::Read, "API version, capabilities and execution domains"}, engine_info},
+      {{"engine.info", P::Read, "API version, capabilities, domains, CPU topology, node types"},
+       engine_info},
+      {{"session", P::Read, "the caller's name, role and permissions"}, session},
       {{"snapshot", P::Read, "deployments, runs and recording with the event sequence"}, snapshot},
       {{"events.list", P::Read, "events after a sequence (long poll)"}, events_list},
       {{"documents.list", P::Read, "documents with their revisions"}, documents_list},

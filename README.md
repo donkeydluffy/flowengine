@@ -33,6 +33,9 @@ Milestone A (this release) covers:
 - the optional `fe_service` module and `flowengine-service`: the Control API over a
   self-written HTTP/1.1 + Server-Sent Events endpoint with token authentication, loopback by
   default ([docs/control-api.md](docs/control-api.md));
+- Web Studio (`web/studio/`), served by `flowengine-service` at `/`: workspace, Run Plan and
+  graph editors, Deployment Profile and CPU views, publish-to-start flow, run control and
+  on-graph monitoring ([docs/web-studio.md](docs/web-studio.md));
 - the Node Test Harness (`node_test_harness.h`) for testing one node type in isolation.
 - `flowengine-soak` and `flowengine-bench`: long-run stability (no sustained RSS / handle /
   thread growth) and the reference throughput graph ([docs/benchmarking.md](docs/benchmarking.md)).

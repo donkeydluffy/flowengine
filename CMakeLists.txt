@@ -288,6 +288,25 @@ if(FE_WITH_SERVICE)
   endif()
   target_link_libraries(fe_service PUBLIC fe_control)
   target_include_directories(fe_service PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  # Web Studio (web/studio) is embedded and served at / (docs/web-studio.md).
+  file(GLOB fe_studio_files CONFIGURE_DEPENDS RELATIVE ${PROJECT_SOURCE_DIR}/web/studio
+       ${PROJECT_SOURCE_DIR}/web/studio/*.html ${PROJECT_SOURCE_DIR}/web/studio/*.css
+       ${PROJECT_SOURCE_DIR}/web/studio/*.js ${PROJECT_SOURCE_DIR}/web/studio/*.svg)
+  list(SORT fe_studio_files)
+  list(TRANSFORM fe_studio_files PREPEND ${PROJECT_SOURCE_DIR}/web/studio/ OUTPUT_VARIABLE
+       fe_studio_paths)
+  # A ';' would split the command argument.
+  string(REPLACE ";" "|" fe_studio_names "${fe_studio_files}")
+  add_custom_command(
+    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/generated/studio_assets.cpp
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${PROJECT_SOURCE_DIR}/web/studio
+            "-DFILES=${fe_studio_names}"
+            -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/generated/studio_assets.cpp
+            -P ${PROJECT_SOURCE_DIR}/cmake/EmbedStudio.cmake
+    DEPENDS ${fe_studio_paths} ${PROJECT_SOURCE_DIR}/cmake/EmbedStudio.cmake
+    COMMENT "Embedding Web Studio"
+    VERBATIM)
+  target_sources(fe_service PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated/studio_assets.cpp)
   fe_set_warnings(fe_service)
   if(FE_NO_EXCEPTIONS)
     fe_disable_exceptions(fe_service)
