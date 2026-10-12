@@ -1,5 +1,6 @@
 // Wire protocol between an engine and a plugin host process (B8, FR-IPC-001/002). Self-
-// written framing over a platform-local stream (src/platform/ipc.h); no third-party code.
+// written framing over a byte-stream transport (src/platform/transport.h: a Unix domain
+// socket, a named pipe or TCP); no third-party code.
 //
 // Frame: a fixed 32-byte header, the head, then the payload bytes.
 //
@@ -33,6 +34,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -49,7 +51,7 @@
 #include "flowengine/status.h"
 
 #include "internal/packet_codec.h"
-#include "platform/ipc.h"
+#include "platform/transport.h"
 
 namespace fe::process_plugin {
 
@@ -163,9 +165,11 @@ struct Incoming {
 // One end of a connection: thread-safe sends, one reader.
 class Channel {
  public:
-  // `chunk_bytes`: payload bytes per write; `stats` counts the payloads sent
-  // (CopyReason::Ipc). Received payloads count in the receiving pool's CopyStats.
-  Channel(platform::IpcStream stream, std::size_t chunk_bytes, CopyStats* stats) noexcept;
+  // `transport`: the connected byte stream (not null), owned by the channel; `chunk_bytes`:
+  // payload bytes per write; `stats` counts the payloads sent (CopyReason::Ipc). Received
+  // payloads count in the receiving pool's CopyStats.
+  Channel(std::unique_ptr<platform::Transport> transport, std::size_t chunk_bytes,
+          CopyStats* stats) noexcept;
 
   // Writes `message` as one frame. Unavailable once the stream failed or was shut down.
   Status send(const Outgoing& message);
@@ -179,6 +183,7 @@ class Channel {
   // Wakes a blocked reader and writers; later calls fail.
   void shutdown() noexcept;
   void set_chunk_bytes(std::size_t bytes) noexcept;
+  platform::TransportKind transport_kind() const noexcept { return transport_->kind(); }
   // Monotonic time a frame write started and has not finished; 0 while no write is under
   // way. A peer that stops reading leaves it set.
   std::int64_t writing_since() const noexcept { return writing_since_.load(); }
@@ -190,7 +195,7 @@ class Channel {
   Status read_payloads(Incoming& message, const std::vector<std::uint64_t>& lengths,
                        const BufferPool& pool);
 
-  platform::IpcStream stream_;
+  std::unique_ptr<platform::Transport> transport_;
   std::mutex send_mutex_;
   std::size_t chunk_bytes_;
   CopyStats* stats_;

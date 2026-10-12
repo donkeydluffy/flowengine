@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -70,7 +71,8 @@ int main(int argc, char** argv) {
   if (!pool.ok()) {
     return fail("no pool");
   }
-  pp::Channel channel(std::move(stream).value(), 1U << 16U, nullptr);
+  pp::Channel channel(std::make_unique<fe::platform::IpcStream>(std::move(stream).value()),
+                      1U << 16U, nullptr);
   auto hello = channel.receive(pp::FrameLimits{}, *pool);
   if (!hello.ok()) {
     return fail("no hello");

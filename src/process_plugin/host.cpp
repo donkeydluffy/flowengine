@@ -820,7 +820,9 @@ int Host::run(const std::string& endpoint) {
     return kExitHandshake;
   }
   pool_ = std::move(pool).value();
-  channel_ = std::make_unique<Channel>(std::move(stream).value(), std::size_t{1} << 16U, nullptr);
+  channel_ =
+      std::make_unique<Channel>(std::make_unique<platform::IpcStream>(std::move(stream).value()),
+                                std::size_t{1} << 16U, nullptr);
   limits_.max_head = kHandshakeMaxHead;
   limits_.max_payload = 0;
   Hello hello;

@@ -115,6 +115,10 @@ if(TARGET fe_process_plugins)
   endfunction()
 
   fe_add_process_plugin_test(process_plugin_test)
+  # The protocol over each transport and against version 1 peers (internal headers).
+  fe_add_process_plugin_test(process_transport_test)
+  target_include_directories(process_transport_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(process_transport_test PRIVATE fe_net)
 endif()
 
 # fe_recording tests (optional module).

@@ -28,7 +28,7 @@
 
 #include "internal/clock.h"
 #include "internal/packet_codec.h"
-#include "platform/ipc.h"
+#include "platform/transport.h"
 
 namespace fe::process_plugin {
 
@@ -422,8 +422,9 @@ Status check_limits(const Outgoing& message, const FrameLimits& limits) {
 
 // ---- Channel ----
 
-Channel::Channel(platform::IpcStream stream, std::size_t chunk_bytes, CopyStats* stats) noexcept
-    : stream_(std::move(stream)),
+Channel::Channel(std::unique_ptr<platform::Transport> transport, std::size_t chunk_bytes,
+                 CopyStats* stats) noexcept
+    : transport_(std::move(transport)),
       chunk_bytes_(std::max<std::size_t>(chunk_bytes, 4096)),
       stats_(stats) {}
 
@@ -471,14 +472,15 @@ Status Channel::write_frame(const Outgoing& message) {
   for (const BufferView& view : message.payloads) {
     frame.put(static_cast<std::uint64_t>(view.length()));
   }
-  FE_RETURN_IF_ERROR(stream_.write_all(frame.bytes().data(), frame.bytes().size()));
-  FE_RETURN_IF_ERROR(stream_.write_all(message.head.bytes().data(), message.head.bytes().size()));
+  FE_RETURN_IF_ERROR(transport_->write_all(frame.bytes().data(), frame.bytes().size()));
+  FE_RETURN_IF_ERROR(
+      transport_->write_all(message.head.bytes().data(), message.head.bytes().size()));
   for (const BufferView& view : message.payloads) {
     const std::byte* data = view.data();
     std::size_t left = view.length();
     while (left > 0) {
       const std::size_t n = std::min(left, chunk_bytes_);
-      FE_RETURN_IF_ERROR(stream_.write_all(data, n));
+      FE_RETURN_IF_ERROR(transport_->write_all(data, n));
       data += n;
       left -= n;
     }
@@ -491,7 +493,7 @@ Status Channel::write_frame(const Outgoing& message) {
 
 Result<Incoming> Channel::receive(const FrameLimits& limits, const BufferPool& pool) {
   std::array<std::uint8_t, kFrameHeaderSize> raw{};
-  FE_RETURN_IF_ERROR(stream_.read_exact(raw.data(), raw.size()));
+  FE_RETURN_IF_ERROR(transport_->read_exact(raw.data(), raw.size()));
   ByteReader header(raw.data(), raw.size());
   std::uint32_t magic = 0;
   std::uint16_t type = 0;
@@ -528,7 +530,7 @@ Result<Incoming> Channel::receive(const FrameLimits& limits, const BufferPool& p
                    " bytes exceeds the limit of " + std::to_string(limits.max_payload));
   }
   message.head.resize(head_size);
-  FE_RETURN_IF_ERROR(stream_.read_exact(message.head.data(), message.head.size()));
+  FE_RETURN_IF_ERROR(transport_->read_exact(message.head.data(), message.head.size()));
   ByteReader table(message.head.data(), message.head.size());
   std::vector<std::uint64_t> lengths(payload_count);
   std::uint64_t total = 0;
@@ -556,7 +558,7 @@ Status Channel::read_payloads(Incoming& message, const std::vector<std::uint64_t
     std::size_t done = 0;
     while (done < size) {
       const std::size_t n = std::min(size - done, chunk_bytes_);
-      FE_RETURN_IF_ERROR(stream_.read_exact(lease.data() + done, n));
+      FE_RETURN_IF_ERROR(transport_->read_exact(lease.data() + done, n));
       done += n;
     }
     if (size > 0) {
@@ -569,7 +571,7 @@ Status Channel::read_payloads(Incoming& message, const std::vector<std::uint64_t
 }
 
 void Channel::shutdown() noexcept {
-  stream_.shutdown();
+  transport_->shutdown();
 }
 
 // ---- Fields ----

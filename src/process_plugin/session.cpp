@@ -139,8 +139,8 @@ Status Connection::start(HelloReply& reply) {
       detail::saturating_add(detail::monotonic_ns(), options.start_timeout_ns);
   FE_ASSIGN_OR_RETURN(platform::IpcStream stream, accept_host(listener, deadline));
   listener.close();
-  channel_ =
-      std::make_unique<Channel>(std::move(stream), options.chunk_bytes, &copy_stats_of(options));
+  channel_ = std::make_unique<Channel>(std::make_unique<platform::IpcStream>(std::move(stream)),
+                                       options.chunk_bytes, &copy_stats_of(options));
   FE_RETURN_IF_ERROR(handshake(deadline, reply));
   limits_.max_head = options.max_message_bytes;
   limits_.max_payload = options.max_message_bytes;
