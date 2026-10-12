@@ -271,8 +271,31 @@ if(FE_WITH_TEXT AND (FE_BUILD_CLI OR FE_WITH_SERVICE))
   endif()
 endif()
 
-# Reference nodes (not part of fe_core): built for the examples and the CLI.
-if(FE_BUILD_EXAMPLES OR FE_BUILD_CLI)
+# fe_service: HTTP/1.1 + SSE transport of the Control API (self-written parser, no TLS:
+# loopback by default, remote access through a trusted gateway). Socket code lives in
+# src/platform/.
+if(FE_WITH_SERVICE)
+  add_library(fe_service
+    src/service/http.cpp
+    src/service/service.cpp
+  )
+  add_library(flowengine::service ALIAS fe_service)
+  if(WIN32)
+    target_sources(fe_service PRIVATE src/platform/socket_windows.cpp)
+    target_link_libraries(fe_service PRIVATE ws2_32)
+  else()
+    target_sources(fe_service PRIVATE src/platform/socket_posix.cpp)
+  endif()
+  target_link_libraries(fe_service PUBLIC fe_control)
+  target_include_directories(fe_service PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  fe_set_warnings(fe_service)
+  if(FE_NO_EXCEPTIONS)
+    fe_disable_exceptions(fe_service)
+  endif()
+endif()
+
+# Reference nodes (not part of fe_core): built for the examples, the CLI and the service.
+if(FE_BUILD_EXAMPLES OR FE_BUILD_CLI OR FE_WITH_SERVICE)
   add_library(fe_reference_nodes src/reference/reference_nodes.cpp)
   add_library(flowengine::reference_nodes ALIAS fe_reference_nodes)
   target_link_libraries(fe_reference_nodes PUBLIC fe_core)
@@ -288,6 +311,10 @@ endif()
 
 if(FE_WITH_PROCESS_PLUGINS)
   add_subdirectory(tools/plugin_host)
+endif()
+
+if(FE_WITH_SERVICE)
+  add_subdirectory(tools/service)
 endif()
 
 if(FE_BUILD_TOOLS)

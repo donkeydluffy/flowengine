@@ -152,6 +152,13 @@ if(TARGET fe_control)
   set_tests_properties(control_test PROPERTIES TIMEOUT 300)
 endif()
 
+# fe_service tests (HTTP parser, loopback service: auth, commands, SSE, limits).
+if(TARGET fe_service)
+  fe_add_test(service_test fe_service)
+  target_include_directories(service_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  set_tests_properties(service_test PROPERTIES TIMEOUT 300)
+endif()
+
 # CLI tests (tools/cli): run the binary on fixtures and check exit codes and output through
 # cli/run_cli.cmake (portable; '|' separates arguments and expected regexes).
 if(TARGET fe_cli)
