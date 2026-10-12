@@ -1,9 +1,12 @@
 // Linux and Android: /proc/self/status for the resident size, its high-water mark and the
 // thread count, /proc/self/fd for the open file descriptors.
+#include <charconv>
 #include <cstdint>
-#include <cstdio>
-#include <cstring>
+#include <fstream>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
 
 #include "platform/process_stats.h"
 #include <dirent.h>
@@ -18,27 +21,36 @@ struct StatusFields {
   std::optional<std::uint64_t> threads;
 };
 
-StatusFields read_status() noexcept {
+// The number after "<key>:" on `line` (leading blanks skipped), if the line starts so.
+std::optional<std::uint64_t> field(std::string_view line, std::string_view key) {
+  if (line.size() <= key.size() || line.substr(0, key.size()) != key || line[key.size()] != ':') {
+    return std::nullopt;
+  }
+  std::string_view rest = line.substr(key.size() + 1);
+  while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) {
+    rest.remove_prefix(1);
+  }
+  std::uint64_t value = 0;
+  const auto [end, error] = std::from_chars(rest.data(), rest.data() + rest.size(), value);
+  if (error != std::errc() || end == rest.data()) {
+    return std::nullopt;
+  }
+  return value;
+}
+
+StatusFields read_status() {
   StatusFields fields;
-  std::FILE* file =
-      std::fopen("/proc/self/status", "r");  // NOLINT(cppcoreguidelines-owning-memory)
-  if (file == nullptr) {
-    return fields;
-  }
-  char line[256];
-  while (std::fgets(line, sizeof(line), file) != nullptr) {
-    unsigned long long value = 0;  // NOLINT(google-runtime-int): sscanf %llu
-    // NOLINTBEGIN(cert-err34-c): the line format is fixed by the kernel
-    if (std::sscanf(line, "VmRSS: %llu kB", &value) == 1) {
-      fields.rss_kb = value;
-    } else if (std::sscanf(line, "VmHWM: %llu kB", &value) == 1) {
-      fields.hwm_kb = value;
-    } else if (std::sscanf(line, "Threads: %llu", &value) == 1) {
-      fields.threads = value;
+  std::ifstream file("/proc/self/status");
+  std::string line;
+  while (std::getline(file, line)) {
+    if (const auto rss = field(line, "VmRSS")) {
+      fields.rss_kb = rss;
+    } else if (const auto hwm = field(line, "VmHWM")) {
+      fields.hwm_kb = hwm;
+    } else if (const auto threads = field(line, "Threads")) {
+      fields.threads = threads;
     }
-    // NOLINTEND(cert-err34-c)
   }
-  std::fclose(file);  // NOLINT(cppcoreguidelines-owning-memory)
   return fields;
 }
 
@@ -49,7 +61,8 @@ std::optional<std::uint64_t> open_fds() noexcept {
   }
   std::uint64_t count = 0;
   while (const dirent* entry = readdir(dir)) {  // NOLINT(concurrency-mt-unsafe): own DIR
-    if (std::strcmp(entry->d_name, ".") != 0 && std::strcmp(entry->d_name, "..") != 0) {
+    const std::string_view name(static_cast<const char*>(entry->d_name));
+    if (name != "." && name != "..") {
       ++count;
     }
   }
