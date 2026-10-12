@@ -10,5 +10,8 @@ bool dynamic_plugins_supported() noexcept;
 // Set by the process plugin loader (fe_process_plugins) when it is linked into the program.
 void set_process_plugins_supported(bool supported) noexcept;
 bool process_plugins_supported() noexcept;
+// Set by the remote node loader (fe_remote) when it is linked into the program.
+void set_remote_nodes_supported(bool supported) noexcept;
+bool remote_nodes_supported() noexcept;
 
 }  // namespace fe::detail

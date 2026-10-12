@@ -5,7 +5,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -522,18 +521,17 @@ void Connection::heartbeat() {
 
 // ---- Plugin ----
 
-Plugin::Plugin(std::string library, ProcessPluginOptions options,
-               std::shared_ptr<detail::EventBus> bus, Launcher launcher, std::string noun,
-               std::string component, RemoteSettings remote)
+Plugin::Plugin(std::string library, std::string name, ProcessPluginOptions options,
+               std::shared_ptr<detail::EventBus> bus, Launcher launcher, Labels labels,
+               RemoteSettings remote)
     : library_(std::move(library)),
       options_(std::move(options)),
       bus_(std::move(bus)),
       launcher_(std::move(launcher)),
-      noun_(std::move(noun)),
-      component_(std::move(component)),
+      labels_(std::move(labels)),
       remote_(remote) {
   host_ = options_.host_executable;
-  name_ = std::filesystem::u8path(library_).stem().u8string();
+  name_ = std::move(name);
 }
 
 std::string Plugin::name() const {
@@ -542,7 +540,7 @@ std::string Plugin::name() const {
 }
 
 std::string Plugin::component() const {
-  return component_ + ":" + name();
+  return labels_.component + ":" + name();
 }
 
 Plugin::~Plugin() {
@@ -557,7 +555,7 @@ Status Plugin::start() {
   HelloReply reply;
   Result<std::shared_ptr<Connection>> connection = launch(1, reply);
   if (!connection.ok()) {
-    report(LogLevel::Error, noun_ + " for '" + library_ + "' failed to start", connection.status());
+    report(LogLevel::Error, labels_.who + " failed to start", connection.status());
     return connection.status();
   }
   std::string message;
@@ -583,14 +581,14 @@ Result<std::shared_ptr<Connection>> Plugin::connection(bool restart) {
   if (connection_ != nullptr && connection_->alive()) {
     return connection_;
   }
-  const Status down = connection_ != nullptr
-                          ? connection_->failure()
-                          : Status(StatusCode::Unavailable, noun_ + " '" + label + "' is stopped");
-  if (!restart || options_.max_restarts == 0) {
+  const Status down = connection_ != nullptr ? connection_->failure()
+                                             : Status(StatusCode::Unavailable,
+                                                      labels_.noun + " '" + label + "' is stopped");
+  if (!restart || remote_.no_restart) {
     return down;
   }
   if (restarts_ >= options_.max_restarts) {
-    return Status(StatusCode::Unavailable, noun_ + " '" + label + "' is down and its " +
+    return Status(StatusCode::Unavailable, labels_.noun + " '" + label + "' is down and its " +
                                                std::to_string(options_.max_restarts) +
                                                " restart(s) are used up (" + down.message() + ")");
   }
@@ -619,7 +617,7 @@ Result<std::shared_ptr<Connection>> Plugin::connection(bool restart) {
     }
     if (before != after) {
       started = Status(StatusCode::FailedPrecondition,
-                       "restarted " + noun_ + " '" + label + "' serves other node types");
+                       "restarted " + labels_.noun + " '" + label + "' serves other node types");
     }
   }
   lock.lock();
@@ -632,7 +630,7 @@ Result<std::shared_ptr<Connection>> Plugin::connection(bool restart) {
   restarted_.notify_all();
   if (!started.ok()) {
     report(LogLevel::Error,
-           noun_ + " '" + label + "' restart " + std::to_string(attempt) + " failed",
+           labels_.noun + " '" + label + "' restart " + std::to_string(attempt) + " failed",
            started.status());
     return started.status();
   }
@@ -651,6 +649,11 @@ bool Plugin::can_restart() const {
 std::shared_ptr<Connection> Plugin::current() const {
   const std::scoped_lock lock(mutex_);
   return connection_ != nullptr && connection_->alive() ? connection_ : nullptr;
+}
+
+std::shared_ptr<Connection> Plugin::latest() const {
+  const std::scoped_lock lock(mutex_);
+  return connection_;
 }
 
 void Plugin::stop() noexcept {

@@ -121,6 +121,18 @@ if(TARGET fe_process_plugins)
   target_link_libraries(process_transport_test PRIVATE fe_net)
 endif()
 
+# Remote node tests (optional module fe_remote): the test plugin served by
+# flowengine-remote-host on the loopback interface (FE_REMOTE_HOST_PATH, desktop builds).
+if(TARGET fe_remote_host)
+  fe_add_test(remote_node_test fe_remote fe_process_plugins)
+  add_dependencies(remote_node_test fe_test_plugin fe_remote_host)
+  target_include_directories(remote_node_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_compile_definitions(remote_node_test PRIVATE
+    FE_TEST_PLUGIN_PATH="$<TARGET_FILE:fe_test_plugin>"
+    FE_REMOTE_HOST_PATH="$<TARGET_FILE:fe_remote_host>")
+  set_tests_properties(remote_node_test PROPERTIES TIMEOUT 300)
+endif()
+
 # fe_recording tests (optional module).
 if(TARGET fe_recording)
   fe_add_test(recording_test fe_recording)

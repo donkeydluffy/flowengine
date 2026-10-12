@@ -195,6 +195,9 @@ struct RemoteSettings {
   std::int64_t call_timeout_ns = 0;
   // Session-wide input credit (Connection::acquire()); 0 = no bound.
   std::uint64_t session_inflight_bytes = 0;
+  // A dead session is not re-established (reconnection is C3): it stays down, whatever the
+  // restart budget.
+  bool no_restart = false;
 };
 
 // A loaded process plugin, or a connected remote peer.
@@ -204,11 +207,20 @@ class Plugin {
   using Launcher = std::function<Result<std::shared_ptr<Connection>>(
       Plugin& plugin, std::uint32_t generation, HelloReply& reply)>;
 
-  // `library`: the plugin library (process plugins) or the endpoint (remote peers); `noun`
-  // names the host in messages ("plugin host", "remote peer"); `component` prefixes the
-  // log components ("plugin-host", "remote").
-  Plugin(std::string library, ProcessPluginOptions options, std::shared_ptr<detail::EventBus> bus,
-         Launcher launcher, std::string noun, std::string component, RemoteSettings remote = {});
+  // Names in messages and logs: the kind of host ("plugin host", "remote peer"), this one
+  // ("plugin host for '<library>'", "remote peer '<endpoint>'") and the prefix of log
+  // components ("plugin-host", "remote").
+  struct Labels {
+    std::string noun;
+    std::string who;
+    std::string component;
+  };
+
+  // `library`: the plugin library (process plugins) or the endpoint (remote peers); `name`:
+  // the name until the first handshake reports the plugin's.
+  Plugin(std::string library, std::string name, ProcessPluginOptions options,
+         std::shared_ptr<detail::EventBus> bus, Launcher launcher, Labels labels,
+         RemoteSettings remote = {});
   Plugin(const Plugin&) = delete;
   Plugin& operator=(const Plugin&) = delete;
   Plugin(Plugin&&) = delete;
@@ -224,6 +236,8 @@ class Plugin {
   bool can_restart() const;
   // The live connection, if any (never waits for a restart).
   std::shared_ptr<Connection> current() const;
+  // The latest connection, live or dead (null once stopped).
+  std::shared_ptr<Connection> latest() const;
   // Stops the host (unload, destruction).
   void stop() noexcept;
 
@@ -239,7 +253,7 @@ class Plugin {
   const RemoteSettings& remote() const noexcept { return remote_; }
   const std::string& library() const noexcept { return library_; }
   const std::string& host_executable() const noexcept { return host_; }
-  const std::string& noun() const noexcept { return noun_; }
+  const std::string& noun() const noexcept { return labels_.noun; }
   // "<component>:<name>".
   std::string component() const;
   // The plugin's manifest name (the library's file name, or the endpoint, before the first
@@ -263,8 +277,7 @@ class Plugin {
   std::string name_;
   std::shared_ptr<detail::EventBus> bus_;
   const Launcher launcher_;
-  const std::string noun_;
-  const std::string component_;
+  const Labels labels_;
   const RemoteSettings remote_;
   HelloReply first_;
   std::atomic<std::int64_t> instances_{0};

@@ -122,8 +122,10 @@ Result<ProcessPluginInfo> ProcessPluginLoader::load(const std::string& path,
                            "' does not exist");
   }
   auto plugin = std::make_shared<process_plugin::Plugin>(
-      absolute.u8string(), std::move(options), impl_->bus,
-      process_plugin::ProcessConnection::launch, "plugin host", "plugin-host");
+      absolute.u8string(), absolute.stem().u8string(), std::move(options), impl_->bus,
+      process_plugin::ProcessConnection::launch,
+      process_plugin::Plugin::Labels{"plugin host", "plugin host for '" + absolute.u8string() + "'",
+                                     "plugin-host"});
   FE_RETURN_IF_ERROR(plugin->start());
   const std::scoped_lock lock(impl_->mutex);
   if (impl_->find(plugin->name()) != nullptr) {

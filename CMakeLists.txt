@@ -261,6 +261,23 @@ if(FE_WITH_PROCESS_PLUGINS)
   endif()
 endif()
 
+# fe_remote: remote nodes (PRD §15.4): the engine side of a session with a remote host over
+# TCP (include/flowengine/remote_node.h). Every platform; the remote host itself
+# (tools/remote_host) needs the process plugin host and is built with fe_process_plugins.
+if(FE_WITH_REMOTE)
+  add_library(fe_remote
+    src/remote/remote_connection.cpp
+    src/remote/remote_loader.cpp
+  )
+  add_library(flowengine::remote ALIAS fe_remote)
+  target_link_libraries(fe_remote PUBLIC fe_core PRIVATE fe_proxy_nodes fe_net)
+  target_include_directories(fe_remote PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  fe_set_warnings(fe_remote)
+  if(FE_NO_EXCEPTIONS)
+    fe_disable_exceptions(fe_remote)
+  endif()
+endif()
+
 # fe_recording: recorder (packet tap, pre-record rings, bounded writer), self-designed
 # chunked + indexed container format and reader (FR-REC-001..007, docs/recording-format.md).
 if(FE_WITH_RECORDING)
@@ -364,6 +381,10 @@ endif()
 
 if(FE_WITH_PROCESS_PLUGINS)
   add_subdirectory(tools/plugin_host)
+endif()
+
+if(FE_WITH_REMOTE AND FE_WITH_PROCESS_PLUGINS)
+  add_subdirectory(tools/remote_host)
 endif()
 
 if(FE_WITH_SERVICE)

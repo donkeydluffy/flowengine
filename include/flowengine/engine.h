@@ -169,6 +169,9 @@ struct EngineCapabilities {
   // (fe_process_plugins, FE_WITH_PROCESS_PLUGINS) is linked into this program
   // (flowengine/process_plugin.h).
   bool process_plugins = false;
+  // Node types of remote hosts can be used: the remote node loader (fe_remote,
+  // FE_WITH_REMOTE) is linked into this program (flowengine/remote_node.h).
+  bool remote_nodes = false;
 };
 
 // What engines support on this platform (Engine::capabilities() of every engine), for
