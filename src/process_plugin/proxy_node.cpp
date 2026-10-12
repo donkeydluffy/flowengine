@@ -310,8 +310,11 @@ class ProxyNode final : public Node {
     if (generation_.load() == connection->generation()) {
       return connection;
     }
+    // A remote peer's Continue policy (Restart here) drops lost activations; it never lets a
+    // stateful node go on without its state.
     if (generation_.load() != 0 && started_ && !restart &&
-        plugin_->options().on_failure != PluginFailurePolicy::Restart) {
+        (plugin_->remote().remote ||
+         plugin_->options().on_failure != PluginFailurePolicy::Restart)) {
       // A remote peer's new session (FR-REMOTE-003): a Stateless node has nothing to lose
       // and goes on with a new instance.
       if (!plugin_->remote().remote) {

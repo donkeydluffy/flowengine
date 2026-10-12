@@ -177,7 +177,8 @@ Notes:
   peer that cannot be connected fails that call; the endpoints are in the call's audit
   record. When the service starts with a repository, the current profiles connect their
   peers again (an unreachable peer is logged). A build without remote nodes refuses such a
-  profile with `412 FailedPrecondition`.
+  profile with `412 FailedPrecondition`. The endpoints and their `trustedNetwork` come from the profile, so the
+  `publish` role decides which remote hosts the service connects to.
 - A recording covers the deployments and Runs created after `recording.start`.
 - Config transactions use optimistic concurrency: read `progress.configEpoch` from
   `deployments.get`, then commit with `expectedEpoch`; a stale epoch is `409 EpochConflict`.

@@ -117,6 +117,8 @@ bool get_config(ByteReader& in, CallConfig& out) {
 struct Job {
   Incoming request;
   std::shared_ptr<Channel> channel;
+  // Remote: the connection epoch the request came in (Host::epoch_).
+  std::uint64_t epoch = 0;
 };
 
 // What a Process/Flush request says about the engine's activation.
@@ -268,6 +270,8 @@ class Host {
   std::atomic<int> drop_code_{0};
   // Remote: when the engine last sent a call or a call ended (the idle limit).
   std::atomic<std::int64_t> last_call_ns_{0};
+  // Remote: the connection epoch, advanced when the calls of lost connections are abandoned.
+  std::atomic<std::uint64_t> epoch_{0};
   // Remote: the session's bandwidth limit, per direction.
   std::unique_ptr<RateLimiter> inbound_;
   std::unique_ptr<RateLimiter> outbound_;
@@ -543,6 +547,8 @@ void Host::drop_connections(int code) noexcept {
 
 // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
 void Host::abandon_calls() noexcept {
+  // Calls of the old epoch that are dequeued but not registered yet stop when they register.
+  epoch_.fetch_add(1);
   {
     const std::scoped_lock lock(queue_mutex_);
     queue_.clear();
@@ -1108,6 +1114,10 @@ Status Host::process(const std::shared_ptr<Instance>& instance, bool flush, Byte
   {
     const std::scoped_lock lock(credits_mutex_);
     credits_[request.call] = credit;
+    // A call of lost connections (abandon_calls() ran since it came in) is stopped at once.
+    if (job.epoch != epoch_.load()) {
+      credit->stopped.store(true);
+    }
   }
   RemoteSink sink(*this, *job.channel, request.call, instance, activation, *credit);
   Status status;
@@ -1253,7 +1263,7 @@ int Host::serve(const std::shared_ptr<Channel>& link, bool data) {
           if (ended_.load()) {
             break;
           }
-          queue_.push_back(Job{std::move(message), link});
+          queue_.push_back(Job{std::move(message), link, epoch_.load()});
         }
         queue_ready_.notify_one();
         break;
@@ -1444,14 +1454,15 @@ std::shared_ptr<Channel> Host::await_resume() {
       if (ended_.load()) {
         return nullptr;
       }
+      // Fresh timestamps before the watchdog sees the session attached again.
+      last_heard_ns_.store(detail::monotonic_ns());
+      data_heard_ns_.store(detail::monotonic_ns());
+      last_call_ns_.store(detail::monotonic_ns());
       channel_ = next;
       detached_ = false;
       replied_at_ns_ = detail::monotonic_ns();
     }
     drop_code_.store(0);
-    last_heard_ns_.store(detail::monotonic_ns());
-    data_heard_ns_.store(detail::monotonic_ns());
-    last_call_ns_.store(detail::monotonic_ns());
     if (!answer(*next, reply).ok()) {
       // Lost again: back to waiting, within the same window.
       const std::scoped_lock lock(link_mutex_);
@@ -1518,10 +1529,8 @@ Status Host::attach(std::unique_ptr<Channel>& data, const Hello& hello) {
   }
   data_ = std::move(data);
   data_heard_ns_.store(detail::monotonic_ns());
-  if (data_reader_.joinable()) {
-    // The reader of a data connection lost before a resume (await_resume() joined it).
-    data_reader_.join();
-  }
+  // A previous reader was joined by await_resume() before the session could attach again (it
+  // must not be joined here: it takes link_mutex_ when it exits).
   data_reader_ = std::thread([this, link = data_] {
     const int code = serve(link, true);
     // A Shutdown comes on the control connection. A protocol violation ends the session;

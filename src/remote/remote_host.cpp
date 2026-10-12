@@ -434,7 +434,9 @@ Status Server::dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& 
   if (hello.session != 0) {
     // The engine reconnects: the session resumes if it is still here. Otherwise (the host
     // restarted, or the resume window passed) it gets a new session, with a new token.
-    if (const Slot* slot = find(hello.session)) {
+    // A session that ended (its thread may still be returning) is not resumed.
+    const Slot* slot = find(hello.session);
+    if (slot != nullptr && !slot->session->ended()) {
       target = slot->session;
       resume = true;
       return {};

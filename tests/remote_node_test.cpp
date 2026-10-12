@@ -691,12 +691,13 @@ TEST_CASE("A restarted host gives a new session, reported as such") {
   CHECK(reported);
 }
 
-TEST_CASE("A reconnect policy that runs out fails the run") {
+TEST_CASE("A reconnect policy that runs out fails the run; the next run tries again") {
   auto host = std::make_unique<RemoteHost>();
+  Relay relay(host->endpoint());
   fe_test::CapturingLogSink log;
   fe::RemoteNodeOptions options = reconnect_options(&log);
   options.reconnect.max_attempts = 2;
-  const std::string endpoint = host->endpoint();
+  const std::string endpoint = relay.endpoint();
   RemotePeer peer(endpoint, options);
   auto engine = fe_test::make_engine();
   auto instance = engine->instantiate(counter_graph(peer.registry));
@@ -718,6 +719,27 @@ TEST_CASE("A reconnect policy that runs out fails the run") {
   REQUIRE(info.ok());
   CHECK(info->reconnects_failed == 1);
   CHECK(info->last_reconnect == "failed");
+  // A host is back: the next run reconnects (a new session).
+  RemoteHost back;
+  relay.retarget(back.endpoint());
+  CHECK(count_run(**instance, 1) == std::vector<std::int64_t>{1});
+  CHECK(peer.loader.info(endpoint)->last_reconnect == "new");
+}
+
+TEST_CASE("A session that cannot be resumed is replaced by a new one at the first attempt") {
+  RemoteHost host({"--resume-window-ms", "0"});
+  Relay relay(host.endpoint());
+  fe::RemoteNodeOptions options = reconnect_options();
+  options.reconnect.max_attempts = 1;
+  RemotePeer peer(relay.endpoint(), options);
+  auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(counter_graph(peer.registry));
+  REQUIRE(instance.ok());
+  CHECK(count_run(**instance, 2) == std::vector<std::int64_t>{1, 2});
+  relay.cut();
+  REQUIRE(fe_test::eventually([&] { return !peer.loader.info(relay.endpoint())->connected; }));
+  CHECK(count_run(**instance, 1) == std::vector<std::int64_t>{1});
+  CHECK(peer.loader.info(relay.endpoint())->last_reconnect == "new");
 }
 
 TEST_CASE("An activation in flight is not resent unless its node type is idempotent") {

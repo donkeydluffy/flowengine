@@ -604,7 +604,8 @@ Result<std::shared_ptr<Connection>> Plugin::connection(bool restart) {
                                              : Status(StatusCode::Unavailable,
                                                       labels_.noun + " '" + label + "' is stopped");
   if (remote_.remote) {
-    return connection_ != nullptr ? reconnect(lock, restart) : down;
+    // A peer whose last reconnection gave up has no connection, and may try again.
+    return !stopping_ && (connection_ != nullptr || gave_up_) ? reconnect(lock, restart) : down;
   }
   if (!restart) {
     return down;
@@ -666,7 +667,7 @@ Result<std::shared_ptr<Connection>> Plugin::connection(bool restart) {
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): one bounded loop of attempts.
 Result<std::shared_ptr<Connection>> Plugin::reconnect(std::unique_lock<std::mutex>& lock,
                                                       bool restart) {
-  const Status down = connection_->failure();
+  const Status down = connection_ != nullptr ? connection_->failure() : gave_up_status_;
   if (remote_.reconnect_attempts == 0) {
     return down;
   }
@@ -725,7 +726,10 @@ Result<std::shared_ptr<Connection>> Plugin::reconnect(std::unique_lock<std::mute
   std::string message;
   Status outcome;
   LogLevel level = LogLevel::Warn;
+  // Released outside of the lock: its destructor joins readers that may take it.
+  std::shared_ptr<Connection> discard;
   if (started.ok() && stopping_) {
+    discard = *started;
     started = Status(StatusCode::Unavailable, labels_.who + " was disconnected");
   }
   if (started.ok()) {
@@ -766,6 +770,7 @@ Result<std::shared_ptr<Connection>> Plugin::reconnect(std::unique_lock<std::mute
   }
   lock.unlock();
   restarted_.notify_all();
+  discard.reset();
   report(level, message, outcome);
   lock.lock();
   if (!started.ok()) {
