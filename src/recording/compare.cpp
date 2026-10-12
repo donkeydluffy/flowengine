@@ -67,8 +67,11 @@ bool same_header_and_metadata(const Packet& a, const Packet& b) {
     const auto* d = std::get_if<double>(&left[i].second);
     if (d != nullptr) {
       // Bitwise, as packet_hash() does (NaN equals the same NaN).
-      const double other = std::get<double>(right[i].second);
-      if (std::memcmp(d, &other, sizeof(double)) != 0) {
+      std::uint64_t a_bits = 0;
+      std::uint64_t b_bits = 0;
+      std::memcpy(&a_bits, d, sizeof(double));
+      std::memcpy(&b_bits, &std::get<double>(right[i].second), sizeof(double));
+      if (a_bits != b_bits) {
         return false;
       }
     } else if (left[i].second != right[i].second) {
@@ -610,6 +613,76 @@ struct Planned {
   std::unique_ptr<OutputComparator> comparator;
 };
 
+// The i-th base packet with the i-th candidate packet.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): base, then candidate.
+void pair_by_order(OutputComparator& comparator, const std::vector<PacketRef>& base,
+                   const std::vector<PacketRef>& candidate, OutputPairing& pairing) {
+  const std::size_t paired = std::min(base.size(), candidate.size());
+  for (std::size_t i = 0; i < paired; ++i) {
+    comparator.compare(*base[i], *candidate[i]);
+  }
+  pairing.pairs = paired;
+  pairing.unpaired_base = base.size() - paired;
+  pairing.unpaired_candidate = candidate.size() - paired;
+}
+
+// The k-th base packet of a (stream key, frame) with the k-th candidate packet of it.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): base, then candidate.
+void pair_by_frame(OutputComparator& comparator, const std::vector<PacketRef>& base,
+                   const std::vector<PacketRef>& candidate, OutputPairing& pairing) {
+  using Key = std::pair<std::uint64_t, std::uint64_t>;
+  std::map<Key, std::deque<const Packet*>> waiting;
+  for (const PacketRef& packet : candidate) {
+    waiting[{packet->header().stream_key, packet->header().sequence}].push_back(packet.get());
+  }
+  for (const PacketRef& packet : base) {
+    const auto found = waiting.find({packet->header().stream_key, packet->header().sequence});
+    if (found == waiting.end() || found->second.empty()) {
+      ++pairing.unpaired_base;
+      continue;
+    }
+    comparator.compare(*packet, *found->second.front());
+    found->second.pop_front();
+    ++pairing.pairs;
+  }
+  for (const auto& [key, rest] : waiting) {
+    pairing.unpaired_candidate += rest.size();
+  }
+}
+
+// The comparators of a candidate's outputs (every output of either side, by name), begun.
+Result<std::vector<Planned>> plan_outputs(const std::map<std::string, OutputDescription>& base,
+                                          const std::map<std::string, OutputDescription>& candidate,
+                                          const CompareOptions& options) {
+  std::set<std::string> names;
+  for (const auto& [name, description] : base) {
+    names.insert(name);
+  }
+  for (const auto& [name, description] : candidate) {
+    names.insert(name);
+  }
+  std::vector<Planned> out;
+  for (const std::string& name : names) {
+    Planned planned;
+    planned.name = name;
+    const auto in_base = base.find(name);
+    const auto in_candidate = candidate.find(name);
+    planned.in_base = in_base != base.end();
+    planned.in_candidate = in_candidate != candidate.end();
+    if (planned.in_base && planned.in_candidate) {
+      const ComparatorRule* rule = find_rule(options.comparators, in_base->second);
+      planned.comparator = rule != nullptr ? rule->factory() : exact_comparator()();
+      if (planned.comparator == nullptr) {
+        return invalid_argument_error("the comparator factory for output '" + name +
+                                      "' returned nothing");
+      }
+      FE_RETURN_IF_ERROR(planned.comparator->begin(in_base->second, in_candidate->second));
+    }
+    out.push_back(std::move(planned));
+  }
+  return out;
+}
+
 // Pairs the kept packets of one output and runs the comparator over them.
 OutputDiff compare_output(Planned& planned, const ReplayOutput* base, const ReplayOutput* candidate,
                           const Kept* base_kept, const Kept* candidate_kept,
@@ -639,34 +712,9 @@ OutputDiff compare_output(Planned& planned, const ReplayOutput* base, const Repl
   } else if (base_kept->overflow || candidate_kept->overflow) {
     overflow = true;
   } else if (options.pairing == PacketPairing::Order) {
-    const std::vector<PacketRef>& a = base_kept->packets;
-    const std::vector<PacketRef>& b = candidate_kept->packets;
-    const std::size_t paired = std::min(a.size(), b.size());
-    for (std::size_t i = 0; i < paired; ++i) {
-      comparator.compare(*a[i], *b[i]);
-    }
-    diff.pairing.pairs = paired;
-    diff.pairing.unpaired_base = a.size() - paired;
-    diff.pairing.unpaired_candidate = b.size() - paired;
+    pair_by_order(comparator, base_kept->packets, candidate_kept->packets, diff.pairing);
   } else {
-    using Key = std::pair<std::uint64_t, std::uint64_t>;
-    std::map<Key, std::deque<const Packet*>> waiting;
-    for (const PacketRef& packet : candidate_kept->packets) {
-      waiting[{packet->header().stream_key, packet->header().sequence}].push_back(packet.get());
-    }
-    for (const PacketRef& packet : base_kept->packets) {
-      const auto found = waiting.find({packet->header().stream_key, packet->header().sequence});
-      if (found == waiting.end() || found->second.empty()) {
-        ++diff.pairing.unpaired_base;
-        continue;
-      }
-      comparator.compare(*packet, *found->second.front());
-      found->second.pop_front();
-      ++diff.pairing.pairs;
-    }
-    for (const auto& [key, rest] : waiting) {
-      diff.pairing.unpaired_candidate += rest.size();
-    }
+    pair_by_frame(comparator, base_kept->packets, candidate_kept->packets, diff.pairing);
   }
   if (overflow) {
     diff.detail = "more than " + std::to_string(options.max_compared_packets) +
@@ -686,6 +734,17 @@ OutputDiff compare_output(Planned& planned, const ReplayOutput* base, const Repl
   return diff;
 }
 
+// The outputs whose comparator needs packets.
+std::set<std::string> packet_outputs(const std::vector<Planned>& plans) {
+  std::set<std::string> out;
+  for (const Planned& planned : plans) {
+    if (planned.comparator != nullptr && planned.comparator->needs_packets()) {
+      out.insert(planned.name);
+    }
+  }
+  return out;
+}
+
 KeptOutputs keep_outputs(const std::set<std::string>& names) {
   KeptOutputs out;
   for (const std::string& name : names) {
@@ -697,6 +756,21 @@ KeptOutputs keep_outputs(const std::set<std::string>& names) {
 const Kept* kept_of(const KeptOutputs& kept, const std::string& name) {
   const auto found = kept.find(name);
   return found != kept.end() ? found->second.get() : nullptr;
+}
+
+// Every output of `candidate` (replayed already) against the base's; its pass and delta.
+void compare_outputs(std::vector<Planned>& plans, const RevisionReplay& base,
+                     const KeptOutputs& base_kept, const KeptOutputs& candidate_kept,
+                     const CompareOptions& options, CandidateComparison& candidate) {
+  candidate.pass = true;
+  for (Planned& planned : plans) {
+    OutputDiff diff = compare_output(
+        planned, base.result.output(planned.name), candidate.replay.result.output(planned.name),
+        kept_of(base_kept, planned.name), kept_of(candidate_kept, planned.name), options);
+    candidate.pass = candidate.pass && diff.pass;
+    candidate.outputs.push_back(std::move(diff));
+  }
+  candidate.delta = cost_delta(candidate.replay.cost, base.cost);
 }
 
 }  // namespace
@@ -762,38 +836,15 @@ Result<RevisionComparison> compare_revisions(const RecordingReader& reader,
   for (std::size_t c = 0; c < candidates.size(); ++c) {
     FE_ASSIGN_OR_RETURN(const auto outputs,
                         describe_outputs(reader, candidates[c], options.replay));
-    std::set<std::string> names;
-    for (const auto& [name, description] : base_outputs) {
-      names.insert(name);
+    Result<std::vector<Planned>> planned = plan_outputs(base_outputs, outputs, options);
+    if (!planned.ok()) {
+      return Status(planned.status().code(), "candidate " + std::to_string(c + 1) + " (" +
+                                                 revision_name(candidates[c]) +
+                                                 "): " + planned.status().message());
     }
-    for (const auto& [name, description] : outputs) {
-      names.insert(name);
-    }
-    for (const std::string& name : names) {
-      Planned planned;
-      planned.name = name;
-      const auto in_base = base_outputs.find(name);
-      const auto in_candidate = outputs.find(name);
-      planned.in_base = in_base != base_outputs.end();
-      planned.in_candidate = in_candidate != outputs.end();
-      if (planned.in_base && planned.in_candidate) {
-        const ComparatorRule* rule = find_rule(options.comparators, in_base->second);
-        planned.comparator = rule != nullptr ? rule->factory() : exact_comparator()();
-        if (planned.comparator == nullptr) {
-          return invalid_argument_error("replay comparison: the comparator factory for output '" +
-                                        name + "' returned nothing");
-        }
-        const Status begun = planned.comparator->begin(in_base->second, in_candidate->second);
-        if (!begun.ok()) {
-          return Status(begun.code(), "candidate " + std::to_string(c + 1) + " (" +
-                                          revision_name(candidates[c]) + "): " + begun.message());
-        }
-        if (planned.comparator->needs_packets()) {
-          base_keep.insert(name);
-        }
-      }
-      plans[c].push_back(std::move(planned));
-    }
+    plans[c] = std::move(planned).value();
+    const std::set<std::string> keep = packet_outputs(plans[c]);
+    base_keep.insert(keep.begin(), keep.end());
   }
 
   // Declared first: every kept packet is released before the hooks its pools use.
@@ -808,26 +859,11 @@ Result<RevisionComparison> compare_revisions(const RecordingReader& reader,
                       run_replay(reader, base, options, *hooks[0], base_kept, deadline));
   comparison.pass = true;
   for (std::size_t c = 0; c < candidates.size(); ++c) {
-    std::set<std::string> keep;
-    for (const Planned& planned : plans[c]) {
-      if (planned.comparator != nullptr && planned.comparator->needs_packets()) {
-        keep.insert(planned.name);
-      }
-    }
-    KeptOutputs candidate_kept = keep_outputs(keep);
+    KeptOutputs candidate_kept = keep_outputs(packet_outputs(plans[c]));
     CandidateComparison candidate;
     FE_ASSIGN_OR_RETURN(candidate.replay, run_replay(reader, candidates[c], options, *hooks[c + 1],
                                                      candidate_kept, deadline));
-    candidate.pass = true;
-    for (Planned& planned : plans[c]) {
-      OutputDiff diff = compare_output(planned, comparison.base.result.output(planned.name),
-                                       candidate.replay.result.output(planned.name),
-                                       kept_of(base_kept, planned.name),
-                                       kept_of(candidate_kept, planned.name), options);
-      candidate.pass = candidate.pass && diff.pass;
-      candidate.outputs.push_back(std::move(diff));
-    }
-    candidate.delta = cost_delta(candidate.replay.cost, comparison.base.cost);
+    compare_outputs(plans[c], comparison.base, base_kept, candidate_kept, options, candidate);
     comparison.pass = comparison.pass && candidate.pass;
     comparison.candidates.push_back(std::move(candidate));
   }

@@ -25,12 +25,19 @@ double squared(const Point3& a, const Point3& b) noexcept {
 }
 
 double coordinate(const Point3& p, std::size_t axis) noexcept {
-  return axis == 0 ? p.x : (axis == 1 ? p.y : p.z);
+  switch (axis) {
+    case 0:
+      return p.x;
+    case 1:
+      return p.y;
+    default:
+      return p.z;
+  }
 }
 
 class Grid {
  public:
-  explicit Grid(const std::vector<Point3>& points) : points_(points) {
+  explicit Grid(const std::vector<Point3>& points) : points_(&points) {
     std::array<double, 3> max{};
     for (std::size_t axis = 0; axis < 3; ++axis) {
       min_[axis] = std::numeric_limits<double>::infinity();
@@ -129,13 +136,13 @@ class Grid {
   }
 
   std::size_t index(const std::array<std::int64_t, 3>& c) const noexcept {
-    return static_cast<std::size_t>(((c[2] * dims_[1]) + c[1]) * dims_[0] + c[0]);
+    return static_cast<std::size_t>((((c[2] * dims_[1]) + c[1]) * dims_[0]) + c[0]);
   }
 
   void visit_cell(const Point3& q, const std::array<std::int64_t, 3>& c, double& best) const {
     const std::size_t at = index(c);
     for (std::size_t i = starts_[at]; i < starts_[at + 1]; ++i) {
-      best = std::min(best, squared(q, points_[order_[i]]));
+      best = std::min(best, squared(q, (*points_)[order_[i]]));
     }
   }
 
@@ -164,7 +171,8 @@ class Grid {
     }
   }
 
-  const std::vector<Point3>& points_;
+  // The cloud the grid was built over (outlives the grid).
+  const std::vector<Point3>* points_;
   std::array<double, 3> min_{};
   std::array<std::int64_t, 3> dims_{};
   double cell_ = 1.0;
@@ -178,6 +186,7 @@ struct Directed {
   double max = 0.0;
 };
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): from, then to.
 Directed directed(const std::vector<Point3>& from, const std::vector<Point3>& to, bool brute) {
   Directed out;
   const auto add = [&out](double best) {

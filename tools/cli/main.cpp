@@ -1449,6 +1449,60 @@ std::optional<double> parse_limit(const std::string& text) {
   return value;
 }
 
+using Settings = std::vector<std::pair<std::string, std::string>>;
+
+// A "<key>=<x>" limit into `field`; false when <x> is not a finite number >= 0.
+bool parse_setting(const std::pair<std::string, std::string>& setting, double& field,
+                   std::string& error) {
+  const std::optional<double> value = parse_limit(setting.second);
+  if (!value.has_value()) {
+    error = setting.first + " must be a finite number >= 0";
+    return false;
+  }
+  field = *value;
+  return true;
+}
+
+std::optional<rec::FloatToleranceOptions> float_settings(const Settings& settings,
+                                                         std::string& error) {
+  rec::FloatToleranceOptions options;
+  for (const auto& setting : settings) {
+    if (setting.first == "abs" || setting.first == "rel") {
+      double& field = setting.first == "abs" ? options.abs_tolerance : options.rel_tolerance;
+      if (!parse_setting(setting, field, error)) {
+        return std::nullopt;
+      }
+    } else if (setting.first == "element" && setting.second == "f32") {
+      options.element = rec::FloatElement::Float32;
+    } else if (setting.first == "element" && setting.second == "f64") {
+      options.element = rec::FloatElement::Float64;
+    } else {
+      error = "unknown float option '" + setting.first + "=" + setting.second +
+              "' (abs, rel, element=f32|f64)";
+      return std::nullopt;
+    }
+  }
+  return options;
+}
+
+std::optional<rec::PointCloudOptions> cloud_settings(const Settings& settings, std::string& error) {
+  rec::PointCloudOptions options;
+  for (const auto& setting : settings) {
+    if (setting.first == "chamfer" || setting.first == "hausdorff") {
+      double& field = setting.first == "chamfer" ? options.max_chamfer : options.max_hausdorff;
+      if (!parse_setting(setting, field, error)) {
+        return std::nullopt;
+      }
+    } else if (setting.first == "declared" && setting.second.empty()) {
+      options.declared_layout = true;
+    } else {
+      error = "unknown pointcloud option '" + setting.first + "' (chamfer, hausdorff, declared)";
+      return std::nullopt;
+    }
+  }
+  return options;
+}
+
 // --comparator <output>=<kind>[:<key>=<value>,...]; a usage message on error.
 std::optional<rec::ComparatorRule> parse_comparator(const std::string& spec, std::string& error) {
   const std::size_t equals = spec.find('=');
@@ -1460,7 +1514,7 @@ std::optional<rec::ComparatorRule> parse_comparator(const std::string& spec, std
   const std::string rest = spec.substr(equals + 1);
   const std::size_t colon = rest.find(':');
   const std::string kind = rest.substr(0, colon);
-  std::vector<std::pair<std::string, std::string>> settings;
+  Settings settings;
   if (colon != std::string::npos) {
     std::stringstream list(rest.substr(colon + 1));
     for (std::string item; std::getline(list, item, ',');) {
@@ -1469,61 +1523,29 @@ std::optional<rec::ComparatorRule> parse_comparator(const std::string& spec, std
                             eq == std::string::npos ? std::string() : item.substr(eq + 1));
     }
   }
-  const auto bad = [&](const std::string& why) {
-    error = "--comparator " + output + ": " + why;
-    return std::nullopt;
-  };
-  const auto limit = [&](const std::pair<std::string, std::string>& setting, double& field) {
-    const std::optional<double> value = parse_limit(setting.second);
-    if (!value.has_value()) {
-      return false;
-    }
-    field = *value;
-    return true;
-  };
+  std::string why;
+  std::optional<rec::ComparatorRule> rule;
   if (kind == "exact") {
-    if (!settings.empty()) {
-      return bad("exact takes no options");
+    if (settings.empty()) {
+      rule = rec::ComparatorRule::for_output(output, rec::exact_comparator());
+    } else {
+      why = "exact takes no options";
     }
-    return rec::ComparatorRule::for_output(output, rec::exact_comparator());
-  }
-  if (kind == "float") {
-    rec::FloatToleranceOptions options;
-    for (const auto& setting : settings) {
-      if (setting.first == "abs" || setting.first == "rel") {
-        if (!limit(setting,
-                   setting.first == "abs" ? options.abs_tolerance : options.rel_tolerance)) {
-          return bad(setting.first + " must be a finite number >= 0");
-        }
-      } else if (setting.first == "element" && setting.second == "f32") {
-        options.element = rec::FloatElement::Float32;
-      } else if (setting.first == "element" && setting.second == "f64") {
-        options.element = rec::FloatElement::Float64;
-      } else {
-        return bad("unknown float option '" + setting.first + "=" + setting.second +
-                   "' (abs, rel, element=f32|f64)");
-      }
+  } else if (kind == "float") {
+    if (const std::optional<rec::FloatToleranceOptions> options = float_settings(settings, why)) {
+      rule = rec::ComparatorRule::for_output(output, rec::float_tolerance_comparator(*options));
     }
-    return rec::ComparatorRule::for_output(output, rec::float_tolerance_comparator(options));
-  }
-  if (kind == "pointcloud") {
-    rec::PointCloudOptions options;
-    for (const auto& setting : settings) {
-      if (setting.first == "chamfer" || setting.first == "hausdorff") {
-        if (!limit(setting,
-                   setting.first == "chamfer" ? options.max_chamfer : options.max_hausdorff)) {
-          return bad(setting.first + " must be a finite number >= 0");
-        }
-      } else if (setting.first == "declared" && setting.second.empty()) {
-        options.declared_layout = true;
-      } else {
-        return bad("unknown pointcloud option '" + setting.first +
-                   "' (chamfer, hausdorff, declared)");
-      }
+  } else if (kind == "pointcloud") {
+    if (const std::optional<rec::PointCloudOptions> options = cloud_settings(settings, why)) {
+      rule = rec::ComparatorRule::for_output(output, rec::point_cloud_comparator(*options));
     }
-    return rec::ComparatorRule::for_output(output, rec::point_cloud_comparator(options));
+  } else {
+    why = "unknown comparator '" + kind + "' (exact, float, pointcloud)";
   }
-  return bad("unknown comparator '" + kind + "' (exact, float, pointcloud)");
+  if (!rule.has_value()) {
+    error = "--comparator " + output + ": " + why;
+  }
+  return rule;
 }
 
 // A number for tables and JSON-free text: 6 significant digits.
@@ -1638,17 +1660,9 @@ text::JsonValue comparison_json(const Args& args, const rec::CompareOptions& opt
   return out;
 }
 
-void print_comparison(const Args& args, const rec::CompareOptions& options,
-                      const rec::RevisionComparison& comparison) {
-  std::cout << "compare: " << text::printable(args.positional[1]) << " against "
-            << comparison.candidates.size()
-            << (comparison.candidates.size() == 1 ? " candidate (" : " candidates (")
-            << rec::replay_time_mode_name(options.replay.time_mode) << ", pairing "
-            << rec::packet_pairing_name(options.pairing) << ")\n";
-  for (std::size_t c = 0; c < comparison.candidates.size(); ++c) {
-    std::cout << "candidate " << c + 1 << ": " << text::printable(args.compares[c]) << "\n";
-  }
-  std::vector<std::vector<std::string>> outputs = {
+// The outputs table: one row per candidate and output.
+std::vector<std::vector<std::string>> output_rows(const rec::RevisionComparison& comparison) {
+  std::vector<std::vector<std::string>> rows = {
       {"CANDIDATE", "OUTPUT", "COMPARATOR", "PACKETS", "PAIRS", "RESULT", "DETAIL"}};
   for (std::size_t c = 0; c < comparison.candidates.size(); ++c) {
     for (const rec::OutputDiff& diff : comparison.candidates[c].outputs) {
@@ -1659,16 +1673,28 @@ void print_comparison(const Args& args, const rec::CompareOptions& options,
       if (diff.pass && diff.comparator == "exact") {
         detail = "digest " + hex(diff.pairing.base.hash);
       }
-      outputs.push_back({std::to_string(c + 1), diff.name, diff.comparator,
-                         std::to_string(diff.pairing.base.packets) + "/" +
-                             std::to_string(diff.pairing.candidate.packets),
-                         diff.comparator == "exact" || diff.comparator == "missing"
-                             ? "-"
-                             : std::to_string(diff.pairing.pairs),
-                         diff.pass ? "pass" : "differs", detail});
+      const bool packets = diff.comparator != "exact" && diff.comparator != "missing";
+      rows.push_back({std::to_string(c + 1), diff.name, diff.comparator,
+                      std::to_string(diff.pairing.base.packets) + "/" +
+                          std::to_string(diff.pairing.candidate.packets),
+                      packets ? std::to_string(diff.pairing.pairs) : "-",
+                      diff.pass ? "pass" : "differs", detail});
     }
   }
-  print_table(outputs, "");
+  return rows;
+}
+
+void print_comparison(const Args& args, const rec::CompareOptions& options,
+                      const rec::RevisionComparison& comparison) {
+  std::cout << "compare: " << text::printable(args.positional[1]) << " against "
+            << comparison.candidates.size()
+            << (comparison.candidates.size() == 1 ? " candidate (" : " candidates (")
+            << rec::replay_time_mode_name(options.replay.time_mode) << ", pairing "
+            << rec::packet_pairing_name(options.pairing) << ")\n";
+  for (std::size_t c = 0; c < comparison.candidates.size(); ++c) {
+    std::cout << "candidate " << c + 1 << ": " << text::printable(args.compares[c]) << "\n";
+  }
+  print_table(output_rows(comparison), "");
   const auto cost_cells = [](const std::string& name, const rec::ReplayCost& cost,
                              const rec::ReplayCostDelta* delta) {
     const auto with = [delta](std::uint64_t value, std::int64_t rec::ReplayCostDelta::* field) {
