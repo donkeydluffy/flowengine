@@ -824,9 +824,9 @@ TEST_CASE("replay.compare replays a recording into published revisions; debug on
   const auto code = [&](const std::string& args) {
     return fe::control::dispatch(*plane, kAdmin, "replay.compare", parse(args)).status().code();
   };
-  const fe::Result<JsonValue> layout = fe::control::dispatch(
-      *plane, kAdmin, "replay.compare",
-      parse(R"({"recording": "cmp", "base": {"graph": "scan", "revision": 2},
+  const fe::Result<JsonValue> layout =
+      fe::control::dispatch(*plane, kAdmin, "replay.compare",
+                            parse(R"({"recording": "cmp", "base": {"graph": "scan", "revision": 2},
                 "candidates": [{"graph": "scan", "revision": 2}],
                 "comparators": [{"output": "frames", "kind": "float", "absTolerance": 0.5}]})"));
   CHECK(layout.status().code() == fe::StatusCode::InvalidArgument);
