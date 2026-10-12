@@ -186,6 +186,23 @@ if(TARGET fe_service)
   fe_add_test(service_test fe_service)
   target_include_directories(service_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
   set_tests_properties(service_test PROPERTIES TIMEOUT 300)
+  # flowengine-service arguments (tools/service): --allow-remote-peer is checked while parsing
+  # (a value before --help passes parsing; a malformed one is a usage error, exit code 2).
+  if(TARGET fe_service_bin)
+    set(fe_service_run ${CMAKE_COMMAND} -DCLI=$<TARGET_FILE:fe_service_bin>
+                       -DWORKDIR=${CMAKE_CURRENT_BINARY_DIR})
+    add_test(NAME service_allow_remote_peer
+             COMMAND ${fe_service_run} "-DARGS=--allow-remote-peer|10.0.0.7:7000|--help"
+                     -DEXPECT_CODE=0 "-DEXPECT_OUTPUT=usage: flowengine-service"
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
+    add_test(NAME service_allow_remote_peer_malformed
+             COMMAND ${fe_service_run}
+                     "-DARGS=--data-dir|service_bad_peer_data|--port|0|--allow-remote-peer|[::1"
+                     -DEXPECT_CODE=2
+                     "-DEXPECT_OUTPUT=--allow-remote-peer '\\[::1'.*<host>\\[:<port>\\]"
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
+    set_tests_properties(service_allow_remote_peer_malformed PROPERTIES TIMEOUT 30)
+  endif()
   # Web Studio (web/studio): the browser-free logic and the syntax of every script, when
   # Node.js is installed (no packages needed).
   find_program(FE_NODE node)

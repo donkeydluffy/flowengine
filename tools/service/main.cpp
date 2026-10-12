@@ -130,6 +130,11 @@ std::optional<Options> parse(int argc, char** argv, std::string& error) {
     } else if (word == "--plugin") {
       options.plugins.push_back(value);
     } else if (word == "--allow-remote-peer") {
+      const fe::Status checked = fe::control::check_remote_peer_pattern(value);
+      if (!checked.ok()) {
+        error = "--allow-remote-peer '" + value + "': " + checked.message();
+        return std::nullopt;
+      }
       options.allowed_remote_peers.push_back(value);
     } else {
       error = "unknown option '" + word + "'";

@@ -229,7 +229,8 @@ flowengine-service --allow-remote-peer 10.0.0.5 --allow-remote-peer gpu.lab:7000
 
 Hosts compare as text, ignoring case: no wildcards, no address ranges, no name resolution
 (`gpu.lab` does not allow the address it resolves to, and `10.0.0.5` does not allow
-`10.0.0.50`). The service refuses a malformed entry at start. The peers of the service's own
+`10.0.0.50`). The service refuses a malformed entry while parsing its arguments: it prints
+the entry and the accepted forms and exits with the usage exit code 2. The peers of the service's own
 `--profile` are on the list too. A non-loopback peer needs both the allow-list and
 `trustedNetwork`.
 

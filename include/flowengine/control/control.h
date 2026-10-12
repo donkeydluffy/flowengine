@@ -440,6 +440,10 @@ struct ControlOptions {
   std::size_t run_history = 64;
 };
 
+// Ok when `pattern` is a valid ControlOptions::allowed_remote_peers entry, InvalidArgument
+// otherwise (what create() would refuse); lets a program check its arguments first.
+Status check_remote_peer_pattern(const std::string& pattern);
+
 namespace detail {
 class ControlCore;
 }  // namespace detail
