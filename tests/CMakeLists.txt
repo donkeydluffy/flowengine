@@ -313,6 +313,20 @@ if(TARGET fe_cli)
                     EXPECT "process plugins: unsupported")
   endif()
 
+  # Remote peers of a profile are connected before anything else; one outside the loopback
+  # interface needs trustedNetwork.
+  if(TARGET fe_remote)
+    fe_add_cli_test(capabilities_remote 0 "capabilities" EXPECT "remote nodes: supported")
+    fe_add_cli_test(remote_untrusted 2
+                    "validate|${fe_examples}/basic_graph.json|--profile|remote_untrusted_profile.json"
+                    EXPECT "remote_untrusted_profile\\.json: PermissionDenied: remote endpoint '192\\.0\\.2\\.1:7000' is not a loopback address")
+  else()
+    fe_add_cli_test(capabilities_remote 0 "capabilities" EXPECT "remote nodes: unsupported")
+    fe_add_cli_test(remote_unsupported 2
+                    "validate|${fe_examples}/basic_graph.json|--profile|remote_untrusted_profile.json"
+                    EXPECT "this build has no remote node support")
+  endif()
+
   if(TARGET fe_recording)
     set(fe_cli_recording ${CMAKE_CURRENT_BINARY_DIR}/cli_recording)
     # A recorder never overwrites a recording: start from an empty directory.

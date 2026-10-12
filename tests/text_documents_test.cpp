@@ -437,6 +437,46 @@ TEST_CASE("deployment placement fields are checked when loading") {
         fe::StatusCode::InvalidArgument);
 }
 
+TEST_CASE("deployment remote peers round-trip and stay optional") {
+  fe::text::DeploymentDocument deployment;
+  fe::text::RemotePeerSpec gpu;
+  gpu.endpoint = "10.0.0.5:7000";
+  gpu.trusted_network = true;
+  gpu.call_timeout_ns = 2'000'000'000;
+  gpu.max_inflight_bytes = 1U << 20U;
+  deployment.remote_peers.push_back(gpu);
+  fe::text::RemotePeerSpec local;
+  local.endpoint = "127.0.0.1:7001";
+  deployment.remote_peers.push_back(local);
+  fe::Result<std::string> text = fe::text::save_deployment(deployment);
+  REQUIRE(text.ok());
+  CHECK(text->find("\"trustedNetwork\": true") != std::string::npos);
+  fe::Result<fe::text::DeploymentDocument> back = fe::text::load_deployment(*text);
+  INFO(back.status().to_string());
+  REQUIRE(back.ok());
+  REQUIRE(back->remote_peers.size() == 2);
+  CHECK(back->remote_peers[0].endpoint == gpu.endpoint);
+  CHECK(back->remote_peers[0].trusted_network);
+  CHECK(back->remote_peers[0].call_timeout_ns == gpu.call_timeout_ns);
+  CHECK(back->remote_peers[0].max_inflight_bytes == gpu.max_inflight_bytes);
+  CHECK_FALSE(back->remote_peers[1].trusted_network);
+  CHECK(*fe::text::save_deployment(*back) == *text);
+
+  // Without peers nothing is written: existing documents keep their canonical form.
+  const fe::Result<std::string> plain = fe::text::save_deployment(fe::text::DeploymentDocument{});
+  REQUIRE(plain.ok());
+  CHECK(plain->find("remotePeers") == std::string::npos);
+  // A peer needs its endpoint; unknown fields are refused with their path.
+  const auto missing = fe::text::load_deployment(
+      R"({"schemaVersion": 1, "kind": "flowengine.deployment", "remotePeers": [{}]})");
+  CHECK(missing.status().message().find("$.remotePeers[0]") != std::string::npos);
+  CHECK(missing.status().message().find("\"endpoint\"") != std::string::npos);
+  const auto typo = fe::text::load_deployment(
+      R"({"schemaVersion": 1, "kind": "flowengine.deployment",
+          "remotePeers": [{"endpoint": "127.0.0.1:1", "trusted": true}]})");
+  CHECK(typo.status().message().find("$.remotePeers[0].trusted") != std::string::npos);
+}
+
 TEST_CASE("deployment and run-config documents round-trip") {
   fe::text::DeploymentDocument deployment;
   deployment.profile.name = "lab";

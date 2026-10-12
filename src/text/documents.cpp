@@ -691,6 +691,16 @@ void decode_deployment(Decoder& decoder, const JsonValue& document, DeploymentDo
     out.domains.push_back(std::move(domain));
   });
   out.default_domain_workers = in.unsigned_value<std::uint32_t>("defaultDomainWorkers", 0);
+  for_each_item(in, "remotePeers", [&](const JsonValue& item, const std::string& at) {
+    ObjectReader r(decoder, &item, at);
+    RemotePeerSpec peer;
+    peer.endpoint = r.required_string("endpoint");
+    peer.trusted_network = r.boolean("trustedNetwork", false);
+    peer.call_timeout_ns = r.int64("callTimeoutNs", 0, 0);
+    peer.max_inflight_bytes = r.unsigned_value<std::uint64_t>("maxInflightBytes", 0);
+    r.finish();
+    out.remote_peers.push_back(std::move(peer));
+  });
   in.finish();
 }
 
@@ -707,6 +717,20 @@ JsonValue encode_deployment(const DeploymentDocument& deployment, bool all) {
   }
   if (all || deployment.default_domain_workers != 0) {
     out.set("defaultDomainWorkers", JsonValue::unsigned_integer(deployment.default_domain_workers));
+  }
+  if (all || !deployment.remote_peers.empty()) {
+    JsonValue peers = JsonValue::array();
+    for (const RemotePeerSpec& peer : deployment.remote_peers) {
+      ObjectWriter p(all);
+      p.put("endpoint", JsonValue::string(peer.endpoint));
+      p.put_if("trustedNetwork", JsonValue::boolean(peer.trusted_network), peer.trusted_network);
+      p.put_if("callTimeoutNs", JsonValue::integer(peer.call_timeout_ns),
+               peer.call_timeout_ns != 0);
+      p.put_if("maxInflightBytes", JsonValue::unsigned_integer(peer.max_inflight_bytes),
+               peer.max_inflight_bytes != 0);
+      peers.push_back(p.take());
+    }
+    out.set("remotePeers", std::move(peers));
   }
   return out;
 }

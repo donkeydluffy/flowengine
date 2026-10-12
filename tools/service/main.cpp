@@ -38,6 +38,9 @@
 #ifdef FE_SERVICE_WITH_PLUGINS
 #include "flowengine/plugin_loader.h"
 #endif
+#ifdef FE_SERVICE_WITH_REMOTE
+#include "flowengine/remote_node.h"
+#endif
 
 namespace {
 
@@ -56,7 +59,8 @@ options:
   --port <n>                    port (default 8410; 0 = any free port)
   --allow-remote                allows a non-loopback --host; put a trusted gateway that
                                 terminates TLS in front of it (the service has no TLS)
-  --profile <deployment.json>   execution domains of the engine
+  --profile <deployment.json>   execution domains of the engine; its remote peers are
+                                connected at start and serve node types (FE_WITH_REMOTE)
   --plugin <library>            loads a dynamic plugin's node types (repeatable)
 
 On the first start an admin token is written to <dir>/tokens. Every request but GET
@@ -250,6 +254,38 @@ int run(int argc, char** argv) {
 #else
   if (!options->plugins.empty()) {
     return usage_error("--plugin: this build has no dynamic plugin support (FE_WITH_PLUGINS=OFF)");
+  }
+#endif
+  // The remote peers of --profile serve node types of the documents: connected first.
+  std::vector<fe::text::RemotePeerSpec> peers;
+  if (!options->profile.empty()) {
+    const fe::Result<fe::text::DeploymentDocument> profile = load_profile(options->profile);
+    if (profile.ok()) {
+      peers = profile->remote_peers;
+    }
+  }
+#ifdef FE_SERVICE_WITH_REMOTE
+  // Declared after the registry, like the plugin loader.
+  fe::RemoteNodeLoader remote_loader(registry);
+  for (const fe::text::RemotePeerSpec& peer : peers) {
+    fe::RemoteNodeOptions remote;
+    remote.trusted_network = peer.trusted_network;
+    remote.call_timeout_ns = peer.call_timeout_ns;
+    if (peer.max_inflight_bytes != 0) {
+      remote.max_inflight_bytes = static_cast<std::size_t>(peer.max_inflight_bytes);
+    }
+    const fe::Result<fe::RemotePeerInfo> connected = remote_loader.connect(peer.endpoint, remote);
+    if (!connected.ok()) {
+      std::cerr << "flowengine-service: " << options->profile << ": "
+                << connected.status().to_string() << "\n";
+      return kUsage;
+    }
+  }
+#else
+  if (!peers.empty()) {
+    return usage_error(
+        options->profile +
+        ": remote peers: this build has no remote node support (FE_WITH_REMOTE=OFF)");
   }
 #endif
   return serve(*options, registry);

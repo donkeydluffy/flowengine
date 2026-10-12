@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "kind": "flowengine.deployment",
+  "name": "remote",
+  "remotePeers": [{"endpoint": "192.0.2.1:7000"}]
+}

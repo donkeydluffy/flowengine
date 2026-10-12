@@ -59,8 +59,18 @@
 //                                   "avoidSmtSiblings": false, "preferSameLlc": false,
 //                                   "include": [], "exclude": []},
 //                          "onPlacementFailure": "DegradeToPrefer", "qos": "High"} ],
-//   "defaultDomainWorkers": 0 }
-//   Exact CPU numbers live only here (FR-CPU-006): graphs name domains, never CPUs.
+//   "defaultDomainWorkers": 0,
+//   "remotePeers": [ {"endpoint": "10.0.0.5:7000", "trustedNetwork": true,
+//                     "callTimeoutNs": 0, "maxInflightBytes": 0} ] }
+//   Exact CPU numbers live only here (FR-CPU-006): graphs name domains, never CPUs. Remote
+//   peers live here for the same reason (FR-REMOTE-006: the graph model has no transport
+//   concepts): a graph names node types, and the deployment says which remote host serves
+//   them. The program that loads the profile at start (flowengine --profile,
+//   flowengine-service --profile) connects each peer (flowengine/remote_node.h) and registers
+//   its node types before graphs are loaded; profiles published through the Control API do not
+//   connect peers. "remotePeers" is optional and was added in this release without a
+//   schemaVersion change: documents without it read as before, and an older release refuses a
+//   document that has it as an unknown field.
 //
 // Run config document: { ..., "kind": "flowengine.runconfig",
 //   "params": {"<node>": {"<param>": <value>}},
@@ -126,13 +136,23 @@ struct LoadOptions {
   JsonParseOptions json;
 };
 
+// A remote host whose node types a deployment uses (RemoteNodeLoader::connect() and the
+// RemoteNodeOptions of the same names; 0 keeps the option's default).
+struct RemotePeerSpec {
+  std::string endpoint;
+  bool trusted_network = false;
+  std::int64_t call_timeout_ns = 0;
+  std::uint64_t max_inflight_bytes = 0;
+};
+
 // A deployment profile with the execution domains it deploys onto (EngineOptions::domains
 // and default_domain_workers), which the static validation checks against the target's
-// capabilities (PRD §21.1).
+// capabilities (PRD §21.1), and the remote peers that serve some of its node types.
 struct DeploymentDocument {
   DeploymentProfile profile;
   std::vector<ExecutionDomainOptions> domains;
   std::uint32_t default_domain_workers = 0;
+  std::vector<RemotePeerSpec> remote_peers;
 };
 
 // The per-Run inputs of a Run Plan execution: the Run Config layer and the input packets
