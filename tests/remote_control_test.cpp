@@ -1,0 +1,168 @@
+// Remote peers through the Control API (C3): a deployment profile published or deployed
+// through the Control API connects its remotePeers as `--profile` does
+// (ControlOptions::connect_remote_peers), with the permission checks and audit records of
+// deployments; the compile report shows the remote boundary. The test plugin is served by
+// flowengine-remote-host on the loopback interface (FE_REMOTE_HOST_PATH).
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "flowengine/control/commands.h"
+#include "flowengine/control/control.h"
+#include "flowengine/engine.h"
+#include "flowengine/node_registry.h"
+#include "flowengine/remote_node.h"
+#include "flowengine/status.h"
+#include "flowengine/text/documents.h"
+#include "flowengine/text/json.h"
+
+#include "control_support.h"
+#include "doctest/doctest.h"
+#include "engine_support.h"
+#include "remote_support.h"
+
+namespace {
+
+using fe::control::AuditClass;
+using fe::control::AuditRecord;
+using fe::control::Role;
+using fe::text::DocumentKind;
+using fe_test::as;
+using fe_test::kAdmin;
+
+// What flowengine and flowengine-service do: connect peers not connected yet.
+fe::Status connect_specs(fe::RemoteNodeLoader& loader,
+                         const std::vector<fe::text::RemotePeerSpec>& peers) {
+  for (const fe::text::RemotePeerSpec& peer : peers) {
+    if (loader.info(peer.endpoint).ok()) {
+      continue;
+    }
+    fe::RemoteNodeOptions options;
+    options.trusted_network = peer.trusted_network;
+    options.max_bandwidth_bytes_per_s = peer.max_bandwidth_bytes_per_s;
+    const auto connected = loader.connect(peer.endpoint, options);
+    if (!connected.ok()) {
+      return connected.status();
+    }
+  }
+  return {};
+}
+
+std::vector<AuditRecord> audit_of(fe::control::ControlPlane& plane, const std::string& action) {
+  const auto records = plane.audit(kAdmin, 0, 10'000);
+  REQUIRE(records.ok());
+  std::vector<AuditRecord> out;
+  std::copy_if(records->begin(), records->end(), std::back_inserter(out),
+               [&](const AuditRecord& r) { return r.action == action; });
+  return out;
+}
+
+std::string lab_profile(const std::string& endpoint) {
+  return R"({"schemaVersion": 1, "kind": "flowengine.deployment", "name": "lab",
+             "remotePeers": [{"endpoint": ")" +
+         endpoint + R"("}]})";
+}
+
+constexpr const char* kRemoteGraph = R"({
+  "schemaVersion": 1, "kind": "flowengine.graph", "name": "remote",
+  "nodes": [ {"id": "source", "type": "c.source"}, {"id": "forward", "type": "fe.test.forward"} ],
+  "edges": [ {"from": "source.out", "to": "forward.in"} ],
+  "outputs": [ {"name": "out", "from": "forward.out"} ]
+})";
+
+}  // namespace
+
+TEST_CASE("A profile published and deployed through the Control API connects its remote peers") {
+  // Two sessions: the disconnect below may still be ending on the host when the deployment
+  // connects again.
+  fe_test::RemoteHost host({"--max-concurrent-sessions", "2"});
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  fe::RemoteNodeLoader loader(registry);
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.connect_remote_peers = [&loader](const std::vector<fe::text::RemotePeerSpec>& peers) {
+    return connect_specs(loader, peers);
+  };
+  auto plane = fe_test::make_control(std::move(options));
+
+  // Publishing the profile connects its peer: its node types become available to graphs.
+  REQUIRE(
+      plane->put_draft(kAdmin, DocumentKind::Deployment, "lab", lab_profile(host.endpoint())).ok());
+  CHECK_FALSE(registry.contains("fe.test.forward"));
+  const auto profile = plane->publish(kAdmin, DocumentKind::Deployment, "lab");
+  INFO(profile.status().to_string());
+  REQUIRE(profile.ok());
+  CHECK(registry.contains("fe.test.forward"));
+  CHECK(registry.origin("fe.test.forward")->hosting == fe::NodeHosting::RemoteHost);
+  const auto published = audit_of(*plane, "documents.publish");
+  REQUIRE_FALSE(published.empty());
+  CHECK(published.back().detail.find("remote peers " + host.endpoint()) != std::string::npos);
+
+  REQUIRE(plane->put_draft(kAdmin, DocumentKind::Graph, "remote", kRemoteGraph).ok());
+  REQUIRE(plane->publish(kAdmin, DocumentKind::Graph, "remote").ok());
+
+  // The compile report shows the remote boundary of the draft with the profile.
+  const auto report = fe::control::dispatch(
+      *plane, as(Role::ReadOnly), "documents.report",
+      *fe::text::parse_json(R"({"kind": "graph", "name": "remote", "profile": "lab"})"));
+  INFO(report.status().to_string());
+  REQUIRE(report.ok());
+  const fe::text::JsonValue& graph = report->find("graphs")->items().at(0);
+  REQUIRE(graph.find("boundaries")->size() == 1);
+  const fe::text::JsonValue& boundary = graph.find("boundaries")->items()[0];
+  CHECK(boundary.find("node")->as_string() == "forward");
+  CHECK(boundary.find("hosting")->as_string() == "remote");
+  CHECK(boundary.find("location")->as_string() == host.endpoint());
+  CHECK(boundary.find("network")->as_string() == "loopback");
+
+  // Deploying needs the publish permission: refused before anything connects, and audited.
+  fe::control::DeployRequest request;
+  request.graph = "remote";
+  request.profile = "lab";
+  const auto refused = plane->deploy(as(Role::Operate), request);
+  CHECK(refused.status().code() == fe::StatusCode::PermissionDenied);
+  const auto denied = audit_of(*plane, "deployments.create");
+  REQUIRE(denied.size() == 1);
+  CHECK(denied[0].audit_class == AuditClass::Access);
+  CHECK(denied[0].outcome == fe::StatusCode::PermissionDenied);
+
+  // A peer that went away is connected again by the deployment; the graph runs.
+  REQUIRE(loader.disconnect(host.endpoint()).ok());
+  CHECK_FALSE(registry.contains("fe.test.forward"));
+  const auto deployed = plane->deploy(as(Role::Publish), request);
+  INFO(deployed.status().to_string());
+  REQUIRE(deployed.ok());
+  const auto created = audit_of(*plane, "deployments.create");
+  REQUIRE(created.size() == 2);
+  CHECK(created[1].audit_class == AuditClass::Publish);
+  CHECK(created[1].outcome == fe::StatusCode::Ok);
+  CHECK(created[1].detail.find("remote peers " + host.endpoint()) != std::string::npos);
+  REQUIRE(plane->start(kAdmin, *deployed, fe::RunMode::ContinuousStream).ok());
+  REQUIRE(fe_test::eventually([&] {
+    const auto info = plane->deployment(kAdmin, *deployed);
+    const auto out = info->outputs.find("out");
+    return out != info->outputs.end() && out->second >= 5;
+  }));
+  fe::StopRequest stop;
+  stop.mode = fe::StopMode::Immediate;
+  REQUIRE(plane->stop(kAdmin, *deployed, stop).ok());
+  REQUIRE(plane->undeploy(kAdmin, *deployed).ok());
+}
+
+TEST_CASE("A profile with remote peers needs a program that can connect them") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  auto plane = fe_test::make_control(fe_test::control_options(registry));
+  REQUIRE(
+      plane->put_draft(kAdmin, DocumentKind::Deployment, "lab", lab_profile("127.0.0.1:7")).ok());
+  const auto published = plane->publish(kAdmin, DocumentKind::Deployment, "lab");
+  CHECK(published.status().code() == fe::StatusCode::FailedPrecondition);
+  CHECK(published.status().message().find("cannot connect them") != std::string::npos);
+  const auto records = audit_of(*plane, "documents.publish");
+  REQUIRE(records.size() == 1);
+  CHECK(records[0].outcome == fe::StatusCode::FailedPrecondition);
+  CHECK(records[0].detail.find("remote peers 127.0.0.1:7") != std::string::npos);
+}

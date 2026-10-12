@@ -443,11 +443,16 @@ Status Server::dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& 
                                          std::to_string(arguments_.max_sessions) +
                                          " session(s) (--max-sessions) and serves no new one"};
   }
-  if (slots_.size() >= arguments_.max_concurrent) {
-    std::string peers;
-    for (const Slot& slot : slots_) {
+  // Sessions that ended count no more, while their plugin code returns.
+  std::string peers;
+  std::size_t live = 0;
+  for (const Slot& slot : slots_) {
+    if (!slot.session->ended()) {
       peers += (peers.empty() ? "" : ", ") + slot.peer;
+      ++live;
     }
+  }
+  if (live >= arguments_.max_concurrent) {
     return {StatusCode::Unavailable,
             "the remote host serves at most " + std::to_string(arguments_.max_concurrent) +
                 " engine session(s) at once (--max-concurrent-sessions), all in use (" + peers +

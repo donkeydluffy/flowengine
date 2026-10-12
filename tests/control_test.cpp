@@ -140,6 +140,7 @@ TEST_CASE("Every command is allowed or denied per role, and denials are audited"
       {"documents.get", Permission::Read},
       {"documents.put", Permission::Publish},
       {"documents.validate", Permission::Read},
+      {"documents.report", Permission::Read},
       {"documents.publish", Permission::Publish},
       {"documents.rollback", Permission::Publish},
       {"documents.diff", Permission::Read},

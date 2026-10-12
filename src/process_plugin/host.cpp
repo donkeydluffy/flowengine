@@ -168,6 +168,7 @@ class Host {
   void finish(int code) noexcept;
   // Remote: RemoteSession::resume().
   Status resume(std::unique_ptr<Channel>& control, const Hello& hello);
+  bool ended() const noexcept { return ended_.load(); }
 
  private:
   class ForwardingSink;
@@ -1549,6 +1550,10 @@ Status RemoteSession::resume(std::unique_ptr<Channel>& control, const Hello& hel
 
 void RemoteSession::end() noexcept {
   host_->finish(kSessionLost);
+}
+
+bool RemoteSession::ended() const noexcept {
+  return host_->ended();
 }
 
 int run_plugin_host(int argc, char** argv) {

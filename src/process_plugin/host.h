@@ -106,6 +106,8 @@ class RemoteSession {
   Status resume(std::unique_ptr<Channel>& control, const Hello& hello);
   // Ends the session (the host is stopping).
   void end() noexcept;
+  // The session ended (its plugin code may still be returning).
+  bool ended() const noexcept;
 
  private:
   std::unique_ptr<Host> host_;

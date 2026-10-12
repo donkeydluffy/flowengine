@@ -369,10 +369,21 @@ Result<JsonValue> documents_put(ControlPlane& plane, const Principal& caller, Ar
 Result<JsonValue> documents_validate(ControlPlane& plane, const Principal& caller, Args& args) {
   const text::DocumentKind kind = args.kind();
   const std::string name = args.string("name", true);
+  const std::string profile = args.string("profile", false);
   FE_RETURN_IF_ERROR(args.finish());
   FE_ASSIGN_OR_RETURN(const text::ValidationReport report,
-                      plane.validate_draft(caller, kind, name));
+                      plane.validate_draft(caller, kind, name, profile));
   return text::diagnostics_to_json(report);
+}
+
+Result<JsonValue> documents_report(ControlPlane& plane, const Principal& caller, Args& args) {
+  const text::DocumentKind kind = args.kind();
+  const std::string name = args.string("name", true);
+  const std::string profile = args.string("profile", false);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const text::CompileReport report,
+                      plane.report_draft(caller, kind, name, profile));
+  return text::report_to_json(report);
 }
 
 Result<JsonValue> documents_publish(ControlPlane& plane, const Principal& caller, Args& args) {
@@ -700,6 +711,8 @@ const std::vector<Command>& command_table() {
       {{"documents.get", P::Read, "a revision or the draft of a document"}, documents_get},
       {{"documents.put", P::Publish, "saves a draft"}, documents_put},
       {{"documents.validate", P::Read, "static validation of a draft"}, documents_validate},
+      {{"documents.report", P::Read, "compile report of a draft (boundaries, copies, budgets)"},
+       documents_report},
       {{"documents.publish", P::Publish, "publishes the draft as the next revision"},
        documents_publish},
       {{"documents.rollback", P::Publish, "makes an earlier revision current"}, documents_rollback},

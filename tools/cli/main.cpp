@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -644,15 +645,20 @@ fe::SecretResolver environment_secrets() {
   };
 }
 
+// Connects the remote peers of a profile (ControlOptions::connect_remote_peers); empty
+// without remote node support.
+using PeerConnector = std::function<fe::Status(const std::vector<text::RemotePeerSpec>&)>;
+
 // A control plane on the reference nodes (and loaded plugins), with the execution domains
 // of --profile and secrets from the environment. `repository` keeps documents and the
 // audit log (<repository>/audit.jsonl) across invocations; empty = in memory.
 fe::Result<std::unique_ptr<fe::control::ControlPlane>> create_control(
     const fe::NodeRegistry& registry, const Inputs& inputs, const std::string& repository,
-    text::FileReader read_file) {
+    text::FileReader read_file, const PeerConnector& peers) {
   fe::control::ControlOptions options;
   options.registry = &registry;
   options.read_file = std::move(read_file);
+  options.connect_remote_peers = peers;
   options.engine.secret_resolver = environment_secrets();
   if (inputs.deployment.has_value()) {
     options.engine.domains = inputs.deployment->domains;
@@ -761,7 +767,7 @@ class RunRecording {
   std::optional<fe::control::RecordingRequest> request_;
 };
 
-int cmd_run(const Args& args, const fe::NodeRegistry& registry) {
+int cmd_run(const Args& args, const fe::NodeRegistry& registry, const PeerConnector& peers) {
   std::string error;
   const std::optional<Document> document = read_document(args, 1, error);
   if (!document.has_value()) {
@@ -785,7 +791,7 @@ int cmd_run(const Args& args, const fe::NodeRegistry& registry) {
     return *code;
   }
   fe::Result<std::unique_ptr<fe::control::ControlPlane>> control =
-      create_control(registry, *inputs, {}, reader_for(document->path));
+      create_control(registry, *inputs, {}, reader_for(document->path), peers);
   if (!control.ok()) {
     std::cerr << "engine: " << text::printable(control.status().to_string()) << "\n";
     return kFailed;
@@ -921,7 +927,7 @@ bool run_step(fe::control::ControlPlane& control, const text::JsonValue& step,
   return outcome == (expect != nullptr && expect->is_string() ? expect->as_string() : "Ok");
 }
 
-int cmd_control(const Args& args, const fe::NodeRegistry& registry) {
+int cmd_control(const Args& args, const fe::NodeRegistry& registry, const PeerConnector& peers) {
   const std::string script = args.option("--script");
   if (script.empty() == (args.positional.size() != 1)) {
     return usage_error("'control' takes one command or --script <steps.json>");
@@ -936,7 +942,7 @@ int cmd_control(const Args& args, const fe::NodeRegistry& registry) {
     return input_error(error);
   }
   fe::Result<std::unique_ptr<fe::control::ControlPlane>> control = create_control(
-      registry, *inputs, args.option("--repo"), reader_for(fs::current_path() / "."));
+      registry, *inputs, args.option("--repo"), reader_for(fs::current_path() / "."), peers);
   if (!control.ok()) {
     return input_error("control: " + control.status().to_string());
   }
@@ -1624,9 +1630,14 @@ std::vector<text::RemotePeerSpec> profile_peers(const Args& args) {
 }
 
 #ifdef FE_CLI_WITH_REMOTE
-// Connects the remote peers of --profile; kOk or the exit code.
-int connect_peers(const Args& args, fe::RemoteNodeLoader* loader) {
-  for (const text::RemotePeerSpec& peer : profile_peers(args)) {
+// Connects `peers` that are not connected yet (--profile, and profiles the Control API
+// publishes or deploys).
+fe::Status connect_specs(fe::RemoteNodeLoader& loader,
+                         const std::vector<text::RemotePeerSpec>& peers) {
+  for (const text::RemotePeerSpec& peer : peers) {
+    if (loader.info(peer.endpoint).ok()) {
+      continue;
+    }
     fe::RemoteNodeOptions options;
     options.trusted_network = peer.trusted_network;
     options.call_timeout_ns = peer.call_timeout_ns;
@@ -1634,10 +1645,19 @@ int connect_peers(const Args& args, fe::RemoteNodeLoader* loader) {
       options.max_inflight_bytes = static_cast<std::size_t>(peer.max_inflight_bytes);
     }
     options.max_bandwidth_bytes_per_s = peer.max_bandwidth_bytes_per_s;
-    const fe::Result<fe::RemotePeerInfo> connected = loader->connect(peer.endpoint, options);
+    const fe::Result<fe::RemotePeerInfo> connected = loader.connect(peer.endpoint, options);
     if (!connected.ok()) {
-      return input_error(args.option("--profile") + ": " + connected.status().to_string());
+      return connected.status();
     }
+  }
+  return {};
+}
+
+// Connects the remote peers of --profile; kOk or the exit code.
+int connect_peers(const Args& args, fe::RemoteNodeLoader* loader) {
+  const fe::Status connected = connect_specs(*loader, profile_peers(args));
+  if (!connected.ok()) {
+    return input_error(args.option("--profile") + ": " + connected.to_string());
   }
   return kOk;
 }
@@ -1766,12 +1786,16 @@ int run(int argc, char** argv) {
   // document is loaded. Declared after the registry, like the plugin loaders.
 #ifdef FE_CLI_WITH_REMOTE
   fe::RemoteNodeLoader remote_loader(registry);
-  const int peers = connect_peers(*args, &remote_loader);
+  const int connected = connect_peers(*args, &remote_loader);
+  const PeerConnector peers = [&remote_loader](const std::vector<text::RemotePeerSpec>& specs) {
+    return connect_specs(remote_loader, specs);
+  };
 #else
-  const int peers = connect_peers(*args);
+  const int connected = connect_peers(*args);
+  const PeerConnector peers;
 #endif
-  if (peers != kOk) {
-    return peers;
+  if (connected != kOk) {
+    return connected;
   }
   if (command == "validate") {
     return cmd_validate(*args, registry);
@@ -1783,13 +1807,13 @@ int run(int argc, char** argv) {
     return cmd_diff(*args, registry);
   }
   if (command == "run") {
-    return cmd_run(*args, registry);
+    return cmd_run(*args, registry, peers);
   }
   if (command == "types") {
     return cmd_types(*args, registry);
   }
   if (command == "control") {
-    return cmd_control(*args, registry);
+    return cmd_control(*args, registry, peers);
   }
 #ifdef FE_CLI_RECORDING
   if (command == "recording") {

@@ -344,6 +344,24 @@ RecordingInfo ControlCore::recording_info() const {
   return last_recording_;
 }
 
+Status ControlCore::connect_peers(const text::DeploymentDocument& profile,
+                                  std::string& detail) const {
+  if (profile.remote_peers.empty()) {
+    return {};
+  }
+  std::string endpoints;
+  for (const text::RemotePeerSpec& peer : profile.remote_peers) {
+    endpoints += (endpoints.empty() ? "" : ", ") + peer.endpoint;
+  }
+  detail += "; remote peers " + endpoints;
+  if (!options_.connect_remote_peers) {
+    return failed_precondition_error(
+        "the profile lists remote peers (" + endpoints +
+        "), but this program cannot connect them (no remote node support)");
+  }
+  return options_.connect_remote_peers(profile.remote_peers);
+}
+
 Result<text::DeploymentDocument> ControlCore::load_profile(const std::string& name) const {
   if (name.empty()) {
     return text::DeploymentDocument{};
@@ -486,10 +504,26 @@ Status ControlPlane::put_draft(const Principal& caller, text::DocumentKind kind,
 
 Result<text::ValidationReport> ControlPlane::validate_draft(const Principal& caller,
                                                             text::DocumentKind kind,
-                                                            const std::string& name) {
+                                                            const std::string& name,
+                                                            const std::string& profile) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "documents.validate"));
   FE_ASSIGN_OR_RETURN(const std::string draft, core_->repository_.get(kind, name, kDraft));
-  return text::validate_document(draft, core_->validation_options());
+  FE_ASSIGN_OR_RETURN(const text::DeploymentDocument deployment, core_->load_profile(profile));
+  text::ValidationOptions options = core_->validation_options();
+  options.deployment = profile.empty() ? nullptr : &deployment;
+  return text::validate_document(draft, options);
+}
+
+Result<text::CompileReport> ControlPlane::report_draft(const Principal& caller,
+                                                       text::DocumentKind kind,
+                                                       const std::string& name,
+                                                       const std::string& profile) {
+  FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "documents.report"));
+  FE_ASSIGN_OR_RETURN(const std::string draft, core_->repository_.get(kind, name, kDraft));
+  FE_ASSIGN_OR_RETURN(const text::DeploymentDocument deployment, core_->load_profile(profile));
+  text::ValidationOptions options = core_->validation_options();
+  options.deployment = profile.empty() ? nullptr : &deployment;
+  return text::compile_report(draft, options);
 }
 
 Result<std::uint64_t> ControlPlane::publish(const Principal& caller, text::DocumentKind kind,
@@ -500,14 +534,26 @@ Result<std::uint64_t> ControlPlane::publish(const Principal& caller, text::Docum
   Result<std::string> draft = core_->repository_.get(kind, name, kDraft);
   Result<std::string> canonical =
       draft.ok() ? core_->canonical(kind, *draft) : Result<std::string>(draft.status());
+  // A profile's remote peers serve node types the graphs it deploys use: connected before the
+  // profile is published, as --profile connects them before documents load.
+  std::string peers;
+  if (canonical.ok() && kind == text::DocumentKind::Deployment) {
+    const Result<text::DeploymentDocument> profile = text::load_deployment(*canonical);
+    const Status connected =
+        profile.ok() ? core_->connect_peers(*profile, peers) : profile.status();
+    if (!connected.ok()) {
+      canonical = connected;
+    }
+  }
   Result<std::uint64_t> revision =
       canonical.ok() ? core_->repository_.add_revision(kind, name, *canonical, caller.name)
                      : Result<std::uint64_t>(canonical.status());
   if (!revision.ok()) {
-    return core_->audit(caller, AuditClass::Publish, kAction, target, revision.status());
+    return core_->audit(caller, AuditClass::Publish, kAction, target, revision.status(),
+                        peers.empty() ? std::string() : peers.substr(2));
   }
   (void)core_->audit(caller, AuditClass::Publish, kAction, target, {},
-                     "revision " + std::to_string(*revision));
+                     "revision " + std::to_string(*revision) + peers);
   return revision;
 }
 
@@ -549,10 +595,18 @@ Result<std::uint64_t> ControlPlane::deploy(const Principal& caller, const Deploy
     return fail(json.status());
   }
   detail += "@" + std::to_string(deployment->graph_revision);
-  Result<GraphRevision> graph = text::load_graph(*json, core_->load_options());
+  // The profile's remote peers first: they serve node types of the graph.
   Result<text::DeploymentDocument> profile = core_->load_profile(request.profile);
+  if (!profile.ok()) {
+    return fail(profile.status());
+  }
+  const Status connected = core_->connect_peers(*profile, detail);
+  if (!connected.ok()) {
+    return fail(connected);
+  }
+  Result<GraphRevision> graph = text::load_graph(*json, core_->load_options());
   Result<text::RunConfigDocument> run_config = core_->load_run_config(request.run_config);
-  for (const Status* status : {&graph.status(), &profile.status(), &run_config.status()}) {
+  for (const Status* status : {&graph.status(), &run_config.status()}) {
     if (!status->ok()) {
       return fail(*status);
     }
@@ -776,13 +830,21 @@ Result<std::uint64_t> ControlPlane::start_run(const Principal& caller,
     return fail(json.status());
   }
   detail += "@" + std::to_string(revision);
-  Result<RunPlan> plan = text::load_run_plan(*json, core_->load_options());
+  // The profile's remote peers first: they serve node types of the plan's graphs.
   Result<text::DeploymentDocument> profile = core_->load_profile(request.profile);
+  if (!profile.ok()) {
+    return fail(profile.status());
+  }
+  const Status connected = core_->connect_peers(*profile, detail);
+  if (!connected.ok()) {
+    return fail(connected);
+  }
+  Result<RunPlan> plan = text::load_run_plan(*json, core_->load_options());
   Result<text::RunConfigDocument> run_config =
       request.run_config_document.has_value()
           ? Result<text::RunConfigDocument>(*request.run_config_document)
           : core_->load_run_config(request.run_config);
-  for (const Status* status : {&plan.status(), &profile.status(), &run_config.status()}) {
+  for (const Status* status : {&plan.status(), &run_config.status()}) {
     if (!status->ok()) {
       return fail(*status);
     }

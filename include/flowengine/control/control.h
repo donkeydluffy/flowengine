@@ -55,6 +55,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -308,6 +309,14 @@ struct ControlOptions {
   // Resolves {"file": ...} graph references of Run Plan drafts that name no graph of the
   // repository (a reference "x.json" or "x" names the current revision of graph "x").
   text::FileReader read_file;
+  // Connects the remote peers of a deployment profile (flowengine/remote_node.h) so that the
+  // node types they serve are registered in `registry`; peers connected already stay as they
+  // are. Set by the programs that link fe_remote (flowengine, flowengine-service), as their
+  // --profile does. Called when a deployment document is published and when a profile is
+  // deployed or used for a Run, before any graph is loaded; its failure fails that call (and
+  // is audited with it). Empty: a profile with remotePeers fails there with
+  // FailedPrecondition.
+  std::function<Status(const std::vector<text::RemotePeerSpec>& peers)> connect_remote_peers;
   // Log records, audit records and finished Runs kept in memory.
   std::size_t log_history = 1000;
   std::size_t audit_history = 1000;
@@ -345,11 +354,20 @@ class ControlPlane {
   // need not be valid otherwise.
   Status put_draft(const Principal& caller, text::DocumentKind kind, const std::string& name,
                    const std::string& json);
-  // Static validation of the draft (text/validation.h).
+  // Static validation of the draft (text/validation.h), with the current revision of
+  // deployment profile `profile` when it is not empty (its parameters, domains and remote
+  // peers are checked against the graphs).
   Result<text::ValidationReport> validate_draft(const Principal& caller, text::DocumentKind kind,
-                                                const std::string& name);
+                                                const std::string& name,
+                                                const std::string& profile = {});
+  // Compile report of the draft (text/validation.h; execution boundaries, copies, budgets,
+  // bandwidth), with `profile` as for validate_draft().
+  Result<text::CompileReport> report_draft(const Principal& caller, text::DocumentKind kind,
+                                           const std::string& name,
+                                           const std::string& profile = {});
   // Loads the draft through the builders and stores it as the next revision, which becomes
-  // current. The loader's error otherwise (InvalidArgument, NotFound, ...).
+  // current. The loader's error otherwise (InvalidArgument, NotFound, ...). A deployment
+  // document's remote peers are connected first (ControlOptions::connect_remote_peers).
   Result<std::uint64_t> publish(const Principal& caller, text::DocumentKind kind,
                                 const std::string& name);
   // Makes published revision `revision` current again.
@@ -364,6 +382,7 @@ class ControlPlane {
   // ---- Deployments (publish: deploy, undeploy; operate: run control, Operations;
   // configure: config transactions; read: the rest) ----
 
+  // Connects the profile's remote peers, then instantiates the graph with it.
   Result<std::uint64_t> deploy(const Principal& caller, const DeployRequest& request);
   // Stops its run (Abort) and destroys the instance.
   Status undeploy(const Principal& caller, std::uint64_t id);
