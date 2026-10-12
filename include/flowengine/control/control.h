@@ -268,6 +268,10 @@ struct Snapshot {
 struct EngineInfo {
   EngineCapabilities capabilities;
   std::vector<DomainMetrics> domains;
+  // This machine's CPUs as the process sees them (cpu_topology()).
+  CpuTopology topology;
+  // The node types documents may use (ControlOptions::registry), by type ID.
+  std::vector<NodeDescriptor> node_types;
 };
 
 // ---- Diagnostics ----

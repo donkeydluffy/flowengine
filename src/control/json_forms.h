@@ -7,7 +7,9 @@
 
 #include "flowengine/config.h"
 #include "flowengine/control/control.h"
+#include "flowengine/cpu.h"
 #include "flowengine/engine.h"
+#include "flowengine/node.h"
 #include "flowengine/operation.h"
 #include "flowengine/run_plan.h"
 #include "flowengine/text/json.h"
@@ -17,6 +19,9 @@ namespace fe::control::detail {
 text::JsonValue string_json(std::string_view text);
 text::JsonValue capabilities_json(const EngineCapabilities& capabilities);
 text::JsonValue domain_metrics_json(const DomainMetrics& domain);
+text::JsonValue topology_json(const CpuTopology& topology);
+// A node type as the graph editor needs it: ports, parameters and Input Groups.
+text::JsonValue node_type_json(const NodeDescriptor& descriptor);
 text::JsonValue node_metrics_json(const NodeMetrics& node);
 text::JsonValue edge_metrics_json(const EdgeMetrics& edge);
 text::JsonValue progress_json(const RunProgress& progress);

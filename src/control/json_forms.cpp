@@ -7,13 +7,17 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
+#include "flowengine/buffer.h"
 #include "flowengine/config.h"
 #include "flowengine/control/commands.h"
 #include "flowengine/control/control.h"
 #include "flowengine/cpu.h"
 #include "flowengine/engine.h"
 #include "flowengine/graph.h"
+#include "flowengine/input_group.h"
+#include "flowengine/node.h"
 #include "flowengine/operation.h"
 #include "flowengine/run_plan.h"
 #include "flowengine/text/documents.h"
@@ -125,6 +129,77 @@ JsonValue domain_metrics_json(const DomainMetrics& domain) {
   out.set("maxQueueLatencyNs", u64(domain.max_queue_latency_ns));
   out.set("maxExecLatencyNs", u64(domain.max_exec_latency_ns));
   out.set("cpu", cpu_metrics_json(domain.cpu));
+  return out;
+}
+
+JsonValue topology_json(const CpuTopology& topology) {
+  JsonValue cpus = JsonValue::array();
+  for (const LogicalCpu& cpu : topology.cpus) {
+    JsonValue item = JsonValue::object();
+    item.set("id", u64(cpu.id));
+    item.set("core", u64(cpu.core));
+    item.set("package", u64(cpu.package));
+    item.set("numaNode", i64(cpu.numa_node));
+    item.set("llc", i64(cpu.llc));
+    item.set("coreClass", string_json(core_class_name(cpu.core_class)));
+    item.set("allowed", JsonValue::boolean(cpu.allowed()));
+    cpus.push_back(std::move(item));
+  }
+  JsonValue out = JsonValue::object();
+  out.set("source", JsonValue::string(topology.source));
+  out.set("cpus", std::move(cpus));
+  out.set("notes", strings(topology.notes));
+  return out;
+}
+
+JsonValue node_type_json(const NodeDescriptor& descriptor) {
+  const auto ports = [](const std::vector<PortDescriptor>& list) {
+    JsonValue out = JsonValue::array();
+    for (const PortDescriptor& port : list) {
+      JsonValue item = JsonValue::object();
+      item.set("id", JsonValue::string(port.id));
+      item.set("dataType", JsonValue::string(port.data_type));
+      item.set("memoryDomain", string_json(memory_domain_name(port.memory_domain)));
+      item.set("required", JsonValue::boolean(port.required));
+      out.push_back(std::move(item));
+    }
+    return out;
+  };
+  JsonValue params = JsonValue::array();
+  for (const ParamSpec& spec : descriptor.params) {
+    JsonValue item = JsonValue::object();
+    item.set("id", JsonValue::string(spec.id));
+    item.set("type", string_json(param_type_name(spec.type)));
+    item.set("default", spec.default_value.has_value() && !spec.sensitive
+                            ? text::param_value_to_json(*spec.default_value)
+                            : JsonValue());
+    item.set("unit", JsonValue::string(spec.unit));
+    item.set("updateMode", string_json(update_mode_name(spec.update_mode)));
+    item.set("sensitive", JsonValue::boolean(spec.sensitive));
+    item.set("enumValues", strings(spec.enum_values));
+    params.push_back(std::move(item));
+  }
+  JsonValue groups = JsonValue::array();
+  for (const InputGroupDescriptor& group : descriptor.input_groups) {
+    JsonValue item = JsonValue::object();
+    item.set("id", JsonValue::string(group.id));
+    item.set("ports", strings(group.ports));
+    JsonValue matchers = JsonValue::array();
+    for (const MatcherKind kind : group.matchers) {
+      matchers.push_back(string_json(matcher_kind_name(kind)));
+    }
+    item.set("matchers", std::move(matchers));
+    item.set("matcher", string_json(matcher_kind_name(group.defaults.matcher)));
+    groups.push_back(std::move(item));
+  }
+  JsonValue out = JsonValue::object();
+  out.set("type", JsonValue::string(descriptor.type_id));
+  out.set("displayName", JsonValue::string(descriptor.display_name));
+  out.set("version", JsonValue::string(descriptor.version.to_string()));
+  out.set("inputs", ports(descriptor.inputs));
+  out.set("outputs", ports(descriptor.outputs));
+  out.set("params", std::move(params));
+  out.set("inputGroups", std::move(groups));
   return out;
 }
 
