@@ -23,6 +23,7 @@
 #include "flowengine/text/documents.h"
 #include "flowengine/text/json.h"
 
+#include "internal/endpoint.h"
 #include "text/codec.h"
 #include "text/model.h"
 #include "text/tables.h"
@@ -207,6 +208,37 @@ class Checker {
     }
   }
 
+  // The remote peers of a deployment: endpoints that RemoteNodeLoader::connect() accepts,
+  // once each, and the loopback rule (FR-REMOTE-005): a non-loopback endpoint needs
+  // trustedNetwork.
+  void check_peers(const DeploymentDocument& deployment, std::string_view document) {
+    std::set<std::string, std::less<>> seen;
+    for (std::size_t i = 0; i < deployment.remote_peers.size(); ++i) {
+      const RemotePeerSpec& peer = deployment.remote_peers[i];
+      const std::string path = member_path(detail::index_path("$.remotePeers", i), "endpoint");
+      std::string host;
+      std::uint16_t port = 0;
+      const Status valid = fe::detail::split_endpoint(peer.endpoint, false, host, port);
+      if (!valid.ok()) {
+        error("remote.endpoint", path, valid.message(), document);
+        continue;
+      }
+      if (!seen.insert(peer.endpoint).second) {
+        error("remote.endpoint", path, "remote peer '" + peer.endpoint + "' is listed twice",
+              document);
+      }
+      if (!peer.trusted_network && !fe::detail::is_loopback_host(host)) {
+        error("remote.untrusted-endpoint", path,
+              "remote peer '" + peer.endpoint +
+                  "' is not a loopback address and trustedNetwork is false: the connection is "
+                  "not encrypted, so connecting refuses it; set trustedNetwork for a trusted "
+                  "network or a gateway (WireGuard), or connect through a loopback tunnel "
+                  "(stunnel, SSH)",
+              document);
+      }
+    }
+  }
+
   void check_plan(const PlanSpec& plan,
                   const std::map<std::string, GraphRevision, std::less<>>& graphs) {
     for (const auto& [path, status] : detail::plan_issues(plan, graphs)) {
@@ -246,10 +278,30 @@ class Checker {
     const NodeDescriptor& descriptor = *found;
     check_params(node, descriptor);
     check_node_domain(node, descriptor);
+    check_node_peer(node);
     if (descriptor.concurrency.model == ConcurrencyModel::GpuQueueBound) {
       add(Severity::Info, "platform.gpu-queue", member_path(node.path, "type"),
           "node '" + node.id +
               "' is GpuQueueBound; this release has no GPU queues and runs it as InstanceSerial");
+    }
+  }
+
+  // A node served by a remote peer needs that peer in the deployment it runs with: the
+  // deployment says where a type runs (FR-REMOTE-006), and the programs that deploy it connect
+  // its peers.
+  void check_node_peer(const NodeSpec& node) {
+    const DeploymentDocument* deployment = options_->deployment;
+    const Result<NodeOrigin> origin = registry_->origin(node.type);
+    if (deployment == nullptr || !origin.ok() || origin->hosting != NodeHosting::RemoteHost) {
+      return;
+    }
+    const bool declared =
+        std::any_of(deployment->remote_peers.begin(), deployment->remote_peers.end(),
+                    [&](const RemotePeerSpec& peer) { return peer.endpoint == origin->location; });
+    if (!declared) {
+      error("remote.endpoint-undeclared", member_path(node.path, "type"),
+            "node '" + node.id + "' (type '" + node.type + "') is served by remote peer '" +
+                origin->location + "', which the deployment does not list in remotePeers");
     }
   }
 
@@ -592,6 +644,7 @@ Validated validate(const JsonValue& document, const ValidationOptions& options) 
   out.report.kind = kind;
   if (options.deployment != nullptr) {
     checker.check_domains(*options.deployment, kDeploymentDocument);
+    checker.check_peers(*options.deployment, kDeploymentDocument);
   }
   switch (kind) {
     case DocumentKind::Graph:
@@ -607,6 +660,7 @@ Validated validate(const JsonValue& document, const ValidationOptions& options) 
         checker.decode_failure(decoder);
       } else {
         checker.check_domains(deployment, {});
+        checker.check_peers(deployment, {});
       }
       break;
     }

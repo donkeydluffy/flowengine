@@ -1633,6 +1633,7 @@ int connect_peers(const Args& args, fe::RemoteNodeLoader* loader) {
     if (peer.max_inflight_bytes != 0) {
       options.max_inflight_bytes = static_cast<std::size_t>(peer.max_inflight_bytes);
     }
+    options.max_bandwidth_bytes_per_s = peer.max_bandwidth_bytes_per_s;
     const fe::Result<fe::RemotePeerInfo> connected = loader->connect(peer.endpoint, options);
     if (!connected.ok()) {
       return input_error(args.option("--profile") + ": " + connected.status().to_string());

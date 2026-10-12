@@ -698,6 +698,7 @@ void decode_deployment(Decoder& decoder, const JsonValue& document, DeploymentDo
     peer.trusted_network = r.boolean("trustedNetwork", false);
     peer.call_timeout_ns = r.int64("callTimeoutNs", 0, 0);
     peer.max_inflight_bytes = r.unsigned_value<std::uint64_t>("maxInflightBytes", 0);
+    peer.max_bandwidth_bytes_per_s = r.unsigned_value<std::uint64_t>("maxBandwidthBytesPerS", 0);
     r.finish();
     out.remote_peers.push_back(std::move(peer));
   });
@@ -728,6 +729,8 @@ JsonValue encode_deployment(const DeploymentDocument& deployment, bool all) {
                peer.call_timeout_ns != 0);
       p.put_if("maxInflightBytes", JsonValue::unsigned_integer(peer.max_inflight_bytes),
                peer.max_inflight_bytes != 0);
+      p.put_if("maxBandwidthBytesPerS", JsonValue::unsigned_integer(peer.max_bandwidth_bytes_per_s),
+               peer.max_bandwidth_bytes_per_s != 0);
       peers.push_back(p.take());
     }
     out.set("remotePeers", std::move(peers));

@@ -15,11 +15,13 @@
 #include "flowengine/engine.h"
 #include "flowengine/graph.h"
 #include "flowengine/node.h"
+#include "flowengine/node_registry.h"
 #include "flowengine/run_plan.h"
 #include "flowengine/text/documents.h"
 #include "flowengine/text/json.h"
 #include "flowengine/text/validation.h"
 
+#include "internal/endpoint.h"
 #include "text/tables.h"
 #include "text/validate_internal.h"
 
@@ -63,6 +65,7 @@ class GraphReporter {
     report.edges = graph_->edges().size();
     for (const GraphNode& node : graph_->nodes()) {
       place(node, report);
+      boundary(node, report);
     }
     copies(report);
     budgets(report);
@@ -109,6 +112,94 @@ class GraphReporter {
       return 0;
     }
     return default_domain_workers(options_->deployment->default_domain_workers);
+  }
+
+  const NodeRegistry& registry() const {
+    return options_->registry != nullptr ? *options_->registry : NodeRegistry::global();
+  }
+
+  const RemotePeerSpec* find_peer(std::string_view endpoint) const {
+    if (options_->deployment == nullptr) {
+      return nullptr;
+    }
+    for (const RemotePeerSpec& peer : options_->deployment->remote_peers) {
+      if (peer.endpoint == endpoint) {
+        return &peer;
+      }
+    }
+    return nullptr;
+  }
+
+  // The edges and graph ports whose packets reach or leave `node`.
+  std::vector<std::string> crossings(const GraphNode& node) const {
+    std::vector<std::string> out;
+    for (const GraphPortBinding& input : graph_->inputs()) {
+      if (input.node == node.id) {
+        out.push_back("input:" + input.name);
+      }
+    }
+    for (const GraphEdge& edge : graph_->edges()) {
+      if (edge.from.node == node.id || edge.to.node == node.id) {
+        out.push_back(edge.id);
+      }
+    }
+    for (const GraphPortBinding& output : graph_->outputs()) {
+      if (output.node == node.id) {
+        out.push_back("output:" + output.name);
+      }
+    }
+    return out;
+  }
+
+  // A node served by a plugin or a host: its boundaries (FR-PLUGIN-003), the edges that cross
+  // them (serialized and copied) and the expected bandwidth across.
+  void boundary(const GraphNode& node, GraphReport& report) const {
+    const Result<NodeOrigin> origin = registry().origin(node.type_id);
+    if (!origin.ok() || origin->hosting == NodeHosting::InProcess) {
+      return;
+    }
+    ReportBoundary b;
+    b.node = node.id;
+    b.type = node.type_id;
+    b.hosting = origin->hosting;
+    b.location = origin->location;
+    if (origin->hosting == NodeHosting::Plugin) {
+      b.crosses = {"trust"};
+      b.bandwidth = "in the engine's process: packets are shared, not copied";
+      report.boundaries.push_back(std::move(b));
+      return;
+    }
+    const bool remote = origin->hosting == NodeHosting::RemoteHost;
+    b.crosses = remote ? std::vector<std::string>{"process", "network", "serialization", "trust"}
+                       : std::vector<std::string>{"process", "serialization", "trust"};
+    if (remote) {
+      std::string host;
+      std::uint16_t port = 0;
+      const bool loopback = fe::detail::split_endpoint(origin->location, false, host, port).ok() &&
+                            fe::detail::is_loopback_host(host);
+      b.network = loopback ? "loopback" : "trusted network";
+    }
+    b.crossings = crossings(node);
+    const RemotePeerSpec* peer = remote ? find_peer(origin->location) : nullptr;
+    if (peer != nullptr && peer->max_bandwidth_bytes_per_s != 0) {
+      b.bandwidth_bytes_per_s = peer->max_bandwidth_bytes_per_s;
+      b.bandwidth = "at most " + std::to_string(peer->max_bandwidth_bytes_per_s) +
+                    " bytes/s each way (the deployment's maxBandwidthBytesPerS for peer '" +
+                    origin->location + "')";
+    } else {
+      b.bandwidth = remote ? "unknown (no declared rate: set maxBandwidthBytesPerS for the peer)"
+                           : "unknown (no declared rate; local IPC)";
+    }
+    const std::string where = remote ? "remote host '" + origin->location + "'"
+                                     : "plugin host for '" + origin->location + "'";
+    for (const std::string& crossing : b.crossings) {
+      report.copies.push_back(
+          {"serialization", crossing,
+           "packets to or from node '" + node.id + "' on " + where +
+               " are serialized (header, metadata) and their payloads copied in chunks "
+               "(CopyReason::Ipc)"});
+    }
+    report.boundaries.push_back(std::move(b));
   }
 
   static void place(const GraphNode& node, GraphReport& report) {
@@ -289,7 +380,25 @@ void format_graph(const GraphReport& g, std::string& out) {
     out += " (phases: " + phases_text(g.phases) + ")";
   }
   out += ": " + std::to_string(g.nodes) + " nodes, " + std::to_string(g.edges) + " edges\n";
-  out += "  execution boundaries: none (every node runs in-process)\n";
+  out += "  execution boundaries:" +
+         std::string(g.boundaries.empty() ? " none (every node runs in-process)\n" : "\n");
+  for (const ReportBoundary& b : g.boundaries) {
+    std::string crosses;
+    for (const std::string& c : b.crosses) {
+      crosses += (crosses.empty() ? "" : ", ") + c;
+    }
+    out += "    " + printable(b.node) + " (" + printable(b.type) + ") " +
+           std::string(node_hosting_name(b.hosting)) + " " + printable(b.location) +
+           (b.network.empty() ? std::string() : " [" + b.network + "]") + ": " + crosses;
+    if (!b.crossings.empty()) {
+      std::string edges;
+      for (const std::string& c : b.crossings) {
+        edges += (edges.empty() ? "" : ", ") + printable(c);
+      }
+      out += "; crossed by " + edges;
+    }
+    out += "\n";
+  }
   out += "  placement:\n";
   for (const ReportPlacement& p : g.placements) {
     out += "    " + printable(p.node) + " (" + printable(p.type) + ") on " + printable(p.domain) +
@@ -326,7 +435,17 @@ void format_graph(const GraphReport& g, std::string& out) {
   for (const std::string& c : g.domain_conflicts) {
     out += "    " + printable(c) + "\n";
   }
-  out += "  remote bandwidth: none (no remote nodes in this release)\n";
+  bool remote = false;
+  for (const ReportBoundary& b : g.boundaries) {
+    if (b.hosting == NodeHosting::RemoteHost) {
+      out += std::string(remote ? "" : "  remote bandwidth:\n") + "    " + printable(b.node) +
+             " at " + printable(b.location) + ": " + printable(b.bandwidth) + "\n";
+      remote = true;
+    }
+  }
+  if (!remote) {
+    out += "  remote bandwidth: none (no remote nodes)\n";
+  }
   out +=
       "  non-hot-updatable parameters:" + std::string(g.non_hot_params.empty() ? " none\n" : "\n");
   for (const ReportParam& p : g.non_hot_params) {
@@ -356,7 +475,38 @@ JsonValue graph_json(const GraphReport& g) {
   out.set("phases", std::move(phases));
   out.set("nodes", num(g.nodes));
   out.set("edges", num(g.edges));
-  out.set("processBoundaries", JsonValue::array());
+  JsonValue boundaries = JsonValue::array();
+  JsonValue bandwidth = JsonValue::array();
+  for (const ReportBoundary& b : g.boundaries) {
+    JsonValue item = JsonValue::object();
+    item.set("node", str(b.node));
+    item.set("type", str(b.type));
+    item.set("hosting", str(node_hosting_name(b.hosting)));
+    item.set("location", str(b.location));
+    JsonValue crosses = JsonValue::array();
+    for (const std::string& c : b.crosses) {
+      crosses.push_back(str(c));
+    }
+    item.set("crosses", std::move(crosses));
+    item.set("network", str(b.network));
+    JsonValue crossings = JsonValue::array();
+    for (const std::string& c : b.crossings) {
+      crossings.push_back(str(c));
+    }
+    item.set("crossings", std::move(crossings));
+    item.set("bandwidthBytesPerSecond", JsonValue::unsigned_integer(b.bandwidth_bytes_per_s));
+    item.set("bandwidth", str(b.bandwidth));
+    if (b.hosting == NodeHosting::RemoteHost) {
+      JsonValue rate = JsonValue::object();
+      rate.set("node", str(b.node));
+      rate.set("endpoint", str(b.location));
+      rate.set("bytesPerSecond", JsonValue::unsigned_integer(b.bandwidth_bytes_per_s));
+      rate.set("detail", str(b.bandwidth));
+      bandwidth.push_back(std::move(rate));
+    }
+    boundaries.push_back(std::move(item));
+  }
+  out.set("boundaries", std::move(boundaries));
   JsonValue placements = JsonValue::array();
   for (const ReportPlacement& p : g.placements) {
     JsonValue item = JsonValue::object();
@@ -406,7 +556,7 @@ JsonValue graph_json(const GraphReport& g) {
     conflicts.push_back(str(c));
   }
   out.set("domainConflicts", std::move(conflicts));
-  out.set("remoteBandwidth", JsonValue::array());
+  out.set("remoteBandwidth", std::move(bandwidth));
   JsonValue params = JsonValue::array();
   for (const ReportParam& p : g.non_hot_params) {
     JsonValue item = JsonValue::object();

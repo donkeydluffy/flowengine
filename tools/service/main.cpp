@@ -274,6 +274,7 @@ int run(int argc, char** argv) {
     if (peer.max_inflight_bytes != 0) {
       remote.max_inflight_bytes = static_cast<std::size_t>(peer.max_inflight_bytes);
     }
+    remote.max_bandwidth_bytes_per_s = peer.max_bandwidth_bytes_per_s;
     const fe::Result<fe::RemotePeerInfo> connected = remote_loader.connect(peer.endpoint, remote);
     if (!connected.ok()) {
       std::cerr << "flowengine-service: " << options->profile << ": "

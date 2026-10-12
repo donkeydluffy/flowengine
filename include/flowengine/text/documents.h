@@ -61,16 +61,18 @@
 //                          "onPlacementFailure": "DegradeToPrefer", "qos": "High"} ],
 //   "defaultDomainWorkers": 0,
 //   "remotePeers": [ {"endpoint": "10.0.0.5:7000", "trustedNetwork": true,
-//                     "callTimeoutNs": 0, "maxInflightBytes": 0} ] }
+//                     "callTimeoutNs": 0, "maxInflightBytes": 0,
+//                     "maxBandwidthBytesPerS": 0} ] }
 //   Exact CPU numbers live only here (FR-CPU-006): graphs name domains, never CPUs. Remote
 //   peers live here for the same reason (FR-REMOTE-006: the graph model has no transport
 //   concepts): a graph names node types, and the deployment says which remote host serves
 //   them. The program that loads the profile at start (flowengine --profile,
 //   flowengine-service --profile) connects each peer (flowengine/remote_node.h) and registers
-//   its node types before graphs are loaded; profiles published through the Control API do not
-//   connect peers. "remotePeers" is optional and was added in this release without a
-//   schemaVersion change: documents without it read as before, and an older release refuses a
-//   document that has it as an unknown field.
+//   its node types before graphs are loaded; so does the Control API when a profile is
+//   published, deployed or used for a Run (ControlOptions::connect_remote_peers).
+//   "remotePeers" is optional and was added without a schemaVersion change: documents without
+//   it read as before, and an older release refuses a document that has it as an unknown
+//   field. "maxBandwidthBytesPerS" (C3) is the declared rate the compile report uses.
 //
 // Run config document: { ..., "kind": "flowengine.runconfig",
 //   "params": {"<node>": {"<param>": <value>}},
@@ -143,6 +145,7 @@ struct RemotePeerSpec {
   bool trusted_network = false;
   std::int64_t call_timeout_ns = 0;
   std::uint64_t max_inflight_bytes = 0;
+  std::uint64_t max_bandwidth_bytes_per_s = 0;
 };
 
 // A deployment profile with the execution domains it deploys onto (EngineOptions::domains

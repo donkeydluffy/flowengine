@@ -444,6 +444,7 @@ TEST_CASE("deployment remote peers round-trip and stay optional") {
   gpu.trusted_network = true;
   gpu.call_timeout_ns = 2'000'000'000;
   gpu.max_inflight_bytes = 1U << 20U;
+  gpu.max_bandwidth_bytes_per_s = 50'000'000;
   deployment.remote_peers.push_back(gpu);
   fe::text::RemotePeerSpec local;
   local.endpoint = "127.0.0.1:7001";
@@ -459,6 +460,8 @@ TEST_CASE("deployment remote peers round-trip and stay optional") {
   CHECK(back->remote_peers[0].trusted_network);
   CHECK(back->remote_peers[0].call_timeout_ns == gpu.call_timeout_ns);
   CHECK(back->remote_peers[0].max_inflight_bytes == gpu.max_inflight_bytes);
+  CHECK(back->remote_peers[0].max_bandwidth_bytes_per_s == gpu.max_bandwidth_bytes_per_s);
+  CHECK(back->remote_peers[1].max_bandwidth_bytes_per_s == 0);
   CHECK_FALSE(back->remote_peers[1].trusted_network);
   CHECK(*fe::text::save_deployment(*back) == *text);
 
