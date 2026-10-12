@@ -311,6 +311,7 @@ if(FE_WITH_TEXT AND (FE_BUILD_CLI OR FE_WITH_SERVICE))
     src/control/control.cpp
     src/control/diagnostics.cpp
     src/control/json_forms.cpp
+    src/control/recording_control.cpp
     src/control/repository.cpp
   )
   add_library(flowengine::control ALIAS fe_control)

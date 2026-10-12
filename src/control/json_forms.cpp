@@ -308,7 +308,9 @@ JsonValue plan_run_result_json(const PlanRunResult& result) {
 JsonValue recording_json(const RecordingInfo& info) {
   JsonValue out = JsonValue::object();
   out.set("active", JsonValue::boolean(info.active));
+  out.set("name", JsonValue::string(info.name));
   out.set("directory", JsonValue::string(info.directory));
+  out.set("policy", info.policy);
   out.set("packetsRecorded", u64(info.packets_recorded));
   out.set("packetsDropped", u64(info.packets_dropped));
   out.set("timelineRecorded", u64(info.timeline_recorded));

@@ -29,6 +29,7 @@
 #include "flowengine/run_plan.h"
 #include "flowengine/status.h"
 #include "flowengine/text/documents.h"
+#include "flowengine/text/json.h"
 
 #ifdef FE_CONTROL_RECORDING
 #include "flowengine/recording/recording.h"
@@ -290,6 +291,9 @@ class ControlCore {
   std::unique_ptr<recording::Recorder> recorder_;
 #endif
   bool recording_active_ = false;
+  // Name and canonical policy of the active recording.
+  std::string recording_name_;
+  text::JsonValue recording_policy_;
   RecordingInfo last_recording_;
 };
 
