@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -17,7 +18,9 @@
 #include <vector>
 
 #include "flowengine/artifact.h"
+#include "flowengine/debug.h"
 #include "flowengine/engine.h"
+#include "flowengine/event.h"
 #include "flowengine/log.h"
 #include "flowengine/phase_context.h"
 #include "flowengine/run_plan.h"
@@ -26,6 +29,7 @@
 #include "internal/artifact_catalog.h"
 #include "internal/clock.h"
 #include "internal/config_resolve.h"
+#include "internal/debug.h"
 #include "internal/engine_core.h"
 #include "internal/event_bus.h"
 #include "internal/instance.h"
@@ -176,6 +180,49 @@ void RunCore::start() {
   driver_ = std::thread([this] { drive(); });
 }
 
+std::shared_ptr<DebugCore> RunCore::debug_session() const {
+  const std::scoped_lock lock(mutex_);
+  return debug_ != nullptr && !debug_->closed() ? debug_ : nullptr;
+}
+
+Result<std::shared_ptr<DebugCore>> RunCore::open_debug() {
+  const EngineEnvironment& environment = engine_->environment();
+  if (!environment.debug.enabled) {
+    return failed_precondition_error("run " + std::to_string(id_) +
+                                     ": debugging is disabled (EngineOptions::debug.enabled)");
+  }
+  std::set<std::string> nodes;
+  std::set<std::string> edges;
+  for (const PhaseKind kind : plan_.phases()) {
+    debug_graph_ids(plan_.phase(kind)->graph, nodes, edges);
+  }
+  std::shared_ptr<DebugCore> core;
+  std::shared_ptr<InstanceCore> current;
+  {
+    const std::scoped_lock lock(mutex_);
+    if (done_) {
+      return failed_precondition_error("run " + std::to_string(id_) + " has ended");
+    }
+    if (debug_ != nullptr && !debug_->closed()) {
+      return failed_precondition_error("run " + std::to_string(id_) +
+                                       ": a debug session is already open on this Run");
+    }
+    if (debug_ != nullptr && debug_->tainted()) {
+      debug_tainted_ = true;  // keep what the closed session saw
+    }
+    core = std::make_shared<DebugCore>(environment.debug, environment.events, true, id_,
+                                       plan_.name(), std::move(nodes), std::move(edges));
+    debug_ = core;
+    if (current_instance_ != nullptr) {
+      current = current_instance_->shared_from_this();
+    }
+  }
+  if (current != nullptr) {
+    (void)current->attach_debug(core);
+  }
+  return core;
+}
+
 void RunCore::join() noexcept {
   if (driver_.joinable()) {
     driver_.join();
@@ -208,6 +255,9 @@ void RunCore::cancel(CancelReason reason) noexcept {
       current_instance_->cancel();
     }
   }
+  if (debug_ != nullptr) {
+    debug_->interrupt();  // a phase stop must not hold a canceled Run
+  }
   cv_.notify_all();
 }
 
@@ -237,6 +287,9 @@ Status RunCore::stop_phase(std::int64_t timeout_ns) {
     }
     stop_requested_ = true;
     stop_timeout_ns_ = timeout_ns;
+    if (debug_ != nullptr) {
+      debug_->release_phase_stops();  // the phase must be able to start and stop
+    }
     cv_.notify_all();
     if (graph_running_ && current_instance_ != nullptr) {
       // FailedPrecondition when the graph run is already ending: nothing left to stop.
@@ -743,6 +796,10 @@ RunCore::Attempt RunCore::run_attempt(PhaseKind kind, std::uint32_t attempt) {
     return classify(kind, Status(StatusCode::Cancelled, "canceled while preparing"), *services,
                     false, GraphRun{});
   }
+  const std::shared_ptr<DebugCore> debug = debug_session();
+  if (debug != nullptr) {
+    (void)instance->attach_debug(debug);  // a Run's instances are never debugged otherwise
+  }
   set_state(kind, PhaseState::Ready, "plan");
   {
     const std::scoped_lock lock(mutex_);
@@ -750,6 +807,14 @@ RunCore::Attempt RunCore::run_attempt(PhaseKind kind, std::uint32_t attempt) {
     if (services->cancel_requested()) {
       instance->cancel();
     }
+  }
+  if (debug != nullptr) {
+    // A Phase breakpoint or step holds the driver here, before the graph run starts.
+    Event context;
+    context.graph = phase.graph.name();
+    context.plan_run_id = id_;
+    context.phase = kind;
+    debug->phase_gate(kind, context);
   }
   set_state(kind, PhaseState::Running, "plan");
   GraphRun graph = run_graph(kind, *instance, *services, std::move(entry.packets));
@@ -1260,8 +1325,11 @@ void RunCore::finish() {
     result_.failed_phase = failed_phase_;
     result_.cleanup_status = results_[phase_index(PhaseKind::Cleanup)].status;
     result_.prepared = prepared_;
+    result_.debug_tainted = debug_tainted_ || (debug_ != nullptr && debug_->tainted());
     for (const PhaseKind kind : plan_.phases()) {
       result_.phases.push_back(results_[phase_index(kind)]);
+      result_.debug_tainted =
+          result_.debug_tainted || results_[phase_index(kind)].stats.debug_tainted;
     }
     current_.reset();
     current_services_.reset();
@@ -1297,6 +1365,12 @@ const RunPlan& Run::plan() const noexcept {
 
 void Run::cancel() noexcept {
   core_->cancel(detail::CancelReason::User);
+}
+
+Result<std::unique_ptr<DebugSession>> Run::open_debug_session() {
+  FE_ASSIGN_OR_RETURN(std::shared_ptr<detail::DebugCore> core, core_->open_debug());
+  core->publish_opened();
+  return std::unique_ptr<DebugSession>(new DebugSession(std::move(core)));
 }
 
 Status Run::stop_phase(std::int64_t timeout_ns) {

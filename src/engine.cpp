@@ -357,6 +357,7 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
   environment.hooks = options.hooks;
   environment.events = std::make_shared<detail::EventBus>(options.event_history);
   environment.node_latency = options.node_latency_metrics;
+  environment.debug = options.debug;
   FE_RETURN_IF_ERROR(detail::create_domains(options, environment));
   environment.spill_prefix = detail::engine_path(options.spill_directory, "fe-spill", environment);
   environment.matcher_budget = std::make_shared<detail::MatcherBudgetPool>(options.matcher_budget);

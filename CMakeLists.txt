@@ -72,6 +72,7 @@ add_library(fe_core
   src/config.cpp
   src/copy_stats.cpp
   src/cpu.cpp
+  src/debug.cpp
   src/domain.cpp
   src/edge_queue.cpp
   src/endpoint.cpp
@@ -85,6 +86,7 @@ add_library(fe_core
   src/instance.cpp
   src/instance_config.cpp
   src/instance_control.cpp
+  src/instance_debug.cpp
   src/instance_operation.cpp
   src/instance_run.cpp
   src/instance_state.cpp

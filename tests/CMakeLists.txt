@@ -73,6 +73,7 @@ fe_add_test(event_stream_test)
 fe_add_test(node_metrics_test)
 fe_add_test(observability_overhead_test)
 fe_add_test(packet_tap_test)
+fe_add_internal_test(debug_test)
 fe_add_test(node_test_harness_test)
 
 if(TARGET fe_reference_nodes)

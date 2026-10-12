@@ -80,6 +80,9 @@ class RunCore {
   void wait_finished() noexcept;
   // Joins the driver thread (Run destruction).
   void join() noexcept;
+  // Opens a debug session on the Run (Run::open_debug_session): attached to the current
+  // phase's instance and to every later one.
+  Result<std::shared_ptr<DebugCore>> open_debug();
 
  private:
   // Outcome of one attempt.
@@ -163,6 +166,8 @@ class RunCore {
   // Audit records of the attempt's Finalize freeze (prepared, aborted), if it froze.
   void report_freeze(PhaseKind kind, std::uint32_t attempt, const PhaseServices& services);
   void discard_deployed();
+  // The open debug session, if any (null otherwise).
+  std::shared_ptr<DebugCore> debug_session() const;
   // Whether a skip condition of `kind` holds; `why` describes it.
   bool skip_condition_locked(PhaseKind kind, const Overrides* overrides, std::string& why) const;
   const PhaseResult& result_locked(PhaseKind kind, const Overrides* overrides) const;
@@ -217,6 +222,9 @@ class RunCore {
   std::vector<RunEvent> deferred_;
   bool done_ = false;
   PlanRunResult result_;
+  // The Run's debug session (flowengine/debug.h), and whether one tainted the Run.
+  std::shared_ptr<DebugCore> debug_;
+  bool debug_tainted_ = false;
 
   // Driver-only state.
   std::optional<Deployed> deployed_;

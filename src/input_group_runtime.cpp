@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -879,6 +880,17 @@ void InputGroupRuntime::advance_watermark(std::size_t local, std::int64_t waterm
   Port& port = ports_[local];
   port.explicit_watermark = std::max(port.explicit_watermark, watermark);
   changed_ = true;
+}
+
+void InputGroupRuntime::visit_buffered(
+    const std::function<bool(const std::string& port, const GroupPacket& packet)>& visit) const {
+  for (const Port& port : ports_) {
+    for (const GroupPacket& packet : port.packets) {
+      if (!visit(port.id, packet)) {
+        return;
+      }
+    }
+  }
 }
 
 std::size_t InputGroupRuntime::clear() {

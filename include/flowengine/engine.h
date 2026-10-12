@@ -56,6 +56,7 @@
 #include "flowengine/buffer.h"
 #include "flowengine/config.h"
 #include "flowengine/cpu.h"
+#include "flowengine/debug.h"
 #include "flowengine/graph.h"
 #include "flowengine/hooks.h"
 #include "flowengine/input_group.h"
@@ -124,6 +125,8 @@ struct EngineOptions {
   // Per-node execution latency histograms (NodeMetrics::latency). On by default; turning
   // them off saves one clock read per activation.
   bool node_latency_metrics = true;
+  // Debug sessions (flowengine/debug.h): runtime switch and production safe mode.
+  DebugPolicy debug;
 };
 
 // Per-instance options of Engine::instantiate().
@@ -335,6 +338,9 @@ struct RunStats {
   // failed or dropped (an overrun of a running process() under Drop is only logged).
   std::uint64_t activation_timeouts = 0;
   std::int64_t duration_ns = 0;
+  // A debug breakpoint hit or step happened in this run (flowengine/debug.h): its timing and
+  // queue contents are not those of an undisturbed run.
+  bool debug_tainted = false;
 };
 
 struct SingleShotResult {
@@ -440,6 +446,9 @@ struct RunProgress {
   double fraction = -1.0;
   // The instance's Config Epoch (last committed transaction).
   std::uint64_t config_epoch = 0;
+  // The run is debug-tainted (RunStats::debug_tainted), and the nodes debug stops hold now.
+  bool debug_tainted = false;
+  std::size_t debug_stops = 0;
 };
 
 // Called with every packet reaching a graph output, from an engine worker (calls for one
@@ -707,6 +716,13 @@ class GraphInstance {
   // barrier's errors (inject_barrier), Aborted when the barrier was aborted, a node's
   // snapshot() status, DeadlineExceeded on timeout; a failed checkpoint leaves no records.
   Result<CheckpointInfo> checkpoint(const CheckpointRequest& request = {});
+
+  // ---- Debugging (flowengine/debug.h) ----
+
+  // Opens a debug session on this instance (its breakpoints apply to every run until it is
+  // destroyed). FailedPrecondition when EngineOptions::debug disables debugging or another
+  // session is open on the instance.
+  Result<std::unique_ptr<DebugSession>> open_debug_session();
 
  private:
   friend class Engine;

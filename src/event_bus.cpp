@@ -462,6 +462,8 @@ std::string_view event_kind_name(EventKind kind) noexcept {
       return "Recording";
     case EventKind::PluginProcess:
       return "PluginProcess";
+    case EventKind::Debug:
+      return "Debug";
   }
   return "Unknown";
 }

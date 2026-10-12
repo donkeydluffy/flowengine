@@ -31,6 +31,7 @@
 
 #include "flowengine/artifact.h"
 #include "flowengine/config.h"
+#include "flowengine/debug.h"
 #include "flowengine/engine.h"
 #include "flowengine/log.h"
 #include "flowengine/operation.h"
@@ -77,9 +78,13 @@ enum class EventKind : std::uint8_t {
   // its heartbeats, broke the protocol, was restarted or refused to start (Event::component
   // is "plugin-host:<plugin>"; Event::error says why it ended or failed).
   PluginProcess = 11,
+  // A debug session acted (flowengine/debug.h; Event::debug): opened or closed, a breakpoint
+  // added or removed, a stop opened (a breakpoint hit or a step completed) or resumed, or a
+  // graph run / Run became debug-tainted (severity Warn).
+  Debug = 12,
 };
 
-inline constexpr std::size_t kEventKindCount = 12;
+inline constexpr std::size_t kEventKindCount = 13;
 
 std::string_view event_kind_name(EventKind kind) noexcept;
 
@@ -128,6 +133,7 @@ struct Event {
   std::optional<ConfigCommit> config;
   std::optional<OperationRecord> operation;
   std::optional<CheckpointInfo> checkpoint;
+  std::optional<DebugEvent> debug;
   // Gap: events this subscription lost here. For the Gap leading a replay it is an upper
   // bound: the sequences after SubscribeOptions::replay_after that are not retained
   // (evicted, Alerts, which are never retained, or all of them without a history),

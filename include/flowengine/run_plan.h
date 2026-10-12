@@ -423,6 +423,9 @@ struct PlanRunResult {
   // The committed PreparedRunContext, if Prepare committed.
   std::shared_ptr<const PreparedRunContext> prepared;
   std::vector<RunEvent> events;
+  // A debug breakpoint hit or step happened in the Run (a phase stop, or a tainted graph
+  // run: PhaseResult::stats.debug_tainted); flowengine/debug.h.
+  bool debug_tainted = false;
 
   // nullptr when the plan omits `kind`.
   const PhaseResult* phase(PhaseKind kind) const noexcept;
@@ -474,6 +477,11 @@ class Run {
   std::vector<RunEvent> events() const;
   // The committed PreparedRunContext, once Prepare committed.
   std::shared_ptr<const PreparedRunContext> prepared() const;
+  // Opens a debug session on the Run (flowengine/debug.h): it attaches to the graph instance
+  // of the current phase and of every later phase, and Phase breakpoints and steps hold the
+  // driver before a phase starts. FailedPrecondition when EngineOptions::debug disables
+  // debugging, the Run ended or another session is open on it.
+  Result<std::unique_ptr<DebugSession>> open_debug_session();
 
  private:
   friend class Engine;
