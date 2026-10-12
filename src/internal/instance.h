@@ -63,6 +63,7 @@
 #include "flowengine/status.h"
 
 #include "internal/config_resolve.h"
+#include "internal/debug.h"
 #include "internal/domain.h"
 #include "internal/edge_queue.h"
 #include "internal/event_bus.h"
@@ -117,6 +118,8 @@ class ActivationState : public std::enable_shared_from_this<ActivationState> {
   bool overdue_counts = false;
   // The node's error was counted (NodeMetrics::errors) when process() failed.
   bool error_counted = false;
+  // Debugging (instance lock): set at dispatch while a session needs it (internal/debug.h).
+  std::unique_ptr<ActivationDebug> debug;
 };
 
 // Timeout of an activation of `kind` (0 = none).
@@ -170,6 +173,8 @@ struct EngineEnvironment {
   std::shared_ptr<EventBus> events;
   // EngineOptions::node_latency_metrics.
   bool node_latency = true;
+  // EngineOptions::debug.
+  DebugPolicy debug;
 };
 
 // A committed config transaction a node has not switched to yet.
@@ -314,6 +319,13 @@ struct NodeRuntime {
 
   // Run phase and control-packet state, guarded by the instance lock.
   NodePhase phase = NodePhase::Active;
+  // Debugging (instance lock; instance_debug.cpp), next to `phase` as schedule_locked()
+  // reads both: the step the node runs (StepKind + 1, 0 = none), a one-shot pass of the
+  // BeforeActivation check for the bundle it was held before, and the stop holding the node
+  // (0 = none; a held node starts no activation and takes no input).
+  std::uint8_t debug_step = 0;
+  bool debug_pass = false;
+  std::uint64_t debug_stop = 0;
   // Input ended at quiescence (see InstanceCore::force_next_locked): the remaining input
   // is ignored and the flush ignores backpressure.
   bool forced_end = false;
@@ -401,6 +413,18 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Checkpoints (instance_state.cpp).
   Result<CheckpointInfo> checkpoint(const CheckpointRequest& request);
 
+  // Debugging (instance_debug.cpp; flowengine/debug.h). attach_debug(): FailedPrecondition
+  // when another open session is attached. detach_debug() resumes the session's stops.
+  Status attach_debug(const std::shared_ptr<DebugCore>& core);
+  void detach_debug(const DebugCore* core) noexcept;
+  // Resumes stop `stop` of `core` held at `point`, then runs `step`; NotFound when no node is
+  // held by it (it ended meanwhile).
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): core, stop, point, step.
+  Status debug_resume(const DebugCore* core, std::uint64_t stop, StopPoint point,
+                      std::optional<StepKind> step);
+  // Node `node` as it is now, bounded by `max_packets` per collection.
+  Result<NodeSnapshot> debug_snapshot(std::string_view node, std::size_t max_packets) const;
+
   const GraphRevision& revision() const noexcept { return graph_; }
   std::vector<EdgeMetrics> edge_metrics() const;
   std::vector<InputGroupMetrics> input_group_metrics() const;
@@ -424,6 +448,7 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // being waited for (Abort stop, escalation to Abort, instance destruction).
   bool aborting_locked() const noexcept { return cancelled() && abort_deferred_; }
   const RuntimeHooks& hooks() const noexcept { return environment_.hooks; }
+  const EngineEnvironment& environment() const noexcept { return environment_; }
   PhaseServices* phase_services() const noexcept { return services_.get(); }
   // The instance's log context (graph, and Run Plan Run and phase when it executes one),
   // plus node `node` (kNoIndex = none) and graph run `run_id`.
@@ -713,6 +738,38 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   void drop_unrun_locked(ActivationState& state);
   Status annotate(std::size_t node, std::string_view what, const Status& status) const;
 
+  // Debugging hooks (instance_debug.cpp), called only while debug_ is set. Hits are
+  // suppressed while the run is not dispatching or is stopping.
+  bool debug_hits_locked() const noexcept;
+  // Before a Source / Inputs dispatch: true when the node is now held (no dispatch).
+  bool debug_hold_before_locked(std::size_t node);
+  // After a dispatch: arms the activation's capture / stop-after.
+  void debug_arm_locked(ActivationState& state);
+  // A finished Process activation (its inputs not yet released).
+  void debug_finished_locked(ActivationState& state);
+  // A packet the activation emitted on `port` (after it was pushed).
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): state, port, packet.
+  void debug_emitted_locked(ActivationState& state, std::size_t port, const PacketRef& packet);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): state, port, packet.
+  void debug_emit_hook_locked(ActivationState& state, std::size_t port, const PacketRef& packet) {
+    if (debug_ != nullptr) {
+      debug_emitted_locked(state, port, packet);
+    }
+  }
+  // A graceful stop releases the stops so the run can drain.
+  void debug_stop_hook_locked() {
+    if (debug_ != nullptr) {
+      debug_release_all_locked();
+    }
+  }
+  // A data packet pushed into edge `edge`.
+  void debug_pushed_locked(std::size_t edge, const PacketRef& packet);
+  // Holds node `node` by a new stop.
+  void debug_hold_locked(std::size_t node, DebugStop stop, StopCapture capture);
+  // Resumes every stop of this instance (stop, end of run, session closed).
+  void debug_release_all_locked();
+  void debug_taint_locked();
+
   GraphRevision graph_;
   EngineEnvironment environment_;
   InstanceOptions options_;
@@ -734,6 +791,11 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // when the tap wants no edge of this instance.
   PacketTap* tap_ = nullptr;
   std::vector<TapToken> edge_tap_;
+  // The attached debug session (null = none: the hooks cost one test of it), the nodes it
+  // holds and whether the current graph run was tainted (instance lock).
+  std::shared_ptr<DebugCore> debug_;
+  std::size_t debug_holds_ = 0;
+  bool debug_tainted_ = false;
   // Execution order for lifecycle calls and flush: graph inputs, graph topological
   // order, graph outputs.
   std::vector<std::size_t> order_;

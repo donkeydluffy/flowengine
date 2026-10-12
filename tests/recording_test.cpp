@@ -717,3 +717,65 @@ TEST_CASE("policy validation") {
   policy.trigger.pre_window_ns = -1;
   CHECK(!rec::validate_policy(policy).ok());
 }
+
+TEST_CASE("a debug-tainted run is marked in the recording by Debug entries") {
+  fe::NodeRegistry registry;
+  const fe::GraphRevision graph = fe_test::fan_graph(registry);
+  const fe::BufferPool pool = fe_test::make_pool(64, 8);
+  fe_test::ScratchDir dir;
+  rec::RecordingPolicy policy;
+  policy.directory = dir.path();
+  policy.points = {fe_test::point(PointKind::Run, RecordLevel::HeaderOnly)};
+  auto recorder = fe_test::make_recorder(policy);
+  std::uint64_t run_id = 0;
+  {
+    fe::EngineOptions engine_options;
+    engine_options.hooks.packet_tap = recorder->tap();
+    const auto engine = fe_test::make_engine(std::move(engine_options));
+    REQUIRE(recorder->attach(*engine).ok());
+    auto instance = std::move(engine->instantiate(graph)).value();
+    auto session = std::move(instance->open_debug_session()).value();
+    fe::BreakpointSpec spec;
+    spec.kind = fe::BreakpointKind::BeforeActivation;
+    spec.node = "a";
+    REQUIRE(session->add_breakpoint(spec).ok());
+    fe::RunOptions options;
+    options.mode = fe::RunMode::FiniteBatch;
+    options.inputs = packets_request(pool, 0, 2).inputs;
+    REQUIRE(instance->start(std::move(options)).ok());
+    fe::Result<fe::DebugStop> stop = session->wait_stop(30'000'000'000);
+    REQUIRE(stop.ok());
+    run_id = stop->run_id;
+    session.reset();  // resumes the stop
+    fe::Result<fe::RunResult> result = instance->wait(30'000'000'000);
+    REQUIRE(result.ok());
+    CHECK(result->stats.debug_tainted);
+    REQUIRE(fe_test::eventually([&] { return recorder->stats().timeline_recorded >= 4; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  REQUIRE(recorder->stop().ok());
+  const auto reader = fe_test::open_recording(policy.directory);
+  CHECK(reader->info().format_minor == rec::kFormatMinor);
+  bool tainted = false;
+  bool stopped = false;
+  for (const rec::RecordingEntry& entry : fe_test::read_entries(*reader)) {
+    if (entry.kind != EntryKind::Debug) {
+      CHECK(
+          (entry.kind != EntryKind::Timeline || entry.timeline.event.kind != fe::EventKind::Debug));
+      continue;
+    }
+    if (entry.debug.action == fe::DebugAction::Tainted) {
+      tainted = true;
+      CHECK(entry.debug.run_id == run_id);
+      CHECK(entry.debug.graph == "fan");
+    }
+    if (entry.debug.action == fe::DebugAction::Stopped) {
+      stopped = true;
+      CHECK(entry.debug.node == "a");
+      CHECK(entry.debug.point == fe::StopPoint::BeforeActivation);
+      CHECK(entry.debug.stop != 0);
+    }
+  }
+  CHECK(tainted);
+  CHECK(stopped);
+}

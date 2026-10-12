@@ -80,6 +80,8 @@ class EdgeQueue {
   bool empty() const noexcept { return queue_.empty(); }
   // Data packets in the queue (control packets excluded).
   std::size_t data_size() const noexcept { return data_count_; }
+  // Payload bytes of the queued data packets.
+  std::size_t bytes() const noexcept { return bytes_; }
   std::size_t size() const noexcept { return queue_.size(); }
   const QueuedPacket& at(std::size_t position) const noexcept { return queue_[position]; }
   // Removes the packet at `position`, then refills the queue from the spill store and the

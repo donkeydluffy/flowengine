@@ -21,6 +21,7 @@
 #include "flowengine/artifact.h"
 #include "flowengine/control/commands.h"
 #include "flowengine/control/control.h"
+#include "flowengine/debug.h"
 #include "flowengine/engine.h"
 #include "flowengine/event.h"
 #include "flowengine/graph.h"
@@ -531,12 +532,13 @@ enum class TimelineKind : std::uint8_t {
   Operation = 5,
   Event = 6,
   Marker = 7,
+  Debug = 8,
 };
 
-constexpr std::size_t kTimelineKindCount = 8;
+constexpr std::size_t kTimelineKindCount = 9;
 
 constexpr std::array<std::string_view, kTimelineKindCount> kTimelineKindNames = {
-    "packet", "barrier", "error", "config", "phase", "operation", "event", "marker"};
+    "packet", "barrier", "error", "config", "phase", "operation", "event", "marker", "debug"};
 
 constexpr std::uint32_t kind_bit(TimelineKind kind) {
   return 1U << static_cast<unsigned>(kind);
@@ -576,6 +578,8 @@ Classified classify(const recording::RecordingEntry& entry) {
           return {error ? TimelineKind::Error : TimelineKind::Event, error};
       }
     }
+    case recording::EntryKind::Debug:
+      return {TimelineKind::Debug, false};
     default:
       return {TimelineKind::Marker, false};
   }
@@ -677,6 +681,31 @@ JsonValue entry_json(const ControlPlane& plane, const recording::RecordingEntry&
       artifact.set("size", JsonValue::unsigned_integer(info.size));
       artifact.set("configEpoch", JsonValue::unsigned_integer(info.config_epoch));
       out.set("artifact", std::move(artifact));
+      break;
+    }
+    case recording::EntryKind::Debug: {
+      const recording::DebugRecord& record = entry.debug;
+      JsonValue debug = JsonValue::object();
+      debug.set("action", detail::string_json(debug_action_name(record.action)));
+      debug.set("engineSequence", JsonValue::unsigned_integer(record.engine_sequence));
+      debug.set("wallTimeNs", JsonValue::integer(record.wall_time_ns));
+      debug.set("runId", JsonValue::unsigned_integer(record.run_id));
+      debug.set("planRunId", JsonValue::unsigned_integer(record.plan_run_id));
+      debug.set("phase", record.phase.has_value()
+                             ? detail::string_json(phase_kind_name(*record.phase))
+                             : JsonValue::null());
+      debug.set("graph", JsonValue::string(record.graph));
+      debug.set("node", JsonValue::string(record.node));
+      debug.set("edge", JsonValue::string(record.edge));
+      debug.set("stop", JsonValue::unsigned_integer(record.stop));
+      debug.set("breakpoint", JsonValue::unsigned_integer(record.breakpoint));
+      debug.set("point", detail::string_json(stop_point_name(record.point)));
+      debug.set("step", record.step.has_value() ? detail::string_json(step_kind_name(*record.step))
+                                                : JsonValue::null());
+      debug.set("packetId", record.has_packet ? JsonValue::unsigned_integer(record.packet_id)
+                                              : JsonValue::null());
+      debug.set("message", JsonValue::string(record.message));
+      out.set("debug", std::move(debug));
       break;
     }
     case recording::EntryKind::LevelChange: {
@@ -866,7 +895,7 @@ Result<std::uint32_t> kind_mask(const std::vector<std::string>& kinds) {
     if (found == kTimelineKindNames.end()) {
       return invalid_argument_error("unknown timeline kind '" + kind +
                                     "' (packet, barrier, error, config, phase, operation, "
-                                    "event, marker)");
+                                    "event, marker, debug)");
     }
     mask |= 1U << static_cast<unsigned>(found - kTimelineKindNames.begin());
   }

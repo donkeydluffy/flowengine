@@ -723,7 +723,8 @@ void InstanceCore::schedule_locked(std::size_t n) {
   for (;;) {
     // Timers re-arm when the node becomes schedulable again (slot freed, key released,
     // outputs drained, new input, resume), which always marks it dirty.
-    if (!dispatching_ || cancelled() || paused_ || node.phase == NodePhase::Finished) {
+    if (!dispatching_ || cancelled() || paused_ || node.phase == NodePhase::Finished ||
+        node.debug_stop != 0) {
       set_deadline_locked(n, kNever);
       return;
     }
@@ -811,6 +812,10 @@ bool InstanceCore::node_key_busy_locked(std::size_t n) const {
 
 bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int64_t now,
                                    std::shared_ptr<CheckpointBuild> checkpoint) {
+  if (debug_ != nullptr && (readiness == Readiness::Inputs || readiness == Readiness::Source) &&
+      debug_hold_before_locked(n)) {
+    return false;  // held before the activation (flowengine/debug.h)
+  }
   NodeRuntime& node = *nodes_[n];
   auto state = std::make_shared<ActivationState>();
   state->instance = shared_from_this();
@@ -848,6 +853,9 @@ bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int6
     config_at_data_locked(n, epoch);
   }
   state->config = node.config;
+  if (debug_ != nullptr) {
+    debug_arm_locked(*state);
+  }
   ++node.in_flight;
   ++in_flight_;
   if (state->keyed) {
@@ -963,6 +971,9 @@ void InstanceCore::finalize_locked(ActivationState& state, const Status& status)
       fail_locked(annotate(state.node,
                            state.kind == ActivationKind::Flush ? "flush failed" : "process failed",
                            status));
+    }
+    if (debug_ != nullptr && state.kind == ActivationKind::Process) {
+      debug_finished_locked(state);
     }
   }
   if (!state.engine_finished.load(std::memory_order_relaxed)) {
@@ -1111,6 +1122,7 @@ Status InstanceCore::emit_checked_locked(ActivationState& state, std::size_t por
   if (node.is_source) {
     config_after_emit_locked(state.node, *packet);
   }
+  debug_emit_hook_locked(state, port, packet);
   drain_locked();
   return {};
 }
@@ -1128,6 +1140,9 @@ Status InstanceCore::emit_locked(std::size_t node, std::size_t port, const Packe
     }
     if (*outcome == PushOutcome::Queued) {
       mark_dirty_locked(edge_consumer_[e]);
+    }
+    if (debug_ != nullptr && *outcome != PushOutcome::Dropped) {
+      debug_pushed_locked(e, packet);  // in the edge (queued, staged or spilled)
     }
   }
   return {};

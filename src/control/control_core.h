@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "flowengine/control/control.h"
+#include "flowengine/debug.h"
 #include "flowengine/engine.h"
 #include "flowengine/log.h"
 #include "flowengine/packet.h"
@@ -230,16 +231,23 @@ struct Deployment {
   Status result;
   // The graph run `result` belongs to.
   std::uint64_t result_run = 0;
+  // The open debug session (debug_control.cpp), if any.
+  std::shared_ptr<DebugSession> debug;
   // Last: destroyed first, so its output callback never sees the members above gone.
   std::unique_ptr<GraphInstance> instance;
 };
 
 struct PlanRunEntry {
+  explicit PlanRunEntry(RunPlan run_plan) : plan(std::move(run_plan)) {}
+
   std::uint64_t id = 0;
   std::string plan_name;
   // Repository revision.
   std::uint64_t plan_revision = 0;
   RunPlan plan;
+  // The open debug session (debug_control.cpp), if any.
+  mutable std::mutex debug_mutex;
+  std::shared_ptr<DebugSession> debug;
   std::unique_ptr<Run> run;
 };
 

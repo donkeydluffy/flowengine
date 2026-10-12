@@ -161,7 +161,7 @@
     }
 
     function eventsPanel(filter) {
-      const kinds = ['', 'RunStateChanged', 'RunPlan', 'Alert', 'ConfigCommitted', 'ConfigRejected', 'Operation', 'CpuDegraded', 'Checkpoint', 'DiskPressure', 'Recording', 'PluginProcess'];
+      const kinds = ['', 'RunStateChanged', 'RunPlan', 'Alert', 'ConfigCommitted', 'ConfigRejected', 'Operation', 'CpuDegraded', 'Checkpoint', 'DiskPressure', 'Recording', 'PluginProcess', 'Debug'];
       const evs = S.events.filter(filter).filter(e => !runState.evKind || e.kind === runState.evKind).slice().reverse();
       const pg = C.page(evs, runState.evPage, 30);
       const kindSel = select(kinds.map(k => [k, k || '全部类型']), runState.evKind, { 'aria-label': '事件类型' });

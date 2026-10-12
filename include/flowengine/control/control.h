@@ -31,7 +31,7 @@
 //   configure  read, operate, configure      (+ runtime config transactions)
 //   publish    read, operate, configure, publish (+ drafts, publish, rollback, deploy)
 //   debug      read, debug                   (recording, version comparison, diagnostic
-//                                            bundle export)
+//                                            bundle export, debug sessions)
 //   admin      every permission              (+ tokens, audit log)
 // A call the role does not allow fails with PermissionDenied before its arguments are
 // looked at. Tokens authenticate remote callers (authenticate()); in-process callers such
@@ -41,7 +41,8 @@
 // every tag).
 //
 // Audit (FR-SEC-007). Publish, rollback, run start and stop, config transactions,
-// Operations, debugging (recording, version comparison), data export (diagnostic bundles) and
+// Operations, debugging (recording, version comparison, every debug session call except
+// debug.status), data export (diagnostic bundles) and
 // permission changes (tokens) are recorded with the caller, its role, the target, the outcome and a
 // detail, whether they succeed or fail; calls refused for lack of permission and failed
 // authentications are recorded as Access. Records are appended to
@@ -68,6 +69,7 @@
 #include <vector>
 
 #include "flowengine/config.h"
+#include "flowengine/debug.h"
 #include "flowengine/engine.h"
 #include "flowengine/event.h"
 #include "flowengine/metrics.h"
@@ -131,7 +133,8 @@ enum class AuditClass : std::uint8_t {
   RunStop = 3,
   Config = 4,
   Operation = 5,
-  // Recording started or stopped, versions compared.
+  // Recording started or stopped, versions compared, debug session calls (breakpoints,
+  // steps, inspection; refusals in safe mode included).
   Debug = 6,
   // Data left the engine (diagnostic bundles).
   Export = 7,
@@ -236,6 +239,9 @@ struct PlanRunInfo {
   bool done = false;
   // The root cause once done (PlanRunResult::status).
   Status status;
+  // A debug breakpoint hit or step happened in the Run (PlanRunResult::debug_tainted, or
+  // seen by its open debug session).
+  bool debug_tainted = false;
 };
 
 // ---- Recording ----
@@ -368,6 +374,27 @@ inline constexpr std::size_t kMaxCompareComparators = 64;
 // of a reported detail.
 inline constexpr std::size_t kMaxCompareOutputs = 256;
 inline constexpr std::size_t kMaxCompareDetail = 512;
+
+// ---- Debugging (flowengine/debug.h; docs/control-api.md "Debugging") ----
+
+// What a debug call acts on: deployment `deployment` or Run `run` (exactly one non-zero).
+struct DebugTarget {
+  std::uint64_t deployment = 0;
+  std::uint64_t run = 0;
+};
+
+struct DebugSessionInfo {
+  DebugTarget target;
+  bool open = false;
+  // Breakpoints and steps are allowed (not production safe mode).
+  bool intrusive = false;
+  bool tainted = false;
+  std::vector<BreakpointInfo> breakpoints;
+  std::vector<DebugStop> stops;
+};
+
+// Bound on debug_wait(): it holds the caller's thread (a service connection).
+inline constexpr std::int64_t kMaxDebugWaitNs = 30'000'000'000;
 
 // ---- Snapshot (resynchronization) ----
 
@@ -579,6 +606,41 @@ class ControlPlane {
   // NotFound for unknown graphs or recordings, DeadlineExceeded, Unimplemented without
   // fe_recording.
   Result<text::JsonValue> compare_revisions(const Principal& caller, const CompareRequest& request);
+
+  // ---- Debugging (debug, audited as Debug; status: read) ----
+  //
+  // One session per deployment or Run, opened by debug_open() and kept until debug_close(),
+  // undeploy or the plane's end; the other calls need it open (FailedPrecondition
+  // otherwise). With ControlOptions::engine.debug.safe_mode, breakpoints, steps and resumes
+  // fail with FailedPrecondition (audited); inspect with a node (read-only, never pausing)
+  // stays allowed unless engine.debug.inspect_in_safe_mode is false. NotFound for an unknown
+  // deployment, Run, breakpoint or stop; InvalidArgument for a bad target or condition.
+
+  // Opens the session (an open one is returned as it is).
+  Result<DebugSessionInfo> debug_open(const Principal& caller, const DebugTarget& target);
+  // Removes the session's breakpoints and resumes its stops.
+  Status debug_close(const Principal& caller, const DebugTarget& target);
+  // The session's breakpoints, stops and taint (open false when none is open).
+  Result<DebugSessionInfo> debug_status(const Principal& caller, const DebugTarget& target);
+  Result<std::uint64_t> debug_add_breakpoint(const Principal& caller, const DebugTarget& target,
+                                             const BreakpointSpec& spec);
+  Status debug_remove_breakpoint(const Principal& caller, const DebugTarget& target,
+                                 std::uint64_t id);
+  // Resumes stop `stop` (0 = every stop).
+  Status debug_resume(const Principal& caller, const DebugTarget& target, std::uint64_t stop);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): target, kind, then the stop.
+  Status debug_step(const Principal& caller, const DebugTarget& target, StepKind kind,
+                    std::uint64_t stop);
+  // Inspects stop `stop` (0 = the oldest) or, when `node` is not empty, node `node` as it is
+  // now. Metadata and payload bytes are redacted (redact()) besides the session's own
+  // metadata key redaction.
+  Result<Inspection> debug_inspect(const Principal& caller, const DebugTarget& target,
+                                   std::uint64_t stop, const std::string& node,
+                                   const PreviewOptions& options);
+  // The oldest open stop, waiting up to `timeout_ns` (0..kMaxDebugWaitNs); nullopt when none
+  // opened meanwhile.
+  Result<std::optional<DebugStop>> debug_wait(const Principal& caller, const DebugTarget& target,
+                                              std::int64_t timeout_ns);
 
   // ---- Events and state (read) ----
 

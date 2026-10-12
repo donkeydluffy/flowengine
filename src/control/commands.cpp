@@ -808,6 +808,104 @@ Result<JsonValue> diagnostics_export(ControlPlane& plane, const Principal& calle
   return plane.export_diagnostics(caller, options);
 }
 
+// ---- Debugging ----
+
+// {"deployment": id} or {"run": id}.
+DebugTarget debug_target(Args& args) {
+  DebugTarget target;
+  target.deployment = args.u64("deployment", false, 0);
+  target.run = args.u64("run", false, 0);
+  return target;
+}
+
+Result<JsonValue> debug_open(ControlPlane& plane, const Principal& caller, Args& args) {
+  const DebugTarget target = debug_target(args);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const DebugSessionInfo info, plane.debug_open(caller, target));
+  return detail::debug_session_json(info);
+}
+
+Result<JsonValue> debug_close(ControlPlane& plane, const Principal& caller, Args& args) {
+  const DebugTarget target = debug_target(args);
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.debug_close(caller, target));
+}
+
+Result<JsonValue> debug_status(ControlPlane& plane, const Principal& caller, Args& args) {
+  const DebugTarget target = debug_target(args);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const DebugSessionInfo info, plane.debug_status(caller, target));
+  return detail::debug_session_json(info);
+}
+
+Result<JsonValue> debug_break(ControlPlane& plane, const Principal& caller, Args& args) {
+  const DebugTarget target = debug_target(args);
+  BreakpointSpec spec;
+  spec.kind = args.enumeration("kind", BreakpointKind::BeforeActivation, kBreakpointKindCount,
+                               breakpoint_kind_name);
+  spec.node = args.string("node", false);
+  spec.edge = args.string("edge", false);
+  spec.packet_id = args.u64("packetId", false, 0);
+  if (args.member("phase") != nullptr) {
+    spec.phase = args.enumeration("phase", PhaseKind::Main, kPhaseCount, phase_kind_name);
+  }
+  spec.condition = args.string("condition", false);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const std::uint64_t id, plane.debug_add_breakpoint(caller, target, spec));
+  return id_result(id);
+}
+
+Result<JsonValue> debug_unbreak(ControlPlane& plane, const Principal& caller, Args& args) {
+  const DebugTarget target = debug_target(args);
+  const std::uint64_t id = args.u64("id", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.debug_remove_breakpoint(caller, target, id));
+}
+
+Result<JsonValue> debug_resume(ControlPlane& plane, const Principal& caller, Args& args) {
+  const DebugTarget target = debug_target(args);
+  const std::uint64_t stop = args.u64("stop", false, 0);
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.debug_resume(caller, target, stop));
+}
+
+Result<JsonValue> debug_step(ControlPlane& plane, const Principal& caller, Args& args) {
+  const DebugTarget target = debug_target(args);
+  if (args.member("kind") == nullptr) {
+    args.fail("missing \"kind\"");
+  }
+  const StepKind kind =
+      args.enumeration("kind", StepKind::Activation, kStepKindCount, step_kind_name);
+  const std::uint64_t stop = args.u64("stop", false, 0);
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.debug_step(caller, target, kind, stop));
+}
+
+Result<JsonValue> debug_inspect(ControlPlane& plane, const Principal& caller, Args& args) {
+  const DebugTarget target = debug_target(args);
+  const std::uint64_t stop = args.u64("stop", false, 0);
+  const std::string node = args.string("node", false);
+  PreviewOptions options;
+  options.max_packets = args.u64("maxPackets", false, options.max_packets);
+  options.max_bytes = args.u64("maxBytes", false, options.max_bytes);
+  options.sample = args.boolean("sample", false);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const Inspection inspection,
+                      plane.debug_inspect(caller, target, stop, node, options));
+  return detail::redact_json(plane, detail::inspection_json(inspection));
+}
+
+Result<JsonValue> debug_wait(ControlPlane& plane, const Principal& caller, Args& args) {
+  const DebugTarget target = debug_target(args);
+  const std::int64_t timeout_ns = std::min(args.wait("timeoutNs"), kMaxDebugWaitNs);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const std::optional<DebugStop> stop,
+                      plane.debug_wait(caller, target, timeout_ns));
+  JsonValue out = JsonValue::object();
+  out.set("stop", stop.has_value() ? detail::debug_stop_json(*stop) : JsonValue::null());
+  return out;
+}
+
 Result<JsonValue> tokens_list(ControlPlane& plane, const Principal& caller, Args& args) {
   FE_RETURN_IF_ERROR(args.finish());
   FE_ASSIGN_OR_RETURN(const std::vector<TokenInfo> tokens, plane.tokens(caller));
@@ -907,6 +1005,17 @@ const std::vector<Command>& command_table() {
         "replays a recording into graph revisions and compares their outputs"},
        replay_compare},
       {{"diagnostics.export", P::Debug, "the redacted diagnostic bundle"}, diagnostics_export},
+      {{"debug.open", P::Debug, "opens the debug session of a deployment or Run"}, debug_open},
+      {{"debug.close", P::Debug, "closes it: breakpoints removed, stops resumed"}, debug_close},
+      {{"debug.status", P::Read, "the debug session's breakpoints, stops and taint"}, debug_status},
+      {{"debug.break", P::Debug, "adds a breakpoint"}, debug_break},
+      {{"debug.unbreak", P::Debug, "removes a breakpoint"}, debug_unbreak},
+      {{"debug.resume", P::Debug, "resumes a stop (or every stop)"}, debug_resume},
+      {{"debug.step", P::Debug, "steps from a stop (Packet, Bundle, Activation, Phase)"},
+       debug_step},
+      {{"debug.inspect", P::Debug, "header, metadata, matcher candidates and payload previews"},
+       debug_inspect},
+      {{"debug.wait", P::Debug, "waits for a debug stop (long poll)"}, debug_wait},
       {{"tokens.list", P::Admin, "token names and roles"}, tokens_list},
       {{"tokens.create", P::Admin, "creates a token"}, tokens_create},
       {{"tokens.revoke", P::Admin, "revokes a token"}, tokens_revoke},
@@ -1017,6 +1126,9 @@ JsonValue event_json(const Event& event) {
     checkpoint.set("name", JsonValue::string(event.checkpoint->name));
     checkpoint.set("location", JsonValue::string(event.checkpoint->location));
     out.set("checkpoint", std::move(checkpoint));
+  }
+  if (event.debug.has_value()) {
+    out.set("debug", detail::debug_event_json(*event.debug));
   }
   if (event.kind == EventKind::Gap) {
     out.set("dropped", JsonValue::unsigned_integer(event.dropped));

@@ -69,6 +69,7 @@ enum class ItemType : std::uint8_t {
   Trigger,
   Artifact,
   LevelChange,
+  Debug,
   Graph,
   Plan,
   Channel,
@@ -97,6 +98,7 @@ struct Item {
   std::shared_ptr<const TimelineEntry> timeline;
   std::shared_ptr<const TriggerRecord> trigger;
   std::shared_ptr<const ArtifactInfo> artifact;
+  std::shared_ptr<const DebugRecord> debug;
   std::shared_ptr<const RecordedGraph> graph;
   std::shared_ptr<const RecordedPlan> plan;
   std::shared_ptr<const RecordedChannel> channel_info;
@@ -942,6 +944,41 @@ Status RecorderCore::trigger(std::string reason) {
   return {};
 }
 
+namespace {
+
+// A Debug entry of `event`, queued at record time `now`.
+Item debug_item(const Event& event, std::int64_t now) {
+  auto record = std::make_shared<DebugRecord>();
+  record->engine_sequence = event.sequence;
+  record->time_ns = event.time_ns;
+  record->wall_time_ns = event.wall_time_ns;
+  record->run_id = event.run_id;
+  record->plan_run_id = event.plan_run_id;
+  record->phase = event.phase;
+  record->graph = event.graph;
+  record->node = event.node;
+  record->has_packet = event.has_packet;
+  record->packet_id = event.packet_id;
+  record->packet_sequence = event.packet_sequence;
+  record->message = event.message;
+  if (event.debug.has_value()) {
+    record->action = event.debug->action;
+    record->edge = event.debug->edge;
+    record->stop = event.debug->stop;
+    record->breakpoint = event.debug->breakpoint;
+    record->point = event.debug->point;
+    record->step = event.debug->step;
+  }
+  Item item;
+  item.type = ItemType::Debug;
+  item.time_ns = now;
+  item.bytes = kItemOverhead + record->message.size();
+  item.debug = std::move(record);
+  return item;
+}
+
+}  // namespace
+
 bool RecorderCore::is_anomaly(const Event& event) const {
   const TriggerOptions& trigger = policy_.trigger;
   if (!trigger.on_error_events || event.kind == EventKind::Recording ||
@@ -969,6 +1006,12 @@ void RecorderCore::handle_event(const Event& event) {
       stats_.events_lost += event.dropped;
       if (state_ == RecorderState::Recording) {
         note_loss_locked(0, event.dropped, LossReason::EventGap, now, notices);
+      }
+    } else if (event.kind == EventKind::Debug) {
+      // Always recorded (a recording must say its run was debug-tainted), as a Debug entry:
+      // a 1.0 reader skips it, where it would misread a Timeline entry of an unknown kind.
+      if (enqueue_locked(debug_item(event, now), notices)) {
+        ++stats_.timeline_recorded;
       }
     } else {
       bool wanted = event.kind == EventKind::ConfigCommitted;
@@ -1248,6 +1291,9 @@ Status RecorderCore::process(const Item& item, WriteFailure& failure) {
       break;
     case ItemType::LevelChange:
       encode_level_change(writer_->chunk(), item.sequence, item.time_ns, item.level_change);
+      break;
+    case ItemType::Debug:
+      encode_debug(writer_->chunk(), item.sequence, item.time_ns, *item.debug);
       break;
   }
   writer_->note_entry(item.sequence, item.time_ns, item.channel, item.type == ItemType::Packet);

@@ -56,6 +56,8 @@ enum class Inner : std::uint8_t {
   Trigger = 4,
   Artifact = 5,
   LevelChange = 6,
+  // Format 1.1.
+  Debug = 7,
 };
 inline constexpr std::size_t kInnerHeaderBytes = 25;
 
@@ -118,6 +120,8 @@ void encode_artifact(ByteWriter& out, std::uint64_t sequence, std::int64_t time_
                      const ArtifactInfo& artifact);
 void encode_level_change(ByteWriter& out, std::uint64_t sequence, std::int64_t time_ns,
                          const LevelChangeRecord& change);
+void encode_debug(ByteWriter& out, std::uint64_t sequence, std::int64_t time_ns,
+                  const DebugRecord& record);
 
 // Decodes the next entry of a chunk. Sets `known` false (and skips it) for an entry type
 // this version does not know. FullPayload payloads are restored into `pool`. DataLoss for

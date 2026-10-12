@@ -379,6 +379,7 @@ bool entry_matches(const RecordingEntry& entry, const ReadQuery& query) {
              (query.channels.empty() || std::find(query.channels.begin(), query.channels.end(),
                                                   entry.packet.channel) != query.channels.end());
     case EntryKind::Timeline:
+    case EntryKind::Debug:
       return query.timeline;
     default:
       return query.markers;
@@ -430,6 +431,8 @@ std::string_view entry_kind_name(EntryKind kind) noexcept {
       return "Artifact";
     case EntryKind::LevelChange:
       return "LevelChange";
+    case EntryKind::Debug:
+      return "Debug";
   }
   return "Unknown";
 }

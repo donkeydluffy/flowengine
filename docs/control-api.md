@@ -30,7 +30,7 @@ neither module.
 
 ```bash
 flowengine-service --data-dir ./flowengine-data --port 8410 [--profile deployment.json] \
-                   [--allow-remote-peer <host>[:<port>]]...
+                   [--allow-remote-peer <host>[:<port>]]... [--safe-mode] [--no-debug]
 ```
 
 The data directory holds `tokens` (owner read/write only), `audit.jsonl`,
@@ -47,7 +47,9 @@ connects its remote peers, whose node types documents may then use
 non-loopback remote peers that profiles published through the API may connect
 ([remote peer allow-list](remote-nodes.md#remote-peer-allow-list)).
 Secrets referenced as `{"secretRef": "a/b"}` resolve from the environment variable
-`FLOWENGINE_SECRET_A_B`.
+`FLOWENGINE_SECRET_A_B`. `--safe-mode` is production safe mode for debugging: breakpoints and
+stepping are refused, read-only inspection stays ([Debugging](#debugging)); `--no-debug`
+refuses debug sessions altogether.
 
 ### Remote access and TLS
 
@@ -153,8 +155,8 @@ prints this list from the binary.
 | `runs.cancel` | operate | `id` | `{}` |
 | `runs.stopPhase` | operate | `id`, `timeoutNs` | `{}` |
 | `runs.list` | read | — | runs |
-| `runs.get` | read | `id` | `{id, plan, planRevision, outcome, currentPhase, done, status}` |
-| `runs.wait` | read | `id`, `timeoutNs` (≤ 30 s) | `{runId, outcome, status, phases}` (`504` while it runs) |
+| `runs.get` | read | `id` | `{id, plan, planRevision, outcome, currentPhase, done, status, debugTainted}` |
+| `runs.wait` | read | `id`, `timeoutNs` (≤ 30 s) | `{runId, outcome, status, debugTainted, phases}` (`504` while it runs) |
 | `recording.start` | debug | `directory` (service: a name under `<data-dir>/recordings`), `level` (`header`, `metadata`, `payload`), `policy` (optional, see [Recording policy](#recording-policy)) | `{}` |
 | `recording.stop` | debug | — | the recording's final state |
 | `recording.status` | read | — | `{active, name, directory, policy, packetsRecorded, ...}` (the policy in its canonical form) |
@@ -163,6 +165,15 @@ prints this list from the binary.
 | `recording.timeline` | read | `recording` (a name; absent = the active or last one), `kinds`, `after`, `limit` (1..1000, default 200), `fromTimeNs`, `toTimeNs`, `buckets` (≤ 2000) | `{recording, entries, next, complete, scanned, overview}` (see [Recording timeline](#recording-timeline)) |
 | `replay.compare` | debug | `recording` (a name; absent = the active or last one), `base` and `candidates` (1..8 of `{graph, revision}`, published revisions), `comparators` (≤ 64), `pairing`, `timeMode`, `allowPartialPackets`, `timeoutNs` (≤ 30 s; 0 = 30 s), `maxComparedPackets` (≤ 100 000; 0 = 100 000), `maxComparedBytes` (≤ 256 MiB; 0 = 256 MiB) | `{recording, timeMode, pairing, pass, base, candidates}` (see [Version comparison](#version-comparison)) |
 | `diagnostics.export` | debug | `includeDocuments`, `includeLogs` | the diagnostic bundle |
+| `debug.open` | debug | `deployment` or `run` (an ID) | the session: `{deployment, run, open, intrusive, tainted, breakpoints, stops}` |
+| `debug.close` | debug | `deployment` or `run` | `{}` (breakpoints removed, stops resumed) |
+| `debug.status` | read | `deployment` or `run` | the session (`open` false when none) |
+| `debug.break` | debug | `deployment` or `run`, `kind` (`BeforeActivation`, `AfterActivation`, `Edge`, `PacketId`, `Phase`), `node`, `edge`, `packetId`, `phase`, `condition` | `{id}` |
+| `debug.unbreak` | debug | `deployment` or `run`, `id` | `{}` |
+| `debug.resume` | debug | `deployment` or `run`, `stop` (absent = every stop) | `{}` |
+| `debug.step` | debug | `deployment` or `run`, `kind` (`Packet`, `Bundle`, `Activation`, `Phase`), `stop` (absent = the oldest) | `{}` |
+| `debug.inspect` | debug | `deployment` or `run`, `stop` (absent = the oldest) or `node` (read-only, no stop needed), `maxPackets` (≤ 256), `maxBytes` (≤ 4096), `sample` | `{stop, node, packet, bundle, bundleGroup, bundleReason, bundleKey, outputs, candidates, inputs, truncated}` |
+| `debug.wait` | debug | `deployment` or `run`, `timeoutNs` (≤ 30 s) | `{stop}` (`null` when none opened in time) |
 | `tokens.list` | admin | — | `[{name, role}]` |
 | `tokens.create` | admin | `name`, `role` | `{name, role, token}` (the token is shown once) |
 | `tokens.revoke` | admin | `name` | `{}` |
@@ -261,11 +272,14 @@ written. With a recording root (the service) `recording` is a name, never a path
   order, each `{sequence, timeNs, kind, error, entry}` and one of `packet` (channel, level,
   control kind, packet ID, run, stream key, `frame`, event time, Config Epoch, payload count
   and bytes, `metadata` — never payload bytes), `event` (the event as on the event stream,
-  with `log` and `details`), `loss`, `trigger`, `artifact`, `levelChange`.
+  with `log` and `details`), `loss`, `trigger`, `artifact`, `levelChange`, `debug` (a debug
+  session action: `action`, `runId`, `planRunId`, `phase`, `graph`, `node`, `edge`, `stop`,
+  `breakpoint`, `point`, `step`, `packetId`, `message`).
 - `kind`: `packet`, `barrier` (Barrier control packets, one per recorded channel, and
   `Checkpoint` events), `config` (`ConfigCommitted`: the Config Epoch timeline), `phase`
   (`RunPlan` and `RunStateChanged`), `operation`, `error` (other events with an error or of
-  Error severity), `event`, `marker` (loss, trigger, artifact, level change). `error` is
+  Error severity), `event`, `marker` (loss, trigger, artifact, level change), `debug` (debug
+  session actions, among them the `Tainted` mark of a disturbed run). `error` is
   true for every entry with an error, and the filter `"kinds": ["error"]` matches them
   whatever their kind.
 - `next`, `complete`: pass `next` as `after` for the following page; `complete` (and
@@ -346,7 +360,10 @@ data: {"sequence":0,"kind":"Gap","dropped":12,...}
 
 - `id` is the event sequence: engine-wide, increasing. `event` is the event kind
   (`RunStateChanged`, `RunPlan`, `Alert`, `ConfigCommitted`, `ConfigRejected`,
-  `Operation`, `CpuDegraded`, `Checkpoint`, `DiskPressure`, `Recording`, `PluginProcess`).
+  `Operation`, `CpuDegraded`, `Checkpoint`, `DiskPressure`, `Recording`, `PluginProcess`,
+  `Debug`). A `Debug` event carries `debug`: `{action, stop, breakpoint, point, step, edge}`
+  (actions `SessionOpened`, `SessionClosed`, `BreakpointAdded`, `BreakpointRemoved`,
+  `Stopped`, `Resumed`, `Tainted`).
 - `?kinds=RunStateChanged,Operation` filters by kind.
 - `?after=<sequence>` or the `Last-Event-ID` header first replays the retained events after
   that sequence (the engine keeps the last 256 events other than Alerts), then continues
@@ -371,6 +388,40 @@ data: {"sequence":0,"kind":"Gap","dropped":12,...}
 `events.list` is the same as a long poll (`after`, `limit`, `timeoutNs`) for clients without
 streaming.
 
+## Debugging
+
+Breakpoints, stepping and inspection of a deployment or a Run Plan Run
+([debugging.md](debugging.md) has the semantics: what a stop holds, backpressure, steps,
+the condition language, payload previews, the taint mark). A session is opened with
+`debug.open` and kept until `debug.close` or the deployment is removed; the other calls fail
+with `412 FailedPrecondition` without it.
+
+```bash
+POST /v1/debug.open    {"deployment": 3}
+POST /v1/debug.break   {"deployment": 3, "kind": "BeforeActivation", "node": "detector",
+                        "condition": "frame >= 100 && stream_key == 2"}
+POST /v1/debug.wait    {"deployment": 3, "timeoutNs": 30000000000}   # or watch event: Debug
+POST /v1/debug.inspect {"deployment": 3, "maxBytes": 64}
+POST /v1/debug.step    {"deployment": 3, "kind": "Activation"}
+POST /v1/debug.resume  {"deployment": 3}
+```
+
+- A stop holds one node (or, for a Run's `Phase` breakpoint, the Run before a phase); every
+  other node keeps running and the held node's full input edges backpressure their
+  producers. `deployments.stop`, `runs.cancel` and `runs.stopPhase` release stops.
+- The first breakpoint hit or step of a run marks it debug-tainted: `progress.debugTainted`,
+  `runs.get` `debugTainted`, a `Debug` event with action `Tainted`, and a `debug` entry of
+  an active recording.
+- `debug.inspect` returns headers, metadata, matcher candidates and payload previews
+  (`hex`, at most `maxBytes` per payload) with metadata keys naming credentials and every
+  known secret redacted.
+
+| Policy | `debug.open` | `debug.break` / `step` / `resume` | `debug.inspect` with `node` |
+|---|---|---|---|
+| default | ✓ | ✓ | ✓ |
+| `--safe-mode` (`ControlOptions::engine.debug.safe_mode`) | ✓ (`intrusive: false`) | `412 FailedPrecondition` naming safe mode, audited `Debug` | ✓ |
+| `--no-debug` (`engine.debug.enabled = false`) | `412 FailedPrecondition` | — | — |
+
 ## Audit log
 
 `audit.jsonl` (`ControlOptions::audit_log`) gets one JSON object per line, flushed per
@@ -391,7 +442,7 @@ skipped):
 | `RunStop` | `deployments.pause`, `deployments.drain`, `deployments.stop`, `runs.cancel`, `runs.stopPhase` |
 | `Config` | `deployments.config` |
 | `Operation` | `deployments.operation` |
-| `Debug` | `recording.start` (with a summary of the policy), `recording.stop`, `replay.compare` |
+| `Debug` | `recording.start` (with a summary of the policy), `recording.stop`, `replay.compare`, `debug.open`, `debug.close`, `debug.break`, `debug.unbreak`, `debug.resume`, `debug.step`, `debug.inspect` (safe-mode refusals included) |
 | `Export` | `diagnostics.export` |
 | `Permission` | `tokens.create`, `tokens.revoke` |
 | `Access` | calls refused for lack of permission, failed authentications, remote peers refused by the allow-list |

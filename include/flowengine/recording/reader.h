@@ -21,6 +21,7 @@
 
 #include "flowengine/artifact.h"
 #include "flowengine/buffer.h"
+#include "flowengine/debug.h"
 #include "flowengine/event.h"
 #include "flowengine/node.h"
 #include "flowengine/packet.h"
@@ -31,7 +32,7 @@ namespace fe::recording {
 
 // Format version this SDK writes; readers accept any minor version of this major version.
 inline constexpr std::uint16_t kFormatMajor = 1;
-inline constexpr std::uint16_t kFormatMinor = 0;
+inline constexpr std::uint16_t kFormatMinor = 1;
 
 struct RecordedPort {
   std::string id;
@@ -178,6 +179,9 @@ enum class EntryKind : std::uint8_t {
   Artifact = 4,
   // The packet level cap changed (degradation or recovery).
   LevelChange = 5,
+  // A debug session acted: a stop, a resume, the debug taint of a run (DebugRecord; format
+  // 1.1, skipped by 1.0 readers).
+  Debug = 6,
 };
 
 std::string_view entry_kind_name(EntryKind kind) noexcept;
@@ -239,6 +243,30 @@ struct LevelChangeRecord {
   std::string reason;
 };
 
+// An EventKind::Debug event (flowengine/debug.h). Recorded whatever the policy's points, like
+// config commits: a recording of a debug-tainted run says so (DebugAction::Tainted).
+struct DebugRecord {
+  // The event's engine sequence, monotonic and wall times.
+  std::uint64_t engine_sequence = 0;
+  std::int64_t time_ns = 0;
+  std::int64_t wall_time_ns = 0;
+  DebugAction action = DebugAction::Stopped;
+  std::uint64_t run_id = 0;
+  std::uint64_t plan_run_id = 0;
+  std::optional<PhaseKind> phase;
+  std::string graph;
+  std::string node;
+  std::string edge;
+  std::uint64_t stop = 0;
+  std::uint64_t breakpoint = 0;
+  StopPoint point = StopPoint::BeforeActivation;
+  std::optional<StepKind> step;
+  bool has_packet = false;
+  std::uint64_t packet_id = 0;
+  std::uint64_t packet_sequence = 0;
+  std::string message;
+};
+
 // One recorded entry; the member matching `kind` is set.
 struct RecordingEntry {
   EntryKind kind = EntryKind::Packet;
@@ -252,6 +280,7 @@ struct RecordingEntry {
   TriggerRecord trigger;
   ArtifactInfo artifact;
   LevelChangeRecord level_change;
+  DebugRecord debug;
 };
 
 struct ReadQuery {

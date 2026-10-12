@@ -1,4 +1,4 @@
-# Recording container format 1.0
+# Recording container format 1.1
 
 Recordings written by `fe::recording::Recorder` (`include/flowengine/recording/`) and read by
 `fe::recording::RecordingReader`. The layout borrows MCAP's ideas (chunks of entries, a
@@ -78,8 +78,18 @@ unless `RecorderOptions::clock` is set); it does not decrease within a channel.
 | 4 | Trigger | reason, i64 window from, i64 window to |
 | 5 | Artifact | artifact metadata (id, name, type, schema version, run, phase, attempt, producer, storage, uri, size, checksum, config epoch, optional freeze point) |
 | 6 | LevelChange | u8 new packet level cap, reason |
+| 7 | Debug (1.1) | u64 engine sequence, i64 event time, i64 wall time, u8 action, u64 run id, u64 plan run id, u8 phase (0xFF none), graph, node, edge, u64 stop, u64 breakpoint, u8 stop point, u8 step (0xFF none), u8 has packet, u64 packet id, u64 packet sequence, message |
 
 Readers skip entries with an unknown type.
+
+A Debug entry records one `EventKind::Debug` event (`flowengine/debug.h`): actions 0
+SessionOpened, 1 SessionClosed, 2 BreakpointAdded, 3 BreakpointRemoved, 4 Stopped, 5 Resumed,
+6 Tainted; stop points 0 BeforeActivation, 1 AfterActivation, 2 EdgePush, 3 PacketEmitted,
+4 PhaseStart; steps 0 Packet, 1 Bundle, 2 Activation, 3 Phase. Debug events are always
+recorded, whatever the recording points, and only as Debug entries (never as Timeline
+entries, whose event kind a 1.0 reader would not know): a recording of a run that a
+breakpoint or step disturbed carries its `Tainted` entry (`run id`, or `plan run id` for a
+Run).
 
 ## Consistency metadata (FR-REC-006, NFR-DET-001)
 
@@ -91,6 +101,7 @@ implementation versions and port schemas; Plan records the Run Plan revisions; C
 records map record times to wall time (one per segment open, close and at most once a second
 between chunks); the Config Epoch timeline is the `ConfigCommitted` timeline entries, which
 are always recorded. Membership Epochs (not modelled yet) appear in each packet header.
+Debug-tainted runs are marked by Debug entries (1.1, above).
 
 ## Crash tolerance
 
@@ -105,3 +116,8 @@ through its index; a chunk damaged later is reported (`DataLoss`) when it is rea
 The major version changes only with incompatible layout changes; readers refuse other
 major versions with `FailedPrecondition`. Minor versions only add record ops, entry types or
 trailing fields, which older readers skip.
+
+| Version | Adds |
+|---|---|
+| 1.0 | — |
+| 1.1 | Debug entries (type 7) |

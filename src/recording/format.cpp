@@ -25,6 +25,7 @@ namespace fe::recording::detail {
 namespace {
 
 constexpr std::uint8_t kNoPhase = 0xFF;
+constexpr std::uint8_t kNoStep = 0xFF;
 constexpr std::uint8_t kPacketDegraded = 1;
 constexpr std::uint8_t kPacketControl = 2;
 
@@ -613,6 +614,61 @@ void encode_level_change(ByteWriter& out, std::uint64_t sequence, std::int64_t t
   put_inner(out, Inner::LevelChange, sequence, time_ns, body);
 }
 
+void encode_debug(ByteWriter& out, std::uint64_t sequence, std::int64_t time_ns,
+                  const DebugRecord& record) {
+  ByteWriter body;
+  body.put(record.engine_sequence);
+  body.put(record.time_ns);
+  body.put(record.wall_time_ns);
+  body.put(static_cast<std::uint8_t>(record.action));
+  body.put(record.run_id);
+  body.put(record.plan_run_id);
+  put_phase(body, record.phase);
+  body.put_text(record.graph);
+  body.put_text(record.node);
+  body.put_text(record.edge);
+  body.put(record.stop);
+  body.put(record.breakpoint);
+  body.put(static_cast<std::uint8_t>(record.point));
+  body.put(static_cast<std::uint8_t>(record.step.has_value() ? static_cast<unsigned>(*record.step)
+                                                             : kNoStep));
+  body.put(static_cast<std::uint8_t>(record.has_packet ? 1 : 0));
+  body.put(record.packet_id);
+  body.put(record.packet_sequence);
+  body.put_text(record.message);
+  put_inner(out, Inner::Debug, sequence, time_ns, body);
+}
+
+namespace {
+
+bool decode_debug(ByteReader& in, DebugRecord& record) {
+  std::uint8_t action = 0;
+  std::uint8_t point = 0;
+  std::uint8_t step = 0;
+  std::uint8_t has_packet = 0;
+  const bool ok = in.get(record.engine_sequence) && in.get(record.time_ns) &&
+                  in.get(record.wall_time_ns) && in.get(action) && in.get(record.run_id) &&
+                  in.get(record.plan_run_id) && get_phase(in, record.phase) &&
+                  in.get_text(record.graph) && in.get_text(record.node) &&
+                  in.get_text(record.edge) && in.get(record.stop) && in.get(record.breakpoint) &&
+                  in.get(point) && in.get(step) && in.get(has_packet) && in.get(record.packet_id) &&
+                  in.get(record.packet_sequence) && in.get_text(record.message);
+  if (!ok || action > static_cast<std::uint8_t>(DebugAction::Tainted) ||
+      point > static_cast<std::uint8_t>(StopPoint::PhaseStart) ||
+      (step != kNoStep && step >= kStepKindCount)) {
+    return false;
+  }
+  record.action = static_cast<DebugAction>(action);
+  record.point = static_cast<StopPoint>(point);
+  if (step != kNoStep) {
+    record.step = static_cast<StepKind>(step);
+  }
+  record.has_packet = has_packet != 0;
+  return true;
+}
+
+}  // namespace
+
 Status decode_entry(ByteReader& in, const BufferPool& pool, RecordingEntry& entry, bool& known) {
   Inner type = Inner::Packet;
   std::uint64_t length = 0;
@@ -656,6 +712,10 @@ Status decode_entry(ByteReader& in, const BufferPool& pool, RecordingEntry& entr
       entry.level_change.level = static_cast<RecordLevel>(level);
       break;
     }
+    case Inner::Debug:
+      entry.kind = EntryKind::Debug;
+      ok = decode_debug(body, entry.debug);
+      break;
     default:
       known = false;  // a later minor version: skipped
       break;

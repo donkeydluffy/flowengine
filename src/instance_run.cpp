@@ -540,6 +540,9 @@ InstanceCore::LoopStep InstanceCore::step_running(std::unique_lock<std::mutex>& 
     }
     return LoopStep::Wait;
   }
+  if (debug_holds_ != 0) {
+    return LoopStep::Wait;  // a debug stop holds a node: not quiescent, not stalled
+  }
   if (in_flight_ != 0 || timers != kNever) {
     return LoopStep::Wait;
   }
@@ -637,6 +640,7 @@ Status InstanceCore::begin_run_locked(RunMode mode,
   next_barrier_ = 0;
   barriers_.clear();
   exempt_edges_.clear();
+  debug_tainted_ = false;
   result_ready_ = false;
   result_ = RunResult{};
   pending_inputs_ = std::move(inputs);
@@ -656,6 +660,8 @@ Status InstanceCore::begin_run_locked(RunMode mode,
     node->emitted = 0;
     node->has_position = false;
     node->position = SourcePosition{};
+    node->debug_step = 0;
+    node->debug_pass = false;
   }
   for (EdgeControl& control : edge_control_) {
     control = EdgeControl{};
@@ -738,6 +744,9 @@ RunResult InstanceCore::run_body() {
 
 RunResult InstanceCore::end_run(std::unique_lock<std::mutex>& lock, std::int64_t started_ns) {
   // Wind down: no admissions after this point, and nothing is in flight.
+  if (debug_ != nullptr) {
+    debug_release_all_locked();
+  }
   dispatching_ = false;
   run_active_ = false;
   const std::int64_t now = monotonic_ns();
@@ -805,6 +814,7 @@ RunResult InstanceCore::end_run(std::unique_lock<std::mutex>& lock, std::int64_t
   result.stats.unconsumed_packets = unconsumed_;
   result.stats.activation_timeouts = activation_timeouts_;
   result.stats.duration_ns = monotonic_ns() - started_ns;
+  result.stats.debug_tainted = debug_tainted_;
   set_state_locked(final_state, status);
   result.state = final_state;
   result.progress = progress_locked(monotonic_ns());
@@ -1012,6 +1022,7 @@ Status InstanceCore::stop(const StopRequest& request) {
     const std::int64_t now = monotonic_ns();
     if (!stopping_) {
       stopping_ = true;
+      debug_stop_hook_locked();             // the graceful stop must be able to drain
       paused_ = paused_ && reconfiguring_;  // a Warm update unpauses once nodes applied
       draining_ = false;
       escalate_to_ = request.escalate_to;
@@ -1139,6 +1150,8 @@ RunProgress InstanceCore::progress_locked(std::int64_t now) const {
   progress.finished_nodes = finished_nodes_;
   progress.nodes = nodes_.size();
   progress.config_epoch = config_epoch_;
+  progress.debug_tainted = debug_tainted_;
+  progress.debug_stops = debug_holds_;
   double done = 0.0;
   double total = 0.0;
   for (const std::size_t n : sources_) {
