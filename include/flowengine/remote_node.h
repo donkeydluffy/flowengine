@@ -29,8 +29,9 @@
 // killed, misses its heartbeats, breaks the protocol, or a cancelled call does not return)
 // the activation in flight and every later call fail with the reason (Unavailable for a lost
 // connection, DeadlineExceeded for missed heartbeats or an overdue call, DataLoss for a
-// protocol violation), as the FailRun policy of process plugins; connect() again for a new
-// session. Session events are published as EventKind::PluginProcess.
+// protocol violation), as the FailRun policy of process plugins; disconnect() (once no graph
+// uses the peer) and connect() again for a new session. Session events are published as
+// EventKind::PluginProcess.
 //
 // Security (FR-REMOTE-005): the connections are not encrypted and not authenticated. An
 // endpoint outside the loopback interface is refused (PermissionDenied) unless
