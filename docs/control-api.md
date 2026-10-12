@@ -182,6 +182,10 @@ Notes:
   peers again (an unreachable peer is logged). A build without remote nodes refuses such a
   profile with `412 FailedPrecondition`. The endpoints and their `trustedNetwork` come from the profile, so the
   `publish` role decides which remote hosts the service connects to.
+- A build without `fe_recording` (`FE_WITH_RECORDING=OFF`) answers `recording.start`,
+  `recording.validate` and `recording.timeline` with `501 Unimplemented`, before it reads
+  their arguments; `recording.stop` is `412 FailedPrecondition` (no recording is active),
+  and `recording.status` and `recordings.list` work as usual.
 - A recording covers the deployments and Runs created after `recording.start`: start the
   recording, then deploy (or start a Run Plan).
 - Config transactions use optimistic concurrency: read `progress.configEpoch` from
@@ -378,8 +382,9 @@ flowengine control --script steps.json              # a session in one process
 
 A script is `[{"command": ..., "args": {...}, "as": "<role>", "expect": "<code>"}]`; an
 argument `"$<n>.<member>"` takes a member of step `n`'s result (`"$3.id"`). The CLI exits 1
-when a step's outcome differs from `expect` (default `Ok`). `tests/cli/control_script.json`
-calls every command. `flowengine run <plan.json>` publishes the plan and runs it through the
+when a step's outcome differs from `expect` (default `Ok`); `expect` may also be an array of
+codes, any one of which passes. `tests/cli/control_script.json` calls every command; its
+recording steps also accept `Unimplemented`, so it passes with `FE_WITH_RECORDING=OFF`. `flowengine run <plan.json>` publishes the plan and runs it through the
 same Control API.
 
 ## Limitations
