@@ -128,6 +128,12 @@ TEST_CASE("A plugin loads, registers its node types like local ones and unloads"
   REQUIRE(loader.plugins().size() == 1);
 
   check_descriptors(registry);
+  // In the engine's process, behind a trust boundary (FR-PLUGIN-003).
+  const fe::Result<fe::NodeOrigin> origin = registry.origin("fe.test.forward");
+  REQUIRE(origin.ok());
+  CHECK(origin->hosting == fe::NodeHosting::Plugin);
+  CHECK(origin->location == info.path);
+  CHECK(fe::node_hosting_name(origin->hosting) == "plugin");
 
   // The same name cannot be loaded twice.
   CHECK(loader.load(FE_TEST_PLUGIN_PATH).status().code() == fe::StatusCode::AlreadyExists);

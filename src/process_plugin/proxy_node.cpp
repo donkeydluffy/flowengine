@@ -770,11 +770,12 @@ NodeDescriptor make_descriptor(const std::shared_ptr<Plugin>& plugin, const Remo
 
 }  // namespace
 
-Status register_types(NodeRegistry& registry, const std::shared_ptr<Plugin>& plugin) {
+Status register_types(NodeRegistry& registry, const std::shared_ptr<Plugin>& plugin,
+                      const NodeOrigin& origin) {
   std::size_t registered = 0;
   for (const RemoteType& type : plugin->first().types) {
     const Status status =
-        registry.register_node(make_descriptor(plugin, &type), make_factory(plugin, &type));
+        registry.register_node(make_descriptor(plugin, &type), make_factory(plugin, &type), origin);
     if (!status.ok()) {
       for (std::size_t i = 0; i < registered; ++i) {
         static_cast<void>(registry.unregister_node(plugin->first().types[i].descriptor.type_id));

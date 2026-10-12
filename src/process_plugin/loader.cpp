@@ -71,7 +71,8 @@ struct ProcessPluginLoader::Impl {
   }
 
   Status register_types(const std::shared_ptr<process_plugin::Plugin>& plugin) {
-    return process_plugin::register_types(registry, plugin);
+    return process_plugin::register_types(
+        registry, plugin, NodeOrigin{NodeHosting::ProcessHost, plugin->library(), false});
   }
 
   void unregister_types(const process_plugin::Plugin& plugin) {

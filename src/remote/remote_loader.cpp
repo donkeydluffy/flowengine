@@ -19,6 +19,7 @@
 #include "flowengine/status.h"
 
 #include "internal/capabilities.h"
+#include "internal/endpoint.h"
 #include "internal/engine_access.h"
 #include "platform/socket.h"
 #include "platform/transport.h"
@@ -62,6 +63,7 @@ ProcessPluginOptions session_options(const RemoteNodeOptions& options) {
 struct Peer {
   std::string endpoint;
   std::shared_ptr<process_plugin::Plugin> plugin;
+  NodeOrigin origin;
 };
 
 RemotePeerInfo peer_info(const Peer& peer) {
@@ -135,9 +137,10 @@ Result<RemotePeerInfo> RemoteNodeLoader::connect(const std::string& endpoint,
   FE_RETURN_IF_ERROR(validate_execution_domain(options.host_domain));
   remote::Endpoint target;
   target.text = endpoint;
-  FE_RETURN_IF_ERROR(platform::split_endpoint(endpoint, false, target.host, target.port));
+  FE_RETURN_IF_ERROR(detail::split_endpoint(endpoint, false, target.host, target.port));
   // Checked before any connection is attempted (FR-REMOTE-005).
-  if (!options.trusted_network && !platform::is_loopback_host(target.host)) {
+  const bool loopback = detail::is_loopback_host(target.host);
+  if (!options.trusted_network && !loopback) {
     return Status(StatusCode::PermissionDenied,
                   "remote endpoint '" + endpoint +
                       "' is not a loopback address: the connection is not encrypted, so it needs "
@@ -167,12 +170,13 @@ Result<RemotePeerInfo> RemoteNodeLoader::connect(const std::string& endpoint,
     plugin->stop();
     return Status(StatusCode::AlreadyExists, "remote peer '" + endpoint + "' is connected");
   }
-  const Status registered = process_plugin::register_types(impl_->registry, plugin);
+  const NodeOrigin origin{NodeHosting::RemoteHost, endpoint, options.trusted_network && !loopback};
+  const Status registered = process_plugin::register_types(impl_->registry, plugin, origin);
   if (!registered.ok()) {
     plugin->stop();
     return Status(registered.code(), "remote peer '" + endpoint + "': " + registered.message());
   }
-  impl_->peers.push_back(Peer{endpoint, plugin});
+  impl_->peers.push_back(Peer{endpoint, plugin, origin});
   return peer_info(impl_->peers.back());
 }
 
@@ -189,7 +193,7 @@ Status RemoteNodeLoader::disconnect(std::string_view endpoint) {
   const auto holders = static_cast<std::size_t>(plugin.use_count());
   const std::int64_t instances = plugin->instances().load();
   if (holders > 2 || instances != 0) {
-    const Status restored = process_plugin::register_types(impl_->registry, plugin);
+    const Status restored = process_plugin::register_types(impl_->registry, plugin, it->origin);
     std::string message = "remote peer '" + std::string(endpoint) +
                           "' is still in use: " + std::to_string(instances) +
                           " node instance(s), " + std::to_string(holders - 2) +

@@ -13,8 +13,10 @@
 
 namespace fe::process_plugin {
 
-// Registers every node type of `plugin` (its first handshake) into `registry`, all or none.
-Status register_types(NodeRegistry& registry, const std::shared_ptr<Plugin>& plugin);
+// Registers every node type of `plugin` (its first handshake) into `registry` with `origin`,
+// all or none.
+Status register_types(NodeRegistry& registry, const std::shared_ptr<Plugin>& plugin,
+                      const NodeOrigin& origin);
 void unregister_types(NodeRegistry& registry, const Plugin& plugin);
 
 }  // namespace fe::process_plugin

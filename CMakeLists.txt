@@ -74,6 +74,7 @@ add_library(fe_core
   src/cpu.cpp
   src/domain.cpp
   src/edge_queue.cpp
+  src/endpoint.cpp
   src/engine.cpp
   src/event_bus.cpp
   src/graph.cpp

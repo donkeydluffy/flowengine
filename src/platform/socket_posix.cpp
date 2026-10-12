@@ -135,15 +135,6 @@ Status init_sockets() {
   return {};
 }
 
-bool is_loopback_host(const std::string& host) {
-  if (host == "localhost" || host == "::1") {
-    return true;
-  }
-  in_addr address{};
-  return inet_pton(AF_INET, host.c_str(), &address) == 1 &&
-         (ntohl(address.s_addr) >> 24U) == 127U;  // NOLINT(*-signed-bitwise)
-}
-
 // ---- TcpStream ----
 
 TcpStream::TcpStream(TcpStream&& other) noexcept

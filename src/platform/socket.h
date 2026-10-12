@@ -17,9 +17,6 @@ namespace fe::platform {
 // elsewhere). Unavailable when it fails.
 Status init_sockets();
 
-// Whether `host` names the loopback interface: "localhost", 127.0.0.0/8 or ::1.
-bool is_loopback_host(const std::string& host);
-
 // One connection. Move-only. One thread may read while another writes; shutdown() may be
 // called from any thread.
 class TcpStream {

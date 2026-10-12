@@ -24,6 +24,7 @@
 #include "flowengine/status.h"
 
 #include "internal/clock.h"
+#include "internal/endpoint.h"
 #include "internal/engine_access.h"
 #include "platform/socket.h"
 #include "platform/transport.h"
@@ -190,8 +191,8 @@ class Server {
 int Server::run() {
   std::string host;
   std::uint16_t port = 0;
-  Status valid = platform::split_endpoint(arguments_.listen, true, host, port);
-  if (valid.ok() && !arguments_.trusted_network && !platform::is_loopback_host(host)) {
+  Status valid = detail::split_endpoint(arguments_.listen, true, host, port);
+  if (valid.ok() && !arguments_.trusted_network && !detail::is_loopback_host(host)) {
     valid = Status(StatusCode::PermissionDenied,
                    "'" + arguments_.listen +
                        "' is not a loopback address: connections are not encrypted, so "

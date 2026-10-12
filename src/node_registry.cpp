@@ -20,7 +20,26 @@ NodeRegistry& NodeRegistry::global() noexcept {
   return instance.get();
 }
 
+std::string_view node_hosting_name(NodeHosting hosting) noexcept {
+  switch (hosting) {
+    case NodeHosting::InProcess:
+      return "in-process";
+    case NodeHosting::Plugin:
+      return "plugin";
+    case NodeHosting::ProcessHost:
+      return "process";
+    case NodeHosting::RemoteHost:
+      return "remote";
+  }
+  return "unknown";
+}
+
 Status NodeRegistry::register_node(NodeDescriptor descriptor, NodeFactory factory) {
+  return register_node(std::move(descriptor), std::move(factory), NodeOrigin{});
+}
+
+Status NodeRegistry::register_node(NodeDescriptor descriptor, NodeFactory factory,
+                                   NodeOrigin origin) {
   FE_RETURN_IF_ERROR(validate_descriptor(descriptor));
   if (!factory) {
     return invalid_argument_error("node type '" + descriptor.type_id + "' has an empty factory");
@@ -31,7 +50,8 @@ Status NodeRegistry::register_node(NodeDescriptor descriptor, NodeFactory factor
             "node type '" + descriptor.type_id + "' is already registered"};
   }
   std::string key = descriptor.type_id;
-  entries_.emplace(std::move(key), Entry{std::move(descriptor), std::move(factory)});
+  entries_.emplace(std::move(key),
+                   Entry{std::move(descriptor), std::move(factory), std::move(origin)});
   return {};
 }
 
@@ -72,6 +92,15 @@ Result<NodeFactory> NodeRegistry::factory(std::string_view type_id) const {
     return not_found_error("node type '" + std::string(type_id) + "' is not registered");
   }
   return it->second.factory;
+}
+
+Result<NodeOrigin> NodeRegistry::origin(std::string_view type_id) const {
+  const std::scoped_lock lock(mutex_);
+  const auto it = entries_.find(type_id);
+  if (it == entries_.end()) {
+    return not_found_error("node type '" + std::string(type_id) + "' is not registered");
+  }
+  return it->second.origin;
 }
 
 std::vector<std::string> NodeRegistry::type_ids() const {

@@ -68,10 +68,4 @@ class TcpTransport final : public Transport {
   std::atomic<bool> shut_{false};
 };
 
-// A TCP endpoint: "<host>:<port>" with a numeric address or a host name, IPv6 addresses in
-// brackets ("[::1]:7000"). InvalidArgument for anything else or a port outside 1..65535 (0
-// too unless `any_port`, which lets a listener pick a free port).
-Status split_endpoint(const std::string& endpoint, bool any_port, std::string& host,
-                      std::uint16_t& port);
-
 }  // namespace fe::platform

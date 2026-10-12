@@ -1,6 +1,7 @@
 // Static registration of node types by type ID (Embedded Core profile: local classes).
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -17,6 +18,34 @@ namespace fe {
 
 // Creates a node instance (lifecycle step Create). Must not consume data.
 using NodeFactory = std::function<std::unique_ptr<Node>()>;
+
+// Where the code of a node type runs: the process, network, serialization and trust
+// boundaries that validation, the compile report and the graph editor show (FR-GRAPH-004,
+// FR-GRAPH-012, FR-PLUGIN-003).
+enum class NodeHosting : std::uint8_t {
+  // Code of the engine's program (FE_REGISTER_NODE, register_node() without an origin).
+  InProcess = 0,
+  // A dynamic library plugin in the engine's process: a trust boundary, no copy.
+  Plugin = 1,
+  // A process plugin: a plugin host process on this machine. Process, serialization (packets
+  // are copied through the channel) and trust boundary.
+  ProcessHost = 2,
+  // A remote host reached over TCP: process, network, serialization and trust boundary.
+  RemoteHost = 3,
+};
+
+// "in-process", "plugin", "process", "remote".
+std::string_view node_hosting_name(NodeHosting hosting) noexcept;
+
+// Who serves a node type, as its loader registered it.
+struct NodeOrigin {
+  NodeHosting hosting = NodeHosting::InProcess;
+  // Plugin and ProcessHost: the plugin library; RemoteHost: the endpoint ("10.0.0.5:7000").
+  std::string location;
+  // RemoteHost: the endpoint is outside the loopback interface and was declared trusted
+  // (RemoteNodeOptions::trusted_network).
+  bool trusted_network = false;
+};
 
 // Registry of node types. Thread-safe. GraphBuilder resolves type IDs against a registry
 // and copies the descriptor and factory into the GraphRevision it builds, so later
@@ -36,6 +65,8 @@ class NodeRegistry {
   // Fails with InvalidArgument for an invalid descriptor or empty factory and
   // AlreadyExists for a duplicate type ID.
   Status register_node(NodeDescriptor descriptor, NodeFactory factory);
+  // As above, for a type served by a plugin or a host (loaders).
+  Status register_node(NodeDescriptor descriptor, NodeFactory factory, NodeOrigin origin);
 
   // Registers a default-constructible Node subclass T that provides
   // `static NodeDescriptor descriptor()`.
@@ -52,6 +83,8 @@ class NodeRegistry {
   // NotFound when the type is not registered.
   Result<NodeDescriptor> descriptor(std::string_view type_id) const;
   Result<NodeFactory> factory(std::string_view type_id) const;
+  // Who serves the type (InProcess unless a loader said otherwise).
+  Result<NodeOrigin> origin(std::string_view type_id) const;
   // Registered type IDs in lexicographic order.
   std::vector<std::string> type_ids() const;
 
@@ -65,6 +98,7 @@ class NodeRegistry {
   struct Entry {
     NodeDescriptor descriptor;
     NodeFactory factory;
+    NodeOrigin origin;
   };
 
   mutable std::mutex mutex_;

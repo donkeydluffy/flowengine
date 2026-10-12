@@ -212,6 +212,10 @@ TEST_CASE("A process plugin node runs SingleShot like the in-process plugin") {
   const auto result = run_counter_annotate(plugins.registry, pool);
   INFO(result.status().to_string());
   REQUIRE(result.ok());
+  const fe::Result<fe::NodeOrigin> origin = plugins.registry.origin("fe.test.counter");
+  REQUIRE(origin.ok());
+  CHECK(origin->hosting == fe::NodeHosting::ProcessHost);
+  CHECK(local.origin("fe.test.counter")->hosting == fe::NodeHosting::Plugin);
   const auto& out = result->outputs.at("out");
   REQUIRE(out.size() == 3);
   // Same packets (header content, metadata, payload bytes) as in process.

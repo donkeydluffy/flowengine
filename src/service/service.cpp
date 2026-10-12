@@ -28,6 +28,7 @@
 #include "flowengine/status.h"
 #include "flowengine/text/json.h"
 
+#include "internal/endpoint.h"
 #include "platform/socket.h"
 #include "service/http.h"
 #include "service/studio_assets.h"
@@ -565,7 +566,7 @@ Result<std::unique_ptr<Service>> Service::start(control::ControlPlane& plane,
       options.event_queue == 0) {
     return invalid_argument_error("service: limits and timeouts must be positive");
   }
-  if (!options.allow_remote && !platform::is_loopback_host(options.host)) {
+  if (!options.allow_remote && !fe::detail::is_loopback_host(options.host)) {
     return invalid_argument_error(
         "service: '" + options.host +
         "' is not a loopback address; remote access needs allow_remote and a trusted gateway "
