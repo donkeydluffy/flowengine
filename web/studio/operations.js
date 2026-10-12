@@ -132,8 +132,11 @@
 
     function controls(d) {
       const p = d.progress;
-      const mode = select(['ContinuousStream', 'FiniteBatch'], p.mode === 'FiniteBatch' ? 'FiniteBatch' : 'ContinuousStream', { 'aria-label': '启动模式' });
-      const stopMode = select(['Graceful', 'Immediate', 'Abort'], 'Graceful', { 'aria-label': '停止方式' });
+      // The view redraws every second: the choices live in runState, not in the elements.
+      const mode = select(['ContinuousStream', 'FiniteBatch'], runState.startMode || (p.mode === 'FiniteBatch' ? 'FiniteBatch' : 'ContinuousStream'),
+        { 'aria-label': '启动模式', onchange: e => { runState.startMode = e.target.value; } });
+      const stopMode = select(['Graceful', 'Immediate', 'Abort'], runState.stopMode || 'Graceful',
+        { 'aria-label': '停止方式', onchange: e => { runState.stopMode = e.target.value; } });
       const act = (label, command, ic, extra, perm, enabled) => btn(label, {
         icon: ic, cls: command === 'deployments.stop' ? 'danger' : '', perm: perm || 'operate', disabled: !enabled,
         title: enabled ? null : `当前状态 ${p.state} 不可${label}`,
@@ -232,7 +235,7 @@
 
     function drawMain(force) {
       // Live refreshes wait while the user is typing in a filter.
-      if (!force && mainHost.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
+      if (!force && mainHost.contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName)) return;
       if (depId != null) {
         const d = S.deployments.get(depId);
         replace(mainHost, d ? drawDeployment(d) : empty(`部署 #${depId} 不存在（服务重启后部署需要重新创建）。`));

@@ -56,7 +56,7 @@
   }
   function report(e, what) {
     const msg = e && e.code ? `${e.code}: ${e.message}` : String(e && e.message || e);
-    if (e && e.status === 403) toast(`${what}被拒绝 — ${msg}（当前角色 ${S.session.role}）`, 'err');
+    if (e && e.status === 403) toast(`${what}被拒绝 — ${msg}（当前角色 ${S.session ? S.session.role : '—'}）`, 'err');
     else toast(`${what}失败 — ${msg}`, 'err');
   }
   // Runs a command; reports and rethrows failures.
