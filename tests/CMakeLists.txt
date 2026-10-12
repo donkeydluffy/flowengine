@@ -319,3 +319,39 @@ if(TARGET fe_cli)
                     EXPECT "without recording")
   endif()
 endif()
+
+# Soak and benchmark tools (tools/perf, FE_BUILD_TOOLS): growth detection, the process
+# sampler and the report writer; then short end-to-end runs of both tools, labelled "perf"
+# so they can be left out (ctest -LE perf). The smokes prove the pipeline end to end (graph,
+# checkpoints, config, events, recording, sampling, report); a few seconds prove nothing
+# about growth, so their RSS bounds are loose (docs/benchmarking.md).
+if(TARGET fe_perf)
+  fe_add_test(perf_growth_test fe_perf)
+  target_include_directories(perf_growth_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
+  set(fe_perf_dir ${CMAKE_CURRENT_BINARY_DIR}/perf)
+  file(MAKE_DIRECTORY ${fe_perf_dir})
+  set(fe_soak_args
+      "--duration|15|--interval|0.5|--warmup|4|--checkpoint-interval|2|--config-interval|1|--trigger-interval|4|--max-rss-growth-mib|512|--rss-floor-mib|256|--report|${fe_perf_dir}/soak_smoke_report|--samples|${fe_perf_dir}/soak_smoke_samples.csv|--label|ctest")
+  if(TARGET fe_example_plugin)
+    set(fe_soak_args "${fe_soak_args}|--plugin|$<TARGET_FILE:fe_example_plugin>")
+  endif()
+  add_test(NAME perf_soak_smoke
+           COMMAND ${CMAKE_COMMAND} -DCLI=$<TARGET_FILE:fe_soak> "-DARGS=${fe_soak_args}"
+                   -DEXPECT_CODE=0 -DWORKDIR=${fe_perf_dir}
+                   "-DEXPECT_OUTPUT=checkpoints [1-9][0-9]* \\(0 failed\\)|config commits [1-9][0-9]* \\(0 failed\\)|violations 0|verdict: PASS"
+                   -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
+  # Scaled down: 2 sources x 512 KiB x 30 FPS; the gates are the run itself, zero payload
+  # copies and the memory budget, never a rate.
+  add_test(NAME perf_bench_smoke
+           COMMAND ${CMAKE_COMMAND} -DCLI=$<TARGET_FILE:fe_bench>
+                   "-DARGS=--channels|2|--payload-kib|512|--duration|2|--latency-duration|1|--overhead-frames|200|--overhead-rounds|1|--jitter-duration|1|--report|${fe_perf_dir}/bench_smoke_report|--label|ctest"
+                   -DEXPECT_CODE=0 -DWORKDIR=${fe_perf_dir}
+                   "-DEXPECT_OUTPUT=payload copies: 0 \\(0 bytes\\)|latency: single hop|jitter: |verdict: PASS"
+                   -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
+  add_test(NAME perf_soak_usage
+           COMMAND ${CMAKE_COMMAND} -DCLI=$<TARGET_FILE:fe_soak> "-DARGS=--duration|0"
+                   -DEXPECT_CODE=2 "-DEXPECT_OUTPUT=--duration must be a number"
+                   -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
+  set_tests_properties(perf_soak_smoke perf_bench_smoke PROPERTIES LABELS perf TIMEOUT 180)
+endif()

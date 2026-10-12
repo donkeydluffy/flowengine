@@ -27,6 +27,8 @@ Milestone A (this release) covers:
   and their replay into a graph with playback control, time modes, mid-graph injection,
   side-effect isolation and version comparison ([docs/replay.md](docs/replay.md));
 - the Node Test Harness (`node_test_harness.h`) for testing one node type in isolation.
+- `flowengine-soak` and `flowengine-bench`: long-run stability (no sustained RSS / handle /
+  thread growth) and the reference throughput graph ([docs/benchmarking.md](docs/benchmarking.md)).
 
 Out of scope for milestone A: dynamic plugins, process/remote nodes, recording/replay, the
 web studio, CPU Restrict/Prefer placement (only Automatic; the capability query reports the
@@ -59,6 +61,7 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 | `FE_WITH_PLUGINS` | ON on Windows, macOS, Linux; OFF on Android, iOS | optional `fe_plugins` module (dynamic library plugins); `fe_core` never depends on it |
 | `FE_WITH_PROCESS_PLUGINS` | as `FE_WITH_PLUGINS` (needs it) | optional `fe_process_plugins` module and `flowengine-plugin-host` (process plugins); `fe_core` never depends on it |
 | `FE_WITH_RECORDING` | ON | optional `fe_recording` module (recorder, reader, replay) and the CLI's `run --record`, `recording` and `replay`; `fe_core` never depends on it |
+| `FE_BUILD_TOOLS` | ON when top level on Windows, macOS, Linux; OFF on Android, iOS | `flowengine-soak` and `flowengine-bench` (long-run stability and reference throughput, [docs/benchmarking.md](docs/benchmarking.md)); need only `fe_core` |
 | `FE_SANITIZE` | empty | `address`, `undefined` or `thread` for all targets |
 | `FE_DEBUG_BUFFER_TRACKING` | OFF | buffer allocation/reference tracking and leak reports |
 | `FE_NO_EXCEPTIONS` | OFF | build the libraries with exceptions disabled |

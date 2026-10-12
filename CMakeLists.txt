@@ -38,6 +38,15 @@ cmake_dependent_option(FE_WITH_PROCESS_PLUGINS
 cmake_dependent_option(FE_BUILD_CLI "Build the flowengine CLI (tools/cli, needs FE_WITH_TEXT)"
                        ${FE_IS_TOP_LEVEL} "FE_WITH_TEXT" OFF)
 option(FE_BUILD_EXAMPLES "Build the examples (examples/), linked against fe_reference_nodes" ${FE_IS_TOP_LEVEL})
+# flowengine-soak and flowengine-bench (tools/perf, docs/benchmarking.md) need only fe_core,
+# unlike the CLI (fe_text), so they have their own switch; desktop only, like plugins: they
+# sample processes and drive reference workloads that mobile targets do not run.
+if(FE_IS_TOP_LEVEL AND FE_PLUGINS_DEFAULT)
+  set(FE_TOOLS_DEFAULT ON)
+else()
+  set(FE_TOOLS_DEFAULT OFF)
+endif()
+option(FE_BUILD_TOOLS "Build flowengine-soak and flowengine-bench (tools/perf)" ${FE_TOOLS_DEFAULT})
 set(FE_SANITIZE "" CACHE STRING "Sanitizer for all targets: address, undefined, thread (empty = none)")
 set_property(CACHE FE_SANITIZE PROPERTY STRINGS "" address undefined thread)
 
@@ -246,6 +255,10 @@ endif()
 
 if(FE_WITH_PROCESS_PLUGINS)
   add_subdirectory(tools/plugin_host)
+endif()
+
+if(FE_BUILD_TOOLS)
+  add_subdirectory(tools/perf)
 endif()
 
 if(FE_BUILD_TESTS)

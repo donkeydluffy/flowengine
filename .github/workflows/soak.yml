@@ -1,0 +1,130 @@
+# Long-run stability and reference throughput (docs/benchmarking.md).
+#
+#   soak-30min  nightly, or on demand with mode=smoke-30min: a 30-minute flowengine-soak on a
+#               GitHub-hosted runner (default pass criteria).
+#   reference   on demand only, mode=reference: the 72-hour soak (NFR-STAB-001, PRD §24.1
+#               #20) and the full-size flowengine-bench (8 x 4 MiB x 30 FPS, NFR-PERF-002, §24.2)
+#               on YOUR reference machine, registered as a self-hosted runner with the labels
+#               given in runner_labels. GitHub-hosted jobs stop after 6 hours and their
+#               hardware is not the reference, so the job refuses to run on one.
+name: Soak and reference benchmark
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "smoke-30min (GitHub-hosted) or reference (self-hosted reference runner)"
+        type: choice
+        options: [smoke-30min, reference]
+        default: smoke-30min
+      runner_labels:
+        description: "reference: JSON array of the self-hosted runner's labels"
+        type: string
+        default: '["self-hosted", "flowengine-reference"]'
+      soak_hours:
+        description: "reference: soak duration in hours"
+        type: string
+        default: "72"
+      bench_seconds:
+        description: "reference: throughput phase of the bench, in seconds"
+        type: string
+        default: "600"
+      label:
+        description: "reference: hardware label written into the reports"
+        type: string
+        default: "reference hardware"
+
+permissions:
+  contents: read
+
+jobs:
+  soak-30min:
+    if: github.event_name == 'schedule' || inputs.mode == 'smoke-30min'
+    name: soak (30 minutes, GitHub-hosted)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure (Release, tools)
+        run: >
+          cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=OFF -DFE_BUILD_TOOLS=ON
+          -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --target fe_soak fe_example_plugin
+      - name: Soak (30 minutes)
+        run: >
+          ./build/tools/perf/flowengine-soak --duration 1800
+          --plugin ./build/examples/fe_example_plugin.so
+          --report soak-report.json --samples soak-samples.csv
+          --label "GitHub-hosted ubuntu-latest (not reference hardware)"
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-30min-report
+          path: |
+            soak-report.json
+            soak-samples.csv
+
+  reference:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'reference'
+    name: reference (72-hour soak, full bench, self-hosted)
+    # The fallback keeps the expression valid when there are no inputs (schedule).
+    runs-on: ${{ fromJSON(inputs.runner_labels || '["self-hosted", "flowengine-reference"]') }}
+    # 72 h soak + bench + build; self-hosted jobs may run up to 5 days.
+    timeout-minutes: 4800
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Refuse GitHub-hosted runners
+        if: runner.environment != 'self-hosted'
+        run: |
+          echo "The reference run needs the reference machine as a self-hosted runner"
+          echo "(see docs/benchmarking.md); GitHub-hosted jobs end after 6 hours."
+          exit 1
+      - uses: actions/checkout@v4
+      - name: MSVC environment (Windows runners)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756  # v1
+      - name: Configure (Release, tools)
+        run: >
+          cmake -S . -B build-reference -G Ninja -DFE_BUILD_TESTS=OFF -DFE_BUILD_TOOLS=ON
+          -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build-reference --target fe_soak fe_bench fe_example_plugin
+      # Inputs reach the scripts through the environment, never spliced into the script text.
+      - name: Bench (full size)
+        env:
+          BENCH_SECONDS: ${{ inputs.bench_seconds }}
+          HOST_LABEL: ${{ inputs.label }}
+        run: |
+          ./build-reference/tools/perf/flowengine-bench --duration "$BENCH_SECONDS" \
+            --report bench-report.json --label "$HOST_LABEL"
+      # Runs even when a bench gate failed: the 72-hour soak is the expensive part.
+      - name: Soak
+        if: success() || failure()
+        env:
+          SOAK_HOURS: ${{ inputs.soak_hours }}
+          HOST_LABEL: ${{ inputs.label }}
+        run: |
+          case "$SOAK_HOURS" in
+            ''|*[!0-9]*) echo "soak_hours must be a whole number of hours" >&2; exit 2 ;;
+          esac
+          plugin=$(ls build-reference/examples/fe_example_plugin.* | head -n 1)
+          ./build-reference/tools/perf/flowengine-soak \
+            --duration "$(( SOAK_HOURS * 3600 ))" --plugin "$plugin" \
+            --report soak-report.json --samples soak-samples.csv --label "$HOST_LABEL"
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reference-reports
+          path: |
+            bench-report.json
+            soak-report.json
+            soak-samples.csv
