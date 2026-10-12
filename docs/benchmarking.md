@@ -51,7 +51,8 @@ period late, as a camera would. Incomplete matches are dropped after a timeout, 
 frame never holds the other inputs back. While the graph runs the tool:
 
 - takes a checkpoint every `--checkpoint-interval` s (default 30) into an in-memory state
-  store and deletes all but the newest two, so the store stays bounded;
+  store and deletes every record of all but the newest two (manifest, node records, Input
+  Group buffers), so the store stays bounded;
 - commits a Hot config transaction every `--config-interval` s (default 5), alternating the
   NextPacket and Immediate boundaries;
 - drains an event subscription (capacity 256, DropOldest) on its own thread;
@@ -103,7 +104,8 @@ on platforms without an implementation in `src/platform/process_stats_*.cpp`.
 
 **Bounded resources** (NFR-STAB-003), checked at every sample: no edge queue above its
 capacity (or staged packets above `max_staged_packets`), no Input Group buffer above its
-`max_packets`, no pool above its block bound.
+`max_packets`, no pool above its block bound; and after each checkpoint is pruned, no state
+store key of a pruned checkpoint is left (its manifest, node records and Input Group buffers).
 
 **The run itself:** it completes (graceful stop → `Completed`), every checkpoint and every
 config commit succeeds, the recording does not stop by itself, and packets keep reaching the
@@ -120,7 +122,7 @@ sinks in the second half of the run (a stalled graph would grow nothing).
 | `config` | the run's options |
 | `metrics.<rss\|openHandles\|threads>` | `baseline`, `max`, `last`, `growth`, `slopePerHour`, `projectedRise`, `residualStddev`, the `bounds` applied, `verdict` and `reason`; `rss` in MiB |
 | `observed` | peaks (RSS, pool bytes, queue depth, edge depth, group buffers), frames, drops, sink packets, matches per Input Group, events (delivered, gaps, dropped), checkpoints, config commits, recording counters |
-| `bounds` | violations of the bounded-resource checks |
+| `bounds` | violations of the bounded-resource checks (edges, groups, pools, state store) |
 | `run` | final run state and status |
 
 `--samples <file.csv>` appends one row per sample while the run goes on (flushed each time),
@@ -169,7 +171,9 @@ Four phases, each on a fresh engine. Defaults are the NFR-PERF-002 reference gra
    calls for an analysis (§24.2): look at what else runs on the probe CPU (interrupts, the
    sources' own threads, which are not placed), SMT siblings and frequency scaling.
 
-Set a phase's duration or frame count to 0 to skip it.
+Set `--latency-duration`, `--overhead-frames` or `--jitter-duration` to 0 to skip that phase;
+the throughput phase always runs. With `--fps 0`, the jitter phase's load runs at 30 FPS (an
+unpaced load would end long before the probe).
 
 ### Gates
 
@@ -247,10 +251,10 @@ what the numbers look like; they are **not** acceptance evidence.
 |---|---|---|
 | Hardware label | Apple Silicon, 8 logical CPUs, macOS 26 | Ubuntu 24.04 container, arm64, 8 CPUs, 16 GiB |
 | Soak duration / interval / warm-up | 600 s / 1 s / 60 s | 180 s / 1 s / 18 s |
-| RSS baseline → max, growth, trend | 16.6 → 27.0 MiB, +10.4 MiB, +22 MiB/h (projected rise 1.7 MiB < 8 MiB floor) | 15.5 → 21.7 MiB, +6.2 MiB, −103 MiB/h |
-| Open fds baseline → max | 5 → 5 | 5 → 5 |
+| RSS baseline → max, growth, trend | 20.0 → 24.3 MiB, +4.3 MiB, −7 MiB/h | 15.7 → 21.9 MiB, +6.2 MiB, +219 MiB/h (projected rise 4.9 MiB < 8 MiB floor: one step in a 3-minute run) |
+| Open fds baseline → max | 5 → 5 | 4 → 4 |
 | Threads baseline → max | 13 → 13 | 13 → 13 |
-| Frames (source drops), checkpoints, config commits | 220 393 (1 613), 19, 119 (none failed) | 66 455 (147), 5, 35 (none failed) |
+| Frames (source drops), checkpoints, config commits | 221 574 (431), 19, 119 (none failed) | 66 550 (52), 5, 35 (none failed) |
 | Soak verdict | pass | pass |
 | Bench offered → achieved | 960 → 960.5 MiB/s (60 s) | 960 → 961.0 MiB/s (30 s) |
 | Frame drops, lost deliveries | 0 / 14 400, 0 | 0 / 7 200, 0 |

@@ -454,6 +454,9 @@ struct BoundChecks {
   std::uint64_t edge_violations = 0;
   std::uint64_t group_violations = 0;
   std::uint64_t pool_violations = 0;
+  // State store keys of pruned checkpoints found after pruning, and the run's keys then.
+  std::uint64_t store_violations = 0;
+  std::size_t store_keys = 0;
   std::size_t peak_edge_depth = 0;
   std::size_t peak_group_packets = 0;
   std::string first_violation;
@@ -469,6 +472,7 @@ class Soak {
   Soak(Soak&&) = delete;
   Soak& operator=(Soak&&) = delete;
   // Tears down what a failed setup left behind (finish() already did on success).
+  // NOLINTNEXTLINE(bugprone-exception-escape): an allocation failure may terminate the tool.
   ~Soak() {
     instance_.reset();
     engine_.reset();
@@ -478,6 +482,17 @@ class Soak {
     if (subscriber_.joinable()) {
       subscriber_.join();
     }
+#ifdef FE_PERF_WITH_RECORDING
+    // After a failed setup the temporary recording is still there (finish() removes it).
+    if (recorder_ != nullptr) {
+      (void)recorder_->stop();
+      recorder_.reset();
+      if (remove_recording_) {
+        std::error_code ec;
+        fs::remove_all(record_dir_, ec);
+      }
+    }
+#endif
   }
 
   int run() {
@@ -840,11 +855,61 @@ class Soak {
     while (checkpoint_locations_.size() > kCheckpointsKept) {
       const std::string old = checkpoint_locations_.front();
       checkpoint_locations_.erase(checkpoint_locations_.begin());
-      const fe::Result<std::vector<std::string>> keys = store_->list(old);
-      if (keys.ok()) {
-        for (const std::string& key : *keys) {
-          (void)store_->remove(key);
-        }
+      remove_checkpoint(old);
+      check_store_bound(old);
+    }
+  }
+
+  // After pruning, every key of the run in the state store must belong to a kept checkpoint
+  // (its manifest "/fe.checkpoints/<token>" or records "/checkpoint-<token>"); anything else
+  // was left behind by a pruned one.
+  void check_store_bound(const std::string& pruned) {
+    const std::size_t at = pruned.rfind("/fe.checkpoints/");
+    if (at == std::string::npos) {
+      return;
+    }
+    const fe::Result<std::vector<std::string>> keys = store_->list(pruned.substr(0, at));
+    if (!keys.ok()) {
+      return;
+    }
+    bounds_.store_keys = keys->size();
+    for (const std::string& key : *keys) {
+      bool kept = false;
+      for (const std::string& location : checkpoint_locations_) {
+        const std::string token = location.substr(location.rfind('/') + 1);
+        kept = kept || key.find("/fe.checkpoints/" + token) != std::string::npos ||
+               key.find("/checkpoint-" + token) != std::string::npos;
+      }
+      if (!kept) {
+        note_violation(bounds_.store_violations,
+                       "state store key of a pruned checkpoint left behind: " + key);
+      }
+    }
+  }
+
+  // Removes every record of the checkpoint at `location`
+  // ("<run prefix>/fe.checkpoints/<token>"): its manifest there, and the node records
+  // ("<node namespace>/checkpoint-<token>/<name>") and Input Group buffers
+  // ("<node namespace>/checkpoint-<token>.groups") under the same run prefix.
+  void remove_checkpoint(const std::string& location) {
+    constexpr std::string_view kManifests = "/fe.checkpoints/";
+    const std::size_t at = location.rfind(kManifests);
+    if (at == std::string::npos) {
+      return;
+    }
+    const std::string token = location.substr(at + kManifests.size());
+    const std::string records = "/checkpoint-" + token + "/";
+    const std::string groups = "/checkpoint-" + token + ".groups";
+    const fe::Result<std::vector<std::string>> keys = store_->list(location.substr(0, at));
+    if (!keys.ok()) {
+      return;
+    }
+    for (const std::string& key : *keys) {
+      const bool manifest = key.compare(0, location.size(), location) == 0;
+      const bool group_key = key.size() >= groups.size() &&
+                             key.compare(key.size() - groups.size(), groups.size(), groups) == 0;
+      if (manifest || group_key || key.find(records) != std::string::npos) {
+        (void)store_->remove(key);
       }
     }
   }
@@ -1031,6 +1096,8 @@ class Soak {
     report.set("bounds.edgeViolations", bounds_.edge_violations);
     report.set("bounds.groupViolations", bounds_.group_violations);
     report.set("bounds.poolViolations", bounds_.pool_violations);
+    report.set("bounds.stateStoreViolations", bounds_.store_violations);
+    report.set("observed.stateStoreKeys", static_cast<std::uint64_t>(bounds_.store_keys));
 #ifdef FE_PERF_WITH_RECORDING
     if (options_.record) {
       report.set("observed.recording.triggers", triggers_);
@@ -1054,7 +1121,9 @@ class Soak {
           "the run did not complete: " + std::string(fe::run_state_name(run_state_)) + " " +
           run_status_.to_string());
     }
-    if (bounds_.edge_violations + bounds_.group_violations + bounds_.pool_violations != 0) {
+    if (bounds_.edge_violations + bounds_.group_violations + bounds_.pool_violations +
+            bounds_.store_violations !=
+        0) {
       failures_.push_back("bounded resources exceeded: " + bounds_.first_violation);
     }
     if (checkpoint_failures_ != 0) {
@@ -1085,7 +1154,8 @@ class Soak {
               << last.events_dropped << " dropped)\n"
               << "  bounds: peak edge depth " << bounds_.peak_edge_depth << ", peak group buffer "
               << bounds_.peak_group_packets << ", violations "
-              << bounds_.edge_violations + bounds_.group_violations + bounds_.pool_violations
+              << bounds_.edge_violations + bounds_.group_violations + bounds_.pool_violations +
+                     bounds_.store_violations
               << "\n";
     for (const std::string& failure : failures_) {
       std::cout << "  FAIL " << failure << "\n";
