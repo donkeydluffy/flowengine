@@ -1333,7 +1333,8 @@ std::optional<rec::ReplayOptions> replay_options(const Args& args, const rec::Re
       return std::nullopt;
     }
     if (*passes == 0 && !args.compares.empty()) {
-      error = "--loop 0 (until interrupted) never completes; give a number of passes with --compare";
+      error =
+          "--loop 0 (until interrupted) never completes; give a number of passes with --compare";
       return std::nullopt;
     }
     options.loops = *passes;
@@ -1395,8 +1396,7 @@ bool print_replay_info(const rec::RecordingInfo& recording, const rec::ReplayInf
   for (const rec::ReplayInjectionInfo& injection : info.injections) {
     const rec::RecordedChannel* channel = recording.channel(injection.channel);
     if (channel == nullptr) {
-      std::cerr << "replay: injected channel " << injection.channel
-                << " is not in the recording\n";
+      std::cerr << "replay: injected channel " << injection.channel << " is not in the recording\n";
       return false;
     }
     std::vector<std::string> targets;
