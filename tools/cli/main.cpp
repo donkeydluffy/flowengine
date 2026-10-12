@@ -1385,10 +1385,16 @@ text::JsonValue replay_info_json(const rec::ReplayInfo& info) {
   return out;
 }
 
-void print_replay_info(const rec::RecordingInfo& recording, const rec::ReplayInfo& info) {
+// False (with an error) when an injected channel is not in the recording.
+bool print_replay_info(const rec::RecordingInfo& recording, const rec::ReplayInfo& info) {
   std::cout << "graph: " << text::printable(info.graph.name()) << "\n";
   for (const rec::ReplayInjectionInfo& injection : info.injections) {
     const rec::RecordedChannel* channel = recording.channel(injection.channel);
+    if (channel == nullptr) {
+      std::cerr << "replay: injected channel " << injection.channel
+                << " is not in the recording\n";
+      return false;
+    }
     std::vector<std::string> targets;
     targets.reserve(injection.targets.size() + injection.outputs.size());
     for (const fe::InputPortRef& target : injection.targets) {
@@ -1410,6 +1416,7 @@ void print_replay_info(const rec::RecordingInfo& recording, const rec::ReplayInf
   if (info.truncated) {
     std::cout << "note: the recording is truncated; replayed up to its last complete record\n";
   }
+  return true;
 }
 
 // Sum of the node latency percentiles (a coarse whole-graph figure).
@@ -1856,7 +1863,9 @@ int cmd_replay(const Args& args, const fe::NodeRegistry& registry) {
   } else {
     std::cout << "replay: " << text::printable(args.positional[0]) << " ("
               << rec::replay_time_mode_name(options->time_mode) << ")\n";
-    print_replay_info(recording, (*replay)->info());
+    if (!print_replay_info(recording, (*replay)->info())) {
+      return kFailed;
+    }
     print_replay_result(*result);
   }
   return result->status.ok() ? kOk : kFailed;
