@@ -458,6 +458,8 @@ struct Kept {
   bool overflow = false;
   // The budget was exhausted: the packets were released and no more are kept.
   bool over_budget = false;
+  // Keep nothing: the base's packets of this output are not compared (digest only).
+  bool skip = false;
   // A payload could not be copied (larger than the store's largest block).
   Status error;
 };
@@ -574,7 +576,7 @@ Result<RevisionReplay> run_replay(const RecordingReader& reader, const GraphRevi
     }
     Kept& outputs = *found->second;
     const std::scoped_lock lock(outputs.mutex);
-    if (outputs.over_budget) {
+    if (outputs.over_budget || outputs.skip) {
       return;
     }
     if (outputs.packets.size() >= limit) {
@@ -1057,6 +1059,13 @@ Result<RevisionComparison> compare_revisions(const RecordingReader& reader,
   comparison.pass = true;
   for (std::size_t c = 0; c < candidates.size(); ++c) {
     KeptOutputs candidate_kept = keep_outputs(packet_outputs(plans[c]), budget);
+    // Outputs the base could not keep are compared by digest: their candidate packets would
+    // only take budget from the others.
+    for (auto& [name, kept] : candidate_kept) {
+      const Kept* base_side = kept_of(base_kept, name);
+      kept->skip = base_side != nullptr &&
+                   (base_side->over_budget || base_side->overflow || !base_side->error.ok());
+    }
     CandidateComparison candidate;
     FE_ASSIGN_OR_RETURN(candidate.replay, run_replay(reader, candidates[c], options, *hooks[c + 1],
                                                      store, budget, candidate_kept, deadline));
