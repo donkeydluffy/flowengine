@@ -164,7 +164,7 @@ if(TARGET fe_service)
     add_test(NAME studio_core_test
              COMMAND ${FE_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/studio/core_test.js
                      ${PROJECT_SOURCE_DIR}/web/studio/core.js)
-    file(GLOB fe_studio_scripts ${PROJECT_SOURCE_DIR}/web/studio/*.js)
+    file(GLOB fe_studio_scripts CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/web/studio/*.js)
     foreach(script IN LISTS fe_studio_scripts)
       get_filename_component(script_name ${script} NAME_WE)
       add_test(NAME studio_syntax_${script_name} COMMAND ${FE_NODE} --check ${script})

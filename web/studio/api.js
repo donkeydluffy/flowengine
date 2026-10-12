@@ -107,7 +107,9 @@
       if (!res.ok) {
         let err = { code: String(res.status), message: res.statusText };
         try { err = (await res.json()).error || err; } catch (_) { /* not JSON */ }
-        throw new ApiError(res.status, err.code, err.message);
+        const e = new ApiError(res.status, err.code, err.message);
+        if (res.status === 401 && Api.onUnauthorized) Api.onUnauthorized(e);
+        throw e;
       }
       this.h.state('live');
       const reader = res.body.getReader();

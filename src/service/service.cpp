@@ -406,6 +406,7 @@ void ServiceCore::studio(const HttpRequest& request, platform::TcpStream& stream
     send(stream, error_response(405, "InvalidArgument", "use GET", "Allow: GET\r\n"));
     return;
   }
+  // NOLINTNEXTLINE(*-reinterpret-cast): the embedded bytes are the file's text.
   const std::string_view body(reinterpret_cast<const char*>(asset->data), asset->size);
   send(stream, http_response(200, content_type_of(asset->name), body, kStudioHeaders));
 }
