@@ -424,12 +424,12 @@ class ByteBudget {
   // False, taking nothing, when `bytes` more would exceed the limit.
   bool take(std::uint64_t bytes) {
     std::uint64_t used = used_.load(std::memory_order_relaxed);
-    do {
-      if (bytes > limit_ - used) {
-        return false;
+    while (bytes <= limit_ - used) {
+      if (used_.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed)) {
+        return true;
       }
-    } while (!used_.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed));
-    return true;
+    }
+    return false;
   }
   void give(std::uint64_t bytes) { used_.fetch_sub(bytes, std::memory_order_relaxed); }
 
@@ -544,6 +544,39 @@ struct Deadline {
   }
 };
 
+// A copy of an output packet into `outputs`, within max_compared_packets (`limit`) and the
+// byte budget.
+void keep_packet(Kept& outputs, const Packet& packet, const PacketStore& store, ByteBudget& budget,
+                 std::size_t limit) {
+  const std::scoped_lock lock(outputs.mutex);
+  if (outputs.over_budget || outputs.skip) {
+    return;
+  }
+  if (outputs.packets.size() >= limit) {
+    outputs.overflow = true;
+    return;
+  }
+  const std::uint64_t bytes = PacketStore::block_bytes(packet);
+  if (!budget.take(bytes)) {
+    // Compared by digest only from now on: what it kept goes back to the budget.
+    outputs.over_budget = true;
+    outputs.packets.clear();
+    budget.give(outputs.bytes);
+    outputs.bytes = 0;
+    return;
+  }
+  Result<PacketRef> copy = store.copy(packet);
+  if (copy.ok()) {
+    outputs.packets.push_back(std::move(copy).value());
+    outputs.bytes += bytes;
+  } else {
+    budget.give(bytes);
+    if (outputs.error.ok()) {
+      outputs.error = copy.status();
+    }
+  }
+}
+
 Result<RevisionReplay> run_replay(const RecordingReader& reader, const GraphRevision& graph,
                                   const CompareOptions& options, ReplayHooks& hooks,
                                   const PacketStore& store, ByteBudget& budget, KeptOutputs& kept,
@@ -574,34 +607,7 @@ Result<RevisionReplay> run_replay(const RecordingReader& reader, const GraphRevi
     if (found == kept.end()) {
       return;
     }
-    Kept& outputs = *found->second;
-    const std::scoped_lock lock(outputs.mutex);
-    if (outputs.over_budget || outputs.skip) {
-      return;
-    }
-    if (outputs.packets.size() >= limit) {
-      outputs.overflow = true;
-      return;
-    }
-    const std::uint64_t bytes = PacketStore::block_bytes(*packet);
-    if (!budget.take(bytes)) {
-      // Compared by digest only from now on: what it kept goes back to the budget.
-      outputs.over_budget = true;
-      outputs.packets.clear();
-      budget.give(outputs.bytes);
-      outputs.bytes = 0;
-      return;
-    }
-    Result<PacketRef> copy = store.copy(*packet);
-    if (copy.ok()) {
-      outputs.packets.push_back(std::move(copy).value());
-      outputs.bytes += bytes;
-    } else {
-      budget.give(bytes);
-      if (outputs.error.ok()) {
-        outputs.error = copy.status();
-      }
-    }
+    keep_packet(*found->second, *packet, store, budget, limit);
   };
   Result<std::unique_ptr<Replay>> session =
       Replay::create(reader, **engine, graph, std::move(replay_options));
@@ -949,6 +955,16 @@ const Kept* kept_of(const KeptOutputs& kept, const std::string& name) {
   return found != kept.end() ? found->second.get() : nullptr;
 }
 
+// Outputs the base could not keep are compared by digest: the candidate keeps none of their
+// packets, which would only take budget from its other outputs.
+void skip_uncompared(KeptOutputs& candidate, const KeptOutputs& base) {
+  for (auto& [name, kept] : candidate) {
+    const Kept* base_side = kept_of(base, name);
+    kept->skip = base_side != nullptr &&
+                 (base_side->over_budget || base_side->overflow || !base_side->error.ok());
+  }
+}
+
 // Every output of `candidate` (replayed already) against the base's; its pass and delta.
 Status compare_outputs(std::vector<Planned>& plans, const RevisionReplay& base,
                        const KeptOutputs& base_kept, const KeptOutputs& candidate_kept,
@@ -1059,13 +1075,7 @@ Result<RevisionComparison> compare_revisions(const RecordingReader& reader,
   comparison.pass = true;
   for (std::size_t c = 0; c < candidates.size(); ++c) {
     KeptOutputs candidate_kept = keep_outputs(packet_outputs(plans[c]), budget);
-    // Outputs the base could not keep are compared by digest: their candidate packets would
-    // only take budget from the others.
-    for (auto& [name, kept] : candidate_kept) {
-      const Kept* base_side = kept_of(base_kept, name);
-      kept->skip = base_side != nullptr &&
-                   (base_side->over_budget || base_side->overflow || !base_side->error.ok());
-    }
+    skip_uncompared(candidate_kept, base_kept);
     CandidateComparison candidate;
     FE_ASSIGN_OR_RETURN(candidate.replay, run_replay(reader, candidates[c], options, *hooks[c + 1],
                                                      store, budget, candidate_kept, deadline));
