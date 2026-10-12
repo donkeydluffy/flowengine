@@ -189,7 +189,9 @@ class DebugCore : public std::enable_shared_from_this<DebugCore> {
   // Holds the driver before phase `phase` starts when a Phase breakpoint or a Phase step
   // asks for it, until the stop is resumed, the session closes or interrupt() is called.
   // `event` carries the Run's context for the published events.
-  void phase_gate(PhaseKind phase, const Event& context);
+  // `stopping` (called without the session's mutex) tells whether stop_phase() was
+  // requested.
+  void phase_gate(PhaseKind phase, const Event& context, const std::function<bool()>& stopping);
   // The Run was canceled: phase stops end and no phase stop opens any more.
   void interrupt();
   // stop_phase() of the Run: releases a phase stop.

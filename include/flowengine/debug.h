@@ -18,9 +18,10 @@
 // target a node already held only count. A Run Plan phase breakpoint holds the Run's driver
 // before the phase's graph run starts (nothing of that phase runs).
 //
-// Stops never block a worker thread and never hang a run: stop() (any mode), cancel() and
-// Run::cancel() / stop_phase() release them, no breakpoint hits once a run is stopping, and
-// a run's stops end with the run. Closing the session (destroying it) removes its
+// Stops never block a worker thread and never hang a run: a graceful stop() releases them,
+// an Immediate / Abort stop() or cancel() ends the run (and its stops) at once, Run::cancel()
+// and stop_phase() release Phase stops, no breakpoint hits once a run is stopping, and a
+// run's stops end with the run. Closing the session (destroying it) removes its
 // breakpoints and resumes every stop.
 //
 // Debug-tainted runs. A breakpoint hit or a step changes live behaviour (timing, queue

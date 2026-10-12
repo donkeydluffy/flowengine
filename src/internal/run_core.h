@@ -166,8 +166,6 @@ class RunCore {
   // Audit records of the attempt's Finalize freeze (prepared, aborted), if it froze.
   void report_freeze(PhaseKind kind, std::uint32_t attempt, const PhaseServices& services);
   void discard_deployed();
-  // The open debug session, if any (null otherwise).
-  std::shared_ptr<DebugCore> debug_session() const;
   // Whether a skip condition of `kind` holds; `why` describes it.
   bool skip_condition_locked(PhaseKind kind, const Overrides* overrides, std::string& why) const;
   const PhaseResult& result_locked(PhaseKind kind, const Overrides* overrides) const;

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1287,7 +1288,8 @@ void DebugCore::note_tainted() {
 
 // ---- Run side ----
 
-void DebugCore::phase_gate(PhaseKind phase, const Event& context) {
+void DebugCore::phase_gate(PhaseKind phase, const Event& context,
+                           const std::function<bool()>& stopping) {
   std::unique_lock lock(mutex_);
   if (closed_ || interrupted_ || !intrusive_allowed()) {
     return;
@@ -1336,7 +1338,13 @@ void DebugCore::phase_gate(PhaseKind phase, const Event& context) {
     tainted.debug = DebugEvent{DebugAction::Tainted, 0, 0, StopPoint::PhaseStart, {}, {}};
     publish(std::move(tainted));
   }
+  // A stop_phase() that came before the stop opened released nothing: end it now. One that
+  // comes after this check finds the stop and releases it (release_phase_stops()).
+  const bool stop_requested = stopping();
   lock.lock();
+  if (stop_requested) {
+    stops_.erase(id);
+  }
   cv_.wait(lock, [this, id] { return stops_.count(id) == 0 || closed_ || interrupted_; });
   stops_.erase(id);
   lock.unlock();

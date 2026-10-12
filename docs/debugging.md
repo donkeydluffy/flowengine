@@ -33,8 +33,9 @@ refusal for lack of permission is audited as `Access`, every other `debug.*` cal
 `debug.status` and `debug.wait` (safe-mode refusals included) as `Debug`.
 
 Cost without a session: the scheduler tests one pointer under the instance's scheduling lock
-per activation dispatch, per finished activation and per pushed edge (and one byte of the
-node record per scheduling pass). No lock, allocation or atomic is added.
+per activation dispatch, per finished activation and per pushed edge, and one integer of the
+node record (next to fields it reads anyway) per scheduling pass. No lock, allocation or
+atomic is added.
 
 ## Breakpoints
 
@@ -42,7 +43,7 @@ node record per scheduling pass). No lock, allocation or atomic is added.
 |---|---|---|
 | `BeforeActivation` (`node`) | the node is about to start an activation: a source activation, or an input bundle the matcher formed | the node, with the bundle kept at the node |
 | `AfterActivation` (`node`) | an activation of the node finished (its inputs and first 16 outputs are kept for inspection) | the node |
-| `Edge` (`edge`) | a data packet was pushed into the edge | the edge's consumer, before it takes any further input (the packet stays in the edge) |
+| `Edge` (`edge`) | a data packet was pushed into the edge (queued, staged or spilled; not one its queue-full policy dropped) | the edge's consumer, before it takes any further input (the packet stays in the edge) |
 | `PacketId` (`packetId`, optional `edge` / `node`) | a data packet with that header `packet_id` was pushed into an edge (any edge, that edge, or an edge into that node) — it follows the packet downstream | the edge's consumer |
 | `Phase` (optional `phase`) | a Run Plan phase is about to start its graph run (Run sessions) | the Run's driver |
 
@@ -95,10 +96,12 @@ instance is created and warmed up; nothing of it runs).
 
 Stops never make a run hang:
 
-- `stop()` (any mode) and `cancel()` release every stop of the instance, and no breakpoint
-  hits once the run is stopping; the run's end releases what is left;
-- `Run::cancel()` releases a Phase stop and no Phase stop opens afterwards (Cleanup included);
-  `stop_phase()` releases a Phase stop so the phase can start and stop;
+- a graceful `stop()` releases every stop of the instance so the run can drain; an
+  Immediate or Abort `stop()` and `cancel()` end the run at once (held nodes have nothing in
+  flight) and its end releases the stops; no breakpoint hits once the run is stopping;
+- `Run::cancel()` releases a Phase stop and no Phase stop opens afterwards (Cleanup included,
+  also for a session opened after the cancel); `stop_phase()` releases the current phase's
+  Phase stop, or keeps it from opening, so the phase can start and stop;
 - closing the session removes its breakpoints and resumes its stops; `pause()`/`drain()`
   do not release stops (a drain waits for them).
 
@@ -106,9 +109,9 @@ Stops never make a run hang:
 
 | Step | From a stop of node N | Holds again |
 |---|---|---|
-| `Packet` | N runs until it pushes its next data packet into an edge | N, at that push (`PacketEmitted`, the packet kept); the activation that emitted it completes, no other one starts |
+| `Packet` | N runs until it pushes its next data packet into an edge | N, at that push (`PacketEmitted`, the packet kept); activations already started complete, no other one starts |
 | `Bundle` | N starts its pending activation (if held before one) | N, before its next activation (`BeforeActivation`, the next bundle kept): one MatchBundle further |
-| `Activation` | N runs exactly one activation | N, once that activation finished (`AfterActivation`) |
+| `Activation` | N runs exactly one activation (no other starts meanwhile, whatever its concurrency) | N, once that activation finished (`AfterActivation`) |
 | `Phase` | every stop of the Run resumes | the Run's driver, before the next phase starts (Run sessions) |
 
 `resume(stop)` lets the node continue (a bundle it was held before is dispatched without

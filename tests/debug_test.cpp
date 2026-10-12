@@ -821,3 +821,101 @@ TEST_CASE("the taint mark is published and resets with the next run") {
   CHECK_FALSE(clean.stats.debug_tainted);
   CHECK_FALSE(clean.progress.debug_tainted);
 }
+
+// ---- Review regressions ----
+
+TEST_CASE("an Activation step runs one activation even when the node is concurrent") {
+  fe::NodeRegistry registry;
+  std::atomic<int> started{0};
+  fe_test::NodeHooks hooks;
+  hooks.process = [&started](fe::ProcessContext& ctx) {
+    started.fetch_add(1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const fe::Status status = ctx.emit(0, ctx.input_ref(0));
+    return status.code() == StatusCode::Cancelled ? fe::Status() : status;
+  };
+  fe_test::add_type(
+      registry, fe_test::describe("d.wide", {"in"}, {"out"}, fe::Concurrency::max_concurrency(4)),
+      hooks);
+  fe_test::add_type(registry, fe_test::describe("d.end", {"in"}, {}), {});
+  fe::GraphBuilder builder("wide", registry);
+  builder.add_node("wide", "d.wide")
+      .add_node("end", "d.end")
+      .connect({"wide", "out"}, {"end", "in"})
+      .add_input("in", {"wide", "in"});
+  const fe::GraphRevision graph = fe_test::build(builder);
+  fe::EngineOptions options;
+  options.default_domain_workers = 4;
+  const auto engine = fe_test::make_engine(std::move(options));
+  auto instance = fe_test::instantiate(*engine, graph);
+  auto session = std::move(instance->open_debug_session()).value();
+  add(*session, node_breakpoint(BreakpointKind::BeforeActivation, "wide", "sequence == 0"));
+  fe::RunOptions run;
+  run.mode = fe::RunMode::FiniteBatch;
+  run.inputs["in"] = fe_test::seq_packets(8);
+  require_ok(instance->start(std::move(run)));
+  const fe::DebugStop before = wait_stop(*session);
+  CHECK(started.load() == 0);
+  require_ok(session->step(StepKind::Activation, before.id));
+  const fe::DebugStop after = wait_new_stop(*session, before.id);
+  CHECK(after.point == StopPoint::AfterActivation);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  CHECK(started.load() == 1);
+  require_ok(session->resume());
+  CHECK(fe_test::wait_result(*instance).status.ok());
+  CHECK(started.load() == 8);
+}
+
+TEST_CASE("Edge breakpoints ignore packets the edge's policy dropped") {
+  Pipeline p(0, {}, fe::EdgeOptions::with_policy(fe::QueueFullPolicy::DropNewest, 1));
+  auto session = p.session();
+  const std::uint64_t hold =
+      add(*session, node_breakpoint(BreakpointKind::BeforeActivation, "fwd"));
+  require_ok(p.instance->start(fe_test::stream_options()));
+  wait_stop(*session);
+  REQUIRE(fe_test::eventually(
+      [&] { return fe_test::edge_metrics(*p.instance, "src.out->fwd.in").depth == 1; }));
+  const std::uint64_t edge = add(*session, edge_breakpoint("src.out->fwd.in"));
+  const std::uint64_t dropped = fe_test::edge_metrics(*p.instance, "src.out->fwd.in").dropped;
+  REQUIRE(fe_test::eventually([&] {
+    return fe_test::edge_metrics(*p.instance, "src.out->fwd.in").dropped >= dropped + 3;
+  }));
+  for (const fe::BreakpointInfo& info : session->breakpoints()) {
+    if (info.id == edge) {
+      CHECK(info.hits == 0);
+    }
+  }
+  require_ok(session->remove_breakpoint(hold));
+  require_ok(session->remove_breakpoint(edge));
+  require_ok(p.instance->stop(fe::StopRequest::immediate()));
+  fe_test::wait_result(*p.instance);
+}
+
+TEST_CASE("a session opened after Run::cancel() never holds a phase") {
+  fe::NodeRegistry registry;
+  auto release = std::make_shared<fe_test::Gate>();
+  fe_test::add_step_type(registry, "t.prep", [release](fe::ProcessContext&) {
+    release->wait();
+    return fe::Status();
+  });
+  fe_test::add_step_type(registry, "t.clean", {});
+  fe::RunPlanBuilder builder("late");
+  builder.set_phase(fe::PhaseKind::Prepare, fe_test::step_graph(registry, "prep", "t.prep"))
+      .set_phase(fe::PhaseKind::Cleanup, fe_test::step_graph(registry, "clean", "t.clean"));
+  const fe::RunPlan plan = fe_test::build_plan(builder);
+  const auto engine = fe_test::make_engine();
+  fe::Result<std::unique_ptr<fe::Run>> run = engine->start_run(plan, {});
+  REQUIRE(run.ok());
+  REQUIRE(fe_test::eventually([&] { return (*run)->current_phase() == fe::PhaseKind::Prepare; }));
+  (*run)->cancel();
+  fe::Result<std::unique_ptr<fe::DebugSession>> opened = (*run)->open_debug_session();
+  REQUIRE(opened.ok());
+  fe::BreakpointSpec phase;
+  phase.kind = BreakpointKind::Phase;
+  add(**opened, phase);
+  release->open();
+  fe::Result<fe::PlanRunResult> result = (*run)->wait(kWait);
+  REQUIRE(result.ok());
+  CHECK(result->outcome == fe::RunOutcome::Canceled);
+  CHECK((**opened).breakpoints().front().hits == 0);
+}

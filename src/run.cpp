@@ -180,11 +180,6 @@ void RunCore::start() {
   driver_ = std::thread([this] { drive(); });
 }
 
-std::shared_ptr<DebugCore> RunCore::debug_session() const {
-  const std::scoped_lock lock(mutex_);
-  return debug_ != nullptr && !debug_->closed() ? debug_ : nullptr;
-}
-
 Result<std::shared_ptr<DebugCore>> RunCore::open_debug() {
   const EngineEnvironment& environment = engine_->environment();
   if (!environment.debug.enabled) {
@@ -212,6 +207,9 @@ Result<std::shared_ptr<DebugCore>> RunCore::open_debug() {
     }
     core = std::make_shared<DebugCore>(environment.debug, environment.events, true, id_,
                                        plan_.name(), std::move(nodes), std::move(edges));
+    if (cancel_requested_) {
+      core->interrupt();  // a canceled Run never holds before a phase (Cleanup included)
+    }
     debug_ = core;
     if (current_instance_ != nullptr) {
       current = current_instance_->shared_from_this();
@@ -796,25 +794,32 @@ RunCore::Attempt RunCore::run_attempt(PhaseKind kind, std::uint32_t attempt) {
     return classify(kind, Status(StatusCode::Cancelled, "canceled while preparing"), *services,
                     false, GraphRun{});
   }
-  const std::shared_ptr<DebugCore> debug = debug_session();
-  if (debug != nullptr) {
-    (void)instance->attach_debug(debug);  // a Run's instances are never debugged otherwise
-  }
   set_state(kind, PhaseState::Ready, "plan");
+  std::shared_ptr<DebugCore> debug;
+  bool stopping = false;
   {
     const std::scoped_lock lock(mutex_);
     current_instance_ = instance.get();
     if (services->cancel_requested()) {
       instance->cancel();
     }
+    // Read with current_instance_ set: a session opened after this attaches by itself.
+    debug = debug_ != nullptr && !debug_->closed() ? debug_ : nullptr;
+    stopping = stop_requested_;
   }
   if (debug != nullptr) {
+    (void)instance->attach_debug(debug);  // a Run's instances are never debugged otherwise
+  }
+  if (debug != nullptr && !stopping) {
     // A Phase breakpoint or step holds the driver here, before the graph run starts.
     Event context;
     context.graph = phase.graph.name();
     context.plan_run_id = id_;
     context.phase = kind;
-    debug->phase_gate(kind, context);
+    debug->phase_gate(kind, context, [this] {
+      const std::scoped_lock lock(mutex_);
+      return stop_requested_;
+    });
   }
   set_state(kind, PhaseState::Running, "plan");
   GraphRun graph = run_graph(kind, *instance, *services, std::move(entry.packets));

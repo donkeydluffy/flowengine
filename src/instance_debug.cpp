@@ -27,6 +27,10 @@
 namespace fe::detail {
 namespace {
 
+// NodeRuntime::debug_step while the activation of an Activation step runs: no other
+// activation of the node starts until it finished (and the node is held after it).
+constexpr std::uint8_t kStepRunning = 0xFF;
+
 constexpr std::uint8_t step_code(StepKind kind) noexcept {
   return static_cast<std::uint8_t>(static_cast<unsigned>(kind) + 1U);
 }
@@ -69,6 +73,12 @@ Status InstanceCore::attach_debug(const std::shared_ptr<DebugCore>& core) {
     if (debug_ != nullptr && debug_ != core && !debug_->closed()) {
       return failed_precondition_error("graph '" + graph_.name() +
                                        "': a debug session is already open on this instance");
+    }
+    if (debug_ != nullptr && debug_ != core) {
+      // A closed session whose close() has not detached yet: its stops end here, or they
+      // would hold nodes no session knows.
+      debug_release_all_locked();
+      drain_locked();
     }
     debug_ = core;
   }
@@ -199,6 +209,9 @@ bool InstanceCore::debug_hold_before_locked(std::size_t n) {
   if (!debug_hits_locked()) {
     return false;
   }
+  if (node.debug_step == kStepRunning) {
+    return true;  // the Activation step's activation runs: no other one starts
+  }
   const std::vector<std::vector<PacketRef>>* inputs =
       node.parked != nullptr ? &node.parked->inputs : nullptr;
   const bool step = node.debug_step == step_code(StepKind::Bundle);
@@ -229,7 +242,7 @@ void InstanceCore::debug_arm_locked(ActivationState& state) {
   NodeRuntime& node = *nodes_[state.node];
   const bool step = node.debug_step == step_code(StepKind::Activation);
   if (step) {
-    node.debug_step = 0;
+    node.debug_step = kStepRunning;
   }
   if (step || debug_->wants_after(node.id)) {
     state.debug = std::make_unique<ActivationDebug>();
@@ -238,11 +251,14 @@ void InstanceCore::debug_arm_locked(ActivationState& state) {
 }
 
 void InstanceCore::debug_finished_locked(ActivationState& state) {
+  NodeRuntime& node = *nodes_[state.node];
+  const bool step = state.debug != nullptr && state.debug->stop_after;
+  if (step && node.debug_step == kStepRunning) {
+    node.debug_step = 0;
+  }
   if (!debug_hits_locked()) {
     return;
   }
-  const NodeRuntime& node = *nodes_[state.node];
-  const bool step = state.debug != nullptr && state.debug->stop_after;
   const std::uint64_t breakpoint =
       debug_->match_node(BreakpointKind::AfterActivation, node.id, &state.inputs);
   if (!step && breakpoint == 0) {
@@ -317,8 +333,8 @@ void InstanceCore::debug_pushed_locked(std::size_t e, const PacketRef& packet) {
 
 void InstanceCore::debug_hold_locked(std::size_t n, DebugStop stop, StopCapture capture) {
   NodeRuntime& node = *nodes_[n];
+  // A pending pass survives: the bundle the node was held before still goes once resumed.
   node.debug_step = 0;
-  node.debug_pass = false;
   if (node.debug_stop != 0) {
     return;  // held already: the hit was counted
   }

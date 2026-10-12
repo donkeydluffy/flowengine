@@ -1141,8 +1141,8 @@ Status InstanceCore::emit_locked(std::size_t node, std::size_t port, const Packe
     if (*outcome == PushOutcome::Queued) {
       mark_dirty_locked(edge_consumer_[e]);
     }
-    if (debug_ != nullptr) {
-      debug_pushed_locked(e, packet);
+    if (debug_ != nullptr && *outcome != PushOutcome::Dropped) {
+      debug_pushed_locked(e, packet);  // in the edge (queued, staged or spilled)
     }
   }
   return {};
