@@ -206,9 +206,9 @@ enum class PacketPairing : std::uint8_t {
 std::string_view packet_pairing_name(PacketPairing pairing) noexcept;
 
 struct CompareOptions {
-  // Options of every replay. max_output_packets and on_output are ignored (the comparison
-  // keeps what its comparators need). RemapToNow is refused: it gives each replay other event
-  // times.
+  // Options of every replay. max_output_packets is ignored (the comparison keeps what its
+  // comparators need); on_output still receives every output packet of every replay.
+  // RemapToNow is refused: it gives each replay other event times.
   ReplayOptions replay;
   // Each replay runs on its own engine created from these options, with a private CopyStats
   // and an allocator that tracks the peak (wrapping hooks.allocator).
@@ -216,11 +216,13 @@ struct CompareOptions {
   // First match wins (see the header comment); unmatched outputs: exact_comparator().
   std::vector<ComparatorRule> comparators;
   PacketPairing pairing = PacketPairing::Order;
-  // Packets kept per output and replay for packet comparators; an output with more fails
-  // with a detail saying so (its digests are still compared and reported).
+  // Packets kept per output and replay for packet comparators, as copies in a pool of the
+  // comparison's own (not counted in ReplayCost). An output with more is compared by its
+  // digests only (equal digests pass), with a detail saying so.
   std::size_t max_compared_packets = 100000;
   // Bound on the whole comparison, nanoseconds (kWaitForever = none): the replay running at
-  // the deadline is cancelled and compare_revisions() returns DeadlineExceeded.
+  // the deadline is cancelled, comparators stop between pairs (the point cloud comparator
+  // also within one), and compare_revisions() returns DeadlineExceeded.
   std::int64_t timeout_ns = kWaitForever;
 };
 

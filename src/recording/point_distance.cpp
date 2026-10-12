@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -99,6 +100,16 @@ class Grid {
 
   // Squared distance from `q` to its nearest point.
   double nearest(const Point3& q) const {
+    // A query farther from the grid than the grid's own extent along some axis would walk
+    // rings that are almost all outside the grid (and its cell coordinates may not fit an
+    // integer): scan the points instead.
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+      const double at = std::floor((coordinate(q, axis) - min_[axis]) / cell_);
+      const auto dims = static_cast<double>(dims_[axis]);
+      if (!(at >= -dims && at < 2.0 * dims)) {
+        return scan(q);
+      }
+    }
     const std::array<std::int64_t, 3> at = virtual_cell(q);
     std::int64_t first = 0;
     std::int64_t last = 0;
@@ -118,6 +129,15 @@ class Grid {
   }
 
  private:
+  double scan(const Point3& q) const {
+    double best = std::numeric_limits<double>::infinity();
+    for (const Point3& p : *points_) {
+      best = std::min(best, squared(q, p));
+    }
+    return best;
+  }
+
+  // Within a few grid extents of the grid (checked by nearest()).
   std::array<std::int64_t, 3> virtual_cell(const Point3& p) const noexcept {
     std::array<std::int64_t, 3> out{};
     for (std::size_t axis = 0; axis < 3; ++axis) {
@@ -184,29 +204,41 @@ class Grid {
 struct Directed {
   double sum = 0.0;
   double max = 0.0;
+  bool timed_out = false;
 };
 
+// How often the deadline is read, in query points.
+constexpr std::size_t kDeadlineStride = 256;
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): from, then to.
-Directed directed(const std::vector<Point3>& from, const std::vector<Point3>& to, bool brute) {
+Directed directed(const std::vector<Point3>& from, const std::vector<Point3>& to, bool brute,
+                  std::chrono::steady_clock::time_point deadline) {
   Directed out;
+  const auto expired = [&out, deadline](std::size_t i) {
+    if (i % kDeadlineStride == 0 && deadline != std::chrono::steady_clock::time_point::max() &&
+        std::chrono::steady_clock::now() >= deadline) {
+      out.timed_out = true;
+    }
+    return out.timed_out;
+  };
   const auto add = [&out](double best) {
     const double distance = std::sqrt(best);
     out.sum += distance;
     out.max = std::max(out.max, distance);
   };
   if (brute) {
-    for (const Point3& p : from) {
+    for (std::size_t i = 0; i < from.size() && !expired(i); ++i) {
       double best = std::numeric_limits<double>::infinity();
       for (const Point3& q : to) {
-        best = std::min(best, squared(p, q));
+        best = std::min(best, squared(from[i], q));
       }
       add(best);
     }
     return out;
   }
   const Grid grid(to);
-  for (const Point3& p : from) {
-    add(grid.nearest(p));
+  for (std::size_t i = 0; i < from.size() && !expired(i); ++i) {
+    add(grid.nearest(from[i]));
   }
   return out;
 }
@@ -214,14 +246,16 @@ Directed directed(const std::vector<Point3>& from, const std::vector<Point3>& to
 }  // namespace
 
 CloudDistance cloud_distance(const std::vector<Point3>& a, const std::vector<Point3>& b,
-                             std::uint64_t brute_force_pairs) {
+                             std::uint64_t brute_force_pairs,
+                             std::chrono::steady_clock::time_point deadline) {
   CloudDistance out;
   if (a.empty() || b.empty()) {
     return out;
   }
   const bool brute = static_cast<std::uint64_t>(a.size()) * b.size() <= brute_force_pairs;
-  const Directed ab = directed(a, b, brute);
-  const Directed ba = directed(b, a, brute);
+  const Directed ab = directed(a, b, brute, deadline);
+  const Directed ba = ab.timed_out ? Directed{0.0, 0.0, true} : directed(b, a, brute, deadline);
+  out.timed_out = ab.timed_out || ba.timed_out;
   out.chamfer =
       ((ab.sum / static_cast<double>(a.size())) + (ba.sum / static_cast<double>(b.size()))) / 2.0;
   out.hausdorff = std::max(ab.max, ba.max);

@@ -287,7 +287,8 @@ Reading needs only `read`, like `events.list`; pages are not audited.
 `fe::recording::compare_revisions()` (`include/flowengine/recording/compare.h`,
 [replay.md](replay.md#version-comparison-fr-replay-004)): the base first, then each
 candidate, each on an engine of its own created with the service's engine options (domains,
-secret resolver), and compares every graph output of each candidate with the base's.
+secret resolver; resolved secrets are redacted and logs go to the log history like the live
+engine's, but each replay has its own in-memory state store), and compares every graph output of each candidate with the base's.
 
 ```json
 {"recording": "scan-0412",
@@ -315,8 +316,8 @@ digests (`{packets, digest}`, null when absent), `pairs`, `unpairedBase`, `unpai
 
 Bounds: 8 candidates, 64 comparators, 256 outputs per candidate (`truncatedOutputs` counts the
 rest), details cut at 512 characters, and the whole call at `timeoutNs` (≤ 30 s, the bound of
-every waiting command): the replay running at the deadline is cancelled and the call fails
-with `504 DeadlineExceeded`. It runs on the request's connection. An output a comparator
+every waiting command): the replay running at the deadline is cancelled, comparators stop,
+and the call fails with `504 DeadlineExceeded`. It runs on the request's connection. An output a comparator
 cannot read (an unknown payload layout) is refused with `400 InvalidArgument` before any
 replay runs. Every call, successful or not, is audited as `Debug` with the revisions, the
 number of comparators and the outcome.

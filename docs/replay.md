@@ -139,8 +139,10 @@ cloud extends along (at most 4 cells per point, built in O(n) as sorted index ra
 visits rings of cells of growing Chebyshev distance around its cell and stops once the best
 distance found is within the nearest unvisited ring, so the result is exact. For evenly spread
 clouds a query visits O(1) cells; for strongly clustered clouds, or queries far outside the
-target's bounding box, it degrades towards O(cells) = O(n) per query. No third-party
-spatial index is used.
+target's bounding box, it degrades towards O(cells) = O(n) per query: two flat clouds offset
+by d visit about (d / cell)² cells per query, so a shifted calibration on large clouds can
+cost as much as brute force. A query farther from the grid than the grid's extent along an
+axis scans the target cloud directly (O(n)). No third-party spatial index is used.
 
 **Pairing.** Packet comparators get the packets of an output in pairs: `PacketPairing::Order`
 (the i-th base packet with the i-th candidate packet, as the digest compares) or
@@ -151,9 +153,13 @@ whatever the comparator says; the exact comparator reports the difference of the
 counts the same way. An output only one side has fails with comparator `missing`.
 
 **Packets kept.** Only outputs with a packet comparator are kept, up to
-`max_compared_packets` (default 100 000) per output and replay; an output with more fails
-with a detail saying so. The base's packets are kept until the last candidate ran; each
-candidate's are released after its comparison. Results hold digests, not packets.
+`max_compared_packets` (default 100 000) per output and replay, as copies in a buffer pool of
+the comparison's own: the replay's buffers are released at once, so kept packets neither pin
+blocks of bounded pools (the reader's restore pool, node pools) across replays nor count in
+the replay's allocator peak. An output with more packets is compared by its digests only
+(equal digests pass) with a detail saying so. The base's copies are kept until the last
+candidate ran; each candidate's are released after its comparison. Results hold digests, not
+packets. `ReplayOptions::on_output` still receives every output packet of every replay.
 
 **Cost.** Per replay (`ReplayCost`): node latency p50 / p99 summed over nodes, payload copies
 and bytes, the allocator peak (high-water mark of bytes held from the engine's
@@ -164,7 +170,8 @@ bound of the payload bytes queued at once; a payload shared by several edges cou
 edge). Each candidate carries its delta against the base (`ReplayCostDelta`).
 
 `CompareOptions::timeout_ns` bounds the whole comparison: the replay running at the deadline
-is cancelled and the call returns `DeadlineExceeded`.
+is cancelled, comparators stop between pairs (the point cloud comparator also between query
+points of one pair), and the call returns `DeadlineExceeded`.
 
 ## Node Test Harness (FR-DEBUG-001)
 

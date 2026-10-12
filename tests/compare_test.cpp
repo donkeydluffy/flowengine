@@ -3,13 +3,16 @@
 // cost deltas, and the grid nearest-neighbour search against brute force.
 #include "flowengine/recording/compare.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -275,6 +278,17 @@ TEST_CASE("three revisions: identical, within and beyond the float tolerance") {
 
 TEST_CASE("memory peaks, copies and latency are reported with deltas against the base") {
   const VectorFixture f;
+  // Kept packets are copies outside the replay's allocator: a packet comparator does not
+  // change the replay's peak.
+  rec::CompareOptions keeping;
+  keeping.comparators.push_back(
+      rec::ComparatorRule::for_output("out", rec::float_tolerance_comparator()));
+  const rec::RevisionComparison digests = f.compare({f.revision()});
+  const rec::RevisionComparison kept = f.compare({f.revision()}, keeping);
+  CHECK(kept.base.cost.allocator_peak_bytes == digests.base.cost.allocator_peak_bytes);
+  CHECK(kept.candidates[0].replay.cost.allocator_peak_bytes ==
+        digests.candidates[0].replay.cost.allocator_peak_bytes);
+
   const rec::RevisionComparison comparison = f.compare({f.revision(), f.revision({0.0, 2})});
   const rec::ReplayCost& base = comparison.base.cost;
   CHECK(comparison.base.graph == "vec");
@@ -328,13 +342,17 @@ TEST_CASE("packet count mismatches are reported per side and fail the output") {
   CHECK(exact.candidates[0].outputs[0].pairing.unpaired_base == 4);
   CHECK_FALSE(exact.candidates[0].pass);
 
-  // A bound on kept packets fails the output instead of keeping everything.
+  // Beyond the bound on kept packets an output is compared by its digests only.
   rec::CompareOptions bounded;
   bounded.max_compared_packets = 3;
   bounded.comparators = options.comparators;
-  const rec::RevisionComparison capped = f.compare({f.revision()}, bounded);
-  CHECK_FALSE(capped.candidates[0].pass);
-  CHECK(capped.candidates[0].outputs[0].detail.find("max_compared_packets") != std::string::npos);
+  const rec::RevisionComparison capped = f.compare({f.revision(), f.revision({1e-4, 0})}, bounded);
+  CHECK(capped.candidates[0].pass);
+  CHECK_FALSE(capped.candidates[1].pass);
+  for (const rec::CandidateComparison& candidate : capped.candidates) {
+    CHECK(candidate.outputs[0].pairing.pairs == 0);
+    CHECK(candidate.outputs[0].detail.find("max_compared_packets") != std::string::npos);
+  }
 }
 
 TEST_CASE("comparators refuse unknown payload layouts before any replay") {
@@ -473,6 +491,17 @@ TEST_CASE("the grid nearest-neighbour search agrees with brute force") {
   CHECK(rec::detail::cloud_distance(same, same, 0).hausdorff == 0.0);
   const std::vector<Point3> one = {{1.0F, 2.0F, 3.0F}};
   CHECK(rec::detail::cloud_distance(one, one, 0).hausdorff == 0.0);
+  // Queries far outside the target cloud (finite, beyond any cell index) scan it.
+  std::vector<Point3> outliers = cloud(3000, 0);
+  outliers[0] = {1e30F, 0.0F, 0.0F};
+  outliers[1] = {-3e38F, 3e38F, 1e20F};
+  const rec::detail::CloudDistance far =
+      rec::detail::cloud_distance(outliers, same, rec::kPointCloudBruteForcePairs);
+  const rec::detail::CloudDistance far_brute =
+      rec::detail::cloud_distance(outliers, same, std::uint64_t{1} << 40U);
+  CHECK(std::isfinite(far.hausdorff));
+  CHECK(far.hausdorff == doctest::Approx(far_brute.hausdorff).epsilon(1e-12));
+  CHECK(far.chamfer == doctest::Approx(far_brute.chamfer).epsilon(1e-12));
   // A known shift through the grid path.
   std::vector<Point3> lattice;
   for (int x = 0; x < 20; ++x) {
@@ -491,14 +520,32 @@ TEST_CASE("the grid nearest-neighbour search agrees with brute force") {
   CHECK(shift.hausdorff == doctest::Approx(0.25).epsilon(1e-6));
 }
 
+TEST_CASE("a comparison past its deadline fails with DeadlineExceeded") {
+  const VectorFixture f;
+  rec::CompareOptions options;
+  options.replay.time_mode = rec::ReplayTimeMode::DeterministicStep;
+  options.timeout_ns = 0;
+  CHECK(rec::compare_revisions(*f.reader, f.revision(), {f.revision()}, options).status().code() ==
+        fe::StatusCode::DeadlineExceeded);
+  // A deadline too far to represent is no deadline.
+  options.timeout_ns = std::numeric_limits<std::int64_t>::max();
+  CHECK(rec::compare_revisions(*f.reader, f.revision(), {f.revision()}, options).ok());
+}
+
 TEST_CASE("the two-revision compare_replays forwards to compare_revisions") {
   const VectorFixture f;
   rec::ReplayOptions options;
   options.time_mode = rec::ReplayTimeMode::DeterministicStep;
+  // The caller's output callback still sees both replays.
+  std::atomic<int> seen{0};
+  options.on_output = [&seen](std::string_view /*name*/, const fe::PacketRef& /*packet*/) {
+    seen.fetch_add(1);
+  };
   fe::Result<rec::ReplayComparison> same =
       rec::compare_replays(*f.reader, f.revision(), f.revision(), options);
   REQUIRE(same.ok());
   CHECK(same->equal);
+  CHECK(seen.load() == 16);
   REQUIRE(same->outputs.size() == 1);
   CHECK(same->outputs[0].base == same->outputs[0].candidate);
   fe::Result<rec::ReplayComparison> differs =

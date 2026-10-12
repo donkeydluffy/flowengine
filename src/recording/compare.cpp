@@ -42,6 +42,12 @@ namespace {
 
 // ---- Shared helpers ----
 
+using Clock = std::chrono::steady_clock;
+
+// The deadline of the comparison running on this thread, read by the point cloud comparator
+// so that one large pair cannot overrun it (comparators run on the caller's thread).
+thread_local Clock::time_point t_compare_deadline = Clock::time_point::max();
+
 // Equal header content and metadata, as packet_hash() covers them (payloads aside).
 bool same_header_and_metadata(const Packet& a, const Packet& b) {
   const PacketHeader& x = a.header();
@@ -293,7 +299,11 @@ class PointCloudComparator final : public OutputComparator {
       mismatch(std::to_string(a.size()) + " points against " + std::to_string(b.size()));
       return;
     }
-    const detail::CloudDistance distance = detail::cloud_distance(a, b, kPointCloudBruteForcePairs);
+    const detail::CloudDistance distance =
+        detail::cloud_distance(a, b, kPointCloudBruteForcePairs, t_compare_deadline);
+    if (distance.timed_out) {
+      return;  // compare_output() reports DeadlineExceeded.
+    }
     ++measured_;
     sum_chamfer_ += distance.chamfer;
     max_chamfer_ = std::max(max_chamfer_, distance.chamfer);
@@ -410,10 +420,48 @@ struct Kept {
   std::mutex mutex;
   std::vector<PacketRef> packets;
   bool overflow = false;
+  // A payload could not be copied (larger than the store's largest block).
+  Status error;
 };
 using KeptOutputs = std::map<std::string, std::unique_ptr<Kept>, std::less<>>;
 
-using Clock = std::chrono::steady_clock;
+// Copies of kept packets, in a pool of the comparison's own (default allocator, own copy
+// counter): holding the replay's buffers instead would pin blocks of bounded pools (the
+// reader's restore pool, node pools) across the replays and count them in the replay's
+// allocator peak.
+class PacketStore {
+ public:
+  static Result<PacketStore> create(std::size_t max_packets) {
+    BufferPoolOptions options;
+    options.name = "replay_comparison";
+    const auto blocks = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(std::uint64_t{max_packets} * Packet::kMaxPayloads, 0xFFFFFFFFU));
+    for (std::size_t size = 256; size <= (std::size_t{256} << 20U); size *= 16) {
+      options.size_classes.push_back({size, blocks, 0});
+    }
+    PacketStore store;
+    options.hooks.copy_stats = store.copies_.get();
+    FE_ASSIGN_OR_RETURN(store.pool_, BufferPool::create(std::move(options)));
+    return store;
+  }
+
+  Result<PacketRef> copy(const Packet& packet) const {
+    auto out = std::make_shared<Packet>(packet);
+    out->clear_payloads();
+    for (std::size_t i = 0; i < packet.payload_count(); ++i) {
+      const BufferView& view = packet.payload(i);
+      FE_ASSIGN_OR_RETURN(WritableLease lease, pool_.acquire(view.length()));
+      std::memcpy(lease.data(), view.data(), view.length());
+      FE_RETURN_IF_ERROR(out->add_payload(BufferView(std::move(lease).publish())));
+    }
+    return PacketRef(std::move(out));
+  }
+
+ private:
+  // Outlives the pool's buffers: the pool counts into it (the store outlives every copy).
+  std::shared_ptr<CopyStats> copies_ = std::make_shared<CopyStats>();
+  BufferPool pool_;
+};
 
 std::string revision_name(const GraphRevision& graph) {
   return "graph '" + graph.name() + "' revision " + std::to_string(graph.revision());
@@ -422,6 +470,8 @@ std::string revision_name(const GraphRevision& graph) {
 struct Deadline {
   bool bounded = false;
   Clock::time_point at;
+
+  bool passed() const { return bounded && Clock::now() >= at; }
 
   // Nanoseconds left (kWaitForever when unbounded, 0 once passed).
   std::int64_t remaining() const {
@@ -436,7 +486,8 @@ struct Deadline {
 
 Result<RevisionReplay> run_replay(const RecordingReader& reader, const GraphRevision& graph,
                                   const CompareOptions& options, ReplayHooks& hooks,
-                                  KeptOutputs& kept, const Deadline& deadline) {
+                                  const PacketStore& store, KeptOutputs& kept,
+                                  const Deadline& deadline) {
   const auto failed = [&graph](const Status& status) {
     return Status(status.code(), "replay of " + revision_name(graph) + ": " + status.message());
   };
@@ -454,17 +505,26 @@ Result<RevisionReplay> run_replay(const RecordingReader& reader, const GraphRevi
   ReplayOptions replay_options = options.replay;
   replay_options.max_output_packets = 0;
   const std::size_t limit = options.max_compared_packets;
-  replay_options.on_output = [&kept, limit](std::string_view name, const PacketRef& packet) {
+  replay_options.on_output = [&kept, &store, limit, forward = options.replay.on_output](
+                                 std::string_view name, const PacketRef& packet) {
+    if (forward) {
+      forward(name, packet);
+    }
     const auto found = kept.find(name);
     if (found == kept.end()) {
       return;
     }
     Kept& outputs = *found->second;
     const std::scoped_lock lock(outputs.mutex);
-    if (outputs.packets.size() < limit) {
-      outputs.packets.push_back(packet);
-    } else {
+    if (outputs.packets.size() >= limit) {
       outputs.overflow = true;
+      return;
+    }
+    Result<PacketRef> copy = store.copy(*packet);
+    if (copy.ok()) {
+      outputs.packets.push_back(std::move(copy).value());
+    } else if (outputs.error.ok()) {
+      outputs.error = copy.status();
     }
   };
   Result<std::unique_ptr<Replay>> session =
@@ -615,27 +675,38 @@ struct Planned {
 
 // The i-th base packet with the i-th candidate packet.
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): base, then candidate.
-void pair_by_order(OutputComparator& comparator, const std::vector<PacketRef>& base,
-                   const std::vector<PacketRef>& candidate, OutputPairing& pairing) {
+// False once the deadline passed (the pairing is incomplete).
+bool pair_by_order(OutputComparator& comparator, const std::vector<PacketRef>& base,
+                   const std::vector<PacketRef>& candidate, const Deadline& deadline,
+                   OutputPairing& pairing) {
   const std::size_t paired = std::min(base.size(), candidate.size());
   for (std::size_t i = 0; i < paired; ++i) {
+    if (deadline.passed()) {
+      return false;
+    }
     comparator.compare(*base[i], *candidate[i]);
   }
   pairing.pairs = paired;
   pairing.unpaired_base = base.size() - paired;
   pairing.unpaired_candidate = candidate.size() - paired;
+  return true;
 }
 
 // The k-th base packet of a (stream key, frame) with the k-th candidate packet of it.
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): base, then candidate.
-void pair_by_frame(OutputComparator& comparator, const std::vector<PacketRef>& base,
-                   const std::vector<PacketRef>& candidate, OutputPairing& pairing) {
+// False once the deadline passed (the pairing is incomplete).
+bool pair_by_frame(OutputComparator& comparator, const std::vector<PacketRef>& base,
+                   const std::vector<PacketRef>& candidate, const Deadline& deadline,
+                   OutputPairing& pairing) {
   using Key = std::pair<std::uint64_t, std::uint64_t>;
   std::map<Key, std::deque<const Packet*>> waiting;
   for (const PacketRef& packet : candidate) {
     waiting[{packet->header().stream_key, packet->header().sequence}].push_back(packet.get());
   }
   for (const PacketRef& packet : base) {
+    if (deadline.passed()) {
+      return false;
+    }
     const auto found = waiting.find({packet->header().stream_key, packet->header().sequence});
     if (found == waiting.end() || found->second.empty()) {
       ++pairing.unpaired_base;
@@ -648,6 +719,7 @@ void pair_by_frame(OutputComparator& comparator, const std::vector<PacketRef>& b
   for (const auto& [key, rest] : waiting) {
     pairing.unpaired_candidate += rest.size();
   }
+  return true;
 }
 
 // The comparators of a candidate's outputs (every output of either side, by name), begun.
@@ -683,10 +755,26 @@ Result<std::vector<Planned>> plan_outputs(const std::map<std::string, OutputDesc
   return out;
 }
 
-// Pairs the kept packets of one output and runs the comparator over them.
-OutputDiff compare_output(Planned& planned, const ReplayOutput* base, const ReplayOutput* candidate,
-                          const Kept* base_kept, const Kept* candidate_kept,
-                          const CompareOptions& options) {
+// Kept packets of one output that cannot be compared: why (empty = they can).
+std::string not_comparable(const Kept& base, const Kept& candidate, std::size_t limit) {
+  for (const Kept* side : {&base, &candidate}) {
+    if (!side->error.ok()) {
+      return "packets not kept: " + side->error.message();
+    }
+  }
+  if (base.overflow || candidate.overflow) {
+    return "more than " + std::to_string(limit) +
+           " packets (max_compared_packets): compared by digest only";
+  }
+  return {};
+}
+
+// Pairs the kept packets of one output and runs the comparator over them; DeadlineExceeded
+// once the deadline passed.
+Result<OutputDiff> compare_output(Planned& planned, const ReplayOutput* base,
+                                  const ReplayOutput* candidate, const Kept* base_kept,
+                                  const Kept* candidate_kept, const CompareOptions& options,
+                                  const Deadline& deadline) {
   OutputDiff diff;
   diff.name = planned.name;
   diff.in_base = planned.in_base;
@@ -704,22 +792,33 @@ OutputDiff compare_output(Planned& planned, const ReplayOutput* base, const Repl
   diff.comparator = std::string(comparator.name());
   const std::uint64_t nb = diff.pairing.base.packets;
   const std::uint64_t nc = diff.pairing.candidate.packets;
-  bool overflow = false;
-  if (!comparator.needs_packets()) {
+  const std::string skipped =
+      comparator.needs_packets()
+          ? not_comparable(*base_kept, *candidate_kept, options.max_compared_packets)
+          : std::string();
+  if (!comparator.needs_packets() || !skipped.empty()) {
     const std::uint64_t paired = std::min(nb, nc);
     diff.pairing.unpaired_base = nb - paired;
     diff.pairing.unpaired_candidate = nc - paired;
-  } else if (base_kept->overflow || candidate_kept->overflow) {
-    overflow = true;
-  } else if (options.pairing == PacketPairing::Order) {
-    pair_by_order(comparator, base_kept->packets, candidate_kept->packets, diff.pairing);
-  } else {
-    pair_by_frame(comparator, base_kept->packets, candidate_kept->packets, diff.pairing);
   }
-  if (overflow) {
-    diff.detail = "more than " + std::to_string(options.max_compared_packets) +
-                  " packets (max_compared_packets): not compared";
+  if (!skipped.empty()) {
+    // Equal digests still mean equal outputs.
+    diff.pass = diff.pairing.base == diff.pairing.candidate;
+    diff.detail = skipped;
     return diff;
+  }
+  if (comparator.needs_packets()) {
+    t_compare_deadline = deadline.bounded ? deadline.at : Clock::time_point::max();
+    const bool finished = options.pairing == PacketPairing::Order
+                              ? pair_by_order(comparator, base_kept->packets,
+                                              candidate_kept->packets, deadline, diff.pairing)
+                              : pair_by_frame(comparator, base_kept->packets,
+                                              candidate_kept->packets, deadline, diff.pairing);
+    t_compare_deadline = Clock::time_point::max();
+    if (!finished || deadline.passed()) {
+      return Status(StatusCode::DeadlineExceeded,
+                    "replay comparison: timed out comparing output '" + planned.name + "'");
+    }
   }
   ComparatorVerdict verdict = comparator.finish(diff.pairing);
   diff.metrics = std::move(verdict.metrics);
@@ -759,18 +858,22 @@ const Kept* kept_of(const KeptOutputs& kept, const std::string& name) {
 }
 
 // Every output of `candidate` (replayed already) against the base's; its pass and delta.
-void compare_outputs(std::vector<Planned>& plans, const RevisionReplay& base,
-                     const KeptOutputs& base_kept, const KeptOutputs& candidate_kept,
-                     const CompareOptions& options, CandidateComparison& candidate) {
+Status compare_outputs(std::vector<Planned>& plans, const RevisionReplay& base,
+                       const KeptOutputs& base_kept, const KeptOutputs& candidate_kept,
+                       const CompareOptions& options, const Deadline& deadline,
+                       CandidateComparison& candidate) {
   candidate.pass = true;
   for (Planned& planned : plans) {
-    OutputDiff diff = compare_output(
-        planned, base.result.output(planned.name), candidate.replay.result.output(planned.name),
-        kept_of(base_kept, planned.name), kept_of(candidate_kept, planned.name), options);
+    FE_ASSIGN_OR_RETURN(OutputDiff diff,
+                        compare_output(planned, base.result.output(planned.name),
+                                       candidate.replay.result.output(planned.name),
+                                       kept_of(base_kept, planned.name),
+                                       kept_of(candidate_kept, planned.name), options, deadline));
     candidate.pass = candidate.pass && diff.pass;
     candidate.outputs.push_back(std::move(diff));
   }
   candidate.delta = cost_delta(candidate.replay.cost, base.cost);
+  return {};
 }
 
 }  // namespace
@@ -824,9 +927,11 @@ Result<RevisionComparison> compare_revisions(const RecordingReader& reader,
                                              const CompareOptions& options) {
   FE_RETURN_IF_ERROR(check_compare_options(options, candidates.size()));
   Deadline deadline;
-  if (options.timeout_ns != kWaitForever) {
+  const Clock::time_point now = Clock::now();
+  if (options.timeout_ns != kWaitForever &&
+      std::chrono::nanoseconds(options.timeout_ns) < Clock::time_point::max() - now) {
     deadline.bounded = true;
-    deadline.at = Clock::now() + std::chrono::nanoseconds(options.timeout_ns);
+    deadline.at = now + std::chrono::nanoseconds(options.timeout_ns);
   }
 
   // Comparators per candidate and output, checked against both port types before any replay.
@@ -847,7 +952,8 @@ Result<RevisionComparison> compare_revisions(const RecordingReader& reader,
     base_keep.insert(keep.begin(), keep.end());
   }
 
-  // Declared first: every kept packet is released before the hooks its pools use.
+  // Declared first: every kept packet is released before the store and the hooks.
+  FE_ASSIGN_OR_RETURN(const PacketStore store, PacketStore::create(options.max_compared_packets));
   std::vector<std::unique_ptr<ReplayHooks>> hooks;
   Allocator& wrapped = options.engine.hooks.allocator_or_default();
   for (std::size_t i = 0; i <= candidates.size(); ++i) {
@@ -856,14 +962,15 @@ Result<RevisionComparison> compare_revisions(const RecordingReader& reader,
   KeptOutputs base_kept = keep_outputs(base_keep);
   RevisionComparison comparison;
   FE_ASSIGN_OR_RETURN(comparison.base,
-                      run_replay(reader, base, options, *hooks[0], base_kept, deadline));
+                      run_replay(reader, base, options, *hooks[0], store, base_kept, deadline));
   comparison.pass = true;
   for (std::size_t c = 0; c < candidates.size(); ++c) {
     KeptOutputs candidate_kept = keep_outputs(packet_outputs(plans[c]));
     CandidateComparison candidate;
     FE_ASSIGN_OR_RETURN(candidate.replay, run_replay(reader, candidates[c], options, *hooks[c + 1],
-                                                     candidate_kept, deadline));
-    compare_outputs(plans[c], comparison.base, base_kept, candidate_kept, options, candidate);
+                                                     store, candidate_kept, deadline));
+    FE_RETURN_IF_ERROR(compare_outputs(plans[c], comparison.base, base_kept, candidate_kept,
+                                       options, deadline, candidate));
     comparison.pass = comparison.pass && candidate.pass;
     comparison.candidates.push_back(std::move(candidate));
   }

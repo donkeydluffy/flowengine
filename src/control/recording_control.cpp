@@ -1340,8 +1340,23 @@ Result<JsonValue> ControlPlane::compare_revisions(const Principal& caller,
   if (!options.ok()) {
     return fail(options.status());
   }
+  // The live engine's services, as ControlCore::init() sets them up: logs into the log
+  // history, resolved secrets into the redaction set; a state store of each replay's own
+  // (never the live engine's checkpoints).
   options->engine = core_->options_.engine;
   options->engine.hooks.packet_tap = nullptr;
+  options->engine.hooks.log_sink = &core_->logs_;
+  options->engine.state_store = nullptr;
+  if (options->engine.secret_resolver) {
+    options->engine.secret_resolver = [resolver = options->engine.secret_resolver,
+                                       secrets = &core_->secrets_](std::string_view name) {
+      Result<std::string> value = resolver(name);
+      if (value.ok()) {
+        secrets->add(*value);
+      }
+      return value;
+    };
+  }
   // Published revisions, loaded as deployments load them.
   std::vector<std::uint64_t> revisions;
   const auto load = [this, &revisions](const RevisionRef& ref) -> Result<GraphRevision> {
