@@ -150,7 +150,9 @@ if(TARGET fe_recording)
   fe_add_test(recording_format_test fe_recording)
   fe_add_test(replay_test fe_recording)
   fe_add_test(replay_stress_test fe_recording)
+  fe_add_test(compare_test fe_recording)
   target_include_directories(recording_format_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_include_directories(compare_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
 
 # fe_text tests (optional module).
@@ -207,7 +209,7 @@ if(TARGET fe_cli)
 
   # fe_add_cli_test(<name> <exit code> <args> [EXPECT <regexes>] [REJECT <regexes>])
   function(fe_add_cli_test name code args)
-    cmake_parse_arguments(CLI "" "EXPECT;REJECT" "" ${ARGN})
+    cmake_parse_arguments(CLI "" "EXPECT;REJECT;JSON" "" ${ARGN})
     set(command ${CMAKE_COMMAND} -DCLI=$<TARGET_FILE:fe_cli> "-DARGS=${args}"
                 -DEXPECT_CODE=${code} -DWORKDIR=${fe_cli_dir})
     if(DEFINED CLI_EXPECT)
@@ -215,6 +217,9 @@ if(TARGET fe_cli)
     endif()
     if(DEFINED CLI_REJECT)
       list(APPEND command "-DREJECT_OUTPUT=${CLI_REJECT}")
+    endif()
+    if(DEFINED CLI_JSON)
+      list(APPEND command "-DEXPECT_JSON=${CLI_JSON}")
     endif()
     list(APPEND command -P ${fe_cli_dir}/run_cli.cmake)
     add_test(NAME cli_${name} COMMAND ${command})
@@ -365,14 +370,29 @@ if(TARGET fe_cli)
                     EXPECT "inject: channel [0-9]+ \\(source\\.out\\) -> fanout\\.in|removed nodes: source|stubbed nodes \\(side effects\\): none|outcome: Completed|replayed: 5 packets, 0 watermarks, 1 pass|output sum: 5 packets, digest [0-9a-f]+")
     fe_add_cli_test(replay_compare_equal 0
                     "${fe_replay}|${fe_examples}/basic_plan.json|--compare|${fe_examples}/basic_graph.json"
-                    EXPECT "\\(DeterministicStep\\)|output sum: equal \\(5 packets|payload copies: base 0, candidate 0|result: outputs equal")
+                    EXPECT "\\(DeterministicStep, pairing Order\\)|1 +sum +exact +5/5 +- +pass +digest [0-9a-f]+|base +[0-9]+ +[0-9]+ +0 +[0-9]+ +[0-9]+|candidate 1 +[0-9]+ \\([-+][0-9]+\\)|result: outputs equal")
     fe_add_cli_test(replay_compare_differs 1
                     "${fe_replay}|${fe_examples}/basic_plan.json|--compare|replay_changed_graph.json"
-                    EXPECT "output sum: differs: base 5 packets, digest [0-9a-f]+|candidate 10 packets|result: outputs differ")
+                    EXPECT "1 +sum +exact +5/10 +- +differs +digests differ|result: outputs differ")
+    # Several candidates; JSON output; comparator selection and its errors.
+    fe_add_cli_test(replay_compare_many_json 1
+                    "${fe_replay}|${fe_examples}/basic_plan.json|--compare|${fe_examples}/basic_graph.json|--compare|replay_changed_graph.json|--comparator|sum=exact|--pairing|frame|--format|json"
+                    JSON "pass=OFF|pairing=StreamFrame|candidates.0.pass=ON|candidates.1.pass=OFF|candidates.0.outputs.0.comparator=exact|candidates.1.outputs.0.candidate.packets=10|candidates.1.outputs.0.unpairedCandidate=5|base.cost.payloadCopies=0|candidates.1.delta.payloadCopies=0")
+    fe_add_cli_test(replay_compare_unknown_layout 1
+                    "${fe_replay}|${fe_examples}/basic_plan.json|--compare|${fe_examples}/basic_graph.json|--comparator|sum=float:abs=0.1"
+                    EXPECT "InvalidArgument: candidate 1 .*float comparator: output 'sum' \\(data type 'fe\\.ref\\.counter'.*unknown payload layout")
+    fe_add_cli_test(usage_replay_comparator 2
+                    "${fe_replay}|${fe_examples}/basic_plan.json|--compare|${fe_examples}/basic_graph.json|--comparator|sum=float:abs=-1"
+                    EXPECT "--comparator sum: abs must be a finite number >= 0")
+    fe_add_cli_test(usage_replay_comparator_alone 2
+                    "${fe_replay}|${fe_examples}/basic_plan.json|--comparator|sum=exact"
+                    EXPECT "need --compare")
     fe_add_cli_test(replay_inject_json 0
                     "${fe_replay}|replay_changed_graph.json|--speed|50|--inject|pass.out=add.a|--time-mode|virtual|--format|json"
                     EXPECT "\"removedNodes\": \\[\"pass\"\\]|\"stubbedNodes\": \\[\"sink\"\\]|\"targets\": \\[\"add\\.a\"\\]|\"timeMode\": \"VirtualClock\"|\"runState\": \"Completed\"")
     set_tests_properties(cli_replay_plan cli_replay_compare_equal cli_replay_compare_differs
+                         cli_replay_compare_many_json cli_replay_compare_unknown_layout
+                         cli_usage_replay_comparator cli_usage_replay_comparator_alone
                          cli_replay_inject_json PROPERTIES FIXTURES_REQUIRED cli_recording)
     fe_add_cli_test(usage_replay_inject 2 "${fe_replay}|replay_changed_graph.json|--inject|99"
                     EXPECT "the recording has no channel 99")

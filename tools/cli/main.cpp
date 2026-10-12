@@ -5,18 +5,20 @@
 // Exit codes: 0 success (validate/report: no errors; diff: identical; run: the Run
 // succeeded), 1 failure (errors found; documents differ; run: the plan does not load, the
 // engine refuses the deployment, or the Run did not succeed; replay: the replay failed or,
-// with --compare, the outputs differ), 2 usage or input errors (bad
+// with --compare, an output of a candidate differs), 2 usage or input errors (bad
 // arguments, unreadable files, --profile / --run-config documents that do not load, a
 // document of the wrong kind for the command).
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <locale>
 #include <map>
 #include <memory>
 #include <optional>
@@ -48,6 +50,7 @@
 #include "flowengine/remote_node.h"
 #endif
 #ifdef FE_CLI_RECORDING
+#include "flowengine/recording/compare.h"
 #include "flowengine/recording/reader.h"
 #include "flowengine/recording/recording.h"
 #include "flowengine/recording/replay.h"
@@ -132,8 +135,13 @@ recording (fe_recording):
                                       <node>.<port>) into an input port (repeatable)
   --allow-side-effects                runs nodes that declare side effects (stubbed
                                       otherwise)
-  --compare <graph-or-runplan.json>   replays into both graphs, compares the output digests
-                                      (exit 1 when they differ), latency and copies
+  --compare <graph-or-runplan.json>   also replays into this candidate (repeatable) and
+                                      compares its outputs with the base's (exit 1 when
+                                      one differs), with latency, copies and memory peaks
+  --comparator <output>=<spec>        how an output is compared (repeatable; default exact):
+                                      exact | float[:abs=<x>,rel=<x>,element=f32|f64]
+                                      | pointcloud[:chamfer=<x>,hausdorff=<x>,declared]
+  --pairing order|frame               packet pairing for comparators (default order)
 )";
 #endif
 
@@ -144,8 +152,10 @@ struct Args {
   // --plugin and --process-plugin libraries, in order.
   std::vector<std::string> plugins;
   std::vector<std::string> process_plugins;
-  // --inject specifications, in order.
+  // --inject specifications, --compare candidates and --comparator rules, in order.
   std::vector<std::string> injections;
+  std::vector<std::string> compares;
+  std::vector<std::string> comparators;
   // Options without a value (--fast, --allow-side-effects).
   std::set<std::string, std::less<>> flags;
 
@@ -184,10 +194,12 @@ std::optional<Args> parse_args(int argc, char** argv, std::string& error) {
       continue;
     }
     static const std::vector<std::string> kValued = {
-        "--profile", "--run-config",   "--format", "--secrets",        "--queue-budget", "--plugin",
-        "--record",  "--record-level", "--speed",  "--from",           "--to",           "--inject",
-        "--compare", "--time-mode",    "--loop",   "--process-plugin", "--plugin-host",  "--args",
-        "--script",  "--repo"};
+        "--profile",      "--run-config", "--format", "--secrets",
+        "--queue-budget", "--plugin",     "--record", "--record-level",
+        "--speed",        "--from",       "--to",     "--inject",
+        "--compare",      "--time-mode",  "--loop",   "--process-plugin",
+        "--plugin-host",  "--args",       "--script", "--repo",
+        "--comparator",   "--pairing"};
     static const std::vector<std::string> kFlags = {"--fast", "--allow-side-effects"};
     if (std::find(kFlags.begin(), kFlags.end(), word) != kFlags.end()) {
       args.flags.insert(word);
@@ -211,6 +223,14 @@ std::optional<Args> parse_args(int argc, char** argv, std::string& error) {
     }
     if (word == "--inject") {
       args.injections.push_back(words[++i]);
+      continue;
+    }
+    if (word == "--compare") {
+      args.compares.push_back(words[++i]);
+      continue;
+    }
+    if (word == "--comparator") {
+      args.comparators.push_back(words[++i]);
       continue;
     }
     args.options[word] = words[++i];
@@ -1249,9 +1269,8 @@ fe::Result<rec::ReplayInjection> parse_injection(const rec::RecordingInfo& info,
 bool parse_pacing(const Args& args, rec::ReplayOptions& options, std::string& error) {
   const std::string mode = args.option("--time-mode");
   if (mode.empty()) {
-    options.time_mode = args.options.count("--compare") != 0
-                            ? rec::ReplayTimeMode::DeterministicStep
-                            : rec::ReplayTimeMode::OriginalEventTime;
+    options.time_mode = !args.compares.empty() ? rec::ReplayTimeMode::DeterministicStep
+                                               : rec::ReplayTimeMode::OriginalEventTime;
   } else if (mode == "original") {
     options.time_mode = rec::ReplayTimeMode::OriginalEventTime;
   } else if (mode == "remap") {
@@ -1434,68 +1453,335 @@ void print_replay_result(const rec::ReplayResult& result) {
   }
 }
 
-// --compare: the same recording into a second graph revision (FR-REPLAY-004).
+// ---- replay --compare (FR-REPLAY-004) ----
+
+// "<x>" as a finite number >= 0.
+std::optional<double> parse_limit(const std::string& text) {
+  std::istringstream in(text);
+  in.imbue(std::locale::classic());
+  double value = 0.0;
+  if (!(in >> value) || !in.eof() || !std::isfinite(value) || value < 0.0) {
+    return std::nullopt;
+  }
+  return value;
+}
+
+using Settings = std::vector<std::pair<std::string, std::string>>;
+
+// A "<key>=<x>" limit into `field`; false when <x> is not a finite number >= 0.
+bool parse_setting(const std::pair<std::string, std::string>& setting, double& field,
+                   std::string& error) {
+  const std::optional<double> value = parse_limit(setting.second);
+  if (!value.has_value()) {
+    error = setting.first + " must be a finite number >= 0";
+    return false;
+  }
+  field = *value;
+  return true;
+}
+
+std::optional<rec::FloatToleranceOptions> float_settings(const Settings& settings,
+                                                         std::string& error) {
+  rec::FloatToleranceOptions options;
+  for (const auto& setting : settings) {
+    if (setting.first == "abs" || setting.first == "rel") {
+      double& field = setting.first == "abs" ? options.abs_tolerance : options.rel_tolerance;
+      if (!parse_setting(setting, field, error)) {
+        return std::nullopt;
+      }
+    } else if (setting.first == "element" && setting.second == "f32") {
+      options.element = rec::FloatElement::Float32;
+    } else if (setting.first == "element" && setting.second == "f64") {
+      options.element = rec::FloatElement::Float64;
+    } else {
+      error = "unknown float option '" + setting.first + "=" + setting.second +
+              "' (abs, rel, element=f32|f64)";
+      return std::nullopt;
+    }
+  }
+  return options;
+}
+
+std::optional<rec::PointCloudOptions> cloud_settings(const Settings& settings, std::string& error) {
+  rec::PointCloudOptions options;
+  for (const auto& setting : settings) {
+    if (setting.first == "chamfer" || setting.first == "hausdorff") {
+      double& field = setting.first == "chamfer" ? options.max_chamfer : options.max_hausdorff;
+      if (!parse_setting(setting, field, error)) {
+        return std::nullopt;
+      }
+    } else if (setting.first == "declared" && setting.second.empty()) {
+      options.declared_layout = true;
+    } else {
+      error = "unknown pointcloud option '" + setting.first + "' (chamfer, hausdorff, declared)";
+      return std::nullopt;
+    }
+  }
+  return options;
+}
+
+// --comparator <output>=<kind>[:<key>=<value>,...]; a usage message on error.
+std::optional<rec::ComparatorRule> parse_comparator(const std::string& spec, std::string& error) {
+  const std::size_t equals = spec.find('=');
+  if (equals == std::string::npos || equals == 0) {
+    error = "--comparator '" + spec + "' is not <output>=<kind>[:<options>]";
+    return std::nullopt;
+  }
+  const std::string output = spec.substr(0, equals);
+  const std::string rest = spec.substr(equals + 1);
+  const std::size_t colon = rest.find(':');
+  const std::string kind = rest.substr(0, colon);
+  Settings settings;
+  if (colon != std::string::npos) {
+    std::stringstream list(rest.substr(colon + 1));
+    for (std::string item; std::getline(list, item, ',');) {
+      const std::size_t eq = item.find('=');
+      settings.emplace_back(item.substr(0, eq),
+                            eq == std::string::npos ? std::string() : item.substr(eq + 1));
+    }
+  }
+  std::string why;
+  std::optional<rec::ComparatorRule> rule;
+  if (kind == "exact") {
+    if (settings.empty()) {
+      rule = rec::ComparatorRule::for_output(output, rec::exact_comparator());
+    } else {
+      why = "exact takes no options";
+    }
+  } else if (kind == "float") {
+    if (const std::optional<rec::FloatToleranceOptions> options = float_settings(settings, why)) {
+      rule = rec::ComparatorRule::for_output(output, rec::float_tolerance_comparator(*options));
+    }
+  } else if (kind == "pointcloud") {
+    if (const std::optional<rec::PointCloudOptions> options = cloud_settings(settings, why)) {
+      rule = rec::ComparatorRule::for_output(output, rec::point_cloud_comparator(*options));
+    }
+  } else {
+    why = "unknown comparator '" + kind + "' (exact, float, pointcloud)";
+  }
+  if (!rule.has_value()) {
+    error = "--comparator " + output + ": " + why;
+  }
+  return rule;
+}
+
+// A number for tables and JSON-free text: 6 significant digits.
+std::string metric_text(double value) {
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out.precision(6);
+  out << value;
+  return out.str();
+}
+
+std::string signed_text(std::int64_t value) {
+  return (value >= 0 ? "+" : "") + std::to_string(value);
+}
+
+// Rows of cells printed in left-aligned columns, two spaces apart.
+void print_table(const std::vector<std::vector<std::string>>& rows, const std::string& indent) {
+  std::vector<std::size_t> widths;
+  for (const auto& row : rows) {
+    widths.resize(std::max(widths.size(), row.size()), 0);
+    for (std::size_t c = 0; c < row.size(); ++c) {
+      widths[c] = std::max(widths[c], row[c].size());
+    }
+  }
+  for (const auto& row : rows) {
+    std::string line = indent;
+    for (std::size_t c = 0; c < row.size(); ++c) {
+      line += row[c];
+      if (c + 1 < row.size()) {
+        line += std::string(widths[c] - row[c].size() + 2, ' ');
+      }
+    }
+    std::cout << text::printable(line) << "\n";
+  }
+}
+
+text::JsonValue cost_json(const rec::ReplayCost& cost) {
+  text::JsonValue out = text::JsonValue::object();
+  out.set("latencyP50SumNs", text::JsonValue::unsigned_integer(cost.latency_p50_sum_ns));
+  out.set("latencyP99SumNs", text::JsonValue::unsigned_integer(cost.latency_p99_sum_ns));
+  out.set("payloadCopies", text::JsonValue::unsigned_integer(cost.copies));
+  out.set("copiedBytes", text::JsonValue::unsigned_integer(cost.copied_bytes));
+  out.set("allocatorPeakBytes", text::JsonValue::unsigned_integer(cost.allocator_peak_bytes));
+  out.set("queuePeakBytes", text::JsonValue::unsigned_integer(cost.queue_peak_bytes));
+  return out;
+}
+
+text::JsonValue delta_json(const rec::ReplayCostDelta& delta) {
+  text::JsonValue out = text::JsonValue::object();
+  out.set("latencyP50SumNs", text::JsonValue::integer(delta.latency_p50_sum_ns));
+  out.set("latencyP99SumNs", text::JsonValue::integer(delta.latency_p99_sum_ns));
+  out.set("payloadCopies", text::JsonValue::integer(delta.copies));
+  out.set("copiedBytes", text::JsonValue::integer(delta.copied_bytes));
+  out.set("allocatorPeakBytes", text::JsonValue::integer(delta.allocator_peak_bytes));
+  out.set("queuePeakBytes", text::JsonValue::integer(delta.queue_peak_bytes));
+  return out;
+}
+
+text::JsonValue revision_json(const std::string& path, const rec::RevisionReplay& replay) {
+  text::JsonValue out = text::JsonValue::object();
+  out.set("document", text::JsonValue::string(path));
+  out.set("graph", text::JsonValue::string(replay.graph));
+  out.set("revision", text::JsonValue::unsigned_integer(replay.revision));
+  out.set("result", replay_result_json(replay.result));
+  out.set("cost", cost_json(replay.cost));
+  return out;
+}
+
+text::JsonValue output_diff_json(const rec::OutputDiff& diff) {
+  text::JsonValue out = text::JsonValue::object();
+  out.set("name", text::JsonValue::string(diff.name));
+  out.set("comparator", text::JsonValue::string(diff.comparator));
+  out.set("pass", text::JsonValue::boolean(diff.pass));
+  out.set("base", diff.in_base ? digest_json(diff.pairing.base) : text::JsonValue());
+  out.set("candidate", diff.in_candidate ? digest_json(diff.pairing.candidate) : text::JsonValue());
+  out.set("pairs", text::JsonValue::unsigned_integer(diff.pairing.pairs));
+  out.set("unpairedBase", text::JsonValue::unsigned_integer(diff.pairing.unpaired_base));
+  out.set("unpairedCandidate", text::JsonValue::unsigned_integer(diff.pairing.unpaired_candidate));
+  text::JsonValue metrics = text::JsonValue::object();
+  for (const rec::ComparisonMetric& metric : diff.metrics) {
+    metrics.set(metric.name, text::JsonValue::number(metric.value));
+  }
+  out.set("metrics", std::move(metrics));
+  out.set("detail", text::JsonValue::string(diff.detail));
+  return out;
+}
+
+text::JsonValue comparison_json(const Args& args, const rec::CompareOptions& options,
+                                const rec::RevisionComparison& comparison) {
+  text::JsonValue out = text::JsonValue::object();
+  out.set("recording", text::JsonValue::string(args.positional[0]));
+  out.set("timeMode", text::JsonValue::string(
+                          std::string(rec::replay_time_mode_name(options.replay.time_mode))));
+  out.set("pairing",
+          text::JsonValue::string(std::string(rec::packet_pairing_name(options.pairing))));
+  out.set("pass", text::JsonValue::boolean(comparison.pass));
+  out.set("base", revision_json(args.positional[1], comparison.base));
+  text::JsonValue candidates = text::JsonValue::array();
+  for (std::size_t c = 0; c < comparison.candidates.size(); ++c) {
+    const rec::CandidateComparison& candidate = comparison.candidates[c];
+    text::JsonValue item = revision_json(args.compares[c], candidate.replay);
+    item.set("pass", text::JsonValue::boolean(candidate.pass));
+    text::JsonValue outputs = text::JsonValue::array();
+    for (const rec::OutputDiff& diff : candidate.outputs) {
+      outputs.push_back(output_diff_json(diff));
+    }
+    item.set("outputs", std::move(outputs));
+    item.set("delta", delta_json(candidate.delta));
+    candidates.push_back(std::move(item));
+  }
+  out.set("candidates", std::move(candidates));
+  return out;
+}
+
+// The outputs table: one row per candidate and output.
+std::vector<std::vector<std::string>> output_rows(const rec::RevisionComparison& comparison) {
+  std::vector<std::vector<std::string>> rows = {
+      {"CANDIDATE", "OUTPUT", "COMPARATOR", "PACKETS", "PAIRS", "RESULT", "DETAIL"}};
+  for (std::size_t c = 0; c < comparison.candidates.size(); ++c) {
+    for (const rec::OutputDiff& diff : comparison.candidates[c].outputs) {
+      std::string detail = diff.detail;
+      for (const rec::ComparisonMetric& metric : diff.metrics) {
+        detail += (detail.empty() ? "" : "; ") + metric.name + "=" + metric_text(metric.value);
+      }
+      if (diff.pass && diff.comparator == "exact") {
+        detail = "digest " + hex(diff.pairing.base.hash);
+      }
+      const bool packets = diff.comparator != "exact" && diff.comparator != "missing";
+      rows.push_back({std::to_string(c + 1), diff.name, diff.comparator,
+                      std::to_string(diff.pairing.base.packets) + "/" +
+                          std::to_string(diff.pairing.candidate.packets),
+                      packets ? std::to_string(diff.pairing.pairs) : "-",
+                      diff.pass ? "pass" : "differs", detail});
+    }
+  }
+  return rows;
+}
+
+void print_comparison(const Args& args, const rec::CompareOptions& options,
+                      const rec::RevisionComparison& comparison) {
+  std::cout << "compare: " << text::printable(args.positional[1]) << " against "
+            << comparison.candidates.size()
+            << (comparison.candidates.size() == 1 ? " candidate (" : " candidates (")
+            << rec::replay_time_mode_name(options.replay.time_mode) << ", pairing "
+            << rec::packet_pairing_name(options.pairing) << ")\n";
+  for (std::size_t c = 0; c < comparison.candidates.size(); ++c) {
+    std::cout << "candidate " << c + 1 << ": " << text::printable(args.compares[c]) << "\n";
+  }
+  print_table(output_rows(comparison), "");
+  const auto cost_cells = [](const std::string& name, const rec::ReplayCost& cost,
+                             const rec::ReplayCostDelta* delta) {
+    const auto with = [delta](std::uint64_t value, std::int64_t rec::ReplayCostDelta::* field) {
+      return std::to_string(value) +
+             (delta != nullptr ? " (" + signed_text(delta->*field) + ")" : std::string());
+    };
+    return std::vector<std::string>{
+        name,
+        with(cost.latency_p50_sum_ns, &rec::ReplayCostDelta::latency_p50_sum_ns),
+        with(cost.latency_p99_sum_ns, &rec::ReplayCostDelta::latency_p99_sum_ns),
+        with(cost.copies, &rec::ReplayCostDelta::copies),
+        with(cost.allocator_peak_bytes, &rec::ReplayCostDelta::allocator_peak_bytes),
+        with(cost.queue_peak_bytes, &rec::ReplayCostDelta::queue_peak_bytes)};
+  };
+  std::vector<std::vector<std::string>> costs = {{"REPLAY", "LATENCY P50 NS", "LATENCY P99 NS",
+                                                  "PAYLOAD COPIES", "ALLOCATOR PEAK B",
+                                                  "QUEUE PEAK B"}};
+  costs.push_back(cost_cells("base", comparison.base.cost, nullptr));
+  for (std::size_t c = 0; c < comparison.candidates.size(); ++c) {
+    costs.push_back(cost_cells("candidate " + std::to_string(c + 1),
+                               comparison.candidates[c].replay.cost,
+                               &comparison.candidates[c].delta));
+  }
+  std::cout << "cost (latency summed over nodes; deltas against the base):\n";
+  print_table(costs, "  ");
+  std::cout << "result: outputs " << (comparison.pass ? "equal" : "differ") << "\n";
+}
+
+// --compare: the same recording into candidate graph revisions (FR-REPLAY-004).
 int replay_compare(const Args& args, const rec::RecordingReader& reader,
                    const fe::GraphRevision& base, const rec::ReplayOptions& options,
                    const fe::EngineOptions& engine, const fe::NodeRegistry& registry) {
-  const std::string path = args.option("--compare");
-  fe::Result<fe::GraphRevision> candidate = load_replay_graph(path, registry);
-  if (!candidate.ok()) {
-    std::cerr << path << ": " << text::printable(candidate.status().to_string()) << "\n";
-    return kFailed;
+  rec::CompareOptions compare;
+  compare.replay = options;
+  compare.engine = engine;
+  const std::string pairing = args.option("--pairing");
+  if (pairing == "frame") {
+    compare.pairing = rec::PacketPairing::StreamFrame;
+  } else if (!pairing.empty() && pairing != "order") {
+    return usage_error("--pairing must be order or frame");
   }
-  fe::Result<rec::ReplayComparison> comparison =
-      rec::compare_replays(reader, base, *candidate, options, engine);
+  for (const std::string& spec : args.comparators) {
+    std::string error;
+    std::optional<rec::ComparatorRule> rule = parse_comparator(spec, error);
+    if (!rule.has_value()) {
+      return usage_error(error);
+    }
+    compare.comparators.push_back(std::move(*rule));
+  }
+  std::vector<fe::GraphRevision> candidates;
+  for (const std::string& path : args.compares) {
+    fe::Result<fe::GraphRevision> candidate = load_replay_graph(path, registry);
+    if (!candidate.ok()) {
+      std::cerr << path << ": " << text::printable(candidate.status().to_string()) << "\n";
+      return kFailed;
+    }
+    candidates.push_back(std::move(candidate).value());
+  }
+  fe::Result<rec::RevisionComparison> comparison =
+      rec::compare_revisions(reader, base, candidates, compare);
   if (!comparison.ok()) {
     std::cerr << "replay: " << text::printable(comparison.status().to_string()) << "\n";
     return kFailed;
   }
   if (args.json()) {
-    text::JsonValue out = text::JsonValue::object();
-    out.set("recording", text::JsonValue::string(args.positional[0]));
-    out.set("timeMode",
-            text::JsonValue::string(std::string(rec::replay_time_mode_name(options.time_mode))));
-    out.set("equal", text::JsonValue::boolean(comparison->equal));
-    text::JsonValue outputs = text::JsonValue::array();
-    for (const rec::OutputComparison& output : comparison->outputs) {
-      text::JsonValue item = text::JsonValue::object();
-      item.set("name", text::JsonValue::string(output.name));
-      item.set("equal", text::JsonValue::boolean(output.equal));
-      item.set("base", output.in_base ? digest_json(output.base) : text::JsonValue());
-      item.set("candidate",
-               output.in_candidate ? digest_json(output.candidate) : text::JsonValue());
-      outputs.push_back(std::move(item));
-    }
-    out.set("outputs", std::move(outputs));
-    out.set("base", replay_result_json(comparison->base));
-    out.set("candidate", replay_result_json(comparison->candidate));
-    print_json(out);
-    return comparison->equal ? kOk : kFailed;
+    print_json(comparison_json(args, compare, *comparison));
+  } else {
+    print_comparison(args, compare, *comparison);
   }
-  std::cout << "compare: " << text::printable(args.positional[1]) << " vs " << text::printable(path)
-            << " (" << rec::replay_time_mode_name(options.time_mode) << ")\n";
-  for (const rec::OutputComparison& output : comparison->outputs) {
-    std::cout << "output " << text::printable(output.name) << ": ";
-    if (!output.in_base || !output.in_candidate) {
-      std::cout << "only in " << (output.in_base ? "base" : "candidate") << "\n";
-    } else if (output.equal) {
-      std::cout << "equal (" << output.base.packets << " packets, digest " << hex(output.base.hash)
-                << ")\n";
-    } else {
-      std::cout << "differs: base " << output.base.packets << " packets, digest "
-                << hex(output.base.hash) << "; candidate " << output.candidate.packets
-                << " packets, digest " << hex(output.candidate.hash) << "\n";
-    }
-  }
-  std::cout << "latency p50/p99 summed over nodes: base "
-            << latency_sum(comparison->base.nodes, false) << "/"
-            << latency_sum(comparison->base.nodes, true) << " ns, candidate "
-            << latency_sum(comparison->candidate.nodes, false) << "/"
-            << latency_sum(comparison->candidate.nodes, true) << " ns\n"
-            << "payload copies: base " << comparison->base.copies.copies << ", candidate "
-            << comparison->candidate.copies.copies << "\n"
-            << "result: outputs " << (comparison->equal ? "equal" : "differ") << "\n";
-  return comparison->equal ? kOk : kFailed;
+  return comparison->pass ? kOk : kFailed;
 }
 
 int cmd_replay(const Args& args, const fe::NodeRegistry& registry) {
@@ -1532,8 +1818,11 @@ int cmd_replay(const Args& args, const fe::NodeRegistry& registry) {
   if (inputs->run_config.has_value()) {
     options->instance.run_config = inputs->run_config->params;
   }
-  const std::string compare = args.option("--compare");
-  if (!compare.empty()) {
+  if (args.compares.empty() &&
+      (!args.comparators.empty() || args.options.count("--pairing") != 0)) {
+    return usage_error("--comparator and --pairing need --compare");
+  }
+  if (!args.compares.empty()) {
     return replay_compare(args, **reader, *graph, *options, engine_options, registry);
   }
   // Its own counter: the global one also counts the reader's payload restores.

@@ -172,6 +172,7 @@ TEST_CASE("Every command is allowed or denied per role, and denials are audited"
       {"recording.validate", Permission::Read},
       {"recordings.list", Permission::Read},
       {"recording.timeline", Permission::Read},
+      {"replay.compare", Permission::Debug},
       {"diagnostics.export", Permission::Debug},
       {"tokens.list", Permission::Admin},
       {"tokens.create", Permission::Admin},
@@ -882,6 +883,131 @@ TEST_CASE("Applying a recording policy needs the debug permission; refusals are 
   if (debug.ok()) {
     call(*plane, fe_test::as(Role::Debug), "recording.stop");
   }
+}
+
+TEST_CASE("replay.compare replays a recording into published revisions; debug only, audited") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  TempDir dir("fe-control-compare");
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.recording_root = dir.file("recordings");
+  options.audit_log = dir.file("audit.jsonl");
+  auto plane = fe_test::make_control(std::move(options));
+  fe_test::publish_control_documents(*plane);
+  // Revision 2 of "scan" adds a graph output on the source's port.
+  REQUIRE(plane
+              ->put_draft(kAdmin, DocumentKind::Graph, "scan", R"({
+    "schemaVersion": 1, "kind": "flowengine.graph", "name": "scan",
+    "nodes": [ {"id": "source", "type": "c.source"}, {"id": "sink", "type": "c.sink"} ],
+    "edges": [ {"from": "source.out", "to": "sink.in"} ],
+    "outputs": [ {"name": "frames", "from": "source.out"} ]
+  })")
+              .ok());
+  REQUIRE(plane->publish(kAdmin, DocumentKind::Graph, "scan").ok());
+  const std::string request =
+      R"({"recording": "cmp", "base": {"graph": "scan", "revision": 2},
+          "candidates": [{"graph": "scan", "revision": 2}, {"graph": "scan", "revision": 1}]})";
+
+  const fe::Result<JsonValue> started = fe::control::dispatch(
+      *plane, kAdmin, "recording.start", parse(R"({"directory": "cmp", "level": "payload"})"));
+  if (started.status().code() == fe::StatusCode::Unimplemented) {
+    CHECK(fe::control::dispatch(*plane, kAdmin, "replay.compare", parse(request)).status().code() ==
+          fe::StatusCode::Unimplemented);
+    return;
+  }
+  REQUIRE(started.ok());
+  const std::uint64_t id =
+      id_of(call(*plane, kAdmin, "deployments.create", R"({"graph": "scan", "revision": 1})"));
+  const std::string target = R"({"id": )" + std::to_string(id);
+  call(*plane, kAdmin, "deployments.start", target + "}");
+  wait_state(*plane, id, fe::RunState::Running);
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  call(*plane, kAdmin, "deployments.stop", target + R"(, "mode": "Immediate"})");
+  wait_state(*plane, id, fe::RunState::Cancelled);
+  call(*plane, kAdmin, "recording.stop");
+
+  // Revision 2 against itself passes; revision 1 has no output "frames".
+  const JsonValue result = call(*plane, fe_test::as(Role::Debug), "replay.compare", request);
+  CHECK(result.find("recording")->as_string() == "cmp");
+  CHECK(result.find("timeMode")->as_string() == "DeterministicStep");
+  CHECK(result.find("pairing")->as_string() == "Order");
+  CHECK_FALSE(result.find("pass")->as_bool());
+  const JsonValue& base = *result.find("base");
+  CHECK(base.find("revision")->as_uint() == 2);
+  CHECK(base.find("packets")->as_uint() > 0);
+  CHECK(base.find("cost")->find("allocatorPeakBytes") != nullptr);
+  CHECK(base.find("cost")->find("queuePeakBytes") != nullptr);
+  const JsonValue& candidates = *result.find("candidates");
+  REQUIRE(candidates.size() == 2);
+  const JsonValue& same = candidates.items()[0];
+  CHECK(same.find("pass")->as_bool());
+  REQUIRE(same.find("outputs")->size() == 1);
+  const JsonValue& frames = same.find("outputs")->items()[0];
+  CHECK(frames.find("name")->as_string() == "frames");
+  CHECK(frames.find("comparator")->as_string() == "exact");
+  CHECK(frames.find("base")->find("packets")->as_uint() == base.find("packets")->as_uint());
+  CHECK(same.find("delta")->find("allocatorPeakBytes") != nullptr);
+  CHECK(same.find("truncatedOutputs")->as_uint() == 0);
+  const JsonValue& older = candidates.items()[1];
+  CHECK_FALSE(older.find("pass")->as_bool());
+  CHECK(older.find("outputs")->items()[0].find("comparator")->as_string() == "missing");
+  CHECK(older.find("outputs")->items()[0].find("candidate")->is_null());
+
+  // A float comparator on an output whose layout it does not know; bad requests.
+  const auto code = [&](const std::string& args) {
+    return fe::control::dispatch(*plane, kAdmin, "replay.compare", parse(args)).status().code();
+  };
+  const fe::Result<JsonValue> layout =
+      fe::control::dispatch(*plane, kAdmin, "replay.compare",
+                            parse(R"({"recording": "cmp", "base": {"graph": "scan", "revision": 2},
+                "candidates": [{"graph": "scan", "revision": 2}],
+                "comparators": [{"output": "frames", "kind": "float", "absTolerance": 0.5}]})"));
+  CHECK(layout.status().code() == fe::StatusCode::InvalidArgument);
+  CHECK(layout.status().message().find("unknown payload layout") != std::string::npos);
+  CHECK(code(R"({"recording": "cmp", "base": {"graph": "scan"}, "candidates": []})") ==
+        fe::StatusCode::InvalidArgument);
+  std::string many = R"({"recording": "cmp", "base": {"graph": "scan"}, "candidates": [)";
+  for (std::size_t i = 0; i <= fe::control::kMaxCompareCandidates; ++i) {
+    many += std::string(i == 0 ? "" : ",") + R"({"graph": "scan"})";
+  }
+  CHECK(code(many + "]}") == fe::StatusCode::InvalidArgument);
+  CHECK(code(R"({"recording": "cmp", "base": {"graph": "scan", "x": 1},
+                 "candidates": [{"graph": "scan"}]})") == fe::StatusCode::InvalidArgument);
+  CHECK(code(R"({"recording": "cmp", "base": {"graph": "scan"},
+                 "candidates": [{"graph": "scan"}], "comparators": [{"output": "frames",
+                 "kind": "fuzzy"}]})") == fe::StatusCode::InvalidArgument);
+  CHECK(code(R"({"recording": "../cmp", "base": {"graph": "scan"},
+                 "candidates": [{"graph": "scan"}]})") == fe::StatusCode::InvalidArgument);
+  CHECK(code(R"({"recording": "cmp", "base": {"graph": "nope"},
+                 "candidates": [{"graph": "scan"}]})") == fe::StatusCode::NotFound);
+
+  // Other roles are refused before the arguments are read; both outcomes are audited.
+  for (const Role role : {Role::ReadOnly, Role::Operate, Role::Configure, Role::Publish}) {
+    CHECK(fe::control::dispatch(*plane, fe_test::as(role), "replay.compare", parse(request))
+              .status()
+              .code() == fe::StatusCode::PermissionDenied);
+  }
+  const std::vector<JsonValue> lines = read_lines(dir.file("audit.jsonl"));
+  const auto count = [&lines](const std::string& audit_class, const std::string& outcome) {
+    return std::count_if(lines.begin(), lines.end(), [&](const JsonValue& line) {
+      return line.find("action")->as_string() == "replay.compare" &&
+             line.find("class")->as_string() == audit_class &&
+             line.find("outcome")->as_string() == outcome;
+    });
+  };
+  CHECK(count("Access", "PermissionDenied") == 4);
+  CHECK(count("Debug", "Ok") == 1);
+  CHECK(count("Debug", "InvalidArgument") == 5);
+  CHECK(count("Debug", "NotFound") == 1);
+  const auto ok = std::find_if(lines.begin(), lines.end(), [](const JsonValue& line) {
+    return line.find("action")->as_string() == "replay.compare" &&
+           line.find("outcome")->as_string() == "Ok";
+  });
+  REQUIRE(ok != lines.end());
+  CHECK(ok->find("role")->as_string() == "debug");
+  CHECK(ok->find("target")->as_string() == "recording cmp");
+  CHECK(ok->find("detail")->as_string() ==
+        "base scan@2; candidates scan@2 scan@1; 0 comparators; differs");
 }
 
 TEST_CASE("The timeline of a recording is paged by cursor and filtered by kind") {

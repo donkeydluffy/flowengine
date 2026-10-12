@@ -283,7 +283,9 @@ endif()
 # chunked + indexed container format and reader (FR-REC-001..007, docs/recording-format.md).
 if(FE_WITH_RECORDING)
   add_library(fe_recording
+    src/recording/compare.cpp
     src/recording/format.cpp
+    src/recording/point_distance.cpp
     src/recording/reader.cpp
     src/recording/recorder.cpp
     src/recording/replay.cpp

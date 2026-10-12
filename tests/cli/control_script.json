@@ -41,6 +41,7 @@
   {"command": "recording.validate", "args": {"policy": {"points": [{"kind": "Edge", "edge": "source.out->fanout.in", "level": "HeaderOnly"}], "mode": "Triggered"}}, "expect": ["Ok", "Unimplemented"]},
   {"command": "recordings.list"},
   {"command": "recording.timeline", "expect": ["NotFound", "Unimplemented"]},
+  {"command": "replay.compare", "as": "debug", "args": {"base": {"graph": "basic_graph"}, "candidates": [{"graph": "basic_graph"}]}, "expect": ["NotFound", "Unimplemented"]},
   {"command": "events.list", "args": {"kinds": ["RunPlan"], "limit": 5}},
   {"command": "snapshot"},
   {"command": "diagnostics.export", "as": "debug"},

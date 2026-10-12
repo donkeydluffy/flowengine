@@ -1,7 +1,8 @@
 // ControlPlane recording control (FR-REC-001..007, FR-WEB-060/061): the recording policy in
 // its JSON form, start and stop, the recordings under the recording root, and timeline
-// pages read through flowengine/recording/reader.h. Without fe_recording every call that
-// needs a recorder or a reader is Unimplemented.
+// pages read through flowengine/recording/reader.h, and version comparison of published graph
+// revisions on a recording (flowengine/recording/compare.h). Without fe_recording every call
+// that needs a recorder or a reader is Unimplemented.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -20,17 +21,22 @@
 #include "flowengine/artifact.h"
 #include "flowengine/control/commands.h"
 #include "flowengine/control/control.h"
+#include "flowengine/engine.h"
 #include "flowengine/event.h"
+#include "flowengine/graph.h"
 #include "flowengine/packet.h"
 #include "flowengine/status.h"
+#include "flowengine/text/documents.h"
 #include "flowengine/text/json.h"
 
 #include "control/control_core.h"
 #include "control/json_forms.h"
 
 #ifdef FE_CONTROL_RECORDING
+#include "flowengine/recording/compare.h"
 #include "flowengine/recording/reader.h"
 #include "flowengine/recording/recording.h"
+#include "flowengine/recording/replay.h"
 #endif
 
 namespace fe::control {
@@ -930,7 +936,200 @@ Result<Page> read_page(const ControlPlane& plane, const recording::RecordingRead
   return page;
 }
 
+// ---- Version comparison (docs/control-api.md "Version comparison") ----
+
+Result<recording::ComparatorRule> comparator_rule(const ComparatorSpec& spec) {
+  if (spec.output.empty()) {
+    return invalid_argument_error("a comparator names no output");
+  }
+  if (spec.kind == "exact") {
+    return recording::ComparatorRule::for_output(spec.output, recording::exact_comparator());
+  }
+  if (spec.kind == "float") {
+    recording::FloatToleranceOptions options;
+    options.abs_tolerance = spec.abs_tolerance;
+    options.rel_tolerance = spec.rel_tolerance;
+    if (spec.element == "f32") {
+      options.element = recording::FloatElement::Float32;
+    } else if (spec.element == "f64") {
+      options.element = recording::FloatElement::Float64;
+    } else if (!spec.element.empty()) {
+      return invalid_argument_error("comparator of '" + spec.output +
+                                    "': element must be f32 or f64");
+    }
+    return recording::ComparatorRule::for_output(spec.output,
+                                                 recording::float_tolerance_comparator(options));
+  }
+  if (spec.kind == "pointcloud") {
+    recording::PointCloudOptions options;
+    options.max_chamfer = spec.max_chamfer;
+    options.max_hausdorff = spec.max_hausdorff;
+    options.declared_layout = spec.declared_layout;
+    return recording::ComparatorRule::for_output(spec.output,
+                                                 recording::point_cloud_comparator(options));
+  }
+  return invalid_argument_error("comparator of '" + spec.output + "': unknown kind '" + spec.kind +
+                                "' (exact, float, pointcloud)");
+}
+
+Result<recording::CompareOptions> compare_options(const CompareRequest& request) {
+  if (request.candidates.empty() || request.candidates.size() > kMaxCompareCandidates) {
+    return invalid_argument_error("candidates must name 1.." +
+                                  std::to_string(kMaxCompareCandidates) + " graph revisions");
+  }
+  if (request.comparators.size() > kMaxCompareComparators) {
+    return invalid_argument_error("at most " + std::to_string(kMaxCompareComparators) +
+                                  " comparators");
+  }
+  if (request.timeout_ns <= 0 || request.timeout_ns > kMaxCompareTimeoutNs) {
+    return invalid_argument_error("timeoutNs must be 1.." + std::to_string(kMaxCompareTimeoutNs));
+  }
+  recording::CompareOptions options;
+  if (request.pairing == "frame") {
+    options.pairing = recording::PacketPairing::StreamFrame;
+  } else if (request.pairing != "order") {
+    return invalid_argument_error("pairing must be order or frame");
+  }
+  if (request.time_mode == "original") {
+    options.replay.time_mode = recording::ReplayTimeMode::OriginalEventTime;
+  } else if (request.time_mode == "virtual") {
+    options.replay.time_mode = recording::ReplayTimeMode::VirtualClock;
+  } else if (request.time_mode == "deterministic") {
+    options.replay.time_mode = recording::ReplayTimeMode::DeterministicStep;
+  } else {
+    return invalid_argument_error("timeMode must be deterministic, original or virtual");
+  }
+  options.replay.speed = 0.0;
+  options.replay.allow_partial_packets = request.allow_partial_packets;
+  options.timeout_ns = request.timeout_ns;
+  for (const ComparatorSpec& spec : request.comparators) {
+    FE_ASSIGN_OR_RETURN(recording::ComparatorRule rule, comparator_rule(spec));
+    options.comparators.push_back(std::move(rule));
+  }
+  return options;
+}
+
+std::string bounded(const ControlPlane& plane, const std::string& text) {
+  std::string out = plane.redact(text);
+  if (out.size() > kMaxCompareDetail) {
+    out.resize(kMaxCompareDetail);
+    out += "...";
+  }
+  return out;
+}
+
+JsonValue cost_json(const recording::ReplayCost& cost) {
+  JsonValue out = JsonValue::object();
+  out.set("latencyP50SumNs", JsonValue::unsigned_integer(cost.latency_p50_sum_ns));
+  out.set("latencyP99SumNs", JsonValue::unsigned_integer(cost.latency_p99_sum_ns));
+  out.set("payloadCopies", JsonValue::unsigned_integer(cost.copies));
+  out.set("copiedBytes", JsonValue::unsigned_integer(cost.copied_bytes));
+  out.set("allocatorPeakBytes", JsonValue::unsigned_integer(cost.allocator_peak_bytes));
+  out.set("queuePeakBytes", JsonValue::unsigned_integer(cost.queue_peak_bytes));
+  return out;
+}
+
+JsonValue delta_json(const recording::ReplayCostDelta& delta) {
+  JsonValue out = JsonValue::object();
+  out.set("latencyP50SumNs", JsonValue::integer(delta.latency_p50_sum_ns));
+  out.set("latencyP99SumNs", JsonValue::integer(delta.latency_p99_sum_ns));
+  out.set("payloadCopies", JsonValue::integer(delta.copies));
+  out.set("copiedBytes", JsonValue::integer(delta.copied_bytes));
+  out.set("allocatorPeakBytes", JsonValue::integer(delta.allocator_peak_bytes));
+  out.set("queuePeakBytes", JsonValue::integer(delta.queue_peak_bytes));
+  return out;
+}
+
+JsonValue digest_json(const recording::PacketDigest& digest) {
+  static constexpr std::string_view kHex = "0123456789abcdef";
+  std::string hex(16, '0');
+  for (std::size_t i = 0; i < 16; ++i) {
+    hex[15 - i] = kHex[(digest.hash >> (4U * i)) & 0xFU];
+  }
+  JsonValue out = JsonValue::object();
+  out.set("packets", JsonValue::unsigned_integer(digest.packets));
+  out.set("digest", JsonValue::string(hex));
+  return out;
+}
+
+// `revision`: the repository revision the replay ran.
+JsonValue revision_json(const ControlPlane& plane, const recording::RevisionReplay& replay,
+                        std::uint64_t revision) {
+  JsonValue out = JsonValue::object();
+  out.set("graph", JsonValue::string(replay.graph));
+  out.set("revision", JsonValue::unsigned_integer(revision));
+  out.set("packets", JsonValue::unsigned_integer(replay.result.progress.packets));
+  out.set("runState", JsonValue::string(std::string(run_state_name(replay.result.run.state))));
+  out.set("status", JsonValue::string(bounded(plane, replay.result.status.to_string())));
+  out.set("cost", cost_json(replay.cost));
+  return out;
+}
+
+JsonValue output_json(const ControlPlane& plane, const recording::OutputDiff& diff) {
+  JsonValue out = JsonValue::object();
+  out.set("name", JsonValue::string(diff.name));
+  out.set("comparator", JsonValue::string(diff.comparator));
+  out.set("pass", JsonValue::boolean(diff.pass));
+  out.set("base", diff.in_base ? digest_json(diff.pairing.base) : JsonValue::null());
+  out.set("candidate", diff.in_candidate ? digest_json(diff.pairing.candidate) : JsonValue::null());
+  out.set("pairs", JsonValue::unsigned_integer(diff.pairing.pairs));
+  out.set("unpairedBase", JsonValue::unsigned_integer(diff.pairing.unpaired_base));
+  out.set("unpairedCandidate", JsonValue::unsigned_integer(diff.pairing.unpaired_candidate));
+  JsonValue metrics = JsonValue::object();
+  for (const recording::ComparisonMetric& metric : diff.metrics) {
+    metrics.set(metric.name, JsonValue::number(metric.value));
+  }
+  out.set("metrics", std::move(metrics));
+  out.set("detail", JsonValue::string(bounded(plane, diff.detail)));
+  return out;
+}
+
+// `revisions`: the repository revisions of the base and the candidates.
+JsonValue comparison_json(const ControlPlane& plane, const std::string& name,
+                          const recording::CompareOptions& options,
+                          const recording::RevisionComparison& comparison,
+                          const std::vector<std::uint64_t>& revisions) {
+  JsonValue out = JsonValue::object();
+  out.set("recording", JsonValue::string(name));
+  out.set("timeMode", JsonValue::string(
+                          std::string(recording::replay_time_mode_name(options.replay.time_mode))));
+  out.set("pairing",
+          JsonValue::string(std::string(recording::packet_pairing_name(options.pairing))));
+  out.set("pass", JsonValue::boolean(comparison.pass));
+  out.set("base", revision_json(plane, comparison.base, revisions[0]));
+  JsonValue candidates = JsonValue::array();
+  for (std::size_t c = 0; c < comparison.candidates.size(); ++c) {
+    const recording::CandidateComparison& candidate = comparison.candidates[c];
+    JsonValue item = revision_json(plane, candidate.replay, revisions[c + 1]);
+    item.set("pass", JsonValue::boolean(candidate.pass));
+    JsonValue outputs = JsonValue::array();
+    for (std::size_t i = 0; i < candidate.outputs.size() && i < kMaxCompareOutputs; ++i) {
+      outputs.push_back(output_json(plane, candidate.outputs[i]));
+    }
+    item.set("outputs", std::move(outputs));
+    item.set("truncatedOutputs",
+             JsonValue::unsigned_integer(candidate.outputs.size() -
+                                         std::min(candidate.outputs.size(), kMaxCompareOutputs)));
+    item.set("delta", delta_json(candidate.delta));
+    candidates.push_back(std::move(item));
+  }
+  out.set("candidates", std::move(candidates));
+  return out;
+}
+
 #endif  // FE_CONTROL_RECORDING
+
+std::string compare_summary(const CompareRequest& request) {
+  const auto name = [](const RevisionRef& ref) {
+    return ref.graph + "@" + (ref.revision == 0 ? "current" : std::to_string(ref.revision));
+  };
+  std::string out = "base " + name(request.base) + "; candidates";
+  for (const RevisionRef& candidate : request.candidates) {
+    out += " " + name(candidate);
+  }
+  out += "; " + std::to_string(request.comparators.size()) + " comparators";
+  return out;
+}
 
 }  // namespace
 
@@ -1123,6 +1322,85 @@ Result<JsonValue> ControlPlane::recording_timeline(const Principal& caller,
 #else
   (void)query;
   return not_built();
+#endif
+}
+
+Result<JsonValue> ControlPlane::compare_revisions(const Principal& caller,
+                                                  const CompareRequest& request) {
+  constexpr std::string_view kAction = "replay.compare";
+  FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
+  const std::string target =
+      "recording " + (request.recording.empty() ? std::string("(last)") : request.recording);
+  std::string detail = compare_summary(request);
+#ifdef FE_CONTROL_RECORDING
+  const auto fail = [&](const Status& status) {
+    return core_->audit(caller, AuditClass::Debug, kAction, target, status, detail);
+  };
+  Result<recording::CompareOptions> options = compare_options(request);
+  if (!options.ok()) {
+    return fail(options.status());
+  }
+  // The live engine's services, as ControlCore::init() sets them up: logs into the log
+  // history, resolved secrets into the redaction set; a state store of each replay's own
+  // (never the live engine's checkpoints).
+  options->engine = core_->options_.engine;
+  options->engine.hooks.packet_tap = nullptr;
+  options->engine.hooks.log_sink = &core_->logs_;
+  options->engine.state_store = nullptr;
+  if (options->engine.secret_resolver) {
+    options->engine.secret_resolver = [resolver = options->engine.secret_resolver,
+                                       secrets = &core_->secrets_](std::string_view name) {
+      Result<std::string> value = resolver(name);
+      if (value.ok()) {
+        secrets->add(*value);
+      }
+      return value;
+    };
+  }
+  // Published revisions, loaded as deployments load them.
+  std::vector<std::uint64_t> revisions;
+  const auto load = [this, &revisions](const RevisionRef& ref) -> Result<GraphRevision> {
+    if (ref.revision == kDraft) {
+      return invalid_argument_error("graph '" + ref.graph + "': compare published revisions");
+    }
+    std::uint64_t resolved = 0;
+    FE_ASSIGN_OR_RETURN(
+        const std::string json,
+        core_->repository_.get(text::DocumentKind::Graph, ref.graph, ref.revision, &resolved));
+    revisions.push_back(resolved);
+    return text::load_graph(json, core_->load_options());
+  };
+  Result<GraphRevision> base = load(request.base);
+  if (!base.ok()) {
+    return fail(base.status());
+  }
+  std::vector<GraphRevision> candidates;
+  for (const RevisionRef& ref : request.candidates) {
+    Result<GraphRevision> candidate = load(ref);
+    if (!candidate.ok()) {
+      return fail(candidate.status());
+    }
+    candidates.push_back(std::move(candidate).value());
+  }
+  Result<Target> where = resolve_recording(*core_, request.recording);
+  if (!where.ok()) {
+    return fail(where.status());
+  }
+  Result<std::unique_ptr<recording::RecordingReader>> reader =
+      recording::RecordingReader::open(where->path);
+  if (!reader.ok()) {
+    return fail(reader.status());
+  }
+  Result<recording::RevisionComparison> comparison =
+      recording::compare_revisions(**reader, *base, candidates, *options);
+  if (!comparison.ok()) {
+    return fail(comparison.status());
+  }
+  detail += comparison->pass ? "; pass" : "; differs";
+  (void)core_->audit(caller, AuditClass::Debug, kAction, target, {}, detail);
+  return comparison_json(*this, where->name, *options, *comparison, revisions);
+#else
+  return core_->audit(caller, AuditClass::Debug, kAction, target, not_built(), detail);
 #endif
 }
 

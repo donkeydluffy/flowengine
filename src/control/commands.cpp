@@ -123,6 +123,39 @@ class Args {
     return out;
   }
 
+  double number(std::string_view key, double fallback) {
+    const JsonValue* found = member(key);
+    if (found == nullptr) {
+      return fallback;
+    }
+    if (!found->is_number()) {
+      fail("\"" + std::string(key) + "\" must be a number");
+      return fallback;
+    }
+    return found->as_double();
+  }
+
+  // The items of an array of objects (absent = none).
+  std::vector<const JsonValue*> objects(std::string_view key) {
+    std::vector<const JsonValue*> out;
+    const JsonValue* found = member(key);
+    if (found == nullptr) {
+      return out;
+    }
+    if (!found->is_array()) {
+      fail("\"" + std::string(key) + "\" must be an array of objects");
+      return out;
+    }
+    for (const JsonValue& item : found->items()) {
+      if (!item.is_object()) {
+        fail("\"" + std::string(key) + "\" must be an array of objects");
+        return {};
+      }
+      out.push_back(&item);
+    }
+    return out;
+  }
+
   bool boolean(std::string_view key, bool fallback) {
     const JsonValue* found = member(key);
     if (found == nullptr) {
@@ -695,6 +728,59 @@ Result<JsonValue> recording_timeline(ControlPlane& plane, const Principal& calle
   return plane.recording_timeline(caller, query);
 }
 
+// {"graph": name, "revision": n} read into `out`; problems go to `args`.
+void revision_ref(Args& args, const JsonValue* value, const std::string& where, RevisionRef& out) {
+  if (value == nullptr || !value->is_object()) {
+    args.fail("\"" + where + "\" must be an object {graph, revision}");
+    return;
+  }
+  Args nested(*value, where);
+  out.graph = nested.string("graph", true);
+  out.revision = nested.revision("revision");
+  const Status status = nested.finish();
+  if (!status.ok()) {
+    args.fail(status.message());
+  }
+}
+
+Result<JsonValue> replay_compare(ControlPlane& plane, const Principal& caller, Args& args) {
+  CompareRequest request;
+  request.recording = args.string("recording", false);
+  revision_ref(args, args.member("base"), "base", request.base);
+  const std::vector<const JsonValue*> candidates = args.objects("candidates");
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    RevisionRef ref;
+    revision_ref(args, candidates[i], "candidates[" + std::to_string(i) + "]", ref);
+    request.candidates.push_back(std::move(ref));
+  }
+  const std::vector<const JsonValue*> comparators = args.objects("comparators");
+  for (std::size_t i = 0; i < comparators.size(); ++i) {
+    const std::string where = "comparators[" + std::to_string(i) + "]";
+    Args nested(*comparators[i], where);
+    ComparatorSpec spec;
+    spec.output = nested.string("output", true);
+    spec.kind = nested.string("kind", false, spec.kind);
+    spec.abs_tolerance = nested.number("absTolerance", 0.0);
+    spec.rel_tolerance = nested.number("relTolerance", 0.0);
+    spec.element = nested.string("element", false);
+    spec.max_chamfer = nested.number("maxChamfer", 0.0);
+    spec.max_hausdorff = nested.number("maxHausdorff", 0.0);
+    spec.declared_layout = nested.boolean("declaredLayout", false);
+    const Status status = nested.finish();
+    if (!status.ok()) {
+      args.fail(status.message());
+    }
+    request.comparators.push_back(std::move(spec));
+  }
+  request.pairing = args.string("pairing", false, request.pairing);
+  request.time_mode = args.string("timeMode", false, request.time_mode);
+  request.allow_partial_packets = args.boolean("allowPartialPackets", false);
+  const std::int64_t timeout = args.i64("timeoutNs", 0);
+  request.timeout_ns = timeout == 0 ? kMaxCompareTimeoutNs : timeout;
+  FE_RETURN_IF_ERROR(args.finish());
+  return plane.compare_revisions(caller, request);
+}
+
 Result<JsonValue> recording_stop(ControlPlane& plane, const Principal& caller, Args& args) {
   FE_RETURN_IF_ERROR(args.finish());
   FE_ASSIGN_OR_RETURN(const RecordingInfo info, plane.stop_recording(caller));
@@ -810,6 +896,9 @@ const std::vector<Command>& command_table() {
       {{"recordings.list", P::Read, "the recordings under the recording root"}, recordings_list},
       {{"recording.timeline", P::Read, "a page of a recording's timeline, with an overview"},
        recording_timeline},
+      {{"replay.compare", P::Debug,
+        "replays a recording into graph revisions and compares their outputs"},
+       replay_compare},
       {{"diagnostics.export", P::Debug, "the redacted diagnostic bundle"}, diagnostics_export},
       {{"tokens.list", P::Admin, "token names and roles"}, tokens_list},
       {{"tokens.create", P::Admin, "creates a token"}, tokens_create},
