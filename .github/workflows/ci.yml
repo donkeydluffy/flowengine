@@ -147,6 +147,46 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure
 
+  perf-smoke:
+    # flowengine-soak and flowengine-bench (docs/benchmarking.md): a 3-minute soak with the
+    # default pass criteria and a scaled-down bench whose gates are sanity checks only (run
+    # completes, zero payload copies, memory within the static budget), never a rate. The
+    # 30-minute soak and the 72-hour reference run live in soak.yml.
+    name: perf-smoke (3-minute soak, scaled bench)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure (Release, tools)
+        run: >
+          cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=OFF -DFE_BUILD_TOOLS=ON
+          -DCMAKE_BUILD_TYPE=Release -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build
+        run: cmake --build build --target fe_soak fe_bench fe_example_plugin
+      - name: Soak (3 minutes)
+        run: >
+          ./build/tools/perf/flowengine-soak --duration 180
+          --plugin ./build/examples/fe_example_plugin.so
+          --report soak-report.json --samples soak-samples.csv
+          --label "GitHub-hosted ubuntu-latest (CI smoke, not reference hardware)"
+      - name: Bench (scaled down)
+        run: >
+          ./build/tools/perf/flowengine-bench --channels 4 --payload-kib 1024 --duration 10
+          --latency-duration 3 --jitter-duration 3
+          --report bench-report.json
+          --label "GitHub-hosted ubuntu-latest (CI smoke, not reference hardware)"
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-smoke-reports
+          path: |
+            soak-report.json
+            soak-samples.csv
+            bench-report.json
+
   minimal:
     name: minimal (optional modules off)
     runs-on: ubuntu-latest
