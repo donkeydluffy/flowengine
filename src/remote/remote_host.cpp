@@ -134,6 +134,11 @@ class Server {
   Server(Server&&) = delete;
   Server& operator=(Server&&) = delete;
   ~Server() {
+    {
+      const std::scoped_lock lock(stop_mutex_);
+      stopping_ = true;
+    }
+    stop_cv_.notify_all();
     join_hellos(true);
     const std::scoped_lock lock(mutex_);
     reap(true);
@@ -151,9 +156,10 @@ class Server {
 
   // Reads the Hello of an accepted connection (on its thread) and acts on it.
   void handle(platform::TcpStream stream);
-  // With mutex_ held: starts a session, attaches a data connection or refuses.
-  void dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& hello,
-                const std::string& peer);
+  // With mutex_ held: starts a session (taking `channel`), sets `target` to the session a
+  // data connection belongs to, or says why the connection is refused.
+  Status dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& hello,
+                  const std::string& peer, std::shared_ptr<pp::RemoteSession>& target);
   // Joins the Hello threads that finished (or, with `all`, every one).
   void join_hellos(bool all) noexcept;
   // With mutex_ held: joins a session that ended (or, with `all`, ends and joins the current
@@ -166,9 +172,14 @@ class Server {
   BufferPool pool_;
   // Only the accept thread touches it.
   std::vector<PendingHello> hellos_;
+  // Wakes the Hello timers when the host stops.
+  std::mutex stop_mutex_;
+  std::condition_variable stop_cv_;
+  bool stopping_ = false;
   // Guards the session fields below.
   std::mutex mutex_;
-  std::unique_ptr<pp::RemoteSession> session_;
+  // Shared with a data connection being attached outside of the lock.
+  std::shared_ptr<pp::RemoteSession> session_;
   std::uint64_t session_token_ = 0;
   std::string session_peer_;
   std::thread session_thread_;
@@ -248,13 +259,14 @@ void Server::handle(platform::TcpStream stream) {
   const std::string peer = stream.peer();
   auto channel = std::make_unique<pp::Channel>(
       std::make_unique<platform::TcpTransport>(std::move(stream)), kHandshakeChunk, nullptr);
-  // The Hello must arrive in time: a connection that sends nothing cannot hold the listener.
-  std::mutex done_mutex;
-  std::condition_variable done_cv;
+  // The Hello must arrive in time, and the host may be stopping: a connection that sends
+  // nothing holds only this thread, and not for long.
   bool done = false;
   std::thread timer([&] {
-    std::unique_lock lock(done_mutex);
-    if (!done_cv.wait_for(lock, std::chrono::nanoseconds(kHelloTimeoutNs), [&] { return done; })) {
+    std::unique_lock lock(stop_mutex_);
+    static_cast<void>(stop_cv_.wait_for(lock, std::chrono::nanoseconds(kHelloTimeoutNs),
+                                        [&] { return done || stopping_; }));
+    if (!done) {
       channel->shutdown();
     }
   });
@@ -262,10 +274,10 @@ void Server::handle(platform::TcpStream stream) {
   limits.max_head = pp::kHandshakeMaxHead;
   Result<pp::Incoming> message = channel->receive(limits, pool_);
   {
-    const std::scoped_lock lock(done_mutex);
+    const std::scoped_lock lock(stop_mutex_);
     done = true;
   }
-  done_cv.notify_all();
+  stop_cv_.notify_all();
   timer.join();
   pp::Hello hello;
   if (!message.ok()) {
@@ -285,29 +297,37 @@ void Server::handle(platform::TcpStream stream) {
                                                std::to_string(hello.max_version)));
     return;
   }
-  const std::scoped_lock lock(mutex_);
-  dispatch(channel, hello, peer);
+  // Socket writes happen without the lock: a peer that does not read holds only its thread.
+  std::shared_ptr<pp::RemoteSession> target;
+  Status refusal;
+  {
+    const std::scoped_lock lock(mutex_);
+    refusal = dispatch(channel, hello, peer, target);
+  }
+  if (target != nullptr) {
+    refusal = target->attach(channel, hello);
+  }
+  if (!refusal.ok()) {
+    pp::say("refused a " +
+            std::string(hello.channel == pp::ChannelRole::Data ? "data" : "control") +
+            " connection from " + peer + ": " + refusal.message());
+    refuse(*channel, refusal);
+  }
 }
 
-void Server::dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& hello,
-                      const std::string& peer) {
+Status Server::dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& hello,
+                        const std::string& peer, std::shared_ptr<pp::RemoteSession>& target) {
   if (hello.channel == pp::ChannelRole::Data) {
-    Status attached = busy() && hello.session == session_token_
-                          ? session_->attach(channel, hello)
-                          : failed_precondition_error("no session with that token");
-    if (!attached.ok()) {
-      pp::say("refused a data connection from " + peer + ": " + attached.message());
-      refuse(*channel, attached);
+    if (!busy() || hello.session != session_token_) {
+      return failed_precondition_error("no session with that token");
     }
-    return;
+    target = session_;
+    return {};
   }
   reap(false);
   if (busy()) {
-    pp::say("refused a session from " + peer + ": serving " + session_peer_);
-    refuse(*channel, Status(StatusCode::Unavailable, "the remote host serves another engine (" +
-                                                         session_peer_ +
-                                                         "); it serves one session at a time"));
-    return;
+    return {StatusCode::Unavailable, "the remote host serves another engine (" + session_peer_ +
+                                         "); it serves one session at a time"};
   }
   pp::RemoteSessionSetup setup;
   setup.library = arguments_.plugin;
@@ -317,14 +337,16 @@ void Server::dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& he
   session_token_ = setup.session;
   session_peer_ = peer;
   session_done_.store(false);
-  session_ = std::make_unique<pp::RemoteSession>(std::move(setup));
+  session_ = std::make_shared<pp::RemoteSession>(std::move(setup));
   pp::say("session from " + peer + " started");
   // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
-  session_thread_ = std::thread([this, peer, hello, control = std::move(channel)]() mutable {
-    const int code = session_->run(std::move(control), hello);
+  auto serve = [this, session = session_, peer, hello, control = std::move(channel)]() mutable {
+    const int code = session->run(std::move(control), hello);
     pp::say("session from " + peer + " ended: " + ending(code));
     session_done_.store(true);
-  });
+  };
+  session_thread_ = std::thread(std::move(serve));
+  return {};
 }
 
 void Server::join_hellos(bool all) noexcept {

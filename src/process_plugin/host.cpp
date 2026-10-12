@@ -216,6 +216,8 @@ class Host {
   // Remote: the data channel and its reader.
   std::mutex data_mutex_;
   std::unique_ptr<Channel> data_;
+  // attach() is answering a data connection.
+  bool attaching_ = false;
   std::thread data_reader_;
   std::int64_t replied_at_ns_ = 0;
   // Remote: the session ended (finish()).
@@ -1147,10 +1149,15 @@ int Host::run_session(std::unique_ptr<Channel> control, const Hello& hello) {
 }
 
 Status Host::attach(std::unique_ptr<Channel>& data, const Hello& hello) {
-  const std::scoped_lock lock(data_mutex_);
-  if (ended_.load() || !serving_.load() || data_ != nullptr) {
-    return failed_precondition_error("the session has its data connection or has ended");
+  Status gone = failed_precondition_error("the session has its data connection or has ended");
+  {
+    const std::scoped_lock lock(data_mutex_);
+    if (ended_.load() || !serving_.load() || data_ != nullptr || attaching_) {
+      return gone;
+    }
+    attaching_ = true;
   }
+  // The control connection's Hello set the session's limits; the data Hello's are not read.
   HelloReply reply;
   reply.pid = platform::current_process_id();
   reply.version = std::min(hello.max_version, kProtocolVersion);
@@ -1158,7 +1165,14 @@ Status Host::attach(std::unique_ptr<Channel>& data, const Hello& hello) {
   reply.max_message_bytes = limits_.max_payload;
   reply.session = setup_.session;
   data->set_chunk_bytes(static_cast<std::size_t>(hello.chunk_bytes));
-  FE_RETURN_IF_ERROR(answer(*data, reply));
+  // Sent without the lock: a peer that does not read cannot hold finish() or the watchdog.
+  const Status sent = answer(*data, reply);
+  const std::scoped_lock lock(data_mutex_);
+  attaching_ = false;
+  FE_RETURN_IF_ERROR(sent);
+  if (ended_.load()) {
+    return gone;
+  }
   data_ = std::move(data);
   data_heard_ns_.store(detail::monotonic_ns());
   data_reader_ = std::thread([this] {
