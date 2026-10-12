@@ -3,6 +3,7 @@
 #include "flowengine/debug.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cstddef>
@@ -140,7 +141,7 @@ struct FieldName {
   DebugCondition::Field field;
 };
 
-constexpr FieldName kFields[] = {
+constexpr std::array<FieldName, 16> kFields = {{
     {"packet_id", DebugCondition::Field::PacketId},
     {"run_id", DebugCondition::Field::RunId},
     {"graph_revision", DebugCondition::Field::GraphRevision},
@@ -157,7 +158,7 @@ constexpr FieldName kFields[] = {
     {"flags", DebugCondition::Field::Flags},
     {"payload_count", DebugCondition::Field::PayloadCount},
     {"payload_bytes", DebugCondition::Field::PayloadBytes},
-};
+}};
 
 bool ident_start(char c) noexcept {
   return std::isalpha(static_cast<unsigned char>(c)) != 0 || c == '_';
@@ -332,11 +333,14 @@ class ConditionParser {
       DebugCondition::Op op;
     };
     // Two-character operators first.
-    constexpr OpName kOps[] = {
-        {"==", DebugCondition::Op::Eq}, {"!=", DebugCondition::Op::Ne},
-        {"<=", DebugCondition::Op::Le}, {">=", DebugCondition::Op::Ge},
-        {"<", DebugCondition::Op::Lt},  {">", DebugCondition::Op::Gt},
-    };
+    constexpr std::array<OpName, 6> kOps = {{
+        {"==", DebugCondition::Op::Eq},
+        {"!=", DebugCondition::Op::Ne},
+        {"<=", DebugCondition::Op::Le},
+        {">=", DebugCondition::Op::Ge},
+        {"<", DebugCondition::Op::Lt},
+        {">", DebugCondition::Op::Gt},
+    }};
     for (const OpName& op : kOps) {
       if (accept(op.text)) {
         node.op = op.op;

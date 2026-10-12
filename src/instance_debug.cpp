@@ -180,11 +180,6 @@ Result<NodeSnapshot> InstanceCore::debug_snapshot(std::string_view id,
   return out;
 }
 
-LogContext InstanceCore::debug_context(std::size_t node) const {
-  const std::scoped_lock lock(mutex_);
-  return log_context(node, run_id_);
-}
-
 // ---- Hooks (instance lock held, debug_ set) ----
 
 bool InstanceCore::debug_hits_locked() const noexcept {

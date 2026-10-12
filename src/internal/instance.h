@@ -319,6 +319,13 @@ struct NodeRuntime {
 
   // Run phase and control-packet state, guarded by the instance lock.
   NodePhase phase = NodePhase::Active;
+  // Debugging (instance lock; instance_debug.cpp), next to `phase` as schedule_locked()
+  // reads both: the step the node runs (StepKind + 1, 0 = none), a one-shot pass of the
+  // BeforeActivation check for the bundle it was held before, and the stop holding the node
+  // (0 = none; a held node starts no activation and takes no input).
+  std::uint8_t debug_step = 0;
+  bool debug_pass = false;
+  std::uint64_t debug_stop = 0;
   // Input ended at quiescence (see InstanceCore::force_next_locked): the remaining input
   // is ignored and the flush ignores backpressure.
   bool forced_end = false;
@@ -351,14 +358,6 @@ struct NodeRuntime {
   // Restore: the records for initialize_state() and the Input Group state of the first run.
   RestoreView restore;
   std::vector<GroupSnapshot> restore_groups;
-
-  // Debugging (instance lock; instance_debug.cpp): the stop holding the node (0 = none; a
-  // held node starts no activation and takes no input), the step it runs (StepKind + 1,
-  // 0 = none), and a one-shot pass of the BeforeActivation check for the bundle it was held
-  // before.
-  std::uint64_t debug_stop = 0;
-  std::uint8_t debug_step = 0;
-  bool debug_pass = false;
 };
 
 class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
@@ -425,8 +424,6 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
                       std::optional<StepKind> step);
   // Node `node` as it is now, bounded by `max_packets` per collection.
   Result<NodeSnapshot> debug_snapshot(std::string_view node, std::size_t max_packets) const;
-  // Graph, graph run, Run and phase of the events of this instance.
-  LogContext debug_context(std::size_t node) const;
 
   const GraphRevision& revision() const noexcept { return graph_; }
   std::vector<EdgeMetrics> edge_metrics() const;
@@ -772,11 +769,6 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
 
   std::vector<std::unique_ptr<NodeRuntime>> nodes_;
   std::vector<std::unique_ptr<EdgeQueue>> edges_;
-  // The attached debug session (null = none: the hooks cost one test of it), the nodes it
-  // holds and whether the current graph run was tainted (instance lock).
-  std::shared_ptr<DebugCore> debug_;
-  std::size_t debug_holds_ = 0;
-  bool debug_tainted_ = false;
   std::vector<std::size_t> edge_producer_;
   std::vector<std::size_t> edge_consumer_;
   // Staged edges the stall check deferred to the end-of-input closure (run controller).
@@ -787,6 +779,11 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // when the tap wants no edge of this instance.
   PacketTap* tap_ = nullptr;
   std::vector<TapToken> edge_tap_;
+  // The attached debug session (null = none: the hooks cost one test of it), the nodes it
+  // holds and whether the current graph run was tainted (instance lock).
+  std::shared_ptr<DebugCore> debug_;
+  std::size_t debug_holds_ = 0;
+  bool debug_tainted_ = false;
   // Execution order for lifecycle calls and flush: graph inputs, graph topological
   // order, graph outputs.
   std::vector<std::size_t> order_;
