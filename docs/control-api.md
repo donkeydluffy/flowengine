@@ -40,7 +40,9 @@ TOKEN=$(awk '$1 == "admin" {print $3}' flowengine-data/tokens)
 curl -s -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8410/v1/snapshot
 ```
 
-`--profile` sets the engine's execution domains (they are fixed while the engine runs).
+`--profile` sets the engine's execution domains (they are fixed while the engine runs) and
+connects its remote peers, whose node types documents may then use
+([remote-nodes.md](remote-nodes.md)).
 Secrets referenced as `{"secretRef": "a/b"}` resolve from the environment variable
 `FLOWENGINE_SECRET_A_B`.
 
@@ -166,8 +168,8 @@ Notes:
 - A deployment instantiates a published graph (Configure → Prepare → InitializeState →
   Warmup) with the deployment profile's and run config's parameter layers; its runs get the
   run config's `Main` input packets. Graph outputs are counted (`outputs`), not collected.
-  A deployment document's `executionDomains` are not applied there: the engine's domains are
-  fixed when the service starts (`--profile`).
+  A deployment document's `executionDomains` and `remotePeers` are not applied there: the
+  engine's domains and remote peers are fixed when the service starts (`--profile`).
 - A recording covers the deployments and Runs created after `recording.start`.
 - Config transactions use optimistic concurrency: read `progress.configEpoch` from
   `deployments.get`, then commit with `expectedEpoch`; a stale epoch is `409 EpochConflict`.

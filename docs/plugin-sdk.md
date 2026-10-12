@@ -133,8 +133,11 @@ checkpoint, operations, config updates, freeze), and reports the plugin, its des
 the resource limits in effect and the host's CPU placement. From protocol version 2 both
 sides also state the transport (Unix socket, named pipe or TCP), transport capability bits
 (shared memory; none is offered yet, payloads are copied) and the message limit the host
-accepts (for now the engine's); a
-version 1 host or engine still connects and simply omits them. Then every `fe::Node` call is a
+accepts (for now the engine's). Protocol version 3 adds the session fields: the role of the
+connection (control or data) and a session token, which bind the two connections of a
+[remote node](remote-nodes.md) session. A plugin host has only one connection, so it states
+the control role and token 0. An older host or engine still connects and omits the fields
+of the newer versions. Then every `fe::Node` call is a
 request with a reply carrying a Status code and message; heartbeats run both ways;
 `on_cancel()` is a Cancel message the host serves at once. The engine checks every inbound
 frame against the negotiated limits before allocating anything and decodes every field
