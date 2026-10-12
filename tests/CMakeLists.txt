@@ -150,7 +150,9 @@ if(TARGET fe_recording)
   fe_add_test(recording_format_test fe_recording)
   fe_add_test(replay_test fe_recording)
   fe_add_test(replay_stress_test fe_recording)
+  fe_add_test(compare_test fe_recording)
   target_include_directories(recording_format_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_include_directories(compare_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
 
 # fe_text tests (optional module).
