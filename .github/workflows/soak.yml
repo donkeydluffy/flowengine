@@ -73,7 +73,8 @@ jobs:
   reference:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'reference'
     name: reference (72-hour soak, full bench, self-hosted)
-    runs-on: ${{ fromJSON(inputs.runner_labels) }}
+    # The fallback keeps the expression valid when there are no inputs (schedule).
+    runs-on: ${{ fromJSON(inputs.runner_labels || '["self-hosted", "flowengine-reference"]') }}
     # 72 h soak + bench + build; self-hosted jobs may run up to 5 days.
     timeout-minutes: 4800
     defaults:
@@ -87,6 +88,9 @@ jobs:
           echo "(see docs/benchmarking.md); GitHub-hosted jobs end after 6 hours."
           exit 1
       - uses: actions/checkout@v4
+      - name: MSVC environment (Windows runners)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756  # v1
       - name: Configure (Release, tools)
         run: >
           cmake -S . -B build-reference -G Ninja -DFE_BUILD_TESTS=OFF -DFE_BUILD_TOOLS=ON
@@ -101,11 +105,16 @@ jobs:
         run: |
           ./build-reference/tools/perf/flowengine-bench --duration "$BENCH_SECONDS" \
             --report bench-report.json --label "$HOST_LABEL"
+      # Runs even when a bench gate failed: the 72-hour soak is the expensive part.
       - name: Soak
+        if: success() || failure()
         env:
           SOAK_HOURS: ${{ inputs.soak_hours }}
           HOST_LABEL: ${{ inputs.label }}
         run: |
+          case "$SOAK_HOURS" in
+            ''|*[!0-9]*) echo "soak_hours must be a whole number of hours" >&2; exit 2 ;;
+          esac
           plugin=$(ls build-reference/examples/fe_example_plugin.* | head -n 1)
           ./build-reference/tools/perf/flowengine-soak \
             --duration "$(( SOAK_HOURS * 3600 ))" --plugin "$plugin" \
