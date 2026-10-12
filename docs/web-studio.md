@@ -75,7 +75,7 @@ in the browser, and at most 120 samples per node or edge are kept. The browser k
 |---|---|
 | 工作空间 | documents by kind (revisions, drafts, rollback, new), deployments, Run Plan runs, endpoint and capabilities, node types (FR-WEB-001/002) |
 | Run Plan | phase flow (Prepare → Main → Finalize, Cleanup lane), phase policies (timeout, retries, skip conditions, freeze, cleanup trigger), Phase Bindings with a live type check against the producing phase's declarations, raw JSON (FR-WEB-010..012) |
-| 图编辑 | canvas with node library (`engine.info` node types), port-to-port wiring, Input Group brackets and editor, parameters, domains, edge queue options, validation drawer, revision picker; monitor mode with node state and latency and edge rate, queue, back-pressure and drops; node inspector with parameter provenance, config transactions, Operations and events (FR-WEB-020..023, 050, 051) |
+| 图编辑 | canvas with node library (`engine.info` node types), port-to-port wiring, Input Group brackets and editor, parameters, domains, edge queue options, validation drawer, revision picker; monitor mode with node state and latency and edge rate, queue, back-pressure and drops; node inspector with parameter provenance, config transactions, Operations and events; process, network, serialization and trust boundaries from the compile report (FR-WEB-020..023, 050, 051, FR-PLUGIN-003) |
 | 部署与 CPU | engine domains, CPU topology (package, NUMA, core, SMT, P/E, allowed), Requested / Resolved / Effective with reasons, Domain inspector, Deployment Profile editor (FR-WEB-030..032, 052) |
 | 发布 | Draft (semantic diff) → Validate → Publish → Deploy → Start for graphs, and Publish → Start for Run Plans; rollback (FR-WEB-040) |
 | 运行 | start, pause, resume, drain, stop, delete; Run Plan stop-phase and cancel; progress, node and edge status, alerts, events (FR-WEB-041/042) |
@@ -95,3 +95,17 @@ dims non-matching nodes and Enter centers the first match.
   documents' `executionDomains` are edited, validated and published for the next start.
 - The Control API has no manual phase retry (phases retry per `maxRetries`), no Artifact or
   plugin management and no per-node log stream; the Studio shows what the API offers.
+
+## Boundaries in the graph editor (FR-PLUGIN-003)
+
+The graph editor reads `documents.report` for the stored document it shows (the saved draft,
+else the current revision; a read-only revision reports itself) and draws its execution
+boundaries: a node served by a remote host, a plugin host process or an in-process dynamic
+plugin gets a tag (`远程 · <endpoint>`, `进程 · <library>`, `插件 · 进程内`) and an outline;
+an edge into or out of a remote or plugin-host node is drawn as a network or IPC edge with an
+`S` glyph (its packets are serialized and their payloads copied). A legend explains the marks.
+The summary panel lists the boundaries with the boundaries each crosses and the expected
+bandwidth; choosing a deployment profile there adds its declared `maxBandwidthBytesPerS`. The
+node inspector's 部署 tab and the edge inspector show the same. Unsaved edits are not in the
+report until the draft is saved; saving and 校验 refresh it.
+

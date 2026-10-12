@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -153,7 +154,11 @@ fe::Result<std::string> environment_secret(std::string_view name) {
   return std::string(value);
 }
 
-int serve(const Options& options, const fe::NodeRegistry& registry) {
+// Connects the remote peers of a profile (ControlOptions::connect_remote_peers); empty
+// without remote node support.
+using PeerConnector = std::function<fe::Status(const std::vector<fe::text::RemotePeerSpec>& peers)>;
+
+int serve(const Options& options, const fe::NodeRegistry& registry, const PeerConnector& peers) {
   std::error_code error;
   fs::create_directories(options.data_dir, error);
   if (error) {
@@ -163,6 +168,7 @@ int serve(const Options& options, const fe::NodeRegistry& registry) {
   }
   fe::control::ControlOptions control;
   control.registry = &registry;
+  control.connect_remote_peers = peers;
   control.repository_directory = (fs::path(options.data_dir) / "repository").string();
   control.audit_log = (fs::path(options.data_dir) / "audit.jsonl").string();
   control.token_file = (fs::path(options.data_dir) / "tokens").string();
@@ -265,21 +271,34 @@ int run(int argc, char** argv) {
     }
   }
 #ifdef FE_SERVICE_WITH_REMOTE
-  // Declared after the registry, like the plugin loader.
+  // Declared after the registry, like the plugin loader. Profiles the Control API publishes
+  // or deploys connect their peers through it too.
   fe::RemoteNodeLoader remote_loader(registry);
-  for (const fe::text::RemotePeerSpec& peer : peers) {
-    fe::RemoteNodeOptions remote;
-    remote.trusted_network = peer.trusted_network;
-    remote.call_timeout_ns = peer.call_timeout_ns;
-    if (peer.max_inflight_bytes != 0) {
-      remote.max_inflight_bytes = static_cast<std::size_t>(peer.max_inflight_bytes);
+  const PeerConnector connect = [&remote_loader](
+                                    const std::vector<fe::text::RemotePeerSpec>& specs) {
+    for (const fe::text::RemotePeerSpec& peer : specs) {
+      if (remote_loader.info(peer.endpoint).ok()) {
+        continue;
+      }
+      fe::RemoteNodeOptions remote;
+      remote.trusted_network = peer.trusted_network;
+      remote.call_timeout_ns = peer.call_timeout_ns;
+      if (peer.max_inflight_bytes != 0) {
+        remote.max_inflight_bytes = static_cast<std::size_t>(peer.max_inflight_bytes);
+      }
+      remote.max_bandwidth_bytes_per_s = peer.max_bandwidth_bytes_per_s;
+      const fe::Result<fe::RemotePeerInfo> connected = remote_loader.connect(peer.endpoint, remote);
+      if (!connected.ok()) {
+        return connected.status();
+      }
     }
-    const fe::Result<fe::RemotePeerInfo> connected = remote_loader.connect(peer.endpoint, remote);
-    if (!connected.ok()) {
-      std::cerr << "flowengine-service: " << options->profile << ": "
-                << connected.status().to_string() << "\n";
-      return kUsage;
-    }
+    return fe::Status();
+  };
+  const fe::Status connected = connect(peers);
+  if (!connected.ok()) {
+    std::cerr << "flowengine-service: " << options->profile << ": " << connected.to_string()
+              << "\n";
+    return kUsage;
   }
 #else
   if (!peers.empty()) {
@@ -287,8 +306,9 @@ int run(int argc, char** argv) {
         options->profile +
         ": remote peers: this build has no remote node support (FE_WITH_REMOTE=OFF)");
   }
+  const PeerConnector connect;
 #endif
-  return serve(*options, registry);
+  return serve(*options, registry, connect);
 }
 
 }  // namespace

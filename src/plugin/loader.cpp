@@ -330,7 +330,8 @@ struct PluginLoader::Impl {
     for (const auto& entry : module->types()) {
       const Status status =
           registry.register_node(plugin_host::make_descriptor(module, entry.get()),
-                                 plugin_host::make_factory(module, entry.get()));
+                                 plugin_host::make_factory(module, entry.get()),
+                                 NodeOrigin{NodeHosting::Plugin, module->info().path, false});
       if (!status.ok()) {
         for (std::size_t i = 0; i < registered; ++i) {
           static_cast<void>(registry.unregister_node(module->types()[i]->descriptor.type_id));

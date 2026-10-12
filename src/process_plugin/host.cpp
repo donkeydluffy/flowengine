@@ -8,6 +8,9 @@
 // A remote host (C2) serves each engine session with the same Host: a second reader thread
 // takes the data channel, every Reply, Emit and Log of a call goes out on the channel its
 // Request came in on, and when the engine goes away the session ends instead of the process.
+// A session whose connections are lost keeps its instances for the resume window (C3): calls
+// of the lost connections are stopped and their replies dropped, and when the engine comes
+// back with the session token it serves new connections with the same instances.
 #include "process_plugin/host.h"
 
 #include <algorithm>
@@ -55,6 +58,7 @@
 #include "platform/process.h"
 #include "plugin/host.h"
 #include "process_plugin/protocol.h"
+#include "process_plugin/rate_limiter.h"
 
 namespace fe::process_plugin {
 
@@ -88,11 +92,15 @@ struct Instance {
   std::atomic<bool> cancelled{false};
 };
 
-// Unacknowledged Emit payload bytes of one Process/Flush call.
+// Unacknowledged Emit payload bytes of one Process/Flush call, and whether the call was
+// stopped: its connection was lost, or it ran past the session's call time limit.
 struct EmitCredit {
   std::mutex mutex;
   std::condition_variable acked;
   std::uint64_t unacked = 0;
+  std::int64_t started_ns = 0;
+  std::atomic<bool> stopped{false};
+  std::atomic<bool> timed_out{false};
 };
 
 // A request's lifecycle context: configuration of the call.
@@ -104,10 +112,13 @@ bool get_config(ByteReader& in, CallConfig& out) {
   return in.get(out.config->epoch) && get_params(in, out.config->values);
 }
 
-// A Request and the channel it came in on (its Reply goes back there).
+// A Request and the channel it came in on (its Reply goes back there; a lost channel of a
+// remote session stays alive until its last job is done).
 struct Job {
   Incoming request;
-  Channel* channel = nullptr;
+  std::shared_ptr<Channel> channel;
+  // Remote: the connection epoch the request came in (Host::epoch_).
+  std::uint64_t epoch = 0;
 };
 
 // What a Process/Flush request says about the engine's activation.
@@ -153,20 +164,26 @@ class Host {
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): call, then port.
   Status emit(Channel& channel, std::uint64_t call, std::size_t port, const PacketRef& packet);
   std::shared_ptr<Instance> instance(std::uint64_t id);
-  // Ends a remote session (RemoteSession::end(), a lost channel, a watchdog): shuts the
-  // channels down, cancels every instance and wakes every waiting Emit. A plugin host ends its
-  // process instead (end()).
+  // Ends a remote session (RemoteSession::end(), a protocol violation, the watchdog): shuts
+  // the channels down, cancels every instance and wakes every waiting Emit. A plugin host ends
+  // its process instead (end()).
   void finish(int code) noexcept;
+  // Remote: RemoteSession::resume().
+  Status resume(std::unique_ptr<Channel>& control, const Hello& hello);
+  bool ended() const noexcept { return ended_.load(); }
 
  private:
   class ForwardingSink;
 
   // Answers the engine's Hello (`reply` is sent whatever this returns).
   Status handshake(const Hello& hello, HelloReply& reply);
+  // Remote: the session's limits (reply.limits_applied) and its bandwidth pacing.
+  void apply_session_limits(const Hello& hello, HelloReply& reply);
   Status start_workers(const Hello& hello, HelloReply& reply);
   void worker(std::uint32_t index, const detail::PlacementPlan& plan);
-  // Reader loop of one channel; returns the exit code (kExitShutdown after a Shutdown).
-  int serve(Channel& channel);
+  // Reader loop of one channel (`data`: a remote session's data channel); returns the exit
+  // code (kExitShutdown after a Shutdown).
+  int serve(const std::shared_ptr<Channel>& link, bool data);
   // A channel's read failed with `status`: the exit code of serve().
   int read_failed(const Status& status);
   // A Cancel: cancels the instance it names. False when malformed.
@@ -196,12 +213,30 @@ class Host {
   void end(int code) noexcept;
   // Answers a Hello with `reply` on `channel`.
   static Status answer(Channel& channel, const HelloReply& reply);
+  // The node types this host serves: the plugin it loaded, or a remote host's.
+  const NodeRegistry& types() const noexcept { return remote_ ? *setup_.registry : registry_; }
+  // The control channel (remote: it changes when the session is resumed).
+  std::shared_ptr<Channel> control_channel() const;
+  // Remote: shuts the session's connections down (why: `code`); the session thread then
+  // waits for a resume or ends the session.
+  void drop_connections(int code) noexcept;
+  // Remote, on the session thread after its control connection ended: waits for the engine
+  // to resume the session within the resume window. The new control channel, or null when
+  // the session ends.
+  std::shared_ptr<Channel> await_resume();
+  // Stops the calls of the lost connections: queued requests are dropped, activations in
+  // flight see cancelled() and their Emits fail.
+  void abandon_calls() noexcept;
+  // Waits up to `timeout_ns` for every worker to be idle.
+  bool settle_calls(std::int64_t timeout_ns) noexcept;
+  // Watchdog checks of a remote session's limits: the call time limit of activations and
+  // the idle limit. False when the session ended.
+  bool enforce_limits(std::int64_t now);
 
   const bool remote_;
   RemoteSessionSetup setup_;
   std::unique_ptr<ForwardingSink> sink_;
   RuntimeHooks hooks_;
-  std::unique_ptr<Channel> channel_;
   BufferPool pool_;
   FrameLimits limits_;
   std::uint64_t emit_window_ = 0;
@@ -213,13 +248,33 @@ class Host {
   std::atomic<bool> serving_{false};
   std::thread watchdog_;
 
+  // Guards the channels and the remote session's connection state below.
+  mutable std::mutex link_mutex_;
+  std::condition_variable link_cv_;
+  std::shared_ptr<Channel> channel_;
   // Remote: the data channel and its reader.
-  std::mutex data_mutex_;
-  std::unique_ptr<Channel> data_;
+  std::shared_ptr<Channel> data_;
   // attach() is answering a data connection.
   bool attaching_ = false;
   std::thread data_reader_;
   std::int64_t replied_at_ns_ = 0;
+  // Remote: the connections were lost; the session waits for the engine to resume it.
+  bool detached_ = false;
+  std::int64_t detached_at_ns_ = 0;
+  // Remote: a control connection that resumes the session (resume()), and its Hello.
+  std::shared_ptr<Channel> resuming_;
+  Hello resume_hello_;
+  // Remote: the HelloReply of the handshake, answered again when the session is resumed.
+  HelloReply session_reply_;
+  // Remote: why the connections were dropped (0 = they broke on their own).
+  std::atomic<int> drop_code_{0};
+  // Remote: when the engine last sent a call or a call ended (the idle limit).
+  std::atomic<std::int64_t> last_call_ns_{0};
+  // Remote: the connection epoch, advanced when the calls of lost connections are abandoned.
+  std::atomic<std::uint64_t> epoch_{0};
+  // Remote: the session's bandwidth limit, per direction.
+  std::unique_ptr<RateLimiter> inbound_;
+  std::unique_ptr<RateLimiter> outbound_;
   // Remote: the session ended (finish()).
   std::atomic<bool> ended_{false};
   std::atomic<int> end_code_{kExitShutdown};
@@ -266,12 +321,13 @@ namespace {
 class RemoteSink final : public plugin_host::ActivationSink {
  public:
   RemoteSink(Host& host, Channel& channel, std::uint64_t call, std::shared_ptr<Instance> instance,
-             const Activation& activation) noexcept
+             const Activation& activation, const EmitCredit& credit) noexcept
       : host_(host),
         channel_(channel),
         call_(call),
         instance_(std::move(instance)),
-        activation_(activation) {}
+        activation_(activation),
+        credit_(credit) {}
 
   void log(LogLevel level, std::string_view message) const noexcept override {
     host_.send_log(&channel_, call_, level, instance_->instance_id, message);
@@ -287,7 +343,7 @@ class RemoteSink final : public plugin_host::ActivationSink {
     return host_.emit(channel_, call_, port, packet);
   }
   bool cancelled() const noexcept override {
-    return activation_.cancelled || instance_->cancelled.load();
+    return activation_.cancelled || instance_->cancelled.load() || credit_.stopped.load();
   }
   // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
   void source_done() noexcept override {
@@ -313,6 +369,7 @@ class RemoteSink final : public plugin_host::ActivationSink {
   std::uint64_t call_;
   std::shared_ptr<Instance> instance_;
   const Activation& activation_;
+  const EmitCredit& credit_;
 };
 
 }  // namespace
@@ -336,6 +393,11 @@ Host::~Host() {
   stop_workers();
 }
 
+std::shared_ptr<Channel> Host::control_channel() const {
+  const std::scoped_lock lock(link_mutex_);
+  return channel_;
+}
+
 // Allocation failure terminates (no exceptions); component, then message.
 // NOLINTNEXTLINE(bugprone-exception-escape, bugprone-easily-swappable-parameters)
 void Host::send_log(Channel* channel, std::uint64_t call, LogLevel level,
@@ -353,7 +415,11 @@ void Host::send_log(Channel* channel, std::uint64_t call, LogLevel level,
   out.head.put(static_cast<std::uint8_t>(level));
   out.head.put_text(std::string(component.substr(0, room / 4)));
   out.head.put_text(std::string(message.substr(0, room)));
-  static_cast<void>((channel != nullptr ? *channel : *channel_).send(out));
+  if (channel != nullptr) {
+    static_cast<void>(channel->send(out));
+  } else if (const std::shared_ptr<Channel> control = control_channel()) {
+    static_cast<void>(control->send(out));
+  }
 }
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): call, then port.
@@ -385,12 +451,21 @@ Status Host::emit(Channel& channel, std::uint64_t call, std::size_t port, const 
     // Bounded: at most the window's bytes are unacknowledged (one larger packet alone).
     std::unique_lock lock(credit->mutex);
     credit->acked.wait(lock, [&] {
-      return ended_.load() || credit->unacked == 0 || credit->unacked + bytes <= emit_window_;
+      return ended_.load() || credit->stopped.load() || credit->unacked == 0 ||
+             credit->unacked + bytes <= emit_window_;
     });
-    if (ended_.load()) {
-      return {StatusCode::Unavailable, "the engine session ended"};
+    if (ended_.load() || credit->stopped.load()) {
+      return {StatusCode::Unavailable,
+              "the activation was stopped: its engine session ended, "
+              "its connection was lost or it ran too long"};
     }
     credit->unacked += bytes;
+  }
+  if (outbound_ != nullptr &&
+      !outbound_->take(payload, [&] { return ended_.load() || credit->stopped.load(); })) {
+    return {StatusCode::Unavailable,
+            "the activation was stopped while paced to the session's "
+            "bandwidth limit"};
   }
   return channel.send(message);
 }
@@ -416,15 +491,15 @@ void Host::finish(int code) noexcept {
     return;
   }
   end_code_.store(code);
-  if (channel_ != nullptr) {
-    channel_->shutdown();
-  }
   {
-    const std::scoped_lock lock(data_mutex_);
-    if (data_ != nullptr) {
-      data_->shutdown();
+    const std::scoped_lock lock(link_mutex_);
+    for (const std::shared_ptr<Channel>* channel : {&channel_, &data_, &resuming_}) {
+      if (*channel != nullptr) {
+        (*channel)->shutdown();
+      }
     }
   }
+  link_cv_.notify_all();
   {
     // Queued calls are dropped: nobody waits for their replies.
     const std::scoped_lock lock(queue_mutex_);
@@ -458,11 +533,82 @@ void Host::finish(int code) noexcept {
   }
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
+void Host::drop_connections(int code) noexcept {
+  int none = 0;
+  drop_code_.compare_exchange_strong(none, code);
+  const std::scoped_lock lock(link_mutex_);
+  for (const std::shared_ptr<Channel>* channel : {&channel_, &data_}) {
+    if (*channel != nullptr) {
+      (*channel)->shutdown();
+    }
+  }
+}
+
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
+void Host::abandon_calls() noexcept {
+  // Calls of the old epoch that are dequeued but not registered yet stop when they register.
+  epoch_.fetch_add(1);
+  {
+    const std::scoped_lock lock(queue_mutex_);
+    queue_.clear();
+  }
+  std::vector<std::shared_ptr<EmitCredit>> credits;
+  {
+    const std::scoped_lock lock(credits_mutex_);
+    for (const auto& [call, credit] : credits_) {
+      credits.push_back(credit);
+    }
+  }
+  for (const std::shared_ptr<EmitCredit>& credit : credits) {
+    {
+      const std::scoped_lock lock(credit->mutex);
+      credit->stopped.store(true);
+    }
+    credit->acked.notify_all();
+  }
+}
+
+bool Host::settle_calls(std::int64_t timeout_ns) noexcept {
+  std::unique_lock lock(queue_mutex_);
+  return idle_.wait_for(lock, std::chrono::nanoseconds(timeout_ns), [this] { return busy_ == 0; });
+}
+
 Status Host::answer(Channel& channel, const HelloReply& reply) {
   Outgoing message;
   message.type = MessageType::HelloReply;
   put_hello_reply(message.head, reply);
   return channel.send(message);
+}
+
+void Host::apply_session_limits(const Hello& hello, HelloReply& reply) {
+  reply.limits_applied = setup_.host_limits;
+  reply.limits_unsupported = setup_.host_limits_unsupported;
+  if (setup_.bandwidth_bytes_per_s != 0) {
+    reply.limits_applied.push_back("bandwidth: " + std::to_string(setup_.bandwidth_bytes_per_s) +
+                                   " bytes/s each way (per session)");
+    inbound_ = std::make_unique<RateLimiter>(setup_.bandwidth_bytes_per_s);
+    outbound_ = std::make_unique<RateLimiter>(setup_.bandwidth_bytes_per_s);
+  }
+  if (setup_.max_call_ns != 0) {
+    reply.limits_applied.push_back("call time: " + std::to_string(setup_.max_call_ns / 1'000'000) +
+                                   " ms per activation (per session)");
+  }
+  if (setup_.idle_timeout_ns != 0) {
+    reply.limits_applied.push_back("idle: " + std::to_string(setup_.idle_timeout_ns / 1'000'000) +
+                                   " ms without calls ends the session (per session)");
+  }
+  reply.limits_applied.push_back(
+      "resume window: " + std::to_string(setup_.resume_window_ns / 1'000'000) +
+      " ms (per session)");
+  if (hello.max_memory_bytes != 0) {
+    reply.limits_unsupported.emplace_back(
+        "memory: a remote host applies its operator's limit, not an engine's");
+  }
+  if (hello.max_cpu_time_ns != 0) {
+    reply.limits_unsupported.emplace_back(
+        "cpu time: a remote host applies its operator's limit, not an engine's");
+  }
 }
 
 Status Host::handshake(const Hello& hello, HelloReply& reply) {
@@ -499,20 +645,10 @@ Status Host::handshake(const Hello& hello, HelloReply& reply) {
   reply.session = setup_.session;
 
   PluginLoaderOptions options;
-  std::string library = hello.library;
   if (remote_) {
-    // The host's operator sets a remote host's process limits (C3) and chooses its plugin
-    // and loader checks; the engine cannot.
-    if (hello.max_memory_bytes != 0) {
-      reply.limits_unsupported.emplace_back(
-          "memory: a remote host does not apply an engine's process limits");
-    }
-    if (hello.max_cpu_time_ns != 0) {
-      reply.limits_unsupported.emplace_back(
-          "cpu time: a remote host does not apply an engine's process limits");
-    }
-    options = setup_.loader;
-    library = setup_.library;
+    // The host's operator sets a remote host's limits and chooses its plugin; the engine
+    // cannot (its process limits are for the plugin hosts it starts).
+    apply_session_limits(hello, reply);
   } else {
     // Resource limits first: the plugin's code runs under them (FR-SEC-009).
     platform::ProcessLimits limits;
@@ -530,8 +666,11 @@ Status Host::handshake(const Hello& hello, HelloReply& reply) {
 
   FE_RETURN_IF_ERROR(start_workers(hello, reply));
 
-  loader_ = std::make_unique<PluginLoader>(registry_, std::move(options));
-  FE_ASSIGN_OR_RETURN(const PluginInfo info, loader_->load(library));
+  PluginInfo info = setup_.plugin;
+  if (!remote_) {
+    loader_ = std::make_unique<PluginLoader>(registry_, std::move(options));
+    FE_ASSIGN_OR_RETURN(info, loader_->load(hello.library));
+  }
   reply.name = info.name;
   reply.version_text = info.version;
   reply.vendor = info.vendor;
@@ -540,7 +679,7 @@ Status Host::handshake(const Hello& hello, HelloReply& reply) {
   reply.abi_version = info.abi_version;
   reply.capabilities = {"cancel", "checkpoint", "operations", "config-update", "freeze"};
   for (const std::string& type_id : info.node_types) {
-    FE_ASSIGN_OR_RETURN(NodeDescriptor descriptor, registry_.descriptor(type_id));
+    FE_ASSIGN_OR_RETURN(NodeDescriptor descriptor, types().descriptor(type_id));
     const bool has_validator = static_cast<bool>(descriptor.validate_params);
     reply.types.push_back(RemoteType{std::move(descriptor), has_validator});
   }
@@ -659,11 +798,26 @@ void Host::watchdog() {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     const std::int64_t now = detail::monotonic_ns();
     bool attached = true;
+    bool detached = false;
+    std::int64_t detached_at = 0;
+    std::int64_t replied_at = 0;
     if (remote_) {
-      const std::scoped_lock lock(data_mutex_);
+      const std::scoped_lock lock(link_mutex_);
       attached = data_ != nullptr;
+      detached = detached_;
+      detached_at = detached_at_ns_;
+      replied_at = replied_at_ns_;
     }
-    if (!attached && now - replied_at_ns_ > setup_.attach_timeout_ns) {
+    if (detached) {
+      if (now - detached_at > setup_.resume_window_ns) {
+        say("the engine did not resume the session within " +
+            std::to_string(setup_.resume_window_ns / 1'000'000) + " ms; ending it");
+        finish(kSessionLost);
+        return;
+      }
+      continue;
+    }
+    if (!attached && now - replied_at > setup_.attach_timeout_ns) {
       say("the engine did not open its data connection within " +
           std::to_string(setup_.attach_timeout_ns / 1'000'000) + " ms; ending the session");
       end(kExitHandshake);
@@ -673,12 +827,59 @@ void Host::watchdog() {
                                    ? std::min(last_heard_ns_.load(), data_heard_ns_.load())
                                    : last_heard_ns_.load();
     if (timeout > 0 && now - heard > timeout) {
-      say(remote_ ? "no heartbeat from the engine, ending the session"
-                  : "no heartbeat from the engine, exiting");
-      end(kExitHeartbeat);
+      if (!remote_) {
+        say("no heartbeat from the engine, exiting");
+        end(kExitHeartbeat);
+        return;
+      }
+      // The session may still be resumed: its connections go, not its instances.
+      say("no heartbeat from the engine; dropping its connections");
+      last_heard_ns_.store(now);
+      data_heard_ns_.store(now);
+      drop_connections(kExitHeartbeat);
+      continue;
+    }
+    if (remote_ && !enforce_limits(now)) {
       return;
     }
   }
+}
+
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
+bool Host::enforce_limits(std::int64_t now) {
+  if (setup_.max_call_ns > 0) {
+    std::vector<std::shared_ptr<EmitCredit>> overdue;
+    {
+      const std::scoped_lock lock(credits_mutex_);
+      for (const auto& [call, credit] : credits_) {
+        if (!credit->timed_out.load() && now - credit->started_ns > setup_.max_call_ns) {
+          overdue.push_back(credit);
+        }
+      }
+    }
+    for (const std::shared_ptr<EmitCredit>& credit : overdue) {
+      {
+        const std::scoped_lock lock(credit->mutex);
+        credit->timed_out.store(true);
+        credit->stopped.store(true);
+      }
+      credit->acked.notify_all();
+    }
+  }
+  if (setup_.idle_timeout_ns > 0 && now - last_call_ns_.load() > setup_.idle_timeout_ns) {
+    bool idle = false;
+    {
+      const std::scoped_lock lock(queue_mutex_);
+      idle = busy_ == 0 && queue_.empty();
+    }
+    if (idle) {
+      say("no call for " + std::to_string(setup_.idle_timeout_ns / 1'000'000) +
+          " ms (the session's idle limit); ending the session");
+      finish(kSessionIdle);
+      return false;
+    }
+  }
+  return true;
 }
 
 void Host::execute(const Job& job) {
@@ -689,7 +890,7 @@ void Host::execute(const Job& job) {
   ByteWriter results;
   Status status;
   t_call = request.call;
-  t_channel = job.channel;
+  t_channel = job.channel.get();
   if (!in.get(raw_kind) || raw_kind > kMaxCallKind || !in.get(id)) {
     status = Status(StatusCode::DataLoss, "malformed request");
   } else {
@@ -710,8 +911,12 @@ void Host::execute(const Job& job) {
       put_status(reply.head, fits);
     }
   }
-  if (!job.channel->send(reply).ok()) {
-    end(remote_ ? kSessionLost : kExitShutdown);
+  // A remote session's lost channel is noticed by its reader: the reply is dropped.
+  if (!job.channel->send(reply).ok() && !remote_) {
+    end(kExitShutdown);
+  }
+  if (remote_) {
+    last_call_ns_.store(detail::monotonic_ns());
   }
 }
 
@@ -761,7 +966,7 @@ Status Host::validate(ByteReader& in) {
   if (!in.get_text(type_id) || !get_params(in, values)) {
     return malformed(CallKind::ValidateParams);
   }
-  FE_ASSIGN_OR_RETURN(const NodeDescriptor descriptor, registry_.descriptor(type_id));
+  FE_ASSIGN_OR_RETURN(const NodeDescriptor descriptor, types().descriptor(type_id));
   return descriptor.validate_params ? descriptor.validate_params(values) : Status();
 }
 
@@ -770,7 +975,7 @@ Status Host::create(std::uint64_t id, ByteReader& in) {
   if (!in.get_text(type_id)) {
     return malformed(CallKind::Create);
   }
-  FE_ASSIGN_OR_RETURN(const NodeFactory factory, registry_.factory(type_id));
+  FE_ASSIGN_OR_RETURN(const NodeFactory factory, types().factory(type_id));
   auto created = std::make_shared<Instance>();
   created->node = factory();
   const std::scoped_lock lock(instances_mutex_);
@@ -890,7 +1095,6 @@ Status Host::process(const std::shared_ptr<Instance>& instance, bool flush, Byte
   if (ports > in.remaining()) {
     return {StatusCode::DataLoss, "malformed process request"};
   }
-  RemoteSink sink(*this, *job.channel, request.call, instance, activation);
   std::vector<std::vector<PacketRef>> inputs(ports);
   for (std::vector<PacketRef>& port : inputs) {
     std::uint32_t count = 0;
@@ -906,15 +1110,37 @@ Status Host::process(const std::shared_ptr<Instance>& instance, bool flush, Byte
     }
   }
   auto credit = std::make_shared<EmitCredit>();
+  credit->started_ns = detail::monotonic_ns();
   {
     const std::scoped_lock lock(credits_mutex_);
     credits_[request.call] = credit;
+    // A call of lost connections (abandon_calls() ran since it came in) is stopped at once.
+    if (job.epoch != epoch_.load()) {
+      credit->stopped.store(true);
+    }
   }
-  const Status status =
-      plugin_host::run_plugin_activation(*instance->node, sink, inputs, *config.config);
+  RemoteSink sink(*this, *job.channel, request.call, instance, activation, *credit);
+  Status status;
+  // The session's bandwidth limit paces the inputs the plugin takes (FR-SEC-009); with the
+  // engine's credit window this bounds what crosses the link.
+  if (inbound_ != nullptr && !inbound_->take(request.payload_bytes, [&] {
+        return ended_.load() || credit->stopped.load();
+      })) {
+    status = Status(StatusCode::Unavailable,
+                    "the activation was stopped while paced to the "
+                    "session's bandwidth limit");
+  } else {
+    status = plugin_host::run_plugin_activation(*instance->node, sink, inputs, *config.config);
+  }
   {
     const std::scoped_lock lock(credits_mutex_);
     credits_.erase(request.call);
+  }
+  if (credit->timed_out.load()) {
+    return {StatusCode::DeadlineExceeded,
+            "the activation ran longer than the remote host's call time limit of " +
+                std::to_string(setup_.max_call_ns / 1'000'000) +
+                " ms (per session) and was cancelled"};
   }
   return status;
 }
@@ -999,8 +1225,9 @@ bool Host::acknowledge(std::uint64_t call, ByteReader& in) {
   return true;
 }
 
-int Host::serve(Channel& channel) {
-  std::atomic<std::int64_t>& heard = &channel == channel_.get() ? last_heard_ns_ : data_heard_ns_;
+int Host::serve(const std::shared_ptr<Channel>& link, bool data) {
+  Channel& channel = *link;
+  std::atomic<std::int64_t>& heard = data ? data_heard_ns_ : last_heard_ns_;
   for (;;) {
     Result<Incoming> received = channel.receive(limits_, pool_);
     if (!received.ok()) {
@@ -1030,12 +1257,13 @@ int Host::serve(Channel& channel) {
         }
         break;
       case MessageType::Request: {
+        last_call_ns_.store(detail::monotonic_ns());
         {
           const std::scoped_lock lock(queue_mutex_);
           if (ended_.load()) {
             break;
           }
-          queue_.push_back(Job{std::move(message), &channel});
+          queue_.push_back(Job{std::move(message), link, epoch_.load()});
         }
         queue_ready_.notify_one();
         break;
@@ -1086,7 +1314,7 @@ int Host::run(const std::string& endpoint) {
     watching_.store(true);
     watchdog_ = std::thread(&Host::watchdog, this);
   }
-  const int code = serve(*channel_);
+  const int code = serve(channel_, false);
   if (code != kExitShutdown) {
     end(code);
   }
@@ -1102,7 +1330,11 @@ int Host::run(const std::string& endpoint) {
 }
 
 int Host::run_session(std::unique_ptr<Channel> control, const Hello& hello) {
-  channel_ = std::move(control);
+  std::shared_ptr<Channel> link = std::move(control);
+  {
+    const std::scoped_lock lock(link_mutex_);
+    channel_ = link;
+  }
   Result<BufferPool> pool = detail::restore_pool("remote_host_receive", hooks_);
   HelloReply reply;
   if (!pool.ok()) {
@@ -1113,10 +1345,12 @@ int Host::run_session(std::unique_ptr<Channel> control, const Hello& hello) {
   }
   if (reply.status.ok()) {
     // Before the reply goes out: the engine may open its data connection at once.
+    const std::scoped_lock lock(link_mutex_);
     replied_at_ns_ = detail::monotonic_ns();
+    session_reply_ = reply;
     serving_.store(true);
   }
-  const Status sent = answer(*channel_, reply);
+  const Status sent = answer(*link, reply);
   if (!reply.status.ok() || !sent.ok()) {
     say("refused a session: " + (reply.status.ok() ? sent : reply.status).to_string());
     finish(kExitHandshake);
@@ -1124,15 +1358,29 @@ int Host::run_session(std::unique_ptr<Channel> control, const Hello& hello) {
     return kExitHandshake;
   }
   last_heard_ns_.store(detail::monotonic_ns());
+  last_call_ns_.store(detail::monotonic_ns());
   watching_.store(true);
   watchdog_ = std::thread(&Host::watchdog, this);
-  const int code = serve(*channel_);
+  int code = kSessionLost;
+  for (;;) {
+    code = serve(link, false);
+    if (code == kSessionLost && drop_code_.load() != 0) {
+      code = drop_code_.load();
+    }
+    // A Shutdown or a protocol violation ends the session; so does a lost connection when
+    // the session cannot be resumed.
+    if (code == kExitShutdown || code == kExitProtocol || setup_.resume_window_ns <= 0 ||
+        ended_.load()) {
+      break;
+    }
+    link = await_resume();
+    if (link == nullptr) {
+      code = kSessionLost;
+      break;
+    }
+  }
   finish(code);
   stop_watchdog();
-  {
-    const std::scoped_lock lock(data_mutex_);
-    // attach() starts no reader once the session ended.
-  }
   if (data_reader_.joinable()) {
     data_reader_.join();
   }
@@ -1144,15 +1392,121 @@ int Host::run_session(std::unique_ptr<Channel> control, const Hello& hello) {
     const std::scoped_lock lock(instances_mutex_);
     instances_.clear();
   }
-  loader_.reset();
   return end_code_.load();
+}
+
+std::shared_ptr<Channel> Host::await_resume() {
+  constexpr std::int64_t kSettleNs = 5'000'000'000;
+  std::shared_ptr<Channel> data;
+  {
+    const std::scoped_lock lock(link_mutex_);
+    if (ended_.load()) {
+      return nullptr;
+    }
+    detached_ = true;
+    detached_at_ns_ = detail::monotonic_ns();
+    data = data_;
+  }
+  if (data != nullptr) {
+    data->shutdown();
+  }
+  // attach() starts no reader while the session is detached.
+  if (data_reader_.joinable()) {
+    data_reader_.join();
+  }
+  {
+    const std::scoped_lock lock(link_mutex_);
+    data_.reset();
+  }
+  abandon_calls();
+  say("lost the engine's connections; keeping the session " +
+      std::to_string(setup_.resume_window_ns / 1'000'000) + " ms for it to resume");
+  for (;;) {
+    std::shared_ptr<Channel> next;
+    Hello hello;
+    {
+      std::unique_lock lock(link_mutex_);
+      // The watchdog ends the session when the resume window passes.
+      link_cv_.wait(lock, [this] { return ended_.load() || resuming_ != nullptr; });
+      if (ended_.load()) {
+        return nullptr;
+      }
+      next = std::move(resuming_);
+      hello = resume_hello_;
+    }
+    // Plugin code started for the lost connections returns first: an instance never runs
+    // calls the engine did not send one after the other.
+    if (!settle_calls(kSettleNs)) {
+      HelloReply refusal;
+      refusal.status = Status(StatusCode::Unavailable,
+                              "plugin code started for the lost connection still runs; the "
+                              "session can be resumed once it returns");
+      static_cast<void>(answer(*next, refusal));
+      next->shutdown();
+      continue;
+    }
+    HelloReply reply = session_reply_;
+    reply.version = std::min(hello.max_version, kProtocolVersion);
+    reply.transport = next->transport_kind();
+    next->set_chunk_bytes(static_cast<std::size_t>(hello.chunk_bytes));
+    {
+      const std::scoped_lock lock(link_mutex_);
+      if (ended_.load()) {
+        return nullptr;
+      }
+      // Fresh timestamps before the watchdog sees the session attached again.
+      last_heard_ns_.store(detail::monotonic_ns());
+      data_heard_ns_.store(detail::monotonic_ns());
+      last_call_ns_.store(detail::monotonic_ns());
+      channel_ = next;
+      detached_ = false;
+      replied_at_ns_ = detail::monotonic_ns();
+    }
+    drop_code_.store(0);
+    if (!answer(*next, reply).ok()) {
+      // Lost again: back to waiting, within the same window.
+      const std::scoped_lock lock(link_mutex_);
+      detached_ = true;
+      continue;
+    }
+    say("the engine resumed the session");
+    return next;
+  }
+}
+
+Status Host::resume(std::unique_ptr<Channel>& control, const Hello& hello) {
+  std::shared_ptr<Channel> old_control;
+  std::shared_ptr<Channel> old_data;
+  {
+    const std::scoped_lock lock(link_mutex_);
+    if (ended_.load() || !serving_.load() || setup_.resume_window_ns <= 0) {
+      return failed_precondition_error("the session ended or cannot be resumed");
+    }
+    if (resuming_ != nullptr) {
+      return {StatusCode::Unavailable, "another connection is resuming the session"};
+    }
+    resuming_ = std::shared_ptr<Channel>(std::move(control));
+    resume_hello_ = hello;
+    if (!detached_) {
+      // The engine noticed the loss first: the old connections go.
+      old_control = channel_;
+      old_data = data_;
+    }
+  }
+  for (const std::shared_ptr<Channel>& channel : {old_control, old_data}) {
+    if (channel != nullptr) {
+      channel->shutdown();
+    }
+  }
+  link_cv_.notify_all();
+  return {};
 }
 
 Status Host::attach(std::unique_ptr<Channel>& data, const Hello& hello) {
   Status gone = failed_precondition_error("the session has its data connection or has ended");
   {
-    const std::scoped_lock lock(data_mutex_);
-    if (ended_.load() || !serving_.load() || data_ != nullptr || attaching_) {
+    const std::scoped_lock lock(link_mutex_);
+    if (ended_.load() || !serving_.load() || detached_ || data_ != nullptr || attaching_) {
       return gone;
     }
     attaching_ = true;
@@ -1167,19 +1521,25 @@ Status Host::attach(std::unique_ptr<Channel>& data, const Hello& hello) {
   data->set_chunk_bytes(static_cast<std::size_t>(hello.chunk_bytes));
   // Sent without the lock: a peer that does not read cannot hold finish() or the watchdog.
   const Status sent = answer(*data, reply);
-  const std::scoped_lock lock(data_mutex_);
+  const std::scoped_lock lock(link_mutex_);
   attaching_ = false;
   FE_RETURN_IF_ERROR(sent);
-  if (ended_.load()) {
+  if (ended_.load() || detached_) {
     return gone;
   }
   data_ = std::move(data);
   data_heard_ns_.store(detail::monotonic_ns());
-  data_reader_ = std::thread([this] {
-    const int code = serve(*data_);
-    // A Shutdown comes on the control connection; anything that ends this one ends the
-    // session.
-    finish(code == kExitShutdown ? kSessionLost : code);
+  // A previous reader was joined by await_resume() before the session could attach again (it
+  // must not be joined here: it takes link_mutex_ when it exits).
+  data_reader_ = std::thread([this, link = data_] {
+    const int code = serve(link, true);
+    // A Shutdown comes on the control connection. A protocol violation ends the session;
+    // anything else drops the connections, and the session waits for a resume or ends.
+    if (code == kExitProtocol) {
+      finish(code);
+    } else {
+      drop_connections(kSessionLost);
+    }
   });
   return {};
 }
@@ -1198,8 +1558,16 @@ Status RemoteSession::attach(std::unique_ptr<Channel>& data, const Hello& hello)
   return host_->attach(data, hello);
 }
 
+Status RemoteSession::resume(std::unique_ptr<Channel>& control, const Hello& hello) {
+  return host_->resume(control, hello);
+}
+
 void RemoteSession::end() noexcept {
   host_->finish(kSessionLost);
+}
+
+bool RemoteSession::ended() const noexcept {
+  return host_->ended();
 }
 
 int run_plugin_host(int argc, char** argv) {

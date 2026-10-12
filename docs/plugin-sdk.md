@@ -136,8 +136,9 @@ sides also state the transport (Unix socket, named pipe or TCP), transport capab
 accepts (for now the engine's). Protocol version 3 adds the session fields: the role of the
 connection (control or data) and a session token, which bind the two connections of a
 [remote node](remote-nodes.md) session. A plugin host has only one connection, so it states
-the control role and token 0. An older host or engine still connects and omits the fields
-of the newer versions. Then every `fe::Node` call is a
+the control role and token 0. A remote node's control connection that presents a token asks
+the remote host to resume that session (C3). An older host or engine still connects and
+omits the fields of the newer versions. Then every `fe::Node` call is a
 request with a reply carrying a Status code and message; heartbeats run both ways;
 `on_cancel()` is a Cancel message the host serves at once. The engine checks every inbound
 frame against the negotiated limits before allocating anything and decodes every field
@@ -215,3 +216,11 @@ Version 1 is the first ABI, so there is no previous version yet.
 - An explicit calling convention: the ABI uses the platform's default C convention, so on
   32-bit Windows neither side may change it (`/Gz`, `/Gr`). x64 and ARM64 have only one
   convention.
+
+**Recovery declaration and remote nodes.** A node type's `recovery` (`fe_node_info::recovery`,
+`fe::RecoveryCapability`) also decides what happens to an activation in flight when a
+[remote node](remote-nodes.md) session is lost: only `TransactionalIdempotent` (3) lets the
+engine resend it after the reconnection (at-least-once); with any other value, the default
+`None` included, it is lost and reported (at-most-once). Declare it only when processing the
+same inputs again has no visible effect.
+

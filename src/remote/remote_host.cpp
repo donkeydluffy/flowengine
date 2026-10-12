@@ -1,10 +1,13 @@
-// The remote host's listener: accepts connections, reads each one's Hello and starts a
-// session (control connection), hands a data connection to the session whose token it
-// presents, and refuses everything else with a HelloReply that says why. Sessions run on their
-// own thread with the plugin host's code (process_plugin::RemoteSession).
+// The remote host's listener: loads the plugin once, accepts connections, reads each one's
+// Hello and starts a session (control connection), hands a data connection to the session
+// whose token it presents, hands a control connection that presents a live session's token to
+// that session (the engine resumes it), and refuses everything else with a HelloReply that
+// says why. Sessions run on their own threads with the plugin host's code
+// (process_plugin::RemoteSession), at most --max-concurrent-sessions at once.
 #include "remote/remote_host.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -21,10 +24,14 @@
 
 #include "flowengine/buffer.h"
 #include "flowengine/hooks.h"
+#include "flowengine/node_registry.h"
+#include "flowengine/plugin_loader.h"
 #include "flowengine/status.h"
 
 #include "internal/clock.h"
+#include "internal/endpoint.h"
 #include "internal/engine_access.h"
+#include "platform/process.h"
 #include "platform/socket.h"
 #include "platform/transport.h"
 #include "process_plugin/host.h"
@@ -52,13 +59,24 @@ struct Arguments {
   bool trusted_network = false;
   // 0 = serve until killed.
   std::uint64_t max_sessions = 0;
+  // Limits (docs/remote-nodes.md, FR-SEC-009). Per host:
+  std::uint64_t max_concurrent = 1;
+  std::uint64_t max_memory_bytes = 0;
+  std::uint64_t max_cpu_seconds = 0;
+  // Per session:
+  std::uint64_t resume_window_ms = 30'000;
+  std::uint64_t bandwidth = 0;
+  std::uint64_t max_call_ms = 0;
+  std::uint64_t idle_timeout_ms = 0;
 };
 
 int usage(const std::string& problem) {
   pp::say(problem);
   std::fputs(
       "usage: flowengine-remote-host --listen <host>:<port> --plugin <library>\n"
-      "                              [--trusted-network] [--max-sessions <n>]\n"
+      "         [--trusted-network] [--max-sessions <n>] [--max-concurrent-sessions <n>]\n"
+      "         [--max-memory <bytes>] [--max-cpu-seconds <s>] [--resume-window-ms <ms>]\n"
+      "         [--max-bandwidth <bytes/s>] [--max-call-ms <ms>] [--idle-timeout-ms <ms>]\n"
       "Serves the node types of a plugin library to FlowEngine engines that connect to it\n"
       "(remote nodes). Port 0 picks a free port. A non-loopback address needs\n"
       "--trusted-network: connections are not encrypted (use a gateway such as WireGuard or\n"
@@ -67,26 +85,49 @@ int usage(const std::string& problem) {
   return pp::kExitProtocol;
 }
 
+// The numeric options and where they go.
+struct NumberOption {
+  std::string_view name;
+  std::uint64_t Arguments::* field;
+  // Smallest value allowed.
+  std::uint64_t min;
+};
+
+constexpr std::array<NumberOption, 8> kNumbers = {{
+    {"--max-sessions", &Arguments::max_sessions, 0},
+    {"--max-concurrent-sessions", &Arguments::max_concurrent, 1},
+    {"--max-memory", &Arguments::max_memory_bytes, 0},
+    {"--max-cpu-seconds", &Arguments::max_cpu_seconds, 0},
+    {"--resume-window-ms", &Arguments::resume_window_ms, 0},
+    {"--max-bandwidth", &Arguments::bandwidth, 0},
+    {"--max-call-ms", &Arguments::max_call_ms, 0},
+    {"--idle-timeout-ms", &Arguments::idle_timeout_ms, 0},
+}};
+
 bool parse(int argc, char** argv, Arguments& out, std::string& problem) {
   for (int i = 1; i < argc; ++i) {
     const std::string_view word = argv[i];  // NOLINT(*-pointer-arithmetic)
     const bool has_value = i + 1 < argc;
+    const NumberOption* number = nullptr;
+    for (const NumberOption& option : kNumbers) {
+      if (word == option.name) {
+        number = &option;
+      }
+    }
     if (word == "--trusted-network") {
       out.trusted_network = true;
-    } else if ((word == "--listen" || word == "--plugin" || word == "--max-sessions") &&
-               has_value) {
+    } else if ((word == "--listen" || word == "--plugin") && has_value) {
+      (word == "--listen" ? out.listen : out.plugin) = argv[++i];  // NOLINT(*-pointer-arithmetic)
+    } else if (number != nullptr && has_value) {
       const std::string value = argv[++i];  // NOLINT(*-pointer-arithmetic)
-      if (word == "--listen") {
-        out.listen = value;
-      } else if (word == "--plugin") {
-        out.plugin = value;
-      } else if (value.empty() || value.size() > 9 ||
-                 value.find_first_not_of("0123456789") != std::string::npos) {
-        problem = "--max-sessions must be a number";
+      if (value.empty() || value.size() > 15 ||
+          value.find_first_not_of("0123456789") != std::string::npos ||
+          std::stoull(value) < number->min) {
+        problem = std::string(number->name) + " must be a number of at least " +
+                  std::to_string(number->min);
         return false;
-      } else {
-        out.max_sessions = std::stoull(value);
       }
+      out.*(number->field) = std::stoull(value);
     } else {
       problem = "unknown or incomplete option '" + std::string(word) + "'";
       return false;
@@ -106,6 +147,8 @@ const char* ending(int code) noexcept {
       return "the engine shut it down";
     case pp::kExitHeartbeat:
       return "the engine missed its heartbeats";
+    case pp::kSessionIdle:
+      return "it was idle longer than --idle-timeout-ms";
     case pp::kExitHandshake:
       return "the handshake failed";
     case pp::kExitProtocol:
@@ -154,22 +197,42 @@ class Server {
     std::shared_ptr<std::atomic<bool>> done;
   };
 
+  // A session and its thread.
+  struct Slot {
+    std::uint64_t token = 0;
+    std::string peer;
+    std::shared_ptr<pp::RemoteSession> session;
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+  };
+
+  // Applies the per-host limits and loads the plugin; exit code 2 when either fails.
+  bool prepare();
   // Reads the Hello of an accepted connection (on its thread) and acts on it.
   void handle(platform::TcpStream stream);
   // With mutex_ held: starts a session (taking `channel`), sets `target` to the session a
-  // data connection belongs to, or says why the connection is refused.
+  // data connection belongs to or a control connection resumes (`resume`), or says why the
+  // connection is refused.
   Status dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& hello,
-                  const std::string& peer, std::shared_ptr<pp::RemoteSession>& target);
+                  const std::string& peer, std::shared_ptr<pp::RemoteSession>& target,
+                  bool& resume);
+  // With mutex_ held: the live session with `token`, or null.
+  Slot* find(std::uint64_t token);
   // Joins the Hello threads that finished (or, with `all`, every one).
   void join_hellos(bool all) noexcept;
-  // With mutex_ held: joins a session that ended (or, with `all`, ends and joins the current
+  // With mutex_ held: joins the sessions that ended (or, with `all`, ends and joins every
   // one).
   void reap(bool all) noexcept;
-  bool busy() const noexcept { return session_ != nullptr && !session_done_.load(); }
   static void refuse(pp::Channel& channel, const Status& why);
 
   const Arguments arguments_;
   BufferPool pool_;
+  // The plugin, loaded once for every session (a library serves one loader at a time).
+  NodeRegistry registry_;
+  std::unique_ptr<PluginLoader> loader_;
+  PluginInfo plugin_;
+  std::vector<std::string> host_limits_;
+  std::vector<std::string> host_limits_unsupported_;
   // Only the accept thread touches it.
   std::vector<PendingHello> hellos_;
   // Wakes the Hello timers when the host stops.
@@ -178,20 +241,43 @@ class Server {
   bool stopping_ = false;
   // Guards the session fields below.
   std::mutex mutex_;
-  // Shared with a data connection being attached outside of the lock.
-  std::shared_ptr<pp::RemoteSession> session_;
-  std::uint64_t session_token_ = 0;
-  std::string session_peer_;
-  std::thread session_thread_;
-  std::atomic<bool> session_done_{false};
+  std::vector<Slot> slots_;
+  std::uint64_t sessions_started_ = 0;
   std::uint64_t sessions_ended_ = 0;
 };
+
+bool Server::prepare() {
+  // Per host (every session shares the process): memory and CPU time.
+  if (arguments_.max_memory_bytes != 0 || arguments_.max_cpu_seconds != 0) {
+    platform::ProcessLimits limits;
+    limits.memory_bytes = arguments_.max_memory_bytes;
+    limits.cpu_time_ns = arguments_.max_cpu_seconds * 1'000'000'000ULL;
+    const platform::LimitReport report = platform::apply_limits_to_self(limits);
+    for (const std::string& line : report.applied) {
+      host_limits_.push_back(line + " (per host, all sessions)");
+    }
+    for (const std::string& line : report.unsupported) {
+      pp::say("limit not applied: " + line);
+      host_limits_unsupported_.push_back(line + " (per host)");
+    }
+  }
+  host_limits_.push_back("sessions: at most " + std::to_string(arguments_.max_concurrent) +
+                         " at once (per host)");
+  loader_ = std::make_unique<PluginLoader>(registry_);
+  Result<PluginInfo> loaded = loader_->load(arguments_.plugin);
+  if (!loaded.ok()) {
+    pp::say("cannot load plugin '" + arguments_.plugin + "': " + loaded.status().to_string());
+    return false;
+  }
+  plugin_ = std::move(loaded).value();
+  return true;
+}
 
 int Server::run() {
   std::string host;
   std::uint16_t port = 0;
-  Status valid = platform::split_endpoint(arguments_.listen, true, host, port);
-  if (valid.ok() && !arguments_.trusted_network && !platform::is_loopback_host(host)) {
+  Status valid = detail::split_endpoint(arguments_.listen, true, host, port);
+  if (valid.ok() && !arguments_.trusted_network && !detail::is_loopback_host(host)) {
     valid = Status(StatusCode::PermissionDenied,
                    "'" + arguments_.listen +
                        "' is not a loopback address: connections are not encrypted, so "
@@ -199,6 +285,9 @@ int Server::run() {
   }
   if (!valid.ok()) {
     pp::say(valid.to_string());
+    return pp::kExitProtocol;
+  }
+  if (!prepare()) {
     return pp::kExitProtocol;
   }
   Status started = platform::init_sockets();
@@ -299,15 +388,21 @@ void Server::handle(platform::TcpStream stream) {
   }
   // Socket writes happen without the lock: a peer that does not read holds only its thread.
   std::shared_ptr<pp::RemoteSession> target;
+  bool resume = false;
   Status refusal;
   {
     const std::scoped_lock lock(mutex_);
-    refusal = dispatch(channel, hello, peer, target);
+    refusal = dispatch(channel, hello, peer, target, resume);
   }
-  if (target != nullptr) {
+  if (target != nullptr && !resume) {
     refusal = target->attach(channel, hello);
+  } else if (target != nullptr) {
+    refusal = target->resume(channel, hello);
+    if (refusal.ok()) {
+      pp::say("session from " + peer + " is resuming");
+    }
   }
-  if (!refusal.ok()) {
+  if (!refusal.ok() && channel != nullptr) {
     pp::say("refused a " +
             std::string(hello.channel == pp::ChannelRole::Data ? "data" : "control") +
             " connection from " + peer + ": " + refusal.message());
@@ -315,37 +410,89 @@ void Server::handle(platform::TcpStream stream) {
   }
 }
 
+Server::Slot* Server::find(std::uint64_t token) {
+  for (Slot& slot : slots_) {
+    if (slot.token == token && !slot.done->load()) {
+      return &slot;
+    }
+  }
+  return nullptr;
+}
+
 Status Server::dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& hello,
-                        const std::string& peer, std::shared_ptr<pp::RemoteSession>& target) {
+                        const std::string& peer, std::shared_ptr<pp::RemoteSession>& target,
+                        bool& resume) {
   if (hello.channel == pp::ChannelRole::Data) {
-    if (!busy() || hello.session != session_token_) {
+    const Slot* slot = hello.session != 0 ? find(hello.session) : nullptr;
+    if (slot == nullptr) {
       return failed_precondition_error("no session with that token");
     }
-    target = session_;
+    target = slot->session;
     return {};
   }
   reap(false);
-  if (busy()) {
-    return {StatusCode::Unavailable, "the remote host serves another engine (" + session_peer_ +
-                                         "); it serves one session at a time"};
+  if (hello.session != 0) {
+    // The engine reconnects: the session resumes if it is still here. Otherwise (the host
+    // restarted, or the resume window passed) it gets a new session, with a new token.
+    // A session that ended (its thread may still be returning) is not resumed.
+    const Slot* slot = find(hello.session);
+    if (slot != nullptr && !slot->session->ended()) {
+      target = slot->session;
+      resume = true;
+      return {};
+    }
+  }
+  if (arguments_.max_sessions != 0 && sessions_started_ >= arguments_.max_sessions) {
+    return {StatusCode::Unavailable, "the remote host ends after its " +
+                                         std::to_string(arguments_.max_sessions) +
+                                         " session(s) (--max-sessions) and serves no new one"};
+  }
+  // Sessions that ended count no more, while their plugin code returns.
+  std::string peers;
+  std::size_t live = 0;
+  for (const Slot& slot : slots_) {
+    if (!slot.session->ended()) {
+      peers += (peers.empty() ? "" : ", ") + slot.peer;
+      ++live;
+    }
+  }
+  if (live >= arguments_.max_concurrent) {
+    return {StatusCode::Unavailable,
+            "the remote host serves at most " + std::to_string(arguments_.max_concurrent) +
+                " engine session(s) at once (--max-concurrent-sessions), all in use (" + peers +
+                ")"};
   }
   pp::RemoteSessionSetup setup;
-  setup.library = arguments_.plugin;
+  setup.registry = &registry_;
+  setup.plugin = plugin_;
   setup.session = new_token();
+  while (find(setup.session) != nullptr) {
+    setup.session = new_token();
+  }
   setup.attach_timeout_ns = kAttachTimeoutNs;
   setup.stuck_timeout_ns = kStuckTimeoutNs;
-  session_token_ = setup.session;
-  session_peer_ = peer;
-  session_done_.store(false);
-  session_ = std::make_shared<pp::RemoteSession>(std::move(setup));
+  setup.resume_window_ns = static_cast<std::int64_t>(arguments_.resume_window_ms) * 1'000'000;
+  setup.bandwidth_bytes_per_s = arguments_.bandwidth;
+  setup.max_call_ns = static_cast<std::int64_t>(arguments_.max_call_ms) * 1'000'000;
+  setup.idle_timeout_ns = static_cast<std::int64_t>(arguments_.idle_timeout_ms) * 1'000'000;
+  setup.host_limits = host_limits_;
+  setup.host_limits_unsupported = host_limits_unsupported_;
+  Slot slot;
+  slot.token = setup.session;
+  slot.peer = peer;
+  slot.session = std::make_shared<pp::RemoteSession>(std::move(setup));
+  slot.done = std::make_shared<std::atomic<bool>>(false);
+  ++sessions_started_;
   pp::say("session from " + peer + " started");
   // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
-  auto serve = [this, session = session_, peer, hello, control = std::move(channel)]() mutable {
+  auto serve = [session = slot.session, done = slot.done, peer, hello,
+                control = std::move(channel)]() mutable {
     const int code = session->run(std::move(control), hello);
     pp::say("session from " + peer + " ended: " + ending(code));
-    session_done_.store(true);
+    done->store(true);
   };
-  session_thread_ = std::thread(std::move(serve));
+  slot.thread = std::thread(std::move(serve));
+  slots_.push_back(std::move(slot));
   return {};
 }
 
@@ -361,16 +508,18 @@ void Server::join_hellos(bool all) noexcept {
 }
 
 void Server::reap(bool all) noexcept {
-  if (session_ == nullptr || (!all && !session_done_.load())) {
-    return;
+  for (auto it = slots_.begin(); it != slots_.end();) {
+    if (!all && !it->done->load()) {
+      ++it;
+      continue;
+    }
+    it->session->end();
+    if (it->thread.joinable()) {
+      it->thread.join();
+    }
+    it = slots_.erase(it);
+    ++sessions_ended_;
   }
-  session_->end();
-  if (session_thread_.joinable()) {
-    session_thread_.join();
-  }
-  session_.reset();
-  session_token_ = 0;
-  ++sessions_ended_;
 }
 
 }  // namespace

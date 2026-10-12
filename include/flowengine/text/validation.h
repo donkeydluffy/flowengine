@@ -28,12 +28,18 @@
 //   budgets              graph.matcher-budget, budget.queue-memory
 //   execution domains    domain.unknown, domain.invalid, domain.blocking-on-low-latency,
 //                        domain.dedicated-thread (info)
+//   process / remote     remote.endpoint (a remote peer's endpoint is malformed or listed
+//                        twice), remote.untrusted-endpoint (a non-loopback endpoint without
+//                        trustedNetwork: RemoteNodeLoader::connect() refuses it, FR-REMOTE-005),
+//                        remote.endpoint-undeclared (a node's type is served by a remote peer
+//                        the given deployment does not list in remotePeers)
 //   phase bindings       plan.graph-ref, plan.phase, plan.binding, plan.unfed-input (warning),
 //                        plan.unused-graph (warning; such a graph is only checked to build),
 //                        runconfig.unknown-phase, runconfig.unknown-input,
 //                        runconfig.bound-input
-// Cross-process / remote bandwidth and serialization boundaries do not exist in this
-// release (every node runs in-process); the compile report states so.
+// Process, network, serialization and trust boundaries come from who serves each node type
+// (NodeRegistry::origin(): a dynamic plugin, a plugin host process, a remote host); the
+// compile report lists them with the edges that cross them and the expected bandwidth.
 #pragma once
 
 #include <cstddef>
@@ -134,11 +140,36 @@ struct ReportPlacement {
 struct ReportCopy {
   // "fan-out" (shared, zero copy; a writing consumer copies on write), "spill" (serialized
   // to disk and copied back), "coalesce" (the merge function may copy), "memory-domain"
-  // (a transition between memory domains).
+  // (a transition between memory domains), "serialization" (packets cross a process or
+  // remote boundary: header and metadata serialized, payloads copied, CopyReason::Ipc).
   std::string kind;
   // Edge ID or "<node>.<port>".
   std::string where;
   std::string detail;
+};
+
+// A node whose code runs behind a boundary (FR-GRAPH-004, FR-GRAPH-012, FR-PLUGIN-003).
+struct ReportBoundary {
+  std::string node;
+  std::string type;
+  // Who serves the type (never InProcess here).
+  NodeHosting hosting = NodeHosting::Plugin;
+  // The plugin library, or the remote endpoint ("10.0.0.5:7000").
+  std::string location;
+  // The boundaries crossed, of "process", "network", "serialization", "trust": a plugin is
+  // only a trust boundary; a plugin host adds process and serialization; a remote host adds
+  // the network.
+  std::vector<std::string> crosses;
+  // RemoteHost: "loopback" or "trusted network" (the endpoint was declared trusted).
+  std::string network;
+  // Process and remote hosts: the edge IDs and graph ports ("input:<name>", "output:<name>")
+  // whose packets cross into or out of the node, serialized and copied each way.
+  std::vector<std::string> crossings;
+  // Process and remote hosts: expected payload bytes per second each way, from a declared
+  // rate (the deployment's maxBandwidthBytesPerS for the peer); 0 = unknown.
+  std::uint64_t bandwidth_bytes_per_s = 0;
+  // The rate's source, or why it is unknown.
+  std::string bandwidth;
 };
 
 struct ReportBottleneck {
@@ -161,9 +192,9 @@ struct GraphReport {
   std::vector<PhaseKind> phases;
   std::size_t nodes = 0;
   std::size_t edges = 0;
-  // Execution boundaries: process / remote boundaries (none in this release: every node
-  // runs in the engine's process) and the placement of every node.
-  std::vector<std::string> process_boundaries;
+  // Execution boundaries: the nodes served by a plugin, a plugin host or a remote host
+  // (none when every node runs in the engine's process), and the placement of every node.
+  std::vector<ReportBoundary> boundaries;
   std::vector<ReportPlacement> placements;
   std::vector<ReportCopy> copies;
   // Queue budget: sums over every edge (graph input/output edges included) of

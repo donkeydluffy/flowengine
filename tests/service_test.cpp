@@ -22,6 +22,7 @@
 
 #include "control_support.h"
 #include "doctest/doctest.h"
+#include "internal/endpoint.h"
 #include "platform/socket.h"
 #include "service/http.h"
 
@@ -417,12 +418,17 @@ TEST_CASE("Only loopback addresses are served unless remote access is allowed") 
   options.port = 0;
   CHECK(fe::service::Service::start(*plane, options).status().code() ==
         fe::StatusCode::InvalidArgument);
-  CHECK(fe::platform::is_loopback_host("127.0.0.1"));
-  CHECK(fe::platform::is_loopback_host("127.8.9.10"));
-  CHECK(fe::platform::is_loopback_host("::1"));
-  CHECK(fe::platform::is_loopback_host("localhost"));
-  CHECK_FALSE(fe::platform::is_loopback_host("10.0.0.1"));
-  CHECK_FALSE(fe::platform::is_loopback_host("0.0.0.0"));
+  CHECK(fe::detail::is_loopback_host("127.0.0.1"));
+  CHECK(fe::detail::is_loopback_host("127.8.9.10"));
+  CHECK(fe::detail::is_loopback_host("::1"));
+  CHECK(fe::detail::is_loopback_host("localhost"));
+  CHECK_FALSE(fe::detail::is_loopback_host("10.0.0.1"));
+  CHECK_FALSE(fe::detail::is_loopback_host("0.0.0.0"));
+  for (const char* other :
+       {"127.0.0.1.", "127.0.0", "127.00.0.1", "127.0.0.256", "127.a.0.1", "gpu-host", "::2", ""}) {
+    CAPTURE(other);
+    CHECK_FALSE(fe::detail::is_loopback_host(other));
+  }
   options.max_connections = 0;
   options.host = "127.0.0.1";
   CHECK(fe::service::Service::start(*plane, options).status().code() ==

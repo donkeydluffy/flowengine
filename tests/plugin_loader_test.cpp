@@ -121,13 +121,20 @@ TEST_CASE("A plugin loads, registers its node types like local ones and unloads"
   CHECK(info.abi_version == fe::kPluginAbiVersion);
   CHECK(std::filesystem::path(info.path).is_absolute());
   CHECK(info.sha256.empty());  // no allowlist configured
-  CHECK(info.node_types ==
-        std::vector<std::string>{"fe.test.forward", "fe.test.hold", "fe.test.annotate",
-                                 "fe.test.produce", "fe.test.counter", "fe.test.throw",
-                                 "fe.test.join", "fe.test.stash", "fe.test.slow"});
+  CHECK(info.node_types == std::vector<std::string>{"fe.test.forward", "fe.test.hold",
+                                                    "fe.test.annotate", "fe.test.produce",
+                                                    "fe.test.counter", "fe.test.throw",
+                                                    "fe.test.join", "fe.test.stash", "fe.test.slow",
+                                                    "fe.test.slow-idempotent"});
   REQUIRE(loader.plugins().size() == 1);
 
   check_descriptors(registry);
+  // In the engine's process, behind a trust boundary (FR-PLUGIN-003).
+  const fe::Result<fe::NodeOrigin> origin = registry.origin("fe.test.forward");
+  REQUIRE(origin.ok());
+  CHECK(origin->hosting == fe::NodeHosting::Plugin);
+  CHECK(origin->location == info.path);
+  CHECK(fe::node_hosting_name(origin->hosting) == "plugin");
 
   // The same name cannot be loaded twice.
   CHECK(loader.load(FE_TEST_PLUGIN_PATH).status().code() == fe::StatusCode::AlreadyExists);

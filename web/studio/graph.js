@@ -1,6 +1,10 @@
 /* FlowEngine Web Studio: the graph canvas (FR-WEB-020..022, FR-WEB-050). Layered layout,
    collapsible groups, search, and virtualized rendering: only nodes and edges that intersect
-   the viewport are in the DOM, and below 50% zoom nodes are drawn without text or ports. */
+   the viewport are in the DOM, and below 50% zoom nodes are drawn without text or ports.
+   Process, network, serialization and trust boundaries (FR-PLUGIN-003) come from the compile
+   report (documents.report): nodes served by a plugin, a plugin host or a remote host carry a
+   tag and an outline, and edges that cross into or out of them are drawn as IPC or network
+   edges with a serialization glyph. */
 'use strict';
 
 (function (root) {
@@ -27,6 +31,25 @@
     const outs = outputs.map((p, i) => ({ id: p, y: HH + 4 + i * PR + PR / 2 }));
     const h = Math.max(y, HH + 4 + outputs.length * PR) + 8;
     return { h: Math.max(h, HH + 20), ins, outs, groups };
+  }
+
+  // Boundaries of the compile report (ReportBoundary).
+  const HOSTING_ZH = { remote: '远程节点', process: '进程插件', plugin: '动态库插件' };
+  const CROSS_ZH = { process: '进程', network: '网络', serialization: '序列化', trust: '信任' };
+  const baseName = path => String(path || '').split(/[\\/]/).pop();
+  // Short tag text: where the node's code runs.
+  function boundaryTag(b) {
+    if (b.hosting === 'remote') return `远程 · ${b.location}`;
+    if (b.hosting === 'process') return `进程 · ${baseName(b.location)}`;
+    return '插件 · 进程内';
+  }
+  // Full description: who serves the node, the boundaries it crosses, the network and rate.
+  function boundaryText(b) {
+    const parts = [`${HOSTING_ZH[b.hosting] || b.hosting}：${b.location}`,
+      `跨越：${(b.crosses || []).map(c => CROSS_ZH[c] || c).join('、')}边界`];
+    if (b.network) parts.push(`网络：${b.network === 'loopback' ? '回环' : '可信网络'}`);
+    if (b.bandwidth) parts.push(`带宽：${b.bandwidth}`);
+    return parts.join('\n');
   }
 
   const STATE_COLOR = { Running: 'var(--good)', Starting: 'var(--good)', Completed: 'var(--good)', Failed: 'var(--crit)', Aborted: 'var(--crit)', Paused: 'var(--warn)', Pausing: 'var(--warn)', Draining: 'var(--warn)', Stopping: 'var(--warn)' };
@@ -56,6 +79,8 @@
       this.edgeEls = new Map();
       this.contentVer = 0;
       this.metrics = null;
+      this.boundaries = new Map();
+      this.crossing = new Map();
       this.search = '';
       this.sel = null;
       this.readonly = true;
@@ -112,6 +137,20 @@
       this.render();
     }
     setMetrics(m) { this.metrics = m; this.contentVer++; this.render(); }
+    // The boundaries of a compile report's graph (null: none known): node id -> boundary,
+    // and edge key -> the boundary it crosses (a remote one wins).
+    setBoundaries(list) {
+      this.boundaries = new Map((list || []).map(b => [b.node, b]));
+      this.crossing = new Map();
+      for (const b of list || []) {
+        for (const k of b.crossings || []) {
+          const prev = this.crossing.get(k);
+          if (!prev || b.hosting === 'remote') this.crossing.set(k, b);
+        }
+      }
+      this.contentVer++;
+      this.render();
+    }
     setSearch(q) { this.search = q.trim().toLowerCase(); this.contentVer++; this.render(); }
     setSelected(sel) { this.sel = sel; this.contentVer++; this.render(); }
     toggleGroup(g, open) {
@@ -294,6 +333,8 @@
       const g = s('g', { class: cls, 'data-id': n.id });
       const m = n.group ? null : this.nodeMetrics(n.id);
       const st = this.metrics && this.metrics.state;
+      const b = n.group ? null : this.boundaries.get(n.id);
+      if (b) g.classList.add('bnd', `bnd-${b.hosting}`);
       if (this.lod) {
         g.append(s('rect', { class: 'nbody', width: NW, height: sh.h, rx: 6 }));
         if (m) g.append(s('rect', { class: 'stbar', width: NW, height: 6, style: { fill: m.errors ? 'var(--crit)' : STATE_COLOR[st] || 'var(--ink-3)' } }));
@@ -326,6 +367,12 @@
         const txt = `p95 ${C.fmtNs(m.p95Ns)} · ${C.fmtRate(m.activationsRate)}${m.errors ? ` · ${m.errors} 错误` : ''}`;
         g.append(s('text', { class: `metric${m.errors ? ' w' : ''}`, x: NW - 10, y: sh.h - 6, 'text-anchor': 'end' }, txt));
       }
+      if (b) {
+        const text = boundaryTag(b);
+        const w = Math.min(NW, text.length * 6.2 + 12);
+        g.append(s('g', { class: 'btag', transform: 'translate(0 -18)' },
+          s('title', null, boundaryText(b)), s('rect', { width: w, height: 14, rx: 3 }), s('text', { x: 6, y: 10.5 }, text)));
+      }
       if (type === undefined) g.classList.add('unknown');
       return g;
     }
@@ -342,11 +389,22 @@
         const fp = ft && ft.outputs.find(p => p.id === e.fromPort), tp = tt && tt.inputs.find(p => p.id === e.toPort);
         if (fp && tp && fp.memoryDomain !== tp.memoryDomain) conv = `${fp.memoryDomain}→${tp.memoryDomain}`;
       }
+      // Packets crossing a process or network boundary are serialized and copied.
+      const cross = e.edge ? this.crossing.get(e.key) : null;
+      const kind = cross ? (cross.hosting === 'remote' ? 'net' : 'ipc') : '';
       const g = s('g', { class: `edge${dim ? ' dimmed' : ''}`, 'data-edge': e.key });
-      g.append(s('path', { class: `e${sel ? ' sel' : ''}${bp ? ' bp' : ''}${e.edge ? '' : ' agg'}` }));
+      g.append(s('path', { class: `e${sel ? ' sel' : ''}${bp ? ' bp' : ''}${e.edge ? '' : ' agg'}${kind ? ' ' + kind : ''}` }));
       if (!this.lod) {
         g.append(s('path', { class: 'ehit', 'data-edge': e.key }));
-        if (em) {
+        if (cross && !em) {
+          const text = kind === 'net' ? '网络 · 序列化' : 'IPC · 序列化';
+          const w = text.length * 9 + 26;
+          g.append(s('g', { class: `elab xb ${kind}` }, s('title', null, boundaryText(cross)),
+            s('rect', { x: -w / 2, y: -8, width: w, height: 16, rx: 3 }),
+            s('rect', { class: 'glyph', x: -w / 2 + 5, y: -5, width: 10, height: 10, rx: 2 }),
+            s('text', { class: 'glyph-t', x: -w / 2 + 10, y: 3, 'text-anchor': 'middle' }, 'S'),
+            s('text', { x: 8, y: 3.5, 'text-anchor': 'middle' }, text)));
+        } else if (em) {
           const text = `${C.fmtRate(em.pushedRate)} · 队列 ${em.depth}/${em.maxPackets}${em.droppedRate > 0 ? ` · 丢弃 ${C.fmtRate(em.droppedRate)}` : ''}`;
           const w = text.length * 5.6 + 12;
           g.append(s('g', { class: `elab${bp ? ' bp' : ''}` }, s('rect', { x: -w / 2, y: -8, width: w, height: 16, rx: 3 }), s('text', { x: 0, y: 3.5, 'text-anchor': 'middle' }, text)));
@@ -442,5 +500,19 @@
     }
   }
 
-  root.FEGraph = { GraphCanvas, shapeOf, NW };
+  // The boundary legend shown on the canvas when the graph has boundaries.
+  function legend() {
+    const { h } = root.FEDom;
+    const line = cls => s('svg', { viewBox: '0 0 28 10' }, s('path', { class: `e ${cls}`, d: 'M1 5H27' }));
+    const box = cls => s('svg', { viewBox: '0 0 28 10' }, s('rect', { class: `nb ${cls}`, x: 2, y: 1, width: 24, height: 8, rx: 2 }));
+    return h('div', { class: 'legend', 'aria-label': '边界图例' },
+      h('span', null, line(''), '进程内 · 零拷贝'),
+      h('span', null, line('ipc'), 'IPC · 序列化'),
+      h('span', null, line('net'), '网络 · 序列化'),
+      h('span', null, box('remote'), '远程节点'),
+      h('span', null, box('process'), '进程插件'),
+      h('span', null, box('plugin'), '动态库插件（信任边界）'));
+  }
+
+  root.FEGraph = { GraphCanvas, shapeOf, NW, boundaryTag, boundaryText, legend, HOSTING_ZH, CROSS_ZH };
 })(window);

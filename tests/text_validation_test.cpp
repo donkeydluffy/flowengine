@@ -2,6 +2,7 @@
 // diff (FR-GRAPH-006).
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -509,7 +510,7 @@ TEST_CASE("the compile report covers boundaries, copies, budgets, bottlenecks an
   const fe::text::GraphReport& g = report.graphs[0];
   CHECK(g.nodes == 7);
   CHECK(g.edges == 6);
-  CHECK(g.process_boundaries.empty());
+  CHECK(g.boundaries.empty());
   const auto placed = [&g](const std::string& node) {
     return std::find_if(g.placements.begin(), g.placements.end(),
                         [&node](const fe::text::ReportPlacement& p) { return p.node == node; });
@@ -724,4 +725,117 @@ TEST_CASE("an invalid domain named default replaces the built-in one") {
   expect(report, "domain.invalid", "$.executionDomains[0]", Severity::Error, "deployment");
   CHECK(std::count_if(report.diagnostics.begin(), report.diagnostics.end(),
                       [](const Diagnostic& d) { return d.code == "domain.invalid"; }) == 1);
+}
+
+TEST_CASE("process and remote boundaries: validation and the compile report") {
+  Fixture f;
+  const auto add = [&f](const char* type, fe::NodeOrigin origin) {
+    REQUIRE(f.registry
+                .register_node(
+                    describe(type, {"in"}, {"out"}), [] { return std::unique_ptr<fe::Node>(); },
+                    std::move(origin))
+                .ok());
+  };
+  add("t.remote", {fe::NodeHosting::RemoteHost, "10.0.0.5:7000", true});
+  add("t.hosted", {fe::NodeHosting::ProcessHost, "/opt/acme/libacme.so", false});
+  add("t.plugin", {fe::NodeHosting::Plugin, "/opt/acme/libplugin.so", false});
+  const std::string text = graph_doc(
+      R"({"id": "a", "type": "t.source"}, {"id": "r", "type": "t.remote"},
+         {"id": "h", "type": "t.hosted"}, {"id": "g", "type": "t.plugin"},
+         {"id": "s", "type": "t.sink"})",
+      R"({"from": "a.out", "to": "r.in"}, {"from": "r.out", "to": "h.in"},
+         {"from": "h.out", "to": "g.in"}, {"from": "g.out", "to": "s.in"})");
+
+  SUBCASE("the report lists every boundary, its crossings and the expected bandwidth") {
+    const fe::text::CompileReport report = fe::text::compile_report(text, f.options);
+    INFO(fe::text::format_diagnostics(report.validation));
+    REQUIRE(report.validation.ok());
+    const fe::text::GraphReport& g = report.graphs.at(0);
+    REQUIRE(g.boundaries.size() == 3);
+    const fe::text::ReportBoundary& remote = g.boundaries[0];
+    CHECK(remote.node == "r");
+    CHECK(remote.hosting == fe::NodeHosting::RemoteHost);
+    CHECK(remote.location == "10.0.0.5:7000");
+    CHECK(remote.network == "trusted network");
+    CHECK(remote.crosses ==
+          std::vector<std::string>{"process", "network", "serialization", "trust"});
+    CHECK(remote.crossings == std::vector<std::string>{"a.out->r.in", "r.out->h.in"});
+    CHECK(remote.bandwidth_bytes_per_s == 0);
+    CHECK(remote.bandwidth.find("unknown") == 0);
+    const fe::text::ReportBoundary& hosted = g.boundaries[1];
+    CHECK(hosted.hosting == fe::NodeHosting::ProcessHost);
+    CHECK(hosted.crosses == std::vector<std::string>{"process", "serialization", "trust"});
+    CHECK(hosted.network.empty());
+    const fe::text::ReportBoundary& plugin = g.boundaries[2];
+    CHECK(plugin.hosting == fe::NodeHosting::Plugin);
+    CHECK(plugin.crosses == std::vector<std::string>{"trust"});
+    CHECK(plugin.crossings.empty());
+    // Every crossing of a process or remote boundary is a serialization point.
+    const auto serialized = [&g](const std::string& where) {
+      return std::count_if(g.copies.begin(), g.copies.end(), [&](const fe::text::ReportCopy& c) {
+        return c.kind == "serialization" && c.where == where;
+      });
+    };
+    CHECK(serialized("a.out->r.in") == 1);
+    CHECK(serialized("r.out->h.in") == 2);  // leaves the remote host, enters the plugin host
+    CHECK(serialized("g.out->s.in") == 0);
+
+    const std::string rendered = fe::text::format_report(report);
+    CHECK(rendered.find("r (t.remote) remote 10.0.0.5:7000 [trusted network]: process, network, "
+                        "serialization, trust; crossed by a.out->r.in, r.out->h.in") !=
+          std::string::npos);
+    CHECK(rendered.find("remote bandwidth:\n    r at 10.0.0.5:7000: unknown") != std::string::npos);
+    const fe::text::JsonValue json = fe::text::report_to_json(report);
+    const fe::text::JsonValue& graph = json.find("graphs")->items()[0];
+    CHECK(graph.find("boundaries")->size() == 3);
+    CHECK(graph.find("boundaries")->items()[0].find("hosting")->as_string() == "remote");
+    CHECK(graph.find("remoteBandwidth")->size() == 1);
+  }
+
+  SUBCASE("a remote node needs its peer in the deployment") {
+    fe::text::DeploymentDocument deployment;
+    f.options.deployment = &deployment;
+    fe::text::ValidationReport report = f.validate(text);
+    const Diagnostic* undeclared = find(report, "remote.endpoint-undeclared");
+    REQUIRE(undeclared != nullptr);
+    CHECK(undeclared->path == "$.nodes[1].type");
+    CHECK(undeclared->message.find("remote peer '10.0.0.5:7000'") != std::string::npos);
+
+    // Declared but not trusted: connecting would refuse a non-loopback endpoint.
+    fe::text::RemotePeerSpec peer;
+    peer.endpoint = "10.0.0.5:7000";
+    deployment.remote_peers.push_back(peer);
+    report = f.validate(text);
+    CHECK(find(report, "remote.endpoint-undeclared") == nullptr);
+    const Diagnostic* untrusted = find(report, "remote.untrusted-endpoint");
+    REQUIRE(untrusted != nullptr);
+    CHECK(untrusted->document == "deployment");
+    CHECK(untrusted->path == "$.remotePeers[0].endpoint");
+
+    // Trusted, with a declared rate: valid, and the report uses the rate.
+    deployment.remote_peers[0].trusted_network = true;
+    deployment.remote_peers[0].max_bandwidth_bytes_per_s = 1'000'000;
+    report = f.validate(text);
+    INFO(fe::text::format_diagnostics(report));
+    CHECK(report.ok());
+    const fe::text::CompileReport compiled = fe::text::compile_report(text, f.options);
+    REQUIRE(compiled.graphs.size() == 1);
+    CHECK(compiled.graphs[0].boundaries[0].bandwidth_bytes_per_s == 1'000'000);
+    CHECK(compiled.graphs[0].boundaries[0].bandwidth.find("at most 1000000 bytes/s") == 0);
+  }
+
+  SUBCASE("a deployment's peers: endpoints, duplicates and the loopback rule") {
+    const fe::text::ValidationReport report = f.validate(
+        R"({"schemaVersion": 1, "kind": "flowengine.deployment", "remotePeers": [
+             {"endpoint": "10.0.0.5"}, {"endpoint": "127.0.0.1:7000"},
+             {"endpoint": "127.0.0.1:7000"}, {"endpoint": "gpu-host:7000"},
+             {"endpoint": "[::1]:7001"}]})");
+    std::vector<std::string> found;
+    for (const Diagnostic& d : report.diagnostics) {
+      found.push_back(d.code + " " + d.path);
+    }
+    CHECK(found == std::vector<std::string>{"remote.endpoint $.remotePeers[0].endpoint",
+                                            "remote.endpoint $.remotePeers[2].endpoint",
+                                            "remote.untrusted-endpoint $.remotePeers[3].endpoint"});
+  }
 }

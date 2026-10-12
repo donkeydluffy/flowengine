@@ -1,6 +1,7 @@
-/* FlowEngine Web Studio: editors. Graph editor with Input Groups and monitoring
-   (FR-WEB-020..023, 050, 051), Run Plan editor (FR-WEB-010..012), Deployment Profile and
-   CPU views (FR-WEB-030..032, 052). Edits change a working copy; "保存草稿" stores it with
+/* FlowEngine Web Studio: editors. Graph editor with Input Groups, monitoring and process,
+   network, serialization and trust boundaries from the compile report (FR-WEB-020..023, 050,
+   051, FR-PLUGIN-003), Run Plan editor (FR-WEB-010..012), Deployment Profile and CPU views
+   (FR-WEB-030..032, 052). Edits change a working copy; "保存草稿" stores it with
    documents.put, "校验" validates the stored draft. */
 'use strict';
 
@@ -122,7 +123,8 @@
     }
     const info = docInfo('graph', name);
     const loaded = await loadDoc('graph', name, S.query.rev ? Number(S.query.rev) : 0);
-    const ed = { name, doc: loaded.doc, rev: loaded.rev, dirty: false, diag: null, sel: null, mode: S.query.dep ? 'monitor' : 'edit', dep: S.query.dep ? Number(S.query.dep) : null };
+    const ed = { name, doc: loaded.doc, rev: loaded.rev, dirty: false, diag: null, sel: null, mode: S.query.dep ? 'monitor' : 'edit', dep: S.query.dep ? Number(S.query.dep) : null,
+      report: null, profile: '' };
     ed.doc.nodes = ed.doc.nodes || [];
     ed.doc.edges = ed.doc.edges || [];
     const readonly = () => !!loaded.readonly || !can('publish') || ed.mode !== 'edit';
@@ -162,11 +164,35 @@
         btn('', { icon: 'expand', cls: 'sm icon', title: '展开全部分组', on: () => { canvas.collapseAll(false); drawLib(); } }))),
     vstat, mini);
     mini.append(canvas.mini);
+    const legend = root.FEGraph.legend();
+    legend.hidden = true;
+    cv.append(legend);
     search.addEventListener('input', () => canvas.setSearch(search.value));
     search.addEventListener('keydown', e => { if (e.key === 'Enter' && !canvas.focusSearch()) toast('没有匹配的节点', 'warn'); });
 
     const monitor = new Monitor(m => { canvas.setMetrics(m); if (ed.sel && ed.mode === 'monitor') drawInspector(true); });
     App.onLeave = () => { monitor.stop(); document.removeEventListener('keydown', onKey); App.canvas = null; };
+
+    // The compile report of the stored document (FR-PLUGIN-003, FR-GRAPH-012): its execution
+    // boundaries are drawn on the canvas. A read-only revision reports itself; otherwise the
+    // saved draft, else the current revision. `profile` adds its declared bandwidth.
+    async function loadReport() {
+      const now = docInfo('graph', name);
+      const revision = loaded.readonly ? loaded.rev : now && now.hasDraft ? 'draft' : now && now.current ? 0 : null;
+      let graph = null;
+      if (revision !== null) {
+        try {
+          const args = { kind: 'graph', name, revision };
+          if (ed.profile) args.profile = ed.profile;
+          ed.report = await call('documents.report', args, null);
+          graph = ed.report.graphs && ed.report.graphs[0];
+        } catch (_) { ed.report = null; }  // An unreadable report draws no boundaries.
+      }
+      canvas.setBoundaries(graph ? graph.boundaries : null);
+      legend.hidden = !(graph && graph.boundaries.length);
+      if (!ed.sel || ed.sel.kind !== 'group') drawInspector();
+    }
+    const boundaryOf = id => canvas.boundaries.get(id) || null;
 
     function changed(structure) {
       ed.dirty = true;
@@ -238,11 +264,13 @@
           await App.saveDraft('graph', name, () => ed.doc);
           ed.dirty = false;
           drawBar();
+          loadReport();
         } }),
         btn('校验', { on: async () => {
           if (ed.dirty) toast('校验的是已保存的草稿；先保存草稿以校验当前修改', 'warn');
           ed.diag = await App.validate('graph', name);
           drawDrawer('diag');
+          loadReport();
         } }),
         btn('发布…', { cls: 'primary', icon: 'pub', on: () => go('publish', name) }));
       canvas.readonly = readonly();
@@ -316,8 +344,28 @@
           kv([['版本', loaded.readonly ? `r${loaded.rev}（只读）` : info && info.hasDraft ? '草稿' : info && info.current ? `基于 r${info.current} 的工作副本` : '新文档'],
             ['当前发布', info && info.current ? `r${info.current}` : '—'], ['输入绑定', String((ed.doc.inputs || []).length)], ['图输出', String((ed.doc.outputs || []).length)]]),
           ed.mode === 'monitor' ? monitorSummary() : h('p', { class: 'muted' }, '选择节点查看参数与 Input Group；选择边查看队列策略。'),
+          boundariesBlock(),
           h('div', { class: 'sub blk' }, h('div', { class: 'h' }, h('h3', null, '图输出'), h('span', { class: 'grow' })),
             (ed.doc.outputs || []).length ? h('div', { class: 'chips' }, ed.doc.outputs.map(o => h('span', { class: 'chip mono' }, `${o.name} ← ${o.from}`))) : h('p', { class: 'muted' }, '无')))];
+    }
+    // Execution boundaries and remote bandwidth of the compile report (FR-PLUGIN-003).
+    function boundariesBlock() {
+      const graph = ed.report && ed.report.graphs ? ed.report.graphs[0] : null;
+      const profiles = docsOf('deployment').filter(d => d.current).map(d => [d.name, d.name]);
+      const prof = select([['', '不带 Profile'], ...profiles], ed.profile, { 'aria-label': '计算带宽所用的 Deployment Profile', class: 'inp bare-sel' });
+      prof.addEventListener('change', () => { ed.profile = prof.value; loadReport(); });
+      const list = graph ? graph.boundaries : [];
+      const G = root.FEGraph;
+      return h('div', { class: 'sub blk bnds' }, h('div', { class: 'h' }, h('h3', null, '执行边界'), h('span', { class: 'grow' }), profiles.length ? prof : null),
+        !ed.report ? h('p', { class: 'muted' }, '保存草稿或发布后显示编译报告中的进程、网络、序列化与信任边界。')
+          : !graph ? h('p', { class: 'muted' }, '文档未通过校验，编译报告为空；先运行「校验」。')
+            : !list.length ? h('p', { class: 'muted' }, '无：每个节点都在引擎进程内运行（零拷贝）。')
+              : list.map(b => h('div', { class: 'bnd-row', onclick: () => { canvas.center(b.node); canvas.cb.select({ kind: 'node', id: b.node }); } },
+                h('div', { class: 'top1' }, h('span', { class: 'mono' }, b.node), h('span', { class: 'chip' }, G.HOSTING_ZH[b.hosting] || b.hosting), h('span', { class: 'grow' }),
+                  h('span', { class: 'muted mono' }, (b.crosses || []).map(c => G.CROSS_ZH[c] || c).join(' · '))),
+                h('div', { class: 'd mono' }, b.location),
+                b.hosting !== 'plugin' ? h('div', { class: 'd' }, `带宽：${b.bandwidth}`) : null)),
+        h('p', { class: 'muted note' }, '基于已保存的版本；未保存的修改不在报告中。'));
     }
     function monitorSummary() {
       const m = monitor.data;
@@ -409,9 +457,17 @@
       });
     }
     function deployTab(node) {
+      const b = boundaryOf(node.id);
+      const G = root.FEGraph;
+      const where = b ? kv([['实现形态', `${G.HOSTING_ZH[b.hosting] || b.hosting} · ${b.location}`],
+        ['信任级别', b.hosting === 'plugin' ? '进程内 · 动态库（信任边界）' : b.hosting === 'remote' ? `隔离 · 远程（${b.network === 'loopback' ? '回环' : '可信网络'}）` : '隔离 · 进程'],
+        ['跨越边界', (b.crosses || []).map(c => G.CROSS_ZH[c] || c).join('、')],
+        ['序列化边', (b.crossings || []).length ? h('span', { class: 'mono' }, b.crossings.join(', ')) : '—'],
+        ['带宽', b.bandwidth]])
+        : kv([['实现形态', ed.report ? '主进程 · 本地类型' : '—（保存后由编译报告给出）'], ['信任级别', ed.report ? '高信任 · 进程内' : '—']]);
       const domains = S.info.domains.map(d => d.name);
       const dom = selIn(node, 'domain', domains, () => { ed.dirty = true; drawBar(); canvas.rebuild(); }, 'default');
-      return [h('div', { class: 'fields' },
+      return [where, h('div', { class: 'fields' },
         h('label', { class: 'field full' }, h('span', { class: 'lbl' }, 'Execution Domain'), dom),
         h('label', { class: 'field' }, h('span', { class: 'lbl' }, '优先级'), numIn(node, 'priority', () => { ed.dirty = true; drawBar(); })),
         h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'Activation 超时 ns'), numIn(node, 'activationTimeoutNs', () => { ed.dirty = true; drawBar(); })),
@@ -491,7 +547,11 @@
       e.options = e.options || {};
       const commit = () => { if (!Object.keys(e.options).length) delete e.options; ed.dirty = true; drawBar(); e.options = e.options || {}; };
       const body = h('div', { class: 'ibody' },
-        kv([['从', h('span', { class: 'mono' }, e.from)], ['到', h('span', { class: 'mono' }, e.to)], ['边界', '进程内 · 零拷贝']]),
+        kv([['从', h('span', { class: 'mono' }, e.from)], ['到', h('span', { class: 'mono' }, e.to)], ['边界', (() => {
+          const cross = canvas.crossing.get(key);
+          if (!cross) return ed.report ? '进程内 · 零拷贝' : '—（保存后由编译报告给出）';
+          return `${cross.hosting === 'remote' ? `网络 · ${cross.location}` : `IPC · ${cross.location}`} · 序列化并复制 Payload`;
+        })()]]),
         m ? h('div', { class: 'mstats' }, [['速率', C.fmtRate(m.pushedRate)], ['队列', `${m.depth}/${m.maxPackets}`], ['峰值', String(m.peakDepth)],
           ['丢弃/s', C.fmtRate(m.droppedRate)], ['Spill', String(m.spilled)], ['背压', `${(m.backpressureRate / 1e7).toFixed(1)}%`]].map(([k, v]) => h('div', null, h('b', null, v), h('span', null, k)))) : null,
         h('div', { class: 'fields' },
@@ -535,6 +595,7 @@
     canvas.setSearch(search.value);
     drawBar(); drawLib(); drawInspector(); drawDrawer();
     requestAnimationFrame(() => canvas.fit());
+    loadReport();
     if (ed.mode === 'monitor') monitor.watch(ed.dep);
   };
 

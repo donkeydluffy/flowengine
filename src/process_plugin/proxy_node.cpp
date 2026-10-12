@@ -310,11 +310,24 @@ class ProxyNode final : public Node {
     if (generation_.load() == connection->generation()) {
       return connection;
     }
+    // A remote peer's Continue policy (Restart here) drops lost activations; it never lets a
+    // stateful node go on without its state.
     if (generation_.load() != 0 && started_ && !restart &&
-        plugin_->options().on_failure != PluginFailurePolicy::Restart) {
-      return Status(StatusCode::Unavailable,
-                    "the " + plugin_->noun() + " of node '" + config_.instance_id +
-                        "' was restarted during the run; the node's state is gone");
+        (plugin_->remote().remote ||
+         plugin_->options().on_failure != PluginFailurePolicy::Restart)) {
+      // A remote peer's new session (FR-REMOTE-003): a Stateless node has nothing to lose
+      // and goes on with a new instance.
+      if (!plugin_->remote().remote) {
+        return Status(StatusCode::Unavailable,
+                      "the " + plugin_->noun() + " of node '" + config_.instance_id +
+                          "' was restarted during the run; the node's state is gone");
+      }
+      if (type_->descriptor.state != StateKind::Stateless) {
+        return Status(StatusCode::Unavailable,
+                      plugin_->noun() + " '" + plugin_->library() +
+                          "' came back with a new session during the run; the state of node '" +
+                          config_.instance_id + "' is gone");
+      }
     }
     FE_RETURN_IF_ERROR(rematerialize(connection));
     return connection;
@@ -384,17 +397,93 @@ class ProxyNode final : public Node {
       bytes += view.length();
     }
     FE_RETURN_IF_ERROR((*connection)->check_size(request));
-    acquire(bytes, **connection);
-    (*connection)->acquire(bytes);
-    const Answer answer =
-        call(**connection, request, &ctx,
-             [&ctx](LogLevel level, std::string_view message) { ctx.log(level, message); });
-    (*connection)->release(bytes);
-    release(bytes);
-    if (answer.lost) {
-      return host_lost(ctx, answer.status, true);
+    // An activation lost with a remote session may be resent once the session is back
+    // (FR-REMOTE-004); `resent` counts the resends.
+    for (std::uint32_t resent = 0;; ++resent) {
+      const Answer answer = send_activation(**connection, request, ctx, bytes);
+      if (!answer.lost) {
+        return answer.status;
+      }
+      if (!plugin_->remote().remote) {
+        return host_lost(ctx, answer.status, true);
+      }
+      connection = resend_target(ctx, answer.status, resent);
+      if (!connection.ok()) {
+        return lost_in_flight(ctx, connection.status());
+      }
+      plugin_->count_resent();
+      ctx.log(LogLevel::Warn, "resending the activation of node '" + config_.instance_id +
+                                  "' after its " + plugin_->noun() +
+                                  " reconnected (TransactionalIdempotent; at-least-once: "
+                                  "packets it emitted before the loss may be delivered again)");
     }
-    return answer.status;
+  }
+
+  // Sends one activation and serves it until its Reply or its loss.
+  Answer send_activation(Connection& connection, Outgoing& request, ProcessContext& ctx,
+                         std::uint64_t bytes) {
+    acquire(bytes, connection);
+    connection.acquire(bytes);
+    Answer answer;
+    if (!plugin_->pace(bytes, true, connection)) {
+      answer.status = connection.failure();
+      answer.lost = true;
+    } else {
+      answer = call(connection, request, &ctx,
+                    [&ctx](LogLevel level, std::string_view message) { ctx.log(level, message); });
+    }
+    connection.release(bytes);
+    release(bytes);
+    return answer;
+  }
+
+  // Whether an activation lost with its remote session may be resent (FR-REMOTE-004): the
+  // node type declares that processing its inputs again has no visible effect, and a Source,
+  // whose position lives in the remote host, can also reposition.
+  bool resendable() const noexcept {
+    const NodeDescriptor& d = type_->descriptor;
+    return d.recovery == RecoveryCapability::TransactionalIdempotent &&
+           (!d.inputs.empty() || d.source_recovery != SourceRecovery::NotRecoverable);
+  }
+
+  // The connection to resend a lost activation on: the session reconnected per the policy,
+  // with this instance on it. Why not otherwise (`why`: how it was lost).
+  Result<std::shared_ptr<Connection>> resend_target(ProcessContext& ctx, const Status& why,
+                                                    std::uint32_t resent) {
+    if (!resendable()) {
+      return Status(why.code(), why.message() + "; not resent: node type '" +
+                                    type_->descriptor.type_id +
+                                    "' does not declare TransactionalIdempotent recovery");
+    }
+    if (ctx.cancelled()) {
+      return Status(why.code(), why.message() + "; not resent: the run was cancelled");
+    }
+    if (resent >= plugin_->remote().reconnect_attempts) {
+      return Status(why.code(), why.message() + "; not resent: it was resent " +
+                                    std::to_string(resent) + " time(s) already");
+    }
+    Result<std::shared_ptr<Connection>> again = ready(false);
+    if (!again.ok()) {
+      return Status(
+          again.status().code(),
+          again.status().message() + " (the activation was lost with: " + why.message() + ")");
+    }
+    return again;
+  }
+
+  // An activation lost with its remote session and not resent: counted, then the failure
+  // policy (FailRun fails the run with the loss; Continue logs it and the run goes on).
+  Status lost_in_flight(ProcessContext& ctx, const Status& why) {
+    std::uint64_t packets = 0;
+    for (std::size_t port = 0; port < type_->descriptor.inputs.size(); ++port) {
+      packets += ctx.input_count(port);
+    }
+    plugin_->count_lost(packets);
+    return host_lost(ctx,
+                     Status(why.code(), why.message() + "; the activation of node '" +
+                                            config_.instance_id + "' in flight was lost with " +
+                                            std::to_string(packets) + " input packet(s)"),
+                     true);
   }
 
   // The policy for an activation whose host is gone (`in_flight`: during the call).
@@ -403,6 +492,16 @@ class ProxyNode final : public Node {
       case PluginFailurePolicy::FailRun:
         return why;
       case PluginFailurePolicy::Restart:
+        if (plugin_->remote().remote) {
+          // RemoteFailurePolicy::Continue: a lost activation is dropped; a peer that does not
+          // come back fails the run.
+          if (!in_flight) {
+            return why;
+          }
+          ctx.log(LogLevel::Error, "activation lost with its " + plugin_->noun() +
+                                       " (Continue policy): " + why.message());
+          return {};
+        }
         if (!in_flight || !plugin_->can_restart()) {
           return why;  // the restart failed or the budget is used up: FailRun
         }
@@ -457,6 +556,9 @@ class ProxyNode final : public Node {
       emit_error = emitted;
     }
     packet.reset();
+    // The engine takes the host's outputs at its bandwidth limit: the host waits for the
+    // acknowledgement (credit).
+    static_cast<void>(plugin_->pace(message.payload_bytes, false, connection));
     const std::uint64_t cost = message.cost();
     {
       const std::scoped_lock lock(pending.mutex);
@@ -770,11 +872,12 @@ NodeDescriptor make_descriptor(const std::shared_ptr<Plugin>& plugin, const Remo
 
 }  // namespace
 
-Status register_types(NodeRegistry& registry, const std::shared_ptr<Plugin>& plugin) {
+Status register_types(NodeRegistry& registry, const std::shared_ptr<Plugin>& plugin,
+                      const NodeOrigin& origin) {
   std::size_t registered = 0;
   for (const RemoteType& type : plugin->first().types) {
     const Status status =
-        registry.register_node(make_descriptor(plugin, &type), make_factory(plugin, &type));
+        registry.register_node(make_descriptor(plugin, &type), make_factory(plugin, &type), origin);
     if (!status.ok()) {
       for (std::size_t i = 0; i < registered; ++i) {
         static_cast<void>(registry.unregister_node(plugin->first().types[i].descriptor.type_id));

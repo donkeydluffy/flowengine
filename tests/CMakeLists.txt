@@ -131,6 +131,16 @@ if(TARGET fe_remote_host)
     FE_TEST_PLUGIN_PATH="$<TARGET_FILE:fe_test_plugin>"
     FE_REMOTE_HOST_PATH="$<TARGET_FILE:fe_remote_host>")
   set_tests_properties(remote_node_test PROPERTIES TIMEOUT 300)
+  # Remote peers through the Control API (C3).
+  if(TARGET fe_control)
+    fe_add_test(remote_control_test fe_remote fe_control fe_process_plugins)
+    add_dependencies(remote_control_test fe_test_plugin fe_remote_host)
+    target_include_directories(remote_control_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_compile_definitions(remote_control_test PRIVATE
+      FE_TEST_PLUGIN_PATH="$<TARGET_FILE:fe_test_plugin>"
+      FE_REMOTE_HOST_PATH="$<TARGET_FILE:fe_remote_host>")
+    set_tests_properties(remote_control_test PROPERTIES TIMEOUT 300)
+  endif()
 endif()
 
 # fe_recording tests (optional module).

@@ -39,6 +39,7 @@
 
 #include "internal/event_bus.h"
 #include "process_plugin/protocol.h"
+#include "process_plugin/rate_limiter.h"
 
 namespace fe::process_plugin {
 
@@ -106,7 +107,11 @@ class Connection {
   bool alive() const noexcept { return !dead_.load(); }
   // Why it died (OK while alive).
   Status failure() const;
-  std::uint32_t generation() const noexcept { return generation_; }
+  // The host's generation: node instances created on an older one are gone. A resumed
+  // remote session keeps the generation of the connection it replaces (set_generation()
+  // before the connection is published).
+  std::uint32_t generation() const noexcept { return generation_.load(); }
+  void set_generation(std::uint32_t generation) noexcept { generation_.store(generation); }
   std::int64_t pid() const noexcept { return pid_; }
   const ProcessPluginOptions& options() const noexcept;
   // Kills the host (or closes the session) and fails every call in flight with `reason`
@@ -164,7 +169,7 @@ class Connection {
   const char* admit(PendingCall& call, Incoming& message) const;
 
   Plugin& plugin_;
-  const std::uint32_t generation_;
+  std::atomic<std::uint32_t> generation_;
   std::int64_t pid_ = 0;
   BufferPool pool_;
   FrameLimits limits_;
@@ -195,21 +200,43 @@ class Connection {
 
 // Remote-only settings of a Plugin (zero for a process plugin).
 struct RemoteSettings {
+  // A remote peer: a dead session is reconnected per the policy below, never restarted.
+  bool remote = false;
   // A call without its Reply this long is cancelled (FR-REMOTE-003); 0 = no bound.
   std::int64_t call_timeout_ns = 0;
   // Session-wide input credit (Connection::acquire()); 0 = no bound.
   std::uint64_t session_inflight_bytes = 0;
-  // A dead session is not re-established (reconnection is C3): it stays down, whatever the
-  // restart budget.
-  bool no_restart = false;
+  // Reconnection (RemoteReconnectPolicy): attempts per loss (0 = none), the backoff before the
+  // second attempt (doubling up to the maximum), and how long after the first attempt a new
+  // one may start.
+  std::uint32_t reconnect_attempts = 0;
+  std::int64_t reconnect_backoff_ns = 0;
+  std::int64_t reconnect_max_backoff_ns = 0;
+  std::int64_t reconnect_deadline_ns = 0;
+  // Payload bytes per second each way, paced by the engine; 0 = unlimited.
+  std::uint64_t bandwidth_bytes_per_s = 0;
+};
+
+// What happened to a remote peer's sessions (RemotePeerInfo).
+struct RemoteCounters {
+  std::uint64_t reconnects = 0;
+  std::uint64_t sessions_resumed = 0;
+  std::uint64_t sessions_new = 0;
+  std::uint64_t reconnects_failed = 0;
+  std::uint64_t activations_resent = 0;
+  std::uint64_t activations_lost = 0;
+  std::uint64_t packets_lost = 0;
+  // "resumed", "new", "failed" or empty (no reconnection yet).
+  std::string last_reconnect;
 };
 
 // A loaded process plugin, or a connected remote peer.
 class Plugin {
  public:
-  // Creates and starts a connection of the plugin's kind (generation, then the HelloReply).
+  // Creates and starts a connection of the plugin's kind (generation, the session token to
+  // resume or 0, then the HelloReply).
   using Launcher = std::function<Result<std::shared_ptr<Connection>>(
-      Plugin& plugin, std::uint32_t generation, HelloReply& reply)>;
+      Plugin& plugin, std::uint32_t generation, std::uint64_t resume, HelloReply& reply)>;
 
   // Names in messages and logs: the kind of host ("plugin host", "remote peer"), this one
   // ("plugin host for '<library>'", "remote peer '<endpoint>'") and the prefix of log
@@ -234,9 +261,11 @@ class Plugin {
   // Starts the first host (load(), connect()).
   Status start();
   // The live connection. A dead host is restarted when `restart` and the restart budget
-  // allows (after the backoff); otherwise Unavailable with why it ended.
+  // allows (after the backoff); otherwise Unavailable with why it ended. A remote peer is
+  // reconnected per its policy whatever `restart` says; once a reconnection gave up, only a
+  // call with `restart` (a new run, a new instance) tries again.
   Result<std::shared_ptr<Connection>> connection(bool restart);
-  // Whether a restart is left in the budget.
+  // Whether a restart (a remote peer: a reconnection) is left.
   bool can_restart() const;
   // The live connection, if any (never waits for a restart).
   std::shared_ptr<Connection> current() const;
@@ -271,8 +300,21 @@ class Plugin {
   std::string last_failure() const;
   std::atomic<std::int64_t>& instances() noexcept { return instances_; }
 
+  // Remote: paces `bytes` sent (`outbound`) or received to the bandwidth limit; false when
+  // `connection` died while waiting.
+  bool pace(std::uint64_t bytes, bool outbound, const Connection& connection);
+  RemoteCounters counters() const;
+  // Remote: an activation in flight was resent after a reconnection, or lost with `packets`
+  // input packets.
+  void count_resent() noexcept;
+  void count_lost(std::uint64_t packets) noexcept;
+
  private:
   Result<std::shared_ptr<Connection>> launch(std::uint32_t generation, HelloReply& reply);
+  // connection() of a remote peer whose session died, with mutex_ held by `lock`.
+  Result<std::shared_ptr<Connection>> reconnect(std::unique_lock<std::mutex>& lock, bool restart);
+  // Waits `ns` unless the plugin stops (false then), with mutex_ held by `lock`.
+  bool pause(std::unique_lock<std::mutex>& lock, std::int64_t ns);
 
   const std::string library_;
   const ProcessPluginOptions options_;
@@ -289,11 +331,19 @@ class Plugin {
   mutable std::mutex mutex_;
   std::condition_variable restarted_;
   bool restarting_ = false;
+  // stop() was called: a reconnection in progress gives up.
+  bool stopping_ = false;
   std::shared_ptr<Connection> connection_;
   std::uint32_t generation_ = 0;
   std::uint32_t restarts_ = 0;
   std::string last_failure_;
   HelloReply current_;
+  // Remote: the last reconnection gave up (why), and what happened to the sessions.
+  bool gave_up_ = false;
+  Status gave_up_status_;
+  RemoteCounters counters_;
+  std::unique_ptr<RateLimiter> send_rate_;
+  std::unique_ptr<RateLimiter> receive_rate_;
 };
 
 }  // namespace fe::process_plugin

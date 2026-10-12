@@ -246,6 +246,9 @@ class ControlCore {
   Status init();
 
   // Records an audited action with `status` as its outcome; returns `status`.
+  // Connects the remote peers of `profile` (ControlOptions::connect_remote_peers) and adds
+  // them to `detail` (audit).
+  Status connect_peers(const text::DeploymentDocument& profile, std::string& detail) const;
   Status audit(const Principal& caller, AuditClass audit_class, std::string_view action,
                std::string target, const Status& status, std::string detail = {});
   Status authorize(const Principal& caller, Permission permission, std::string_view action);

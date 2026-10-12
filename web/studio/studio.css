@@ -579,6 +579,32 @@ textarea.bad { border-color: var(--crit); }
 .g .port.out { cursor: crosshair; }
 .g .dom-t { fill: var(--ink-2); }
 .g .elab.conv text { font-family: var(--mono); font-size: 9.5px; fill: var(--ink-2); }
+/* Boundaries (FR-PLUGIN-003): nodes served out of the engine's process, edges into them. */
+.g .node.bnd-remote .nbody { stroke: var(--c1); stroke-dasharray: 10 3 2 3; }
+.g .node.bnd-process .nbody { stroke: var(--c4); stroke-dasharray: 5 4; }
+.g .node.bnd-plugin .nbody { stroke: var(--c3); stroke-dasharray: 1 3; }
+.g .node.bnd.sel .nbody { stroke-width: 1.8; }
+.g .btag rect { fill: var(--s1); stroke: var(--line-2); }
+.g .bnd-remote .btag rect { stroke: var(--c1); }
+.g .bnd-process .btag rect { stroke: var(--c4); }
+.g .bnd-plugin .btag rect { stroke: var(--c3); }
+.g .btag text { font-family: var(--mono); font-stretch: 80%; font-size: 9.5px; fill: var(--ink-2); }
+.g .elab.xb.net > rect:first-of-type { stroke: var(--c1); }
+.g .elab.xb.ipc > rect:first-of-type { stroke: var(--c4); }
+/* Above the view statistics, which sit at the canvas's bottom left. */
+.cv .legend { bottom: 44px; }
+.legend .e { fill: none; stroke: var(--ink-2); stroke-width: 1.5; }
+.legend .e.ipc { stroke-dasharray: 5 4; }
+.legend .e.net { stroke-dasharray: 10 3 2 3; }
+.legend .nb { fill: var(--s2); stroke-width: 1.2; }
+.legend .nb.remote { stroke: var(--c1); stroke-dasharray: 4 2 1 2; }
+.legend .nb.process { stroke: var(--c4); stroke-dasharray: 3 2; }
+.legend .nb.plugin { stroke: var(--c3); stroke-dasharray: 1 2; }
+.bnds .h h3 { white-space: nowrap; }
+.bnds .bnd-row { display: grid; gap: 2px; padding: 6px 0; border-top: 1px solid var(--line); }
+.bnds .bnd-row:first-child { border-top: 0; }
+.bnds .bnd-row .top1 { display: flex; align-items: center; gap: 6px; }
+.bnds .bnd-row .d { font-size: 11.5px; color: var(--ink-3); }
 .g.lod .nbody { stroke-width: 2; }
 .mini .mview { fill: oklch(1 0 0 / 0.06); stroke: var(--ink-2); stroke-width: 1; vector-effect: non-scaling-stroke; }
 .mini rect:not(.mview) { fill: var(--ink-3); }

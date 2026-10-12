@@ -4,6 +4,12 @@
 // (multi-MiB payloads in chunks), the session bounds the bytes in flight, a call timeout and a
 // run cancel reach the remote node, missed heartbeats and a killed peer fail the run without
 // hanging, and endpoints outside the loopback interface need trusted_network.
+//
+// C3: a TCP relay between engine and host (Relay) cuts the connections without killing the
+// host. A lost session is resumed (state kept) or replaced by a new one (host restarted),
+// reported both ways; a reconnect policy that runs out fails the run. Activations in flight
+// are resent only for TransactionalIdempotent node types and counted as lost otherwise. The
+// host enforces its limits: bandwidth, concurrent sessions, call time and idle time.
 #include "flowengine/remote_node.h"
 
 #include <algorithm>
@@ -22,6 +28,7 @@
 #include "flowengine/buffer_view.h"
 #include "flowengine/copy_stats.h"
 #include "flowengine/engine.h"
+#include "flowengine/event.h"
 #include "flowengine/graph.h"
 #include "flowengine/hooks.h"
 #include "flowengine/node_registry.h"
@@ -31,9 +38,11 @@
 #include "doctest/doctest.h"
 #include "engine_support.h"
 #include "internal/clock.h"
+#include "internal/endpoint.h"
 #include "internal/engine_access.h"
 #include "platform/process.h"
 #include "platform/socket.h"
+#include "remote_support.h"
 #include "stream_support.h"
 #include "test_support.h"
 
@@ -46,102 +55,100 @@ namespace platform = fe::platform;
 
 namespace {
 
-constexpr std::int64_t kSecond = 1'000'000'000;
+using fe_test::kSecond;
+using fe_test::RemoteHost;
 
-// A flowengine-remote-host serving the test plugin on 127.0.0.1 (a free port). Its stderr is
-// kept for failure messages.
-class RemoteHost {
+// A TCP relay on 127.0.0.1 in front of a remote host: cut() ends every relayed connection
+// (both peers see their connection end, neither process dies), retarget() sends later
+// connections to another host.
+class Relay {
  public:
-  explicit RemoteHost(std::vector<std::string> extra = {}) {
-    platform::SpawnOptions spawn;
-    spawn.executable = FE_REMOTE_HOST_PATH;
-    spawn.args = {"--listen", "127.0.0.1:0", "--plugin", FE_TEST_PLUGIN_PATH};
-    spawn.args.insert(spawn.args.end(), extra.begin(), extra.end());
-    auto child = platform::ChildProcess::spawn(spawn);
-    REQUIRE(child.ok());
-    child_ = std::move(child).value();
-    err_ = std::thread([this] { drain(child_.stderr_pipe(), &errors_); });
-    endpoint_ = read_endpoint();
-    INFO(errors());
-    REQUIRE_FALSE(endpoint_.empty());
+  explicit Relay(std::string target) : target_(std::move(target)) {
+    auto listener = platform::TcpListener::listen("127.0.0.1", 0, 16);
+    REQUIRE(listener.ok());
+    listener_ = std::move(listener).value();
+    accept_ = std::thread([this] { accept_loop(); });
   }
-  RemoteHost(const RemoteHost&) = delete;
-  RemoteHost& operator=(const RemoteHost&) = delete;
-  RemoteHost(RemoteHost&&) = delete;
-  RemoteHost& operator=(RemoteHost&&) = delete;
-  ~RemoteHost() {
-    child_.kill();
-    static_cast<void>(child_.wait(-1));
-    done_.store(true);
-    if (err_.joinable()) {
-      err_.join();
+  Relay(const Relay&) = delete;
+  Relay& operator=(const Relay&) = delete;
+  Relay(Relay&&) = delete;
+  Relay& operator=(Relay&&) = delete;
+  ~Relay() {
+    stopping_.store(true);
+    accept_.join();
+    cut();
+    const std::scoped_lock lock(mutex_);
+    for (std::thread& pump : pumps_) {
+      pump.join();
     }
   }
 
-  const std::string& endpoint() const noexcept { return endpoint_; }
-  std::int64_t pid() const noexcept { return child_.pid(); }
-  platform::ChildProcess& child() noexcept { return child_; }
-  std::string errors() const {
+  std::string endpoint() const { return "127.0.0.1:" + std::to_string(listener_.port()); }
+  void retarget(std::string target) {
     const std::scoped_lock lock(mutex_);
-    return errors_;
+    target_ = std::move(target);
+  }
+  // Ends every connection relayed so far.
+  void cut() {
+    const std::scoped_lock lock(mutex_);
+    for (const auto& stream : streams_) {
+      stream->shutdown();
+    }
   }
 
  private:
-  // "flowengine-remote-host: listening on 127.0.0.1:<port>" on stdout.
-  std::string read_endpoint() {
-    std::string out;
-    const std::int64_t deadline = fe::detail::monotonic_ns() + 30 * kSecond;
-    while (fe::detail::monotonic_ns() < deadline) {
-      auto readable = child_.stdout_pipe().wait_readable(100'000'000);
-      if (!readable.ok()) {
-        break;
-      }
-      if (!*readable) {
+  void accept_loop() {
+    while (!stopping_.load()) {
+      auto accepted = listener_.accept(50'000'000);
+      if (!accepted.ok()) {
         continue;
       }
-      char buffer[256];
-      auto n = child_.stdout_pipe().read_some(buffer, sizeof(buffer));
-      if (!n.ok() || *n == 0) {
-        break;
+      std::string target;
+      {
+        const std::scoped_lock lock(mutex_);
+        target = target_;
       }
-      out.append(buffer, *n);
-      const std::size_t at = out.find("listening on ");
-      const std::size_t end = at != std::string::npos ? out.find('\n', at) : std::string::npos;
-      if (end != std::string::npos) {
-        return out.substr(at + 13, end - at - 13);
+      std::string host;
+      std::uint16_t port = 0;
+      auto upstream = fe::detail::split_endpoint(target, false, host, port).ok()
+                          ? platform::TcpStream::connect(host, port, kSecond)
+                          : fe::Result<platform::TcpStream>(
+                                fe::Status(fe::StatusCode::InvalidArgument, "bad target"));
+      if (!upstream.ok()) {
+        continue;  // the host is gone: the engine's connection closes
       }
-    }
-    return {};
-  }
-
-  void drain(platform::IpcStream& pipe, std::string* into) {
-    for (;;) {
-      auto readable = pipe.wait_readable(100'000'000);
-      if (!readable.ok()) {
-        return;
-      }
-      if (!*readable) {
-        if (done_.load()) {
-          return;
-        }
-        continue;
-      }
-      char buffer[512];
-      auto n = pipe.read_some(buffer, sizeof(buffer));
-      if (!n.ok() || *n == 0) {
-        return;
-      }
+      auto in = std::make_shared<platform::TcpStream>(std::move(accepted).value());
+      auto out = std::make_shared<platform::TcpStream>(std::move(upstream).value());
       const std::scoped_lock lock(mutex_);
-      into->append(buffer, *n);
+      streams_.push_back(in);
+      streams_.push_back(out);
+      pumps_.emplace_back([in, out] { pump(*in, *out); });
+      pumps_.emplace_back([in, out] { pump(*out, *in); });
     }
   }
 
-  platform::ChildProcess child_;
-  std::string endpoint_;
-  std::thread err_;
-  std::atomic<bool> done_{false};
-  mutable std::mutex mutex_;
-  std::string errors_;
+  static void pump(const platform::TcpStream& from, const platform::TcpStream& to) {
+    std::vector<char> buffer(std::size_t{64} << 10U);
+    for (;;) {
+      auto n = from.read_some(buffer.data(), buffer.size(), 100'000'000);
+      if (!n.ok() && n.status().code() == fe::StatusCode::DeadlineExceeded) {
+        continue;
+      }
+      if (!n.ok() || *n == 0 || !to.write_all(buffer.data(), *n, 10 * kSecond).ok()) {
+        from.shutdown();
+        to.shutdown();
+        return;
+      }
+    }
+  }
+
+  platform::TcpListener listener_;
+  std::atomic<bool> stopping_{false};
+  std::thread accept_;
+  std::mutex mutex_;
+  std::string target_;
+  std::vector<std::shared_ptr<platform::TcpStream>> streams_;
+  std::vector<std::thread> pumps_;
 };
 
 // Quick heartbeats; the receive pool takes multi-MiB payloads.
@@ -161,10 +168,14 @@ struct RemotePeer {
 
   RemotePeer(const RemoteHost& host, fe::RemoteNodeOptions options = remote_options(),
              const fe::Engine* engine = nullptr)
-      : loader(registry, engine) {
-    auto connected = loader.connect(host.endpoint(), std::move(options));
-    INFO(connected.status().to_string());
+      : RemotePeer(host.endpoint(), std::move(options), engine) {
     INFO(host.errors());
+  }
+  RemotePeer(const std::string& endpoint, fe::RemoteNodeOptions options,
+             const fe::Engine* engine = nullptr)
+      : loader(registry, engine) {
+    auto connected = loader.connect(endpoint, std::move(options));
+    INFO(connected.status().to_string());
     REQUIRE(connected.ok());
     info = std::move(connected).value();
   }
@@ -480,7 +491,8 @@ TEST_CASE("A remote host serves one session at a time and exits cleanly after it
     fe::RemoteNodeLoader other(registry);
     const auto refused = other.connect(host.endpoint(), remote_options());
     CHECK(refused.status().code() == fe::StatusCode::Unavailable);
-    CHECK(refused.status().message().find("one session at a time") != std::string::npos);
+    CHECK(refused.status().message().find("at most 1 engine session(s) at once") !=
+          std::string::npos);
     // Connected twice from one loader: refused before connecting.
     CHECK(first.loader.connect(host.endpoint(), remote_options()).status().code() ==
           fe::StatusCode::AlreadyExists);
@@ -506,4 +518,405 @@ TEST_CASE("A remote host serves one session at a time and exits cleanly after it
   INFO(host.errors());
   REQUIRE(exited.ok());
   CHECK(exited->code == 0);
+}
+
+// ---- C3: reconnection, resend semantics, limits ----
+
+namespace {
+
+// Quick reconnection for tests: three attempts within 3 s.
+fe::RemoteNodeOptions reconnect_options(fe::LogSink* log = nullptr) {
+  fe::RemoteNodeOptions options = remote_options();
+  options.heartbeat_timeout_ns = 2 * kSecond;
+  options.reconnect.max_attempts = 3;
+  options.reconnect.backoff_ns = 100'000'000;
+  options.reconnect.max_backoff_ns = 400'000'000;
+  options.reconnect.deadline_ns = 3 * kSecond;
+  options.log_sink = log;
+  return options;
+}
+
+// "in" -> counter -> "out": the counter's count lives in the remote node instance.
+fe::GraphRevision counter_graph(fe::NodeRegistry& registry) {
+  fe::GraphBuilder builder("count", registry);
+  builder.add_node("counter", "fe.test.counter")
+      .add_input("in", {"counter", "in"})
+      .add_output("out", {"counter", "out"});
+  return fe_test::build(builder);
+}
+
+// "in" -> <type> -> "out".
+fe::GraphRevision single(fe::NodeRegistry& registry, const char* type, fe::NodeOptions options) {
+  fe::GraphBuilder builder("single", registry);
+  builder.add_node("node", type, std::move(options))
+      .add_input("in", {"node", "in"})
+      .add_output("out", {"node", "out"});
+  return fe_test::build(builder);
+}
+
+// Runs `count` packets through the counter graph; the counts it reports.
+std::vector<std::int64_t> count_run(fe::GraphInstance& instance, std::uint64_t count) {
+  fe::SingleShotRequest request;
+  for (std::uint64_t i = 0; i < count; ++i) {
+    request.inputs["in"].push_back(fe_test::seq_packet(i + 1));
+  }
+  auto result = instance.run_single_shot(std::move(request));
+  INFO(result.status().to_string());
+  REQUIRE(result.ok());
+  std::vector<std::int64_t> counts;
+  for (const fe::PacketRef& packet : result->outputs.at("out")) {
+    const auto* value = packet->metadata().get<std::int64_t>("count");
+    REQUIRE(value != nullptr);
+    counts.push_back(*value);
+  }
+  std::sort(counts.begin(), counts.end());
+  return counts;
+}
+
+std::vector<fe::Event> plugin_events(fe::EventSubscription& events) {
+  std::vector<fe::Event> out;
+  for (;;) {
+    auto event = events.poll(0);
+    if (!event.ok()) {
+      return out;
+    }
+    if (event->kind == fe::EventKind::PluginProcess) {
+      out.push_back(std::move(event).value());
+    }
+  }
+}
+
+bool any_message(const std::vector<fe::Event>& events, const std::string& text) {
+  return std::any_of(events.begin(), events.end(), [&](const fe::Event& event) {
+    return event.message.find(text) != std::string::npos;
+  });
+}
+
+bool has_limit(const std::vector<std::string>& limits, const std::string& text) {
+  return std::any_of(limits.begin(), limits.end(),
+                     [&](const std::string& line) { return line.find(text) != std::string::npos; });
+}
+
+// Runs a single-shot run on its own thread, so that the test can cut the connections while
+// an activation is in flight.
+class Background {
+ public:
+  Background(fe::GraphInstance& instance, std::uint64_t packets) {
+    thread_ = std::thread([this, &instance, packets] {
+      fe::SingleShotRequest request;
+      for (std::uint64_t i = 0; i < packets; ++i) {
+        request.inputs["in"].push_back(fe_test::seq_packet(i + 1));
+      }
+      result_ = instance.run_single_shot(std::move(request));
+    });
+  }
+  Background(const Background&) = delete;
+  Background& operator=(const Background&) = delete;
+  Background(Background&&) = delete;
+  Background& operator=(Background&&) = delete;
+  ~Background() {
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+  fe::Result<fe::SingleShotResult>& result() {
+    thread_.join();
+    return result_;
+  }
+
+ private:
+  std::thread thread_;
+  fe::Result<fe::SingleShotResult> result_{fe::Status(fe::StatusCode::Unknown, "not run")};
+};
+
+}  // namespace
+
+TEST_CASE("A lost connection is reconnected and the same session resumed") {
+  RemoteHost host;
+  Relay relay(host.endpoint());
+  auto engine = fe_test::make_engine();
+  fe::SubscribeOptions subscribe;
+  subscribe.kinds = fe::event_kind_bit(fe::EventKind::PluginProcess);
+  auto events = engine->subscribe(subscribe);
+  REQUIRE(events.ok());
+  fe_test::CapturingLogSink log;
+  RemotePeer peer(relay.endpoint(), reconnect_options(&log), engine.get());
+  auto instance = engine->instantiate(counter_graph(peer.registry));
+  REQUIRE(instance.ok());
+  CHECK(count_run(**instance, 3) == std::vector<std::int64_t>{1, 2, 3});
+
+  // Neither side dies: the host keeps the session for its resume window.
+  relay.cut();
+  REQUIRE(fe_test::eventually([&] { return !peer.loader.info(relay.endpoint())->connected; }));
+  // The counter's state lives on in the resumed session.
+  CHECK(count_run(**instance, 2) == std::vector<std::int64_t>{4, 5});
+  const auto info = peer.loader.info(relay.endpoint());
+  REQUIRE(info.ok());
+  CHECK(info->connected);
+  CHECK(info->reconnects == 1);
+  CHECK(info->sessions_resumed == 1);
+  CHECK(info->sessions_new == 0);
+  CHECK(info->last_reconnect == "resumed");
+  CHECK(any_message(plugin_events(**events), "resumed its session"));
+  CHECK(host.errors().find("the engine resumed the session") != std::string::npos);
+}
+
+TEST_CASE("A restarted host gives a new session, reported as such") {
+  auto first = std::make_unique<RemoteHost>();
+  Relay relay(first->endpoint());
+  fe_test::CapturingLogSink log;
+  RemotePeer peer(relay.endpoint(), reconnect_options(&log));
+  auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(counter_graph(peer.registry));
+  REQUIRE(instance.ok());
+  CHECK(count_run(**instance, 3) == std::vector<std::int64_t>{1, 2, 3});
+
+  // The host goes away with its sessions; another one takes its place.
+  first.reset();
+  RemoteHost second;
+  relay.retarget(second.endpoint());
+  REQUIRE(fe_test::eventually([&] { return !peer.loader.info(relay.endpoint())->connected; }));
+  // The node instance is created again on the new session: its count starts over.
+  CHECK(count_run(**instance, 2) == std::vector<std::int64_t>{1, 2});
+  const auto info = peer.loader.info(relay.endpoint());
+  REQUIRE(info.ok());
+  CHECK(info->sessions_new == 1);
+  CHECK(info->sessions_resumed == 0);
+  CHECK(info->last_reconnect == "new");
+  CHECK(info->pid == second.pid());
+  bool reported = false;
+  for (const std::string& line : log.messages()) {
+    reported = reported || line.find("reconnected with a new session") != std::string::npos;
+  }
+  CHECK(reported);
+}
+
+TEST_CASE("A reconnect policy that runs out fails the run; the next run tries again") {
+  auto host = std::make_unique<RemoteHost>();
+  Relay relay(host->endpoint());
+  fe_test::CapturingLogSink log;
+  fe::RemoteNodeOptions options = reconnect_options(&log);
+  options.reconnect.max_attempts = 2;
+  const std::string endpoint = relay.endpoint();
+  RemotePeer peer(endpoint, options);
+  auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(counter_graph(peer.registry));
+  REQUIRE(instance.ok());
+  CHECK(count_run(**instance, 1) == std::vector<std::int64_t>{1});
+  host.reset();
+  REQUIRE(fe_test::eventually([&] { return !peer.loader.info(endpoint)->connected; }));
+  const auto before = std::chrono::steady_clock::now();
+  fe::SingleShotRequest request;
+  request.inputs["in"].push_back(fe_test::seq_packet(1));
+  const auto result = (*instance)->run_single_shot(std::move(request));
+  REQUIRE_FALSE(result.ok());
+  INFO(result.status().to_string());
+  CHECK(result.status().code() == fe::StatusCode::Unavailable);
+  CHECK(result.status().message().find("did not come back: 2 reconnection attempt(s)") !=
+        std::string::npos);
+  CHECK(std::chrono::steady_clock::now() - before < std::chrono::seconds(10));
+  const auto info = peer.loader.info(endpoint);
+  REQUIRE(info.ok());
+  CHECK(info->reconnects_failed == 1);
+  CHECK(info->last_reconnect == "failed");
+  // A host is back: the next run reconnects (a new session).
+  RemoteHost back;
+  relay.retarget(back.endpoint());
+  CHECK(count_run(**instance, 1) == std::vector<std::int64_t>{1});
+  CHECK(peer.loader.info(endpoint)->last_reconnect == "new");
+}
+
+TEST_CASE("A session that cannot be resumed is replaced by a new one at the first attempt") {
+  RemoteHost host({"--resume-window-ms", "0"});
+  Relay relay(host.endpoint());
+  fe::RemoteNodeOptions options = reconnect_options();
+  options.reconnect.max_attempts = 1;
+  RemotePeer peer(relay.endpoint(), options);
+  auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(counter_graph(peer.registry));
+  REQUIRE(instance.ok());
+  CHECK(count_run(**instance, 2) == std::vector<std::int64_t>{1, 2});
+  relay.cut();
+  REQUIRE(fe_test::eventually([&] { return !peer.loader.info(relay.endpoint())->connected; }));
+  CHECK(count_run(**instance, 1) == std::vector<std::int64_t>{1});
+  CHECK(peer.loader.info(relay.endpoint())->last_reconnect == "new");
+}
+
+TEST_CASE("An activation in flight is not resent unless its node type is idempotent") {
+  RemoteHost host;
+  Relay relay(host.endpoint());
+
+  SUBCASE("not idempotent: lost and reported, the run fails (FailRun)") {
+    RemotePeer peer(relay.endpoint(), reconnect_options());
+    auto engine = fe_test::make_engine();
+    auto instance =
+        engine->instantiate(single(peer.registry, "fe.test.slow", with_config("delay_ms", 3000)));
+    REQUIRE(instance.ok());
+    Background run(**instance, 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    relay.cut();
+    auto& result = run.result();
+    REQUIRE_FALSE(result.ok());
+    INFO(result.status().to_string());
+    CHECK(result.status().code() == fe::StatusCode::Unavailable);
+    CHECK(result.status().message().find("disconnected") != std::string::npos);
+    CHECK(result.status().message().find("does not declare TransactionalIdempotent") !=
+          std::string::npos);
+    CHECK(result.status().message().find("lost with 1 input packet(s)") != std::string::npos);
+    const auto info = peer.loader.info(relay.endpoint());
+    CHECK(info->activations_lost == 1);
+    CHECK(info->packets_lost == 1);
+    CHECK(info->activations_resent == 0);
+  }
+
+  SUBCASE("not idempotent, Continue: lost and counted, the run goes on without its output") {
+    fe::RemoteNodeOptions options = reconnect_options();
+    options.on_failure = fe::RemoteFailurePolicy::Continue;
+    RemotePeer peer(relay.endpoint(), options);
+    auto engine = fe_test::make_engine();
+    auto instance =
+        engine->instantiate(single(peer.registry, "fe.test.slow", with_config("delay_ms", 3000)));
+    REQUIRE(instance.ok());
+    Background run(**instance, 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    relay.cut();
+    auto& result = run.result();
+    INFO(result.status().to_string());
+    REQUIRE(result.ok());
+    CHECK(result->outputs["out"].empty());
+    const auto info = peer.loader.info(relay.endpoint());
+    CHECK(info->activations_lost == 1);
+    CHECK(info->packets_lost == 1);
+  }
+
+  SUBCASE("idempotent: resent on the resumed session, every output delivered once") {
+    RemotePeer peer(relay.endpoint(), reconnect_options());
+    auto engine = fe_test::make_engine();
+    auto instance = engine->instantiate(
+        single(peer.registry, "fe.test.slow-idempotent", with_config("delay_ms", 3000)));
+    REQUIRE(instance.ok());
+    Background run(**instance, 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    relay.cut();
+    auto& result = run.result();
+    INFO(result.status().to_string());
+    REQUIRE(result.ok());
+    REQUIRE(result->outputs["out"].size() == 1);
+    CHECK(result->outputs["out"][0]->header().sequence == 1);
+    const auto info = peer.loader.info(relay.endpoint());
+    CHECK(info->activations_resent == 1);
+    CHECK(info->activations_lost == 0);
+    CHECK(info->last_reconnect == "resumed");
+  }
+}
+
+TEST_CASE("The remote host enforces its session bandwidth limit") {
+  constexpr std::uint64_t kRate = std::uint64_t{4} << 20U;
+  RemoteHost host({"--max-bandwidth", std::to_string(kRate)});
+  RemotePeer peer(host);
+  CHECK(has_limit(peer.info.limits_applied,
+                  "bandwidth: " + std::to_string(kRate) + " bytes/s each way (per session)"));
+  CHECK(has_limit(peer.info.limits_applied, "sessions: at most 1 at once (per host)"));
+  auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(single(peer.registry, "fe.test.forward", {}));
+  REQUIRE(instance.ok());
+  const fe::BufferPool pool = make_pool("remote_bandwidth_inputs");
+  constexpr std::size_t kPayload = std::size_t{1} << 20U;
+  constexpr std::size_t kCount = 12;
+  fe::SingleShotRequest request;
+  for (std::size_t i = 0; i < kCount; ++i) {
+    fe::Packet packet;
+    packet.header().sequence = i;
+    REQUIRE(packet.add_payload(pattern(pool, kPayload, static_cast<std::uint8_t>(i))).ok());
+    request.inputs["in"].push_back(std::move(packet));
+  }
+  const auto before = std::chrono::steady_clock::now();
+  auto result = (*instance)->run_single_shot(std::move(request));
+  const auto took = std::chrono::steady_clock::now() - before;
+  INFO(result.status().to_string());
+  REQUIRE(result.ok());
+  CHECK(result->outputs.at("out").size() == kCount);
+  // 12 MiB each way at 4 MiB/s, less one bucket of 1 MiB: at least 2.75 s.
+  CHECK(took >= std::chrono::milliseconds(2500));
+}
+
+TEST_CASE("The engine paces a peer to its own bandwidth limit") {
+  RemoteHost host;
+  fe::RemoteNodeOptions options = remote_options();
+  options.max_bandwidth_bytes_per_s = std::uint64_t{8} << 20U;
+  RemotePeer peer(host, options);
+  auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(single(peer.registry, "fe.test.forward", {}));
+  REQUIRE(instance.ok());
+  const fe::BufferPool pool = make_pool("remote_pace_inputs");
+  fe::SingleShotRequest request;
+  for (std::size_t i = 0; i < 10; ++i) {
+    fe::Packet packet;
+    packet.header().sequence = i;
+    REQUIRE(packet.add_payload(pattern(pool, std::size_t{1} << 20U, 1)).ok());
+    request.inputs["in"].push_back(std::move(packet));
+  }
+  const auto before = std::chrono::steady_clock::now();
+  REQUIRE((*instance)->run_single_shot(std::move(request)).ok());
+  // 10 MiB at 8 MiB/s, less a bucket of 2 MiB: at least 1 s.
+  CHECK(std::chrono::steady_clock::now() - before >= std::chrono::milliseconds(900));
+}
+
+TEST_CASE("The remote host serves at most --max-concurrent-sessions engines at once") {
+  RemoteHost host({"--max-concurrent-sessions", "2"});
+  RemotePeer first(host);
+  RemotePeer second(host);
+  CHECK(first.info.connected);
+  CHECK(second.info.connected);
+  CHECK(has_limit(first.info.limits_applied, "sessions: at most 2 at once (per host)"));
+  fe::NodeRegistry registry;
+  fe::RemoteNodeLoader third(registry);
+  const auto refused = third.connect(host.endpoint(), remote_options());
+  INFO(refused.status().to_string());
+  CHECK(refused.status().code() == fe::StatusCode::Unavailable);
+  CHECK(refused.status().message().find("at most 2 engine session(s) at once") !=
+        std::string::npos);
+  // Both sessions serve their engines independently.
+  for (RemotePeer* peer : {&first, &second}) {
+    auto engine = fe_test::make_engine();
+    auto instance = engine->instantiate(counter_graph(peer->registry));
+    REQUIRE(instance.ok());
+    CHECK(count_run(**instance, 2) == std::vector<std::int64_t>{1, 2});
+  }
+}
+
+TEST_CASE("The remote host limits the time of an activation and of an idle session") {
+  SUBCASE("call time") {
+    RemoteHost host({"--max-call-ms", "300"});
+    RemotePeer peer(host);
+    CHECK(has_limit(peer.info.limits_applied, "call time: 300 ms per activation (per session)"));
+    auto engine = fe_test::make_engine();
+    auto instance = engine->instantiate(
+        single(peer.registry, "fe.test.slow", with_config("delay_ms", 100'000)));
+    REQUIRE(instance.ok());
+    const auto before = std::chrono::steady_clock::now();
+    fe::SingleShotRequest request;
+    request.inputs["in"].push_back(fe_test::seq_packet(1));
+    const auto result = (*instance)->run_single_shot(std::move(request));
+    REQUIRE_FALSE(result.ok());
+    INFO(result.status().to_string());
+    CHECK(result.status().code() == fe::StatusCode::DeadlineExceeded);
+    CHECK(result.status().message().find("call time limit of 300 ms") != std::string::npos);
+    CHECK(std::chrono::steady_clock::now() - before < std::chrono::seconds(8));
+    CHECK(peer.loader.info(host.endpoint())->connected);
+  }
+  SUBCASE("idle") {
+    RemoteHost host({"--idle-timeout-ms", "300"});
+    fe_test::CapturingLogSink log;
+    RemotePeer peer(host.endpoint(), reconnect_options(&log));
+    CHECK(has_limit(peer.info.limits_applied, "idle: 300 ms without calls"));
+    // The host ends the idle session; the engine's next call gets a new one.
+    REQUIRE(fe_test::eventually([&] { return !peer.loader.info(host.endpoint())->connected; }));
+    CHECK(host.errors().find("idle limit") != std::string::npos);
+    auto engine = fe_test::make_engine();
+    auto instance = engine->instantiate(counter_graph(peer.registry));
+    REQUIRE(instance.ok());
+    CHECK(count_run(**instance, 1) == std::vector<std::int64_t>{1});
+    CHECK(peer.loader.info(host.endpoint())->last_reconnect == "new");
+  }
 }
