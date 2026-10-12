@@ -1055,6 +1055,10 @@ void put_hello(ByteWriter& out, const Hello& hello) {
   out.put(hello.max_memory_bytes);
   out.put(hello.max_cpu_time_ns);
   put_domain(out, hello.domain);
+  if (hello.max_version >= kTransportFieldsVersion) {
+    put_enum(out, hello.transport);
+    out.put(hello.transport_capabilities);
+  }
 }
 
 bool get_hello(ByteReader& in, Hello& hello) {
@@ -1064,7 +1068,10 @@ bool get_hello(ByteReader& in, Hello& hello) {
          in.get(hello.max_message_bytes) && in.get(hello.chunk_bytes) &&
          in.get(hello.emit_window) && in.get(hello.heartbeat_interval_ns) &&
          in.get(hello.heartbeat_timeout_ns) && in.get(hello.max_memory_bytes) &&
-         in.get(hello.max_cpu_time_ns) && get_domain(in, hello.domain);
+         in.get(hello.max_cpu_time_ns) && get_domain(in, hello.domain) &&
+         (hello.max_version < kTransportFieldsVersion ||
+          (get_enum(in, hello.transport, platform::kMaxTransportKind) &&
+           in.get(hello.transport_capabilities)));
 }
 
 void put_hello_reply(ByteWriter& out, const HelloReply& reply) {
@@ -1088,6 +1095,11 @@ void put_hello_reply(ByteWriter& out, const HelloReply& reply) {
   put_strings(out, reply.limits_applied);
   put_strings(out, reply.limits_unsupported);
   put_cpu_metrics(out, reply.cpu);
+  if (reply.version >= kTransportFieldsVersion) {
+    put_enum(out, reply.transport);
+    out.put(reply.transport_capabilities);
+    out.put(reply.max_message_bytes);
+  }
 }
 
 bool get_hello_reply(ByteReader& in, HelloReply& reply) {
@@ -1112,7 +1124,10 @@ bool get_hello_reply(ByteReader& in, HelloReply& reply) {
     reply.types.push_back(std::move(type));
   }
   return get_strings(in, reply.limits_applied) && get_strings(in, reply.limits_unsupported) &&
-         get_cpu_metrics(in, reply.cpu);
+         get_cpu_metrics(in, reply.cpu) &&
+         (reply.version < kTransportFieldsVersion ||
+          (get_enum(in, reply.transport, platform::kMaxTransportKind) &&
+           in.get(reply.transport_capabilities) && in.get(reply.max_message_bytes)));
 }
 
 }  // namespace fe::process_plugin

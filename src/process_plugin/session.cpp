@@ -195,6 +195,8 @@ Status Connection::handshake(std::int64_t deadline, HelloReply& reply) {
   hello.max_cpu_time_ns =
       static_cast<std::uint64_t>(std::max<std::int64_t>(0, options.max_cpu_time_ns));
   hello.domain = options.host_domain;
+  // No transport capability is offered yet: payloads are copied (FR-IPC-002).
+  hello.transport = channel_->transport_kind();
   Outgoing message;
   message.type = MessageType::Hello;
   put_hello(message.head, hello);

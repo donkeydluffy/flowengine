@@ -343,6 +343,9 @@ Status Host::handshake(Hello& hello, HelloReply& reply) {
   emit_window_ = hello.emit_window;
   heartbeat_timeout_ns_ = hello.heartbeat_timeout_ns;
   channel_->set_chunk_bytes(static_cast<std::size_t>(hello.chunk_bytes));
+  // Sent from version 2. No transport capability is offered yet: payloads are copied.
+  reply.transport = channel_->transport_kind();
+  reply.max_message_bytes = hello.max_message_bytes;
 
   // Resource limits first: the plugin's code runs under them (FR-SEC-009).
   platform::ProcessLimits limits;

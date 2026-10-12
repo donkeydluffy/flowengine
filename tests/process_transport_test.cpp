@@ -1,6 +1,7 @@
 // The process plugin protocol over its byte-stream transports (C1): a Channel over TCP
-// carries frames and chunked payloads like the local transports, and shutdown() wakes a
-// blocked reader and writer.
+// carries frames and chunked payloads like the local transports, shutdown() wakes a blocked
+// reader and writer, and the Hello handshake stays compatible with protocol version 1 peers
+// in both directions (old host with this engine, this host with an old engine).
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -97,6 +98,40 @@ pp::FrameLimits big_limits() {
   limits.max_head = std::size_t{1} << 20U;
   limits.max_payload = std::uint64_t{64} << 20U;
   return limits;
+}
+
+// A Hello as the engine sends it, speaking up to `max_version`.
+pp::Hello engine_hello(std::uint32_t max_version) {
+  pp::Hello hello;
+  hello.min_version = pp::kOldestProtocolVersion;
+  hello.max_version = max_version;
+  hello.library = FE_TEST_PLUGIN_PATH;
+  hello.max_message_bytes = std::uint64_t{64} << 20U;
+  hello.chunk_bytes = std::uint64_t{1} << 16U;
+  hello.emit_window = std::uint64_t{1} << 20U;
+  hello.transport = platform::TransportKind::UnixSocket;
+  hello.transport_capabilities = pp::kTransportSharedMemory;
+  return hello;
+}
+
+std::vector<std::uint8_t> hello_bytes(const pp::Hello& hello) {
+  fe::detail::ByteWriter out;
+  pp::put_hello(out, hello);
+  return out.bytes();
+}
+
+std::vector<std::uint8_t> reply_bytes(const pp::HelloReply& reply) {
+  fe::detail::ByteWriter out;
+  pp::put_hello_reply(out, reply);
+  return out.bytes();
+}
+
+void bad_host_mode(const char* mode) {
+#ifdef _WIN32
+  _putenv_s("FE_BAD_HOST_MODE", mode);
+#else
+  setenv("FE_BAD_HOST_MODE", mode, 1);  // NOLINT(concurrency-mt-unsafe): tests are serial.
+#endif
 }
 
 }  // namespace
@@ -220,4 +255,159 @@ TEST_CASE("shutdown() wakes a TCP Channel's blocked reader and writer") {
   CHECK(write_status.code() == fe::StatusCode::Unavailable);
   CHECK(pair.client->writing_since() == 0);
   CHECK_FALSE(pair.client->send(ping).ok());
+}
+
+TEST_CASE("Version 2 appends the transport fields to Hello and HelloReply") {
+  SUBCASE("Hello") {
+    const pp::Hello hello = engine_hello(2);
+    const std::vector<std::uint8_t> v2 = hello_bytes(hello);
+    pp::Hello decoded;
+    fe::detail::ByteReader in(v2.data(), v2.size());
+    REQUIRE(pp::get_hello(in, decoded));
+    CHECK(in.at_end());
+    CHECK(decoded.transport == platform::TransportKind::UnixSocket);
+    CHECK(decoded.transport_capabilities == pp::kTransportSharedMemory);
+
+    // A version 1 engine's Hello: no transport fields; this build reads it with defaults.
+    const std::vector<std::uint8_t> v1 = hello_bytes(engine_hello(1));
+    REQUIRE(v1.size() == v2.size() - 5);
+    pp::Hello old;
+    fe::detail::ByteReader old_in(v1.data(), v1.size());
+    REQUIRE(pp::get_hello(old_in, old));
+    CHECK(old_in.at_end());
+    CHECK(old.max_version == 1);
+    CHECK(old.library == hello.library);
+    CHECK(old.max_message_bytes == hello.max_message_bytes);
+    CHECK(old.transport == platform::TransportKind::Unknown);
+    CHECK(old.transport_capabilities == 0);
+    // Apart from max_version (bytes 4..7), version 1 bytes are a prefix of version 2 ones,
+    // so a version 1 host reads every field it knows and ignores the rest.
+    for (std::size_t i = 8; i < v1.size(); ++i) {
+      REQUIRE(v1[i] == v2[i]);
+    }
+
+    // An unknown transport kind is malformed.
+    std::vector<std::uint8_t> bad = v2;
+    bad[bad.size() - 5] = 9;
+    pp::Hello rejected;
+    fe::detail::ByteReader bad_in(bad.data(), bad.size());
+    CHECK_FALSE(pp::get_hello(bad_in, rejected));
+  }
+  SUBCASE("HelloReply") {
+    pp::HelloReply reply;
+    reply.version = 2;
+    reply.pid = 1234;
+    reply.capabilities = {"cancel"};
+    reply.name = "fe.test";
+    reply.transport = platform::TransportKind::Tcp;
+    reply.transport_capabilities = pp::kTransportSharedMemory;
+    reply.max_message_bytes = 1U << 20U;
+    const std::vector<std::uint8_t> v2 = reply_bytes(reply);
+    pp::HelloReply decoded;
+    fe::detail::ByteReader in(v2.data(), v2.size());
+    REQUIRE(pp::get_hello_reply(in, decoded));
+    CHECK(in.at_end());
+    CHECK(decoded.version == 2);
+    CHECK(decoded.transport == platform::TransportKind::Tcp);
+    CHECK(decoded.transport_capabilities == pp::kTransportSharedMemory);
+    CHECK(decoded.max_message_bytes == reply.max_message_bytes);
+
+    reply.version = 1;
+    const std::vector<std::uint8_t> v1 = reply_bytes(reply);
+    REQUIRE(v1.size() == v2.size() - 13);
+    pp::HelloReply old;
+    fe::detail::ByteReader old_in(v1.data(), v1.size());
+    REQUIRE(pp::get_hello_reply(old_in, old));
+    CHECK(old_in.at_end());
+    CHECK(old.version == 1);
+    CHECK(old.name == "fe.test");
+    CHECK(old.transport == platform::TransportKind::Unknown);
+    CHECK(old.transport_capabilities == 0);
+    CHECK(old.max_message_bytes == 0);
+  }
+}
+
+TEST_CASE("This engine loads a plugin from a protocol version 1 host") {
+  bad_host_mode("old");
+  fe::ProcessPluginOptions options = fe_test::process_options();
+  options.host_executable = FE_BAD_HOST_PATH;
+  fe::NodeRegistry registry;
+  fe::ProcessPluginLoader loader(registry);
+  auto loaded = loader.load(FE_TEST_PLUGIN_PATH, options);
+  INFO(loaded.status().to_string());
+  REQUIRE(loaded.ok());
+  CHECK(loaded->protocol_version == 1);
+
+  fe::GraphBuilder builder("old", registry);
+  builder.add_node("forward", "fe.bad.forward")
+      .add_input("in", {"forward", "in"})
+      .add_output("out", {"forward", "out"});
+  auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(fe_test::build(builder));
+  REQUIRE(instance.ok());
+  fe::SingleShotRequest request;
+  request.inputs["in"].push_back(fe_test::seq_packet(1));
+  const auto result = (*instance)->run_single_shot(std::move(request));
+  INFO(result.status().to_string());
+  CHECK(result.ok());
+}
+
+TEST_CASE("The plugin host answers each engine protocol version it speaks") {
+  for (const std::uint32_t version : {std::uint32_t{1}, pp::kProtocolVersion}) {
+    CAPTURE(version);
+    auto listener = platform::IpcListener::create();
+    REQUIRE(listener.ok());
+    platform::SpawnOptions spawn;
+    spawn.executable = FE_PLUGIN_HOST_PATH;
+    spawn.args = {"--connect", listener->name()};
+    auto child = platform::ChildProcess::spawn(spawn);
+    REQUIRE(child.ok());
+    auto stream = listener->accept(10 * kSecond, child->pid());
+    REQUIRE(stream.ok());
+    const platform::TransportKind kind = stream->kind();
+    pp::Channel channel(std::make_unique<platform::IpcStream>(std::move(stream).value()),
+                        std::size_t{1} << 16U, nullptr);
+    const fe::BufferPool pool = make_pool("old_engine_test");
+
+    // A version 1 engine sends no transport fields.
+    const pp::Hello hello = engine_hello(version);
+    pp::Outgoing message;
+    message.type = pp::MessageType::Hello;
+    pp::put_hello(message.head, hello);
+    REQUIRE(channel.send(message).ok());
+    auto answer = channel.receive(big_limits(), pool);
+    REQUIRE(answer.ok());
+    REQUIRE(answer->type == pp::MessageType::HelloReply);
+    pp::HelloReply reply;
+    fe::detail::ByteReader in = answer->reader();
+    REQUIRE(pp::get_hello_reply(in, reply));
+    INFO(reply.status.to_string());
+    REQUIRE(reply.status.ok());
+    CHECK(reply.version == version);
+    CHECK(reply.name == "fe.test");
+    // Exactly the fields of that version: nothing a version 1 engine would not expect.
+    CHECK(in.at_end());
+    if (version == 1) {
+      CHECK(reply.transport == platform::TransportKind::Unknown);
+      CHECK(reply.max_message_bytes == 0);
+    } else {
+      CHECK(reply.transport == kind);
+      CHECK(reply.max_message_bytes == hello.max_message_bytes);
+    }
+    // No transport capability is offered yet.
+    CHECK(reply.transport_capabilities == 0);
+
+    pp::Outgoing shutdown;
+    shutdown.type = pp::MessageType::Shutdown;
+    REQUIRE(channel.send(shutdown).ok());
+    auto exited = child->wait(10 * kSecond);
+    REQUIRE(exited.ok());
+    CHECK(exited->code == 0);
+    CHECK(exited->signal == 0);
+  }
+}
+
+TEST_CASE("This engine and plugin host negotiate the current protocol version") {
+  fe_test::ProcessPlugins plugins;
+  CHECK(plugins.info.protocol_version == pp::kProtocolVersion);
 }

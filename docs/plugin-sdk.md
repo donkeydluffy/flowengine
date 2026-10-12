@@ -130,7 +130,10 @@ message fields, then the payload bytes. The handshake negotiates the protocol ve
 (`fe::kProcessPluginProtocolVersion`, independent of the ABI version), the message size
 limit, chunk size and credit window, and the capabilities the node types need (cancel,
 checkpoint, operations, config updates, freeze), and reports the plugin, its descriptors,
-the resource limits in effect and the host's CPU placement. Then every `fe::Node` call is a
+the resource limits in effect and the host's CPU placement. From protocol version 2 both
+sides also state the transport (Unix socket, named pipe or TCP), transport capability bits
+(shared memory; none is offered yet, payloads are copied) and the host's message limit; a
+version 1 host or engine still connects and simply omits them. Then every `fe::Node` call is a
 request with a reply carrying a Status code and message; heartbeats run both ways;
 `on_cancel()` is a Cancel message the host serves at once. The engine checks every inbound
 frame against the negotiated limits before allocating anything and decodes every field

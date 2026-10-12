@@ -19,16 +19,17 @@
 //
 // Conversation. The engine starts the host with the endpoint name, accepts its connection
 // and sends Hello (protocol versions it speaks, limits, plugin library, loader options, CPU
-// placement, resource limits). The host answers HelloReply with the version it chose, the
-// capabilities and limits it accepts, the plugin's node descriptors and the limits and CPU
-// placement it applied, or an error. Then the engine sends Requests (one per Node call,
-// call ID unique per connection) and the host answers each with Reply. While a Process or
-// Flush request runs the host sends Emit (credit-based: at most the negotiated window of
-// unacknowledged payload bytes per call; the engine acknowledges with EmitAck after the
-// packet reached the engine), Log, SourceDone and Position under that call's ID. Credits
-// are frame_cost() units (head, payload and a per-payload charge). Ping/Pong
-// carry heartbeats both ways; Cancel asks the host to cancel an instance's work; Shutdown
-// ends the host.
+// placement, resource limits; from version 2 the transport and its capability bits). The
+// host answers HelloReply with the version it chose, the capabilities and limits it accepts,
+// the plugin's node descriptors and the limits and CPU placement it applied (from version 2
+// the transport, its capability bits and message limit), or an error. Then the engine sends
+// Requests (one per Node call, call ID unique per connection) and the host answers each with
+// Reply. While a Process or Flush request runs the host sends Emit (credit-based: at most the
+// negotiated window of unacknowledged payload bytes per call; the engine acknowledges with
+// EmitAck after the packet reached the engine), Log, SourceDone and Position under that
+// call's ID. Credits are frame_cost() units (head, payload and a per-payload charge).
+// Ping/Pong carry heartbeats both ways; Cancel asks the host to cancel an instance's work;
+// Shutdown ends the host.
 #pragma once
 
 #include <atomic>
@@ -56,8 +57,17 @@
 namespace fe::process_plugin {
 
 // Protocol version of this build and the oldest one it still speaks (FR-PLUGIN-002).
-inline constexpr std::uint32_t kProtocolVersion = 1;
+// Version 2 appends the transport fields to Hello and HelloReply (C1); a version 1 peer
+// neither sends nor reads them.
+inline constexpr std::uint32_t kProtocolVersion = 2;
 inline constexpr std::uint32_t kOldestProtocolVersion = 1;
+// The first version whose Hello and HelloReply carry the transport fields.
+inline constexpr std::uint32_t kTransportFieldsVersion = 2;
+
+// Transport capability bits of Hello and HelloReply (version 2). A capability is used only
+// when both ends set it; unknown bits are ignored.
+// The end can share payload memory with its peer instead of copying (C13; not set yet).
+inline constexpr std::uint32_t kTransportSharedMemory = 1U << 0U;
 
 inline constexpr std::uint32_t kFrameMagic = 0x48504546U;  // "FEPH"
 inline constexpr std::size_t kFrameHeaderSize = 32;
@@ -272,6 +282,10 @@ struct Hello {
   std::uint64_t max_cpu_time_ns = 0;
   // The host's worker threads and their CPU placement (FR-CPU-009).
   ExecutionDomainOptions domain;
+  // Version 2 (sent when max_version >= 2): the transport the engine connected over and its
+  // capability bits (kTransport*). Unknown and 0 from a version 1 engine.
+  platform::TransportKind transport = platform::TransportKind::Unknown;
+  std::uint32_t transport_capabilities = 0;
 };
 
 void put_hello(detail::ByteWriter& out, const Hello& hello);
@@ -302,6 +316,12 @@ struct HelloReply {
   std::vector<std::string> limits_applied;
   std::vector<std::string> limits_unsupported;
   CpuMetrics cpu;
+  // Version 2 (sent when version >= 2): the transport as the host sees it, the host's
+  // capability bits (kTransport*) and the largest message (head or payload bytes) it
+  // accepts. Unknown, 0 and 0 from a version 1 host.
+  platform::TransportKind transport = platform::TransportKind::Unknown;
+  std::uint32_t transport_capabilities = 0;
+  std::uint64_t max_message_bytes = 0;
 };
 
 void put_hello_reply(detail::ByteWriter& out, const HelloReply& reply);
