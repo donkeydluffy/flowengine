@@ -161,8 +161,15 @@ the comparison's own: the replay's buffers are released at once, so kept packets
 blocks of bounded pools (the reader's restore pool, node pools) across replays nor count in
 the replay's allocator peak. An output with more packets is compared by its digests only
 (equal digests pass) with a detail saying so. The base's copies are kept until the last
-candidate ran; each candidate's are released after its comparison. Results hold digests, not
-packets. `ReplayOptions::on_output` still receives every output packet of every replay.
+candidate ran; each candidate's are released after its comparison. `max_compared_bytes`
+(default `kDefaultMaxComparedBytes`, 1 GiB) bounds the bytes those copies take at once,
+across every output and replay of the comparison: a payload takes the smallest pool block
+that holds it (256 B, 4 KiB, 64 KiB, 1 MiB, 16 MiB or 256 MiB), so the bound is on the pool's
+memory, not on payload bytes. An output whose next packet would exceed it releases what it
+kept and is compared by its digests only, with a detail naming `max_compared_bytes`. With
+several packet-comparator outputs, which one reaches the limit first can depend on the order
+the replays emit their packets. Results hold digests, not packets.
+`ReplayOptions::on_output` still receives every output packet of every replay.
 
 **Cost.** Per replay (`ReplayCost`): node latency p50 / p99 summed over nodes, payload copies
 and bytes, the allocator peak (high-water mark of bytes held from the engine's

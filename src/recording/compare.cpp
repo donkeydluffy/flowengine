@@ -415,12 +415,49 @@ struct ReplayHooks {
   CopyStats copies;
 };
 
+// Bytes of the blocks that hold kept packets, across every output and replay of a comparison
+// (CompareOptions::max_compared_bytes). Outputs of one replay take from it concurrently.
+class ByteBudget {
+ public:
+  explicit ByteBudget(std::uint64_t limit) : limit_(limit) {}
+
+  // False, taking nothing, when `bytes` more would exceed the limit.
+  bool take(std::uint64_t bytes) {
+    std::uint64_t used = used_.load(std::memory_order_relaxed);
+    do {
+      if (bytes > limit_ - used) {
+        return false;
+      }
+    } while (!used_.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed));
+    return true;
+  }
+  void give(std::uint64_t bytes) { used_.fetch_sub(bytes, std::memory_order_relaxed); }
+
+ private:
+  const std::uint64_t limit_;
+  std::atomic<std::uint64_t> used_{0};
+};
+
 // Packets kept for packet comparators, per output name. Calls for one output are serialized;
-// the map itself is filled before the replay starts.
+// the map itself is filled before the replay starts. Gives its bytes back to the budget when
+// destroyed (the budget outlives it).
 struct Kept {
+  explicit Kept(ByteBudget& from) : budget(&from) {}
+  ~Kept() { budget->give(bytes); }
+  Kept(const Kept&) = delete;
+  Kept& operator=(const Kept&) = delete;
+  Kept(Kept&&) = delete;
+  Kept& operator=(Kept&&) = delete;
+
+  ByteBudget* budget;
   std::mutex mutex;
   std::vector<PacketRef> packets;
+  // Block bytes of `packets`, taken from the budget.
+  std::uint64_t bytes = 0;
+  // More than max_compared_packets.
   bool overflow = false;
+  // The budget was exhausted: the packets were released and no more are kept.
+  bool over_budget = false;
   // A payload could not be copied (larger than the store's largest block).
   Status error;
 };
@@ -432,12 +469,17 @@ using KeptOutputs = std::map<std::string, std::unique_ptr<Kept>, std::less<>>;
 // allocator peak.
 class PacketStore {
  public:
+  // Block sizes: kSmallestBlock, then kBlockGrowth times the previous one, up to kLargestBlock.
+  static constexpr std::size_t kSmallestBlock = 256;
+  static constexpr std::size_t kLargestBlock = std::size_t{256} << 20U;
+  static constexpr std::size_t kBlockGrowth = 16;
+
   static Result<PacketStore> create(std::size_t max_packets) {
     BufferPoolOptions options;
     options.name = "replay_comparison";
     const auto blocks = static_cast<std::uint32_t>(
         std::min<std::uint64_t>(std::uint64_t{max_packets} * Packet::kMaxPayloads, 0xFFFFFFFFU));
-    for (std::size_t size = 256; size <= (std::size_t{256} << 20U); size *= 16) {
+    for (std::size_t size = kSmallestBlock; size <= kLargestBlock; size *= kBlockGrowth) {
       options.size_classes.push_back({size, blocks, 0});
     }
     PacketStore store;
@@ -456,6 +498,21 @@ class PacketStore {
       FE_RETURN_IF_ERROR(out->add_payload(BufferView(std::move(lease).publish())));
     }
     return PacketRef(std::move(out));
+  }
+
+  // Bytes of the blocks a copy of `packet` takes (a payload larger than the largest block,
+  // which copy() refuses, counts its length).
+  static std::uint64_t block_bytes(const Packet& packet) {
+    std::uint64_t total = 0;
+    for (std::size_t i = 0; i < packet.payload_count(); ++i) {
+      const std::size_t length = packet.payload(i).length();
+      std::size_t block = kSmallestBlock;
+      while (block < length && block < kLargestBlock) {
+        block *= kBlockGrowth;
+      }
+      total += std::max(block, length);
+    }
+    return total;
   }
 
  private:
@@ -487,7 +544,7 @@ struct Deadline {
 
 Result<RevisionReplay> run_replay(const RecordingReader& reader, const GraphRevision& graph,
                                   const CompareOptions& options, ReplayHooks& hooks,
-                                  const PacketStore& store, KeptOutputs& kept,
+                                  const PacketStore& store, ByteBudget& budget, KeptOutputs& kept,
                                   const Deadline& deadline) {
   const auto failed = [&graph](const Status& status) {
     return Status(status.code(), "replay of " + revision_name(graph) + ": " + status.message());
@@ -506,7 +563,7 @@ Result<RevisionReplay> run_replay(const RecordingReader& reader, const GraphRevi
   ReplayOptions replay_options = options.replay;
   replay_options.max_output_packets = 0;
   const std::size_t limit = options.max_compared_packets;
-  replay_options.on_output = [&kept, &store, limit, forward = options.replay.on_output](
+  replay_options.on_output = [&kept, &store, &budget, limit, forward = options.replay.on_output](
                                  std::string_view name, const PacketRef& packet) {
     if (forward) {
       forward(name, packet);
@@ -517,15 +574,31 @@ Result<RevisionReplay> run_replay(const RecordingReader& reader, const GraphRevi
     }
     Kept& outputs = *found->second;
     const std::scoped_lock lock(outputs.mutex);
+    if (outputs.over_budget) {
+      return;
+    }
     if (outputs.packets.size() >= limit) {
       outputs.overflow = true;
+      return;
+    }
+    const std::uint64_t bytes = PacketStore::block_bytes(*packet);
+    if (!budget.take(bytes)) {
+      // Compared by digest only from now on: what it kept goes back to the budget.
+      outputs.over_budget = true;
+      outputs.packets.clear();
+      budget.give(outputs.bytes);
+      outputs.bytes = 0;
       return;
     }
     Result<PacketRef> copy = store.copy(*packet);
     if (copy.ok()) {
       outputs.packets.push_back(std::move(copy).value());
-    } else if (outputs.error.ok()) {
-      outputs.error = copy.status();
+      outputs.bytes += bytes;
+    } else {
+      budget.give(bytes);
+      if (outputs.error.ok()) {
+        outputs.error = copy.status();
+      }
     }
   };
   Result<std::unique_ptr<Replay>> session =
@@ -657,6 +730,9 @@ Status check_compare_options(const CompareOptions& options, std::size_t candidat
   if (options.max_compared_packets == 0) {
     return invalid_argument_error("replay comparison: max_compared_packets must be at least 1");
   }
+  if (options.max_compared_bytes == 0) {
+    return invalid_argument_error("replay comparison: max_compared_bytes must be at least 1");
+  }
   if (options.timeout_ns < 0 && options.timeout_ns != kWaitForever) {
     return invalid_argument_error("replay comparison: timeout_ns must be >= 0 or kWaitForever");
   }
@@ -767,15 +843,19 @@ Result<std::vector<Planned>> plan_outputs(const std::map<std::string, OutputDesc
 }
 
 // Kept packets of one output that cannot be compared: why (empty = they can).
-std::string not_comparable(const Kept& base, const Kept& candidate, std::size_t limit) {
+std::string not_comparable(const Kept& base, const Kept& candidate, const CompareOptions& options) {
   for (const Kept* side : {&base, &candidate}) {
     if (!side->error.ok()) {
       return "packets not kept: " + side->error.message();
     }
   }
   if (base.overflow || candidate.overflow) {
-    return "more than " + std::to_string(limit) +
+    return "more than " + std::to_string(options.max_compared_packets) +
            " packets (max_compared_packets): compared by digest only";
+  }
+  if (base.over_budget || candidate.over_budget) {
+    return "kept packets would exceed " + std::to_string(options.max_compared_bytes) +
+           " bytes (max_compared_bytes): compared by digest only";
   }
   return {};
 }
@@ -803,10 +883,9 @@ Result<OutputDiff> compare_output(Planned& planned, const ReplayOutput* base,
   diff.comparator = std::string(comparator.name());
   const std::uint64_t nb = diff.pairing.base.packets;
   const std::uint64_t nc = diff.pairing.candidate.packets;
-  const std::string skipped =
-      comparator.needs_packets()
-          ? not_comparable(*base_kept, *candidate_kept, options.max_compared_packets)
-          : std::string();
+  const std::string skipped = comparator.needs_packets()
+                                  ? not_comparable(*base_kept, *candidate_kept, options)
+                                  : std::string();
   if (!comparator.needs_packets() || !skipped.empty()) {
     const std::uint64_t paired = std::min(nb, nc);
     diff.pairing.unpaired_base = nb - paired;
@@ -855,10 +934,10 @@ std::set<std::string> packet_outputs(const std::vector<Planned>& plans) {
   return out;
 }
 
-KeptOutputs keep_outputs(const std::set<std::string>& names) {
+KeptOutputs keep_outputs(const std::set<std::string>& names, ByteBudget& budget) {
   KeptOutputs out;
   for (const std::string& name : names) {
-    out.emplace(name, std::make_unique<Kept>());
+    out.emplace(name, std::make_unique<Kept>(budget));
   }
   return out;
 }
@@ -965,21 +1044,22 @@ Result<RevisionComparison> compare_revisions(const RecordingReader& reader,
 
   // Declared first: every kept packet is released before the store and the hooks.
   FE_ASSIGN_OR_RETURN(const PacketStore store, PacketStore::create(options.max_compared_packets));
+  ByteBudget budget(options.max_compared_bytes);
   std::vector<std::unique_ptr<ReplayHooks>> hooks;
   Allocator& wrapped = options.engine.hooks.allocator_or_default();
   for (std::size_t i = 0; i <= candidates.size(); ++i) {
     hooks.push_back(std::make_unique<ReplayHooks>(wrapped));
   }
-  KeptOutputs base_kept = keep_outputs(base_keep);
+  KeptOutputs base_kept = keep_outputs(base_keep, budget);
   RevisionComparison comparison;
-  FE_ASSIGN_OR_RETURN(comparison.base,
-                      run_replay(reader, base, options, *hooks[0], store, base_kept, deadline));
+  FE_ASSIGN_OR_RETURN(comparison.base, run_replay(reader, base, options, *hooks[0], store, budget,
+                                                  base_kept, deadline));
   comparison.pass = true;
   for (std::size_t c = 0; c < candidates.size(); ++c) {
-    KeptOutputs candidate_kept = keep_outputs(packet_outputs(plans[c]));
+    KeptOutputs candidate_kept = keep_outputs(packet_outputs(plans[c]), budget);
     CandidateComparison candidate;
     FE_ASSIGN_OR_RETURN(candidate.replay, run_replay(reader, candidates[c], options, *hooks[c + 1],
-                                                     store, candidate_kept, deadline));
+                                                     store, budget, candidate_kept, deadline));
     FE_RETURN_IF_ERROR(compare_outputs(plans[c], comparison.base, base_kept, candidate_kept,
                                        options, deadline, candidate));
     comparison.pass = comparison.pass && candidate.pass;
