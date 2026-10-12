@@ -99,6 +99,8 @@ class EventBus : public std::enable_shared_from_this<EventBus> {
   void unsubscribe(const EventSubscriber* subscriber) noexcept;
   // The engine is being destroyed: ends every subscription; later events are discarded.
   void close() noexcept;
+  // Sequence of the last published event (0 = none yet).
+  std::uint64_t last_sequence() const;
 
  private:
   void update_interest_locked() noexcept;

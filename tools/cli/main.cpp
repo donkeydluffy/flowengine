@@ -1,6 +1,6 @@
 // flowengine: command-line front end of the fe_text module (validate, report, diff), of
-// the engine (run) and, when built with fe_recording, of recordings (run --record,
-// recording info, replay), with the reference nodes statically linked in.
+// the Control API (run, control) and, when built with fe_recording, of recordings (run
+// --record, recording info, replay), with the reference nodes statically linked in.
 //
 // Exit codes: 0 success (validate/report: no errors; diff: identical; run: the Run
 // succeeded), 1 failure (errors found; documents differ; run: the plan does not load, the
@@ -28,6 +28,8 @@
 #include <variant>
 #include <vector>
 
+#include "flowengine/control/commands.h"
+#include "flowengine/control/control.h"
 #include "flowengine/flowengine.h"
 #include "flowengine/reference_nodes.h"
 #include "flowengine/text/diff.h"
@@ -73,6 +75,12 @@ commands:
                                   audit events and outputs
   types                           lists the node types this binary provides
   capabilities                    prints the platform's capability query
+  control <command>               calls a Control API command (docs/control-api.md) as the
+                                  local administrator and prints its JSON result;
+                                  'control commands' lists them
+  control --script <steps.json>   runs [{"command", "args", "as": role, "expect": code}]
+                                  steps in one process and prints their outcomes; an
+                                  argument "$<n>.<member>" takes step n's result member
   help, version
 
 options:
@@ -87,6 +95,9 @@ options:
                                   (repeatable; FE_WITH_PROCESS_PLUGINS)
   --plugin-host <executable>      the plugin host for --process-plugin (default:
                                   flowengine-plugin-host next to this executable)
+  --args <json> | @<file>         arguments of a control command (a JSON object)
+  --repo <dir>                    control: document repository kept across invocations,
+                                  with the audit log <dir>/audit.jsonl
 
 exit codes: 0 success, 1 errors / differences / Run not succeeded, 2 usage or input error.
 run resolves SecretRef <name> from the environment variable FLOWENGINE_SECRET_<NAME>.
@@ -168,7 +179,8 @@ std::optional<Args> parse_args(int argc, char** argv, std::string& error) {
     static const std::vector<std::string> kValued = {
         "--profile", "--run-config",   "--format", "--secrets",        "--queue-budget", "--plugin",
         "--record",  "--record-level", "--speed",  "--from",           "--to",           "--inject",
-        "--compare", "--time-mode",    "--loop",   "--process-plugin", "--plugin-host"};
+        "--compare", "--time-mode",    "--loop",   "--process-plugin", "--plugin-host",  "--args",
+        "--script",  "--repo"};
     static const std::vector<std::string> kFlags = {"--fast", "--allow-side-effects"};
     if (std::find(kFlags.begin(), kFlags.end(), word) != kFlags.end()) {
       args.flags.insert(word);
@@ -610,13 +622,69 @@ text::JsonValue run_json(const fe::RunPlan& plan, const fe::PlanRunResult& resul
 namespace rec = fe::recording;
 #endif
 
-// --record / --record-level of run: records the Run with fe_recording when it is built in.
+// The CLI calls the engine through the Control API in local trust mode (FR-SEC-001): the
+// local user is an administrator.
+const fe::control::Principal kLocalUser{"cli", fe::control::Role::Admin};
+
+fe::SecretResolver environment_secrets() {
+  return [](std::string_view name) -> fe::Result<std::string> {
+    const char* value = std::getenv(env_name(name).c_str());  // NOLINT(concurrency-mt-unsafe)
+    if (value == nullptr) {
+      return fe::not_found_error("secret '" + std::string(name) + "' is not set (" +
+                                 env_name(name) + ")");
+    }
+    return std::string(value);
+  };
+}
+
+// A control plane on the reference nodes (and loaded plugins), with the execution domains
+// of --profile and secrets from the environment. `repository` keeps documents and the
+// audit log (<repository>/audit.jsonl) across invocations; empty = in memory.
+fe::Result<std::unique_ptr<fe::control::ControlPlane>> create_control(
+    const fe::NodeRegistry& registry, const Inputs& inputs, const std::string& repository,
+    text::FileReader read_file) {
+  fe::control::ControlOptions options;
+  options.registry = &registry;
+  options.read_file = std::move(read_file);
+  options.engine.secret_resolver = environment_secrets();
+  if (inputs.deployment.has_value()) {
+    options.engine.domains = inputs.deployment->domains;
+    options.engine.default_domain_workers = inputs.deployment->default_domain_workers;
+  }
+  if (!repository.empty()) {
+    options.repository_directory = repository;
+    options.audit_log = (fs::path(repository) / "audit.jsonl").string();
+  }
+  return fe::control::ControlPlane::create(std::move(options));
+}
+
+// Publishes --profile into the control plane's repository; returns its name ("" = none).
+fe::Result<std::string> publish_profile(fe::control::ControlPlane& control, const Inputs& inputs) {
+  if (!inputs.deployment.has_value()) {
+    return std::string();
+  }
+  text::DeploymentDocument deployment = *inputs.deployment;
+  std::string& name = deployment.profile.name;
+  for (char& c : name) {
+    if (std::isalnum(static_cast<unsigned char>(c)) == 0 && c != '_' && c != '-') {
+      c = '_';
+    }
+  }
+  if (name.empty()) {
+    name = "profile";
+  }
+  FE_ASSIGN_OR_RETURN(const std::string json, text::save_deployment(deployment));
+  FE_RETURN_IF_ERROR(control.put_draft(kLocalUser, text::DocumentKind::Deployment, name, json));
+  FE_RETURN_IF_ERROR(control.publish(kLocalUser, text::DocumentKind::Deployment, name).status());
+  return name;
+}
+
+// --record / --record-level of run: records the Run through the Control API when fe_recording
+// is built in.
 class RunRecording {
  public:
-  // Checks the options and creates the recorder (before the engine, which it must outlive),
-  // hooking it into `options`. An exit code on failure.
-  std::optional<int> prepare(const Args& args, const fe::RunPlan& plan,
-                             fe::EngineOptions& options) {
+  // Checks the options; an exit code on failure.
+  std::optional<int> check(const Args& args) {
     const bool record = args.options.count("--record") != 0;
     const bool level = args.options.count("--record-level") != 0;
 #ifdef FE_CLI_RECORDING
@@ -624,19 +692,13 @@ class RunRecording {
       return level ? std::optional<int>(usage_error("--record-level needs --record"))
                    : std::nullopt;
     }
-    fe::Result<std::unique_ptr<rec::Recorder>> created = create(args);
-    if (!created.ok()) {
-      return created.status().code() == fe::StatusCode::InvalidArgument
-                 ? usage_error(created.status().message())
-                 : input_error("recording: " + created.status().to_string());
+    const std::string name = args.option("--record-level");
+    if (!name.empty() && name != "header" && name != "metadata" && name != "payload") {
+      return usage_error("--record-level must be header, metadata or payload");
     }
-    recorder_ = std::move(created).value();
-    options.hooks.packet_tap = recorder_->tap();
-    options.hooks.log_sink = recorder_->log_sink();
-    (void)recorder_->describe(plan);
+    request_ =
+        fe::control::RecordingRequest{args.option("--record"), name.empty() ? "metadata" : name};
 #else
-    (void)plan;
-    (void)options;
     if (record || level) {
       return usage_error("this flowengine was built without recording (FE_WITH_RECORDING=OFF)");
     }
@@ -644,70 +706,52 @@ class RunRecording {
     return std::nullopt;
   }
 
-  fe::Status attach([[maybe_unused]] fe::Engine& engine) {
-#ifdef FE_CLI_RECORDING
-    if (recorder_ != nullptr) {
-      return recorder_->attach(engine);
+  // Starts recording the instances and Runs created from now on.
+  std::optional<int> start(fe::control::ControlPlane& control) {
+    if (!request_.has_value()) {
+      return std::nullopt;
     }
-#endif
-    return {};
+    const fe::Status started = control.start_recording(kLocalUser, *request_);
+    if (!started.ok()) {
+      return started.code() == fe::StatusCode::InvalidArgument
+                 ? usage_error(started.message())
+                 : input_error("recording: " + started.to_string());
+    }
+    return std::nullopt;
   }
 
-  // Stops the recording (the engine is gone) and reports it.
-  void finish([[maybe_unused]] text::JsonValue* json) {
-#ifdef FE_CLI_RECORDING
-    if (recorder_ == nullptr) {
+  // Stops the recording and reports it.
+  void finish(fe::control::ControlPlane& control, text::JsonValue* json) {
+    if (!request_.has_value()) {
       return;
     }
-    const fe::Status stopped = recorder_->stop();
-    const rec::RecorderStats stats = recorder_->stats();
+    const fe::Result<fe::control::RecordingInfo> info = control.stop_recording(kLocalUser);
+    if (!info.ok()) {
+      std::cerr << "recording: " << text::printable(info.status().to_string()) << "\n";
+      return;
+    }
+    const fe::Status& stopped = info->stop_reason;
     if (json != nullptr) {
       text::JsonValue out = text::JsonValue::object();
-      out.set("directory", text::JsonValue::string(recorder_->directory()));
-      out.set("packetsRecorded", text::JsonValue::unsigned_integer(stats.packets_recorded));
-      out.set("packetsDropped", text::JsonValue::unsigned_integer(stats.packets_dropped));
-      out.set("timelineRecorded", text::JsonValue::unsigned_integer(stats.timeline_recorded));
-      out.set("bytesWritten", text::JsonValue::unsigned_integer(stats.bytes_written));
+      out.set("directory", text::JsonValue::string(info->directory));
+      out.set("packetsRecorded", text::JsonValue::unsigned_integer(info->packets_recorded));
+      out.set("packetsDropped", text::JsonValue::unsigned_integer(info->packets_dropped));
+      out.set("timelineRecorded", text::JsonValue::unsigned_integer(info->timeline_recorded));
+      out.set("bytesWritten", text::JsonValue::unsigned_integer(info->bytes_written));
       if (!stopped.ok()) {
         out.set("error", text::JsonValue::string(stopped.to_string()));
       }
       json->set("recording", std::move(out));
       return;
     }
-    std::cout << "recording: " << text::printable(recorder_->directory()) << " ("
-              << stats.packets_recorded << " packets, " << stats.timeline_recorded
-              << " timeline entries, " << stats.packets_dropped << " dropped, "
-              << stats.bytes_written << " bytes)"
+    std::cout << "recording: " << text::printable(info->directory) << " (" << info->packets_recorded
+              << " packets, " << info->timeline_recorded << " timeline entries, "
+              << info->packets_dropped << " dropped, " << info->bytes_written << " bytes)"
               << (stopped.ok() ? "" : " error: " + text::printable(stopped.to_string())) << "\n";
-#endif
   }
 
  private:
-#ifdef FE_CLI_RECORDING
-  static fe::Result<std::unique_ptr<rec::Recorder>> create(const Args& args) {
-    rec::RecordLevel level = rec::RecordLevel::HeaderMetadata;
-    const std::string name = args.option("--record-level");
-    if (name == "header") {
-      level = rec::RecordLevel::HeaderOnly;
-    } else if (name == "payload") {
-      level = rec::RecordLevel::FullPayload;
-    } else if (!name.empty() && name != "metadata") {
-      return fe::invalid_argument_error("--record-level must be header, metadata or payload");
-    }
-    rec::RecordingPolicy policy;
-    policy.directory = args.option("--record");
-    for (const rec::RecordLevel point_level :
-         {level, rec::RecordLevel::Timeline, rec::RecordLevel::ArtifactManifest}) {
-      rec::RecordingPoint point;
-      point.kind = rec::PointKind::Run;
-      point.level = point_level;
-      policy.points.push_back(point);
-    }
-    return rec::Recorder::create(std::move(policy));
-  }
-
-  std::unique_ptr<rec::Recorder> recorder_;
-#endif
+  std::optional<fe::control::RecordingRequest> request_;
 };
 
 int cmd_run(const Args& args, const fe::NodeRegistry& registry) {
@@ -729,56 +773,192 @@ int cmd_run(const Args& args, const fe::NodeRegistry& registry) {
               << "\n";
     return kFailed;
   }
-  fe::EngineOptions engine_options;
-  fe::RunRequest request;
-  if (inputs->deployment.has_value()) {
-    engine_options.domains = inputs->deployment->domains;
-    engine_options.default_domain_workers = inputs->deployment->default_domain_workers;
-    request.deployment = inputs->deployment->profile;
-  }
-  if (inputs->run_config.has_value()) {
-    request.run_config = inputs->run_config->params;
-    request.inputs = inputs->run_config->inputs;
-  }
-  engine_options.secret_resolver = [](std::string_view name) -> fe::Result<std::string> {
-    const char* value = std::getenv(env_name(name).c_str());  // NOLINT(concurrency-mt-unsafe)
-    if (value == nullptr) {
-      return fe::not_found_error("secret '" + std::string(name) + "' is not set (" +
-                                 env_name(name) + ")");
-    }
-    return std::string(value);
-  };
   RunRecording recording;
-  if (const std::optional<int> code = recording.prepare(args, *plan, engine_options)) {
+  if (const std::optional<int> code = recording.check(args)) {
     return *code;
   }
-  fe::Result<fe::PlanRunResult> result = fe::internal_error("not run");
-  {
-    fe::Result<std::unique_ptr<fe::Engine>> engine = fe::Engine::create(std::move(engine_options));
-    if (!engine.ok()) {
-      std::cerr << "engine: " << text::printable(engine.status().to_string()) << "\n";
-      return kFailed;
-    }
-    const fe::Status attached = recording.attach(**engine);
-    if (!attached.ok()) {
-      std::cerr << "recording: " << text::printable(attached.to_string()) << "\n";
-      return kFailed;
-    }
-    result = (*engine)->run_plan(*plan, std::move(request));
+  fe::Result<std::unique_ptr<fe::control::ControlPlane>> control =
+      create_control(registry, *inputs, {}, reader_for(document->path));
+  if (!control.ok()) {
+    std::cerr << "engine: " << text::printable(control.status().to_string()) << "\n";
+    return kFailed;
   }
+  // Draft -> publish -> Run, as every Control API client does.
+  fe::control::PlanRunRequest request;
+  request.plan = plan->name();
+  fe::Status published = (*control)->put_draft(kLocalUser, text::DocumentKind::RunPlan,
+                                               request.plan, document->content);
+  if (published.ok()) {
+    published = (*control)->publish(kLocalUser, text::DocumentKind::RunPlan, request.plan).status();
+  }
+  fe::Result<std::string> profile =
+      published.ok() ? publish_profile(**control, *inputs) : fe::Result<std::string>(published);
+  if (!profile.ok()) {
+    std::cerr << document->path.string() << ": " << text::printable(profile.status().to_string())
+              << "\n";
+    return kFailed;
+  }
+  request.profile = *profile;
+  request.run_config_document = inputs->run_config;
+  if (const std::optional<int> code = recording.start(**control)) {
+    return *code;
+  }
+  fe::Result<std::uint64_t> run = (*control)->start_run(kLocalUser, request);
+  fe::Result<fe::PlanRunResult> result = run.ok() ? (*control)->wait_run(kLocalUser, *run)
+                                                  : fe::Result<fe::PlanRunResult>(run.status());
   if (!result.ok()) {
     std::cerr << "run: " << text::printable(result.status().to_string()) << "\n";
+    recording.finish(**control, nullptr);
     return kFailed;
   }
   if (args.json()) {
     text::JsonValue out = run_json(*plan, *result);
-    recording.finish(&out);
+    recording.finish(**control, &out);
     print_json(out);
   } else {
     print_run_text(*plan, *result);
-    recording.finish(nullptr);
+    recording.finish(**control, nullptr);
   }
   return result->outcome == fe::RunOutcome::Succeeded ? kOk : kFailed;
+}
+
+// ---- control ----
+
+// --args: a JSON object, or @<file> holding one.
+fe::Result<text::JsonValue> control_args(const Args& args) {
+  std::string json = args.option("--args");
+  if (json.empty()) {
+    return text::JsonValue::object();
+  }
+  if (json.front() == '@') {
+    FE_ASSIGN_OR_RETURN(json, read_file(json.substr(1)));
+  }
+  return text::parse_json(json);
+}
+
+text::JsonValue command_list_json() {
+  text::JsonValue out = text::JsonValue::array();
+  for (const fe::control::CommandInfo& command : fe::control::commands()) {
+    text::JsonValue item = text::JsonValue::object();
+    item.set("command", text::JsonValue::string(std::string(command.name)));
+    item.set("permission", text::JsonValue::string(
+                               std::string(fe::control::permission_name(command.permission))));
+    item.set("summary", text::JsonValue::string(std::string(command.summary)));
+    out.push_back(std::move(item));
+  }
+  return out;
+}
+
+// `args` with top-level string values "$<step>.<member>" replaced by that member of an
+// earlier step's result (e.g. "$3.id", the ID a deployments.create step returned).
+text::JsonValue substitute(const text::JsonValue& args, const text::JsonValue& reports) {
+  text::JsonValue out = args;
+  if (!args.is_object()) {
+    return out;
+  }
+  for (const auto& [key, value] : args.members()) {
+    const std::string& word = value.as_string();
+    const std::size_t dot = word.find('.');
+    std::size_t step = 0;
+    if (!value.is_string() || word.size() < 2 || word[0] != '$' || dot == std::string::npos ||
+        std::from_chars(word.data() + 1, word.data() + dot, step).ptr != word.data() + dot ||
+        step >= reports.size()) {
+      continue;
+    }
+    const text::JsonValue* result = reports.items()[step].find("result");
+    const text::JsonValue* member =
+        result != nullptr ? result->find(word.substr(dot + 1)) : nullptr;
+    if (member != nullptr) {
+      out.set(key, *member);
+    }
+  }
+  return out;
+}
+
+// One step of a --script: {"command": ..., "args": {...}, "as": "<role>", "expect": "<code>"}.
+// Returns whether its outcome is the expected one (default Ok); appends its report to `out`.
+bool run_step(fe::control::ControlPlane& control, const text::JsonValue& step,
+              text::JsonValue& out) {
+  const text::JsonValue* command = step.find("command");
+  const text::JsonValue step_args =
+      step.find("args") != nullptr ? substitute(*step.find("args"), out) : text::JsonValue();
+  const text::JsonValue* role = step.find("as");
+  const text::JsonValue* expect = step.find("expect");
+  fe::control::Principal caller = kLocalUser;
+  fe::Result<text::JsonValue> result = fe::invalid_argument_error(
+      "a step is {\"command\": name, \"args\": {...}, \"as\": role, \"expect\": code}");
+  if (command != nullptr && command->is_string()) {
+    fe::Result<fe::control::Role> parsed = role != nullptr && role->is_string()
+                                               ? fe::control::parse_role(role->as_string())
+                                               : fe::Result<fe::control::Role>(caller.role);
+    if (parsed.ok()) {
+      caller = {std::string(fe::control::role_name(*parsed)), *parsed};
+      result = fe::control::dispatch(control, caller, command->as_string(), step_args);
+    } else {
+      result = parsed.status();
+    }
+  }
+  const std::string outcome(
+      fe::status_code_name(result.ok() ? fe::StatusCode::Ok : result.status().code()));
+  text::JsonValue report = text::JsonValue::object();
+  report.set("command", command != nullptr ? *command : text::JsonValue());
+  report.set("outcome", text::JsonValue::string(outcome));
+  if (result.ok()) {
+    report.set("result", std::move(result).value());
+  } else {
+    report.set("error", text::JsonValue::string(result.status().message()));
+  }
+  out.push_back(std::move(report));
+  return outcome == (expect != nullptr && expect->is_string() ? expect->as_string() : "Ok");
+}
+
+int cmd_control(const Args& args, const fe::NodeRegistry& registry) {
+  const std::string script = args.option("--script");
+  if (script.empty() == (args.positional.size() != 1)) {
+    return usage_error("'control' takes one command or --script <steps.json>");
+  }
+  if (script.empty() && args.positional[0] == "commands") {
+    print_json(command_list_json());
+    return kOk;
+  }
+  std::string error;
+  std::optional<Inputs> inputs = load_inputs(args, error);
+  if (!inputs.has_value()) {
+    return input_error(error);
+  }
+  fe::Result<std::unique_ptr<fe::control::ControlPlane>> control =
+      create_control(registry, *inputs, args.option("--repo"), reader_for(fs::current_path()));
+  if (!control.ok()) {
+    return input_error("control: " + control.status().to_string());
+  }
+  if (script.empty()) {
+    fe::Result<text::JsonValue> command_args = control_args(args);
+    if (!command_args.ok()) {
+      return input_error("--args: " + command_args.status().message());
+    }
+    fe::Result<text::JsonValue> result =
+        fe::control::dispatch(**control, kLocalUser, args.positional[0], *command_args);
+    if (!result.ok()) {
+      std::cerr << "control: " << text::printable(result.status().to_string()) << "\n";
+      return kFailed;
+    }
+    print_json(*result);
+    return kOk;
+  }
+  fe::Result<std::string> content = read_file(script);
+  fe::Result<text::JsonValue> steps =
+      content.ok() ? text::parse_json(*content) : fe::Result<text::JsonValue>(content.status());
+  if (!steps.ok() || !steps->is_array()) {
+    return input_error(script + ": " +
+                       (steps.ok() ? "expected an array of steps" : steps.status().message()));
+  }
+  text::JsonValue out = text::JsonValue::array();
+  bool as_expected = true;
+  for (const text::JsonValue& step : steps->items()) {
+    as_expected = run_step(**control, step, out) && as_expected;
+  }
+  print_json(out);
+  return as_expected ? kOk : kFailed;
 }
 
 #ifdef FE_CLI_RECORDING
@@ -1542,6 +1722,9 @@ int run(int argc, char** argv) {
   }
   if (command == "types") {
     return cmd_types(*args, registry);
+  }
+  if (command == "control") {
+    return cmd_control(*args, registry);
   }
 #ifdef FE_CLI_RECORDING
   if (command == "recording") {

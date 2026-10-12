@@ -37,6 +37,11 @@ cmake_dependent_option(FE_WITH_PROCESS_PLUGINS
                        ${FE_PLUGINS_DEFAULT} "FE_WITH_PLUGINS" OFF)
 cmake_dependent_option(FE_BUILD_CLI "Build the flowengine CLI (tools/cli, needs FE_WITH_TEXT)"
                        ${FE_IS_TOP_LEVEL} "FE_WITH_TEXT" OFF)
+# fe_service (flowengine-service: HTTP/1.1 + SSE in front of the Control API) is a desktop
+# capability like plugins: on by default on Windows, macOS and Linux, off on mobile targets.
+cmake_dependent_option(FE_WITH_SERVICE
+                       "Build the optional fe_service module and flowengine-service (needs FE_WITH_TEXT)"
+                       ${FE_PLUGINS_DEFAULT} "FE_WITH_TEXT" OFF)
 option(FE_BUILD_EXAMPLES "Build the examples (examples/), linked against fe_reference_nodes" ${FE_IS_TOP_LEVEL})
 # flowengine-soak and flowengine-bench (tools/perf, docs/benchmarking.md) need only fe_core,
 # unlike the CLI (fe_text), so they have their own switch; desktop only, like plugins: they
@@ -235,6 +240,34 @@ if(FE_WITH_RECORDING)
   fe_set_warnings(fe_recording)
   if(FE_NO_EXCEPTIONS)
     fe_disable_exceptions(fe_recording)
+  endif()
+endif()
+
+# fe_control: the in-process Control API (repository, deployments, run control, config
+# transactions, Operations, recording, events, access control, audit, diagnostics) and its
+# JSON commands; the CLI and fe_service call it. Built when one of them is.
+if(FE_WITH_TEXT AND (FE_BUILD_CLI OR FE_WITH_SERVICE))
+  add_library(fe_control
+    src/control/access.cpp
+    src/control/commands.cpp
+    src/control/control.cpp
+    src/control/diagnostics.cpp
+    src/control/json_forms.cpp
+    src/control/repository.cpp
+  )
+  add_library(flowengine::control ALIAS fe_control)
+  target_link_libraries(fe_control PUBLIC fe_text)
+  if(TARGET fe_recording)
+    # fe_recording also provides the build information (src/platform/build_info.cpp).
+    target_link_libraries(fe_control PRIVATE fe_recording)
+    target_compile_definitions(fe_control PRIVATE FE_CONTROL_RECORDING=1)
+  else()
+    target_sources(fe_control PRIVATE src/platform/build_info.cpp)
+  endif()
+  target_include_directories(fe_control PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  fe_set_warnings(fe_control)
+  if(FE_NO_EXCEPTIONS)
+    fe_disable_exceptions(fe_control)
   endif()
 endif()
 

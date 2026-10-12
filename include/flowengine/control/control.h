@@ -1,0 +1,442 @@
+// In-process Control API (PRD §13.7, §19, §20; FR-SEC-001/002/004/007, FR-OBS-014): the
+// optional fe_control module, which the flowengine CLI and fe_service (flowengine/service/)
+// call. fe_core never depends on it.
+//
+// A ControlPlane owns one Engine and offers the control plane of PRD §5.1 on top of it:
+//   Repository   drafts and published, immutable revisions of graph, Run Plan, deployment
+//                and run config documents (flowengine/text/documents.h); publish loads a
+//                draft through the builders and stores its canonical form (a Run Plan with
+//                its graphs inline, so a revision never changes under it); rollback makes
+//                an earlier revision current again. Kept in memory, or under
+//                ControlOptions::repository_directory so revisions survive restarts.
+//   Deployments  a published graph revision instantiated on the engine (nodes created,
+//                configured, prepared, warmed up) with a deployment profile and a run
+//                config; runs start, pause, resume, drain and stop on it, runtime config
+//                transactions commit to it and Operations are invoked on it.
+//   Runs         executions of published Run Plans (Engine::start_run).
+//   Recording    one recording at a time (with fe_recording), of the graph instances and
+//                Runs created while it is active (a tap is chosen per edge when an
+//                instance is created, so instances created before it are not recorded).
+//   Events       subscriptions to the engine's event stream (flowengine/event.h), and the
+//                last event sequence for resynchronization after a reconnect.
+//   Diagnostics  a bundle of version, configuration, topology, metrics, logs and system
+//                information with every known secret redacted.
+//
+// Access control. Every call names its caller (Principal) with one of six roles; each call
+// needs one Permission and a role grants a fixed set of them:
+//   read-only  read                          (documents, status, metrics, events)
+//   operate    read, operate                 (run control, Operations, Run Plan runs)
+//   configure  read, operate, configure      (+ runtime config transactions)
+//   publish    read, operate, configure, publish (+ drafts, publish, rollback, deploy)
+//   debug      read, debug                   (recording, diagnostic bundle export)
+//   admin      every permission              (+ tokens, audit log)
+// A call the role does not allow fails with PermissionDenied before its arguments are
+// looked at. Tokens authenticate remote callers (authenticate()); in-process callers such
+// as the CLI pass their principal directly (local trust mode, FR-SEC-001). Operations
+// receive the caller's permission names as OperationRequest::permissions, so an operation
+// whose descriptor requires "configure" needs a role holding that permission (admin holds
+// every tag).
+//
+// Audit (FR-SEC-007). Publish, rollback, run start and stop, config transactions,
+// Operations, debugging (recording), data export (diagnostic bundles) and permission changes
+// (tokens) are recorded with the caller, its role, the target, the outcome and a detail,
+// whether they succeed or fail; calls refused for lack of permission and failed
+// authentications are recorded as Access. Records are appended to
+// ControlOptions::audit_log (JSON lines, flushed per record) and the last ones kept in
+// memory.
+//
+// Secrets (FR-SEC-004). Documents only hold SecretRefs. Values resolved through
+// EngineOptions::secret_resolver and token values are remembered so redact() can remove
+// them from diagnostic bundles, events and audit details.
+//
+// Thread-safety: every method may be called from any thread. Calls that wait (wait_run,
+// watch_operation) hold no lock of the control plane while waiting.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "flowengine/config.h"
+#include "flowengine/engine.h"
+#include "flowengine/event.h"
+#include "flowengine/metrics.h"
+#include "flowengine/node_registry.h"
+#include "flowengine/operation.h"
+#include "flowengine/run_plan.h"
+#include "flowengine/status.h"
+#include "flowengine/text/diff.h"
+#include "flowengine/text/documents.h"
+#include "flowengine/text/json.h"
+#include "flowengine/text/validation.h"
+
+namespace fe::control {
+
+enum class Role : std::uint8_t {
+  ReadOnly = 0,
+  Operate = 1,
+  Configure = 2,
+  Publish = 3,
+  Debug = 4,
+  Admin = 5,
+};
+
+inline constexpr std::size_t kRoleCount = 6;
+
+// "read-only", "operate", "configure", "publish", "debug", "admin".
+std::string_view role_name(Role role) noexcept;
+// InvalidArgument for another name.
+Result<Role> parse_role(std::string_view name);
+
+enum class Permission : std::uint8_t {
+  Read = 0,
+  Operate = 1,
+  Configure = 2,
+  Publish = 3,
+  Debug = 4,
+  Admin = 5,
+};
+
+inline constexpr std::size_t kPermissionCount = 6;
+
+// "read", "operate", "configure", "publish", "debug", "admin".
+std::string_view permission_name(Permission permission) noexcept;
+// Whether `role` grants `permission` (see the header comment).
+bool role_allows(Role role, Permission permission) noexcept;
+
+// The caller of a Control API method.
+struct Principal {
+  std::string name;
+  Role role = Role::ReadOnly;
+};
+
+// Audit event classes (FR-SEC-007).
+enum class AuditClass : std::uint8_t {
+  // Drafts saved, revisions published, deployments created and removed.
+  Publish = 0,
+  Rollback = 1,
+  // Runs started or resumed (deployments and Run Plans).
+  RunStart = 2,
+  // Runs paused, drained, stopped or canceled.
+  RunStop = 3,
+  Config = 4,
+  Operation = 5,
+  // Recording started or stopped.
+  Debug = 6,
+  // Data left the engine (diagnostic bundles).
+  Export = 7,
+  // Tokens created or revoked.
+  Permission = 8,
+  // A call refused for lack of permission, or a failed authentication.
+  Access = 9,
+};
+
+inline constexpr std::size_t kAuditClassCount = 10;
+
+std::string_view audit_class_name(AuditClass audit_class) noexcept;
+
+struct AuditRecord {
+  // Increasing from 1 within the control plane's lifetime.
+  std::uint64_t sequence = 0;
+  // Wall clock (system_clock since the epoch), nanoseconds.
+  std::int64_t wall_time_ns = 0;
+  AuditClass audit_class = AuditClass::Access;
+  // The Control API call ("documents.publish", "deployments.config", ...).
+  std::string action;
+  std::string principal;
+  Role role = Role::ReadOnly;
+  // What it acted on ("graph basic", "deployment 3", "token alice").
+  std::string target;
+  StatusCode outcome = StatusCode::Ok;
+  // Arguments summary or the error message, redacted.
+  std::string detail;
+};
+
+// JSON form of an audit record (one line of the audit log).
+text::JsonValue audit_record_to_json(const AuditRecord& record);
+
+// ---- Repository ----
+
+struct DocumentRevision {
+  // From 1 per document.
+  std::uint64_t revision = 0;
+  std::int64_t published_ns = 0;
+  std::string publisher;
+};
+
+struct DocumentInfo {
+  text::DocumentKind kind = text::DocumentKind::Graph;
+  std::string name;
+  bool has_draft = false;
+  // The current revision (0 = none published).
+  std::uint64_t current = 0;
+  std::vector<DocumentRevision> revisions;
+};
+
+// get_document() revision selecting the draft.
+inline constexpr std::uint64_t kDraft = ~std::uint64_t{0};
+
+// ---- Deployments and runs ----
+
+struct DeployRequest {
+  // Published graph and revision (0 = current).
+  std::string graph;
+  std::uint64_t revision = 0;
+  // Optional current deployment profile and run config documents: their parameter layers,
+  // and the run config's Main inputs as the input packets of every run.
+  std::string profile;
+  std::string run_config;
+};
+
+struct DeploymentInfo {
+  std::uint64_t id = 0;
+  std::string graph;
+  std::uint64_t graph_revision = 0;
+  std::string profile;
+  std::string run_config;
+  RunProgress progress;
+  // The last run's outcome, once it ended.
+  bool has_result = false;
+  Status result;
+  // Packets that reached each graph output in the current (or last) run.
+  std::map<std::string, std::uint64_t> outputs;
+};
+
+struct DeploymentMetrics {
+  std::vector<NodeMetrics> nodes;
+  std::vector<EdgeMetrics> edges;
+};
+
+struct PlanRunRequest {
+  // Published Run Plan and revision (0 = current); optional profile and run config.
+  std::string plan;
+  std::uint64_t revision = 0;
+  std::string profile;
+  std::string run_config;
+  // A per-Run run config (scan IDs, devices, input packets) used instead of `run_config`.
+  std::optional<text::RunConfigDocument> run_config_document;
+};
+
+struct PlanRunInfo {
+  std::uint64_t id = 0;
+  std::string plan;
+  std::uint64_t plan_revision = 0;
+  RunOutcome outcome = RunOutcome::Running;
+  std::optional<PhaseKind> current_phase;
+  bool done = false;
+  // The root cause once done (PlanRunResult::status).
+  Status status;
+};
+
+// ---- Recording ----
+
+struct RecordingRequest {
+  // A directory that does not hold a recording yet.
+  std::string directory;
+  // Packet level: "header", "metadata" (default) or "payload".
+  std::string level = "metadata";
+};
+
+struct RecordingInfo {
+  bool active = false;
+  std::string directory;
+  std::uint64_t packets_recorded = 0;
+  std::uint64_t packets_dropped = 0;
+  std::uint64_t timeline_recorded = 0;
+  std::uint64_t bytes_written = 0;
+  // Why the last recording stopped (OK for a normal stop).
+  Status stop_reason;
+};
+
+// ---- Snapshot (resynchronization) ----
+
+struct Snapshot {
+  // Highest event sequence published when the snapshot was taken: subscribe with
+  // SubscribeOptions::replay and replay_after = event_sequence to receive what follows.
+  std::uint64_t event_sequence = 0;
+  std::vector<DeploymentInfo> deployments;
+  std::vector<PlanRunInfo> runs;
+  RecordingInfo recording;
+};
+
+struct EngineInfo {
+  EngineCapabilities capabilities;
+  std::vector<DomainMetrics> domains;
+};
+
+// ---- Diagnostics ----
+
+struct DiagnosticOptions {
+  // The current revision of every document.
+  bool include_documents = true;
+  // The last log records (ControlOptions::log_history) and retained events.
+  bool include_logs = true;
+};
+
+struct TokenInfo {
+  std::string name;
+  Role role = Role::ReadOnly;
+};
+
+struct ControlOptions {
+  // Node types of documents; nullptr = NodeRegistry::global(). Must outlive the plane.
+  const NodeRegistry* registry = nullptr;
+  // The engine's options. hooks.packet_tap must be null (the control plane taps for
+  // recordings); hooks.log_sink still receives every record. secret_resolver's results
+  // are redacted from diagnostics.
+  EngineOptions engine;
+  // Directory of the repository (created if missing); empty = in memory only.
+  std::string repository_directory;
+  // Audit log file (JSON lines, appended); empty = in memory only.
+  std::string audit_log;
+  // Token file ("<name> <role> <token>" per line, owner read/write only); empty = tokens
+  // live in memory only. Created when missing.
+  std::string token_file;
+  // Resolves {"file": ...} graph references of Run Plan drafts that name no graph of the
+  // repository (a reference "x.json" or "x" names the current revision of graph "x").
+  text::FileReader read_file;
+  // Log records, audit records and finished Runs kept in memory.
+  std::size_t log_history = 1000;
+  std::size_t audit_history = 1000;
+  std::size_t run_history = 64;
+};
+
+namespace detail {
+class ControlCore;
+}  // namespace detail
+
+class ControlPlane {
+ public:
+  // Creates the engine and loads the repository and the token file. The engine's status,
+  // InvalidArgument when hooks.packet_tap is set, the file system's error otherwise.
+  static Result<std::unique_ptr<ControlPlane>> create(ControlOptions options);
+
+  ControlPlane(const ControlPlane&) = delete;
+  ControlPlane& operator=(const ControlPlane&) = delete;
+  ControlPlane(ControlPlane&&) = delete;
+  ControlPlane& operator=(ControlPlane&&) = delete;
+  // Cancels the Runs, stops the deployments' runs, stops the recording, then the engine.
+  ~ControlPlane();
+
+  // PermissionDenied (audited as Access) unless `caller` holds `permission`.
+  Status authorize(const Principal& caller, Permission permission, std::string_view action);
+
+  // ---- Repository (read: list, get, validate, diff; publish: put, publish, rollback) ----
+
+  Result<std::vector<DocumentInfo>> list_documents(const Principal& caller);
+  // The text of revision `revision` (0 = current, kDraft = the draft).
+  Result<std::string> get_document(const Principal& caller, text::DocumentKind kind,
+                                   const std::string& name, std::uint64_t revision = 0);
+  // Saves the draft of document `name` (letters, digits, '_', '-', '.'; not starting with
+  // '.'). The text must be a JSON object of `kind` whose "name", if present, is `name`; it
+  // need not be valid otherwise.
+  Status put_draft(const Principal& caller, text::DocumentKind kind, const std::string& name,
+                   const std::string& json);
+  // Static validation of the draft (text/validation.h).
+  Result<text::ValidationReport> validate_draft(const Principal& caller, text::DocumentKind kind,
+                                                const std::string& name);
+  // Loads the draft through the builders and stores it as the next revision, which becomes
+  // current. The loader's error otherwise (InvalidArgument, NotFound, ...).
+  Result<std::uint64_t> publish(const Principal& caller, text::DocumentKind kind,
+                                const std::string& name);
+  // Makes published revision `revision` current again.
+  Status rollback(const Principal& caller, text::DocumentKind kind, const std::string& name,
+                  std::uint64_t revision);
+  // Semantic diff of two revisions (kDraft for the draft).
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): from, then to.
+  Result<std::vector<text::DiffEntry>> diff(const Principal& caller, text::DocumentKind kind,
+                                            const std::string& name, std::uint64_t from,
+                                            std::uint64_t to);
+
+  // ---- Deployments (publish: deploy, undeploy; operate: run control, Operations;
+  // configure: config transactions; read: the rest) ----
+
+  Result<std::uint64_t> deploy(const Principal& caller, const DeployRequest& request);
+  // Stops its run (Abort) and destroys the instance.
+  Status undeploy(const Principal& caller, std::uint64_t id);
+  Result<std::vector<DeploymentInfo>> deployments(const Principal& caller);
+  Result<DeploymentInfo> deployment(const Principal& caller, std::uint64_t id);
+  Result<DeploymentMetrics> deployment_metrics(const Principal& caller, std::uint64_t id);
+  // Starts a FiniteBatch or ContinuousStream run (GraphInstance::start); graph outputs are
+  // counted, not collected.
+  Status start(const Principal& caller, std::uint64_t id, RunMode mode);
+  Status pause(const Principal& caller, std::uint64_t id);
+  Status resume(const Principal& caller, std::uint64_t id);
+  Status drain(const Principal& caller, std::uint64_t id);
+  Status stop(const Principal& caller, std::uint64_t id, StopRequest request);
+  // GraphInstance::commit_config; the caller is recorded as the transaction's caller.
+  Result<ConfigCommit> commit_config(const Principal& caller, std::uint64_t id,
+                                     ConfigTransaction transaction);
+  Result<std::vector<ParamProvenance>> config_provenance(const Principal& caller, std::uint64_t id,
+                                                         const std::string& node);
+  // GraphInstance::invoke_operation with the caller's name and permissions.
+  Result<OperationRecord> invoke_operation(const Principal& caller, std::uint64_t id,
+                                           OperationRequest request);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): deployment, then operation.
+  Result<OperationRecord> watch_operation(const Principal& caller, std::uint64_t id,
+                                          std::uint64_t operation,
+                                          std::int64_t timeout_ns = kWaitForever);
+
+  // ---- Run Plan runs (operate: start, cancel, stop_phase; read: the rest) ----
+
+  Result<std::uint64_t> start_run(const Principal& caller, const PlanRunRequest& request);
+  Status cancel_run(const Principal& caller, std::uint64_t id);
+  Status stop_phase(const Principal& caller, std::uint64_t id, std::int64_t timeout_ns = 0);
+  Result<std::vector<PlanRunInfo>> runs(const Principal& caller);
+  Result<PlanRunInfo> run(const Principal& caller, std::uint64_t id);
+  // Run::wait; DeadlineExceeded on timeout.
+  Result<PlanRunResult> wait_run(const Principal& caller, std::uint64_t id,
+                                 std::int64_t timeout_ns = kWaitForever);
+
+  // ---- Recording (debug; read: recording) ----
+
+  // FailedPrecondition while one is active, Unimplemented without fe_recording, the
+  // recorder's error otherwise.
+  Status start_recording(const Principal& caller, const RecordingRequest& request);
+  // Stops the active recording and returns its final state (FailedPrecondition when none).
+  Result<RecordingInfo> stop_recording(const Principal& caller);
+  Result<RecordingInfo> recording(const Principal& caller);
+
+  // ---- Events and state (read) ----
+
+  Result<std::unique_ptr<EventSubscription>> subscribe(const Principal& caller,
+                                                       SubscribeOptions options);
+  Result<Snapshot> snapshot(const Principal& caller);
+  Result<EngineInfo> engine_info(const Principal& caller);
+
+  // ---- Diagnostics (debug) ----
+
+  // The bundle (docs/control-api.md): version, system, configuration, topology, metrics,
+  // logs and events, with every known secret replaced by "[REDACTED]".
+  Result<text::JsonValue> export_diagnostics(const Principal& caller,
+                                             const DiagnosticOptions& options = {});
+  // `text` with every known secret (resolved secrets, tokens) replaced by "[REDACTED]".
+  std::string redact(std::string_view text) const;
+
+  // ---- Access control (admin, except authenticate) ----
+
+  // The principal a token belongs to (constant-time comparison); nullopt otherwise.
+  std::optional<Principal> authenticate(std::string_view token) const;
+  // Records a failed authentication (Access) from `source` (e.g. a peer address).
+  void audit_authentication_failure(std::string_view source, std::string_view reason);
+  // Creates a token for `name` (unique; letters, digits, '_', '-', '.') and returns it;
+  // only its holder sees it again.
+  Result<std::string> create_token(const Principal& caller, const std::string& name, Role role);
+  Status revoke_token(const Principal& caller, const std::string& name);
+  Result<std::vector<TokenInfo>> tokens(const Principal& caller);
+  // Audit records with a sequence greater than `after`, at most `limit`.
+  Result<std::vector<AuditRecord>> audit(const Principal& caller, std::uint64_t after = 0,
+                                         std::size_t limit = 100);
+
+ private:
+  explicit ControlPlane(std::unique_ptr<detail::ControlCore> core) noexcept;
+
+  std::unique_ptr<detail::ControlCore> core_;
+};
+
+}  // namespace fe::control

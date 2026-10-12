@@ -144,6 +144,14 @@ if(TARGET fe_text)
   fe_add_text_test(text_validation_test)
 endif()
 
+# fe_control tests (Control API: permissions, audit, diagnostics, repository, run control).
+if(TARGET fe_control)
+  fe_add_test(control_test fe_control)
+  target_compile_definitions(control_test PRIVATE
+    FE_TEST_CLI_SCRIPT="${CMAKE_CURRENT_SOURCE_DIR}/cli/control_script.json")
+  set_tests_properties(control_test PROPERTIES TIMEOUT 300)
+endif()
+
 # CLI tests (tools/cli): run the binary on fixtures and check exit codes and output through
 # cli/run_cli.cmake (portable; '|' separates arguments and expected regexes).
 if(TARGET fe_cli)
@@ -222,6 +230,13 @@ if(TARGET fe_cli)
   fe_add_cli_test(usage_queue_budget_overflow 2
                   "validate|bad_graph.json|--queue-budget|99999999999999999999999999"
                   EXPECT "--queue-budget must be a number")
+  # Every Control API command through the CLI (docs/control-api.md), with expected outcomes.
+  fe_add_cli_test(control_script 0 "control|--script|control_script.json"
+                  EXPECT "\"command\": \"audit\.list\""
+                  REJECT "\"outcome\": \"Internal\"")
+  fe_add_cli_test(control_commands 0 "control|commands" EXPECT "deployments\.config")
+  fe_add_cli_test(control_unknown 1 "control|no.such" EXPECT "unknown command")
+  fe_add_cli_test(usage_control 2 "control" EXPECT "takes one command")
   fe_add_cli_test(types 0 "types" EXPECT "fe\\.ref\\.counter_source|fe\\.ref\\.file_sink")
 
   if(TARGET fe_plugins AND FE_BUILD_EXAMPLES)
