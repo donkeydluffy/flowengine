@@ -59,7 +59,7 @@
         streamKeys: list(st.streamKeys).map(Number), deviceKey: st.deviceKey || 'device', devices: list(st.devices),
         minFrame: intOrNull(st.minFrame) || 0, maxFrame: intOrNull(st.maxFrame),
         minEventTimeNs: intOrNull(st.minEventTimeNs), maxEventTimeNs: intOrNull(st.maxEventTimeNs),
-        sampleEvery: Number(st.sampleEvery) || 1,
+        sampleEvery: st.sampleEvery === '' ? 1 : Number(st.sampleEvery),
       },
       mode: st.mode,
       trigger: {
@@ -103,11 +103,14 @@
     i.addEventListener('change', () => { st[key] = i.value.trim(); });
     return i;
   }
-  function numIn(st, key, unit, attrs) {
-    const i = h('input', Object.assign({ class: 'inp num', inputmode: 'decimal', value: st[key] == null ? '' : String(st[key]) }, attrs || {}));
+  // `unit` null/'' = none; integer fields (counts, frames, nanoseconds) refuse decimals.
+  function numIn(st, key, unit, attrs, integer) {
+    const i = h('input', Object.assign({ class: 'inp num', inputmode: integer ? 'numeric' : 'decimal', value: st[key] == null ? '' : String(st[key]) }, attrs || {}));
     i.addEventListener('change', () => {
       const v = i.value.trim();
-      if (v !== '' && !/^\d+(\.\d+)?$/.test(v)) { toast('需要非负数字', 'warn'); i.value = String(st[key]); return; }
+      const ok = integer ? /^\d+$/.test(v) : /^\d+(\.\d+)?$/.test(v);
+      if (v !== '' && !ok) { toast(integer ? '需要非负整数' : '需要非负数字', 'warn'); i.value = String(st[key]); return; }
+      if (integer && v !== '' && !Number.isSafeInteger(Number(v))) { toast('数值超出浏览器可精确表示的范围（2^53）', 'warn'); i.value = String(st[key]); return; }
       st[key] = v === '' ? '' : Number(v);
     });
     return unit ? h('span', { class: 'unit' }, i, h('span', null, unit)) : i;
@@ -166,13 +169,13 @@
     body.append(h('div', { class: 'blk sub' }, h('h3', null, '过滤'),
       h('div', { class: 'fields' },
         field('Stream Key（逗号分隔）', textIn(st, 'streamKeys', { placeholder: '全部' })),
-        field('采样（每 N 个保留 1 个）', numIn(st, 'sampleEvery', '1/N')),
+        field('采样（每 N 个保留 1 个）', numIn(st, 'sampleEvery', '1/N', null, true)),
         field('设备（逗号分隔）', textIn(st, 'devices', { placeholder: '全部' })),
         field('设备元数据键', textIn(st, 'deviceKey')),
-        field('Frame ID 起', numIn(st, 'minFrame', '', { placeholder: '0' })),
-        field('Frame ID 止', numIn(st, 'maxFrame', '', { placeholder: '不限' })),
-        field('Event Time 起（ns）', numIn(st, 'minEventTimeNs', '', { placeholder: '不限' })),
-        field('Event Time 止（ns）', numIn(st, 'maxEventTimeNs', '', { placeholder: '不限' })),
+        field('Frame ID 起', numIn(st, 'minFrame', '', { placeholder: '0' }, true)),
+        field('Frame ID 止', numIn(st, 'maxFrame', '', { placeholder: '不限' }, true)),
+        field('Event Time 起（ns）', numIn(st, 'minEventTimeNs', '', { placeholder: '不限' }, true)),
+        field('Event Time 止（ns）', numIn(st, 'maxEventTimeNs', '', { placeholder: '不限' }, true)),
         h('div', { class: 'full' }, unavailable('表达式过滤', '不可用', '引擎未实现表达式过滤（FR-REC-003），此项不会发送')))));
 
     // Trigger and ring window (FR-REC-003/004).
@@ -185,7 +188,7 @@
       trig ? h('div', { class: 'fields' },
         field('异常前保留', numIn(st, 'preS', 's')),
         field('异常后保留', numIn(st, 'postS', 's')),
-        field('环形 Packet 上限', numIn(st, 'ringPackets')),
+        field('环形 Packet 上限', numIn(st, 'ringPackets', '', null, true)),
         field('环形字节上限', numIn(st, 'ringMiB', 'MiB')),
         h('div', { class: 'full' }, chk('引擎错误事件触发', st.onErrorEvents, on => { st.onErrorEvents = on; })),
         h('div', { class: 'full' }, field('仅这些错误码触发（逗号分隔，空 = 任意错误）', textIn(st, 'errorCodes', { placeholder: '如 DataLoss, DeadlineExceeded' }))))
@@ -197,7 +200,7 @@
         field('容量（0 = 不限）', numIn(st, 'capacityMiB', 'MiB')),
         field('写入带宽（0 = 不限）', numIn(st, 'bandwidthMiB', 'MiB/s')),
         field('保留期（0 = 不删）', numIn(st, 'retentionDays', '天')),
-        field('最多段数（0 = 不限）', numIn(st, 'maxSegments')),
+        field('最多段数（0 = 不限）', numIn(st, 'maxSegments', '', null, true)),
         field('容量满 / 磁盘满', selIn(st, 'diskFull', DISK_FULL)),
         field('写入队列满', selIn(st, 'overflow', OVERFLOW)),
         unavailable('压缩', '无', '本版本没有内置压缩编解码器（FR-REC-005）'),

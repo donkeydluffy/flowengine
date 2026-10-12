@@ -221,6 +221,9 @@ constexpr std::size_t kModeCount = 2;
 constexpr std::size_t kOverflowCount = 3;
 constexpr std::size_t kDiskFullCount = 3;
 constexpr std::size_t kStatusCodeCount = 18;
+static_assert(static_cast<std::size_t>(StatusCode::RequiresNewGraphRevision) + 1 ==
+                  kStatusCodeCount,
+              "kStatusCodeCount must cover every StatusCode");
 
 Result<RecordLevel> packet_level(const std::string& level) {
   if (level == "header") {
@@ -871,10 +874,12 @@ struct Page {
   bool complete = false;
 };
 
-// One page of matching entries after query.after, looking at no more than
-// kTimelineScanLimit entries. `open`: the recording may still grow (active or truncated).
+// One page of matching entries after query.after. The work is bounded by whole chunks: no
+// more than kTimelineScanLimit entries and kTimelineScanBytes raw bytes are decoded per call
+// (at least one chunk), whatever the filters drop, so a selective filter returns a short page
+// with `complete` false rather than reading the whole recording.
 Result<Page> read_page(const ControlPlane& plane, const recording::RecordingReader& reader,
-                       const TimelineQuery& query, std::uint32_t mask, bool open) {
+                       const TimelineQuery& query, std::uint32_t mask) {
   const recording::RecordingInfo& info = reader.info();
   recording::ReadQuery read;
   read.from_time_ns = query.from_time_ns;
@@ -884,31 +889,44 @@ Result<Page> read_page(const ControlPlane& plane, const recording::RecordingRead
   read.packets = (mask & (kind_bit(TimelineKind::Packet) | kind_bit(TimelineKind::Barrier))) != 0;
   read.timeline = (mask & ~(kind_bit(TimelineKind::Packet) | kind_bit(TimelineKind::Marker))) != 0;
   read.markers = (mask & kind_bit(TimelineKind::Marker)) != 0;
-  recording::RecordingCursor cursor = reader.cursor(read);
   Page page;
   page.last = query.after;
-  page.complete = query.after == kLast;
+  std::uint64_t bytes = 0;
   std::size_t matched = 0;
-  recording::RecordingEntry entry;
-  while (!page.complete && matched < query.limit && page.scanned < kTimelineScanLimit) {
-    FE_ASSIGN_OR_RETURN(const bool more, cursor.next(entry));
-    if (!more) {
-      page.complete = true;
-      break;
+  std::size_t chunk = 0;
+  while (chunk < info.chunks.size() && info.chunks[chunk].last_sequence < read.from_sequence) {
+    ++chunk;  // Chunks are in sequence order.
+  }
+  for (; chunk < info.chunks.size(); ++chunk) {
+    const recording::ChunkInfo& at = info.chunks[chunk];
+    if (at.max_time_ns < read.from_time_ns || at.min_time_ns > read.to_time_ns) {
+      continue;
     }
-    ++page.scanned;
-    page.last = entry.sequence;
-    const Classified classified = classify(entry);
-    const bool wanted = (mask & kind_bit(classified.kind)) != 0 ||
-                        (classified.error && (mask & kind_bit(TimelineKind::Error)) != 0);
-    if (wanted) {
+    if (page.scanned > 0 && (page.scanned + at.entries > kTimelineScanLimit ||
+                             bytes + at.raw_bytes > kTimelineScanBytes)) {
+      return page;  // Budget spent; continue from page.last.
+    }
+    page.scanned += at.entries;
+    bytes += at.raw_bytes;
+    FE_ASSIGN_OR_RETURN(const std::vector<recording::RecordingEntry> entries,
+                        reader.read_chunk(chunk, read));
+    for (const recording::RecordingEntry& entry : entries) {
+      const Classified classified = classify(entry);
+      const bool wanted = (mask & kind_bit(classified.kind)) != 0 ||
+                          (classified.error && (mask & kind_bit(TimelineKind::Error)) != 0);
+      if (!wanted) {
+        continue;
+      }
       page.entries.push_back(entry_json(plane, entry, classified));
-      ++matched;
+      page.last = entry.sequence;
+      if (++matched == query.limit) {
+        page.complete = entry.sequence >= info.last_sequence;
+        return page;
+      }
     }
+    page.last = std::max(page.last, at.last_sequence);
   }
-  if (!page.complete && !open && info.entries > 0 && page.last >= info.last_sequence) {
-    page.complete = true;  // The last entry of a closed recording was the last one read.
-  }
+  page.complete = true;
   return page;
 }
 
@@ -1091,7 +1109,7 @@ Result<JsonValue> ControlPlane::recording_timeline(const Principal& caller,
   const recording::RecordingInfo& info = reader->info();
 
   const bool active = target.path == target.active_directory;
-  FE_ASSIGN_OR_RETURN(Page page, read_page(*this, *reader, query, mask, active || info.truncated));
+  FE_ASSIGN_OR_RETURN(Page page, read_page(*this, *reader, query, mask));
   JsonValue out = JsonValue::object();
   out.set("recording", header_json(*this, target.name, *reader, active));
   out.set("entries", std::move(page.entries));

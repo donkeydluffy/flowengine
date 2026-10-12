@@ -257,9 +257,12 @@ written. With a recording root (the service) `recording` is a name, never a path
   true for every entry with an error, and the filter `"kinds": ["error"]` matches them
   whatever their kind.
 - `next`, `complete`: pass `next` as `after` for the following page; `complete` (and
-  `next` null) once the end of the recording or of the window is reached. A call looks at
-  no more than 100 000 entries: with a selective filter a page may come back short (or
-  empty) with `complete` false; continue from `next`.
+  `next` null) once the end of the recording or of the window is reached (for the active
+  recording: the end of what was written when the call read it; read again for more). A
+  call decodes whole chunks, no more than 100 000 entries and 64 MiB of chunk data (at least
+  one chunk), whatever the filters drop: with a selective filter a page may come back short
+  (or empty) with `complete` false; continue from `next`. `scanned` is the number of
+  entries decoded.
 - `overview` (with `buckets`): `{fromNs, toNs, packets[], other[]}`, entry counts per bin
   over the window, estimated from the chunk index (each chunk's entries are spread over its
   time range) without reading any chunk, so it costs the same for any recording size.

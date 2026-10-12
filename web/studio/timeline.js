@@ -96,7 +96,10 @@
       this.load();
       App.Timeline.current = this;  // For diagnostics in the browser console.
     }
-    dispose() { this.ro.disconnect(); clearTimeout(this.timer); this.req++; }
+    dispose() {
+      this.ro.disconnect(); clearTimeout(this.timer); this.req++;
+      if (App.Timeline.current === this) App.Timeline.current = null;
+    }
 
     /* ---------- data ---------- */
 
@@ -106,12 +109,14 @@
 
     async load(source) {
       if (source !== undefined) this.source = source;
+      // Responses to earlier requests (pages of another source) are dropped from here on.
+      const req = ++this.req;
       this.header = null; this.overview = null; this.entries = []; this.sel = null; this.bounds = null; this.win = null;
       let names = [];
       try { names = await call('recordings.list', {}, null); } catch (_) { /* listed below as unavailable */ }
+      if (req !== this.req) return;
       this.names = names;
       if (this.source === LIVE) { this.loadLive(); return; }
-      const req = ++this.req;
       let r;
       try {
         r = await call('recording.timeline', { recording: this.source, kinds: this.kindsArg(), limit: PAGE, buckets: this.bins() }, null);
@@ -152,7 +157,11 @@
     // Fetches the window's first page and overview (debounced while zooming or panning).
     refetch() {
       if (this.source === LIVE) { this.drawAll(); return; }
+      // The cursor belongs to the old window: no 加载更多 until the new window's first page.
+      this.next = null;
+      this.complete = true;
       this.draw();
+      this.drawStatus();
       clearTimeout(this.timer);
       this.timer = setTimeout(() => this.fetchWindow(), 160);
     }
@@ -168,7 +177,7 @@
       } catch (e) { if (req === this.req) report(e, '读取时间线'); }
     }
     async more() {
-      if (this.complete || this.next == null) return;
+      if (this.complete || this.next == null || !this.win) return;
       const req = ++this.req;
       try {
         const r = await call('recording.timeline', {
@@ -286,7 +295,7 @@
       }
     }
     drawStatus() {
-      if (!this.header) return;
+      if (!this.header || !this.win) return;
       const hd = this.header;
       const shown = this.visible().length;
       const parts = hd.live

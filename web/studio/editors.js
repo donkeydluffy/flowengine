@@ -175,11 +175,13 @@
     const monitor = new Monitor(m => { canvas.setMetrics(m); if (ed.sel && ed.mode === 'monitor') drawInspector(true); });
     // Record mode: the recording's counters, polled while it is active (FR-WEB-060).
     let recTimer = 0;
+    let left = false;
     function pollRecording() {
       clearTimeout(recTimer);
-      if (ed.mode !== 'record') return;
+      if (ed.mode !== 'record' || left) return;
       recTimer = setTimeout(async () => {
         try { S.recording = await call('recording.status', {}, null); } catch (_) { /* shown on the next poll */ }
+        if (left) return;  // The view was left while the call was in flight.
         const host = insp.querySelector('.recstatus');
         if (ed.mode === 'record' && host) {
           // A recording started or stopped elsewhere changes the form (start button); else
@@ -196,7 +198,7 @@
       drawInspector();
     }
     App.onLeave = () => {
-      monitor.stop(); clearTimeout(recTimer); document.removeEventListener('keydown', onKey); App.canvas = null;
+      left = true; monitor.stop(); clearTimeout(recTimer); document.removeEventListener('keydown', onKey); App.canvas = null;
       if (timeline) timeline.dispose();
     };
 

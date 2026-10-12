@@ -120,7 +120,9 @@ edge (an `Edge` recording point), beside every output port (`OutputPort`: each p
 whatever the fan-out) and every input port (`InputPort`). Points are listed in the right-hand
 policy panel with their level (Header only, Header + Metadata, full Payload). The panel also
 sets whole-run (`Run`) and phase (`Phase`) points of the graph, the timeline and artifact
-manifest points, filters (stream keys, devices, frame IDs, event times, 1-in-N sampling),
+manifest points, filters (stream keys, devices, frame IDs, event times — the form takes
+integers up to 2^53, the browser's exact range; the Control API takes the full 64-bit
+range — and 1-in-N sampling),
 continuous or triggered mode with the pre/post window, ring bounds and the error codes that
 trigger, and capacity, write bandwidth, retention, segment count, disk-full and queue-full
 policies. Expression filters, compression and encryption are shown disabled: the engine has

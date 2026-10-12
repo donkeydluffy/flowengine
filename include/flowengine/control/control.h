@@ -300,8 +300,10 @@ struct TimelineQuery {
 
 inline constexpr std::size_t kMaxTimelinePage = 1000;
 inline constexpr std::size_t kMaxTimelineBuckets = 2000;
-// Entries a timeline query looks at before it returns an incomplete page.
+// Entries and raw chunk bytes a timeline query decodes before it returns an incomplete page
+// (whole chunks; at least one).
 inline constexpr std::size_t kTimelineScanLimit = 100000;
+inline constexpr std::uint64_t kTimelineScanBytes = std::uint64_t{64} << 20U;
 
 // ---- Snapshot (resynchronization) ----
 
