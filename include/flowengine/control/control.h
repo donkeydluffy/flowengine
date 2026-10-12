@@ -30,7 +30,8 @@
 //   operate    read, operate                 (run control, Operations, Run Plan runs)
 //   configure  read, operate, configure      (+ runtime config transactions)
 //   publish    read, operate, configure, publish (+ drafts, publish, rollback, deploy)
-//   debug      read, debug                   (recording, diagnostic bundle export)
+//   debug      read, debug                   (recording, version comparison, diagnostic
+//                                            bundle export)
 //   admin      every permission              (+ tokens, audit log)
 // A call the role does not allow fails with PermissionDenied before its arguments are
 // looked at. Tokens authenticate remote callers (authenticate()); in-process callers such
@@ -40,9 +41,9 @@
 // every tag).
 //
 // Audit (FR-SEC-007). Publish, rollback, run start and stop, config transactions,
-// Operations, debugging (recording), data export (diagnostic bundles) and permission changes
-// (tokens) are recorded with the caller, its role, the target, the outcome and a detail,
-// whether they succeed or fail; calls refused for lack of permission and failed
+// Operations, debugging (recording, version comparison), data export (diagnostic bundles) and
+// permission changes (tokens) are recorded with the caller, its role, the target, the outcome and a
+// detail, whether they succeed or fail; calls refused for lack of permission and failed
 // authentications are recorded as Access. Records are appended to
 // ControlOptions::audit_log (JSON lines, flushed per record) and the last ones kept in
 // memory.
@@ -130,7 +131,7 @@ enum class AuditClass : std::uint8_t {
   RunStop = 3,
   Config = 4,
   Operation = 5,
-  // Recording started or stopped.
+  // Recording started or stopped, versions compared.
   Debug = 6,
   // Data left the engine (diagnostic bundles).
   Export = 7,
@@ -304,6 +305,61 @@ inline constexpr std::size_t kMaxTimelineBuckets = 2000;
 // (whole chunks; at least one).
 inline constexpr std::size_t kTimelineScanLimit = 100000;
 inline constexpr std::uint64_t kTimelineScanBytes = std::uint64_t{64} << 20U;
+
+// ---- Version comparison ----
+
+// A published graph revision (0 = current).
+struct RevisionRef {
+  std::string graph;
+  std::uint64_t revision = 0;
+};
+
+// How one graph output is compared (flowengine/recording/compare.h); outputs without a spec
+// are compared by their digests ("exact").
+struct ComparatorSpec {
+  std::string output;
+  // "exact", "float" or "pointcloud".
+  std::string kind = "exact";
+  // float: tolerances, and the element type ("" = from the data type, "f32", "f64").
+  double abs_tolerance = 0.0;
+  double rel_tolerance = 0.0;
+  std::string element;
+  // pointcloud: thresholds, and whether outputs of any data type hold xyz float32 points.
+  double max_chamfer = 0.0;
+  double max_hausdorff = 0.0;
+  bool declared_layout = false;
+};
+
+// Bound on a comparison's duration: it runs on the caller's thread (a service connection).
+inline constexpr std::int64_t kMaxCompareTimeoutNs = 30'000'000'000;
+
+// Replays one recording into a base and candidate revisions of the repository's graphs and
+// compares their outputs (FR-REPLAY-004; docs/control-api.md "Version comparison").
+struct CompareRequest {
+  // A recording name under ControlOptions::recording_root (a path when the root is empty);
+  // empty = the active or last recording.
+  std::string recording;
+  RevisionRef base;
+  // 1..kMaxCompareCandidates.
+  std::vector<RevisionRef> candidates;
+  // At most kMaxCompareComparators.
+  std::vector<ComparatorSpec> comparators;
+  // "order" or "frame" (by stream key and frame).
+  std::string pairing = "order";
+  // "deterministic", "original" or "virtual".
+  std::string time_mode = "deterministic";
+  // Replay channels recorded below FullPayload (ReplayOptions::allow_partial_packets).
+  bool allow_partial_packets = false;
+  // Bound on the whole comparison, 1..kMaxCompareTimeoutNs nanoseconds.
+  std::int64_t timeout_ns = kMaxCompareTimeoutNs;
+};
+
+inline constexpr std::size_t kMaxCompareCandidates = 8;
+inline constexpr std::size_t kMaxCompareComparators = 64;
+// Outputs reported per candidate (the rest is counted in "truncatedOutputs") and the length
+// of a reported detail.
+inline constexpr std::size_t kMaxCompareOutputs = 256;
+inline constexpr std::size_t kMaxCompareDetail = 512;
 
 // ---- Snapshot (resynchronization) ----
 
@@ -492,6 +548,14 @@ class ControlPlane {
   // A page of a recording's timeline (read; docs/control-api.md "Recording timeline"):
   // {recording, entries, next, complete, scanned, overview}. Strings are redacted.
   Result<text::JsonValue> recording_timeline(const Principal& caller, const TimelineQuery& query);
+  // Replays a recording into published graph revisions, each on an engine of its own created
+  // with ControlOptions::engine, and compares the candidates' outputs with the base's (debug;
+  // audited as Debug): {recording, timeMode, pairing, pass, base, candidates}
+  // (docs/control-api.md "Version comparison"). Runs on the calling thread, bounded by
+  // `timeout_ns`. InvalidArgument for bad requests or an output a comparator refuses,
+  // NotFound for unknown graphs or recordings, DeadlineExceeded, Unimplemented without
+  // fe_recording.
+  Result<text::JsonValue> compare_revisions(const Principal& caller, const CompareRequest& request);
 
   // ---- Events and state (read) ----
 
