@@ -343,6 +343,10 @@ Status Host::handshake(Hello& hello, HelloReply& reply) {
   emit_window_ = hello.emit_window;
   heartbeat_timeout_ns_ = hello.heartbeat_timeout_ns;
   channel_->set_chunk_bytes(static_cast<std::size_t>(hello.chunk_bytes));
+  // Sent from version 2. No transport capability is offered yet: payloads are copied. The
+  // host has no message limit of its own yet: it accepts the engine's.
+  reply.transport = channel_->transport_kind();
+  reply.max_message_bytes = hello.max_message_bytes;
 
   // Resource limits first: the plugin's code runs under them (FR-SEC-009).
   platform::ProcessLimits limits;
@@ -820,7 +824,9 @@ int Host::run(const std::string& endpoint) {
     return kExitHandshake;
   }
   pool_ = std::move(pool).value();
-  channel_ = std::make_unique<Channel>(std::move(stream).value(), std::size_t{1} << 16U, nullptr);
+  channel_ =
+      std::make_unique<Channel>(std::make_unique<platform::IpcStream>(std::move(stream).value()),
+                                std::size_t{1} << 16U, nullptr);
   limits_.max_head = kHandshakeMaxHead;
   limits_.max_payload = 0;
   Hello hello;

@@ -1,7 +1,7 @@
 // Platform-local byte streams between an engine and its plugin host processes (B8,
 // FR-IPC-001): a Unix domain socket in a private directory (POSIX) or a local-only named pipe
-// (Windows). The only place that calls the OS socket and pipe APIs; used by the process
-// plugin module (src/process_plugin/).
+// (Windows), the local transports of platform/transport.h. The only place that calls the OS
+// socket and pipe APIs for them; used by the process plugin module (src/process_plugin/).
 #pragma once
 
 #include <atomic>
@@ -11,25 +11,35 @@
 
 #include "flowengine/status.h"
 
+#include "platform/transport.h"
+
 namespace fe::platform {
 
 // One connected stream (also the read end of a child's output pipe). Move-only. One thread
 // may read while another writes; shutdown() may be called from any thread.
-class IpcStream {
+class IpcStream final : public Transport {
  public:
   IpcStream() noexcept = default;
   IpcStream(const IpcStream&) = delete;
   IpcStream& operator=(const IpcStream&) = delete;
   IpcStream(IpcStream&& other) noexcept;
   IpcStream& operator=(IpcStream&& other) noexcept;
-  ~IpcStream();
+  ~IpcStream() override;
 
+  // The kind of the streams IpcListener and ipc_connect() make.
+  TransportKind kind() const noexcept override {
+#ifdef _WIN32
+    return TransportKind::NamedPipe;
+#else
+    return TransportKind::UnixSocket;
+#endif
+  }
   bool valid() const noexcept;
   // Writes all `size` bytes. Unavailable when the peer is gone or after shutdown().
-  Status write_all(const void* data, std::size_t size) const;
+  Status write_all(const void* data, std::size_t size) const override;
   // Reads exactly `size` bytes. Unavailable at end of stream (the peer closed it), on an
   // error or after shutdown().
-  Status read_exact(void* data, std::size_t size) const;
+  Status read_exact(void* data, std::size_t size) const override;
   // Reads what is available, up to `size` bytes, waiting for at least one; 0 at end of
   // stream. Unavailable on an error or after shutdown().
   Result<std::size_t> read_some(void* data, std::size_t size) const;
@@ -39,7 +49,7 @@ class IpcStream {
   Result<bool> wait_readable(std::int64_t timeout_ns) const;
   // Wakes blocked reads and writes and makes later ones fail; the handle stays open until
   // close() so no other thread can see it reused.
-  void shutdown() noexcept;
+  void shutdown() noexcept override;
   void close() noexcept;
 
   // Wraps an OS handle (file descriptor or HANDLE) the stream then owns. `socket` selects

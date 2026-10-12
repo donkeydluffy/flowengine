@@ -1,5 +1,6 @@
 // Wire protocol between an engine and a plugin host process (B8, FR-IPC-001/002). Self-
-// written framing over a platform-local stream (src/platform/ipc.h); no third-party code.
+// written framing over a byte-stream transport (src/platform/transport.h: a Unix domain
+// socket, a named pipe or TCP); no third-party code.
 //
 // Frame: a fixed 32-byte header, the head, then the payload bytes.
 //
@@ -18,21 +19,23 @@
 //
 // Conversation. The engine starts the host with the endpoint name, accepts its connection
 // and sends Hello (protocol versions it speaks, limits, plugin library, loader options, CPU
-// placement, resource limits). The host answers HelloReply with the version it chose, the
-// capabilities and limits it accepts, the plugin's node descriptors and the limits and CPU
-// placement it applied, or an error. Then the engine sends Requests (one per Node call,
-// call ID unique per connection) and the host answers each with Reply. While a Process or
-// Flush request runs the host sends Emit (credit-based: at most the negotiated window of
-// unacknowledged payload bytes per call; the engine acknowledges with EmitAck after the
-// packet reached the engine), Log, SourceDone and Position under that call's ID. Credits
-// are frame_cost() units (head, payload and a per-payload charge). Ping/Pong
-// carry heartbeats both ways; Cancel asks the host to cancel an instance's work; Shutdown
-// ends the host.
+// placement, resource limits; from version 2 the transport and its capability bits). The
+// host answers HelloReply with the version it chose, the capabilities and limits it accepts,
+// the plugin's node descriptors and the limits and CPU placement it applied (from version 2
+// the transport, its capability bits and message limit), or an error. Then the engine sends
+// Requests (one per Node call, call ID unique per connection) and the host answers each with
+// Reply. While a Process or Flush request runs the host sends Emit (credit-based: at most the
+// negotiated window of unacknowledged payload bytes per call; the engine acknowledges with
+// EmitAck after the packet reached the engine), Log, SourceDone and Position under that
+// call's ID. Credits are frame_cost() units (head, payload and a per-payload charge).
+// Ping/Pong carry heartbeats both ways; Cancel asks the host to cancel an instance's work;
+// Shutdown ends the host.
 #pragma once
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -49,13 +52,22 @@
 #include "flowengine/status.h"
 
 #include "internal/packet_codec.h"
-#include "platform/ipc.h"
+#include "platform/transport.h"
 
 namespace fe::process_plugin {
 
 // Protocol version of this build and the oldest one it still speaks (FR-PLUGIN-002).
-inline constexpr std::uint32_t kProtocolVersion = 1;
+// Version 2 appends the transport fields to Hello and HelloReply (C1); a version 1 peer
+// neither sends nor reads them.
+inline constexpr std::uint32_t kProtocolVersion = 2;
 inline constexpr std::uint32_t kOldestProtocolVersion = 1;
+// The first version whose Hello and HelloReply carry the transport fields.
+inline constexpr std::uint32_t kTransportFieldsVersion = 2;
+
+// Transport capability bits of Hello and HelloReply (version 2). A capability is used only
+// when both ends set it; unknown bits are ignored.
+// The end can share payload memory with its peer instead of copying (C13; not set yet).
+inline constexpr std::uint32_t kTransportSharedMemory = 1U << 0U;
 
 inline constexpr std::uint32_t kFrameMagic = 0x48504546U;  // "FEPH"
 inline constexpr std::size_t kFrameHeaderSize = 32;
@@ -163,9 +175,11 @@ struct Incoming {
 // One end of a connection: thread-safe sends, one reader.
 class Channel {
  public:
-  // `chunk_bytes`: payload bytes per write; `stats` counts the payloads sent
-  // (CopyReason::Ipc). Received payloads count in the receiving pool's CopyStats.
-  Channel(platform::IpcStream stream, std::size_t chunk_bytes, CopyStats* stats) noexcept;
+  // `transport`: the connected byte stream (not null), owned by the channel; `chunk_bytes`:
+  // payload bytes per write; `stats` counts the payloads sent (CopyReason::Ipc). Received
+  // payloads count in the receiving pool's CopyStats.
+  Channel(std::unique_ptr<platform::Transport> transport, std::size_t chunk_bytes,
+          CopyStats* stats) noexcept;
 
   // Writes `message` as one frame. Unavailable once the stream failed or was shut down.
   Status send(const Outgoing& message);
@@ -179,6 +193,7 @@ class Channel {
   // Wakes a blocked reader and writers; later calls fail.
   void shutdown() noexcept;
   void set_chunk_bytes(std::size_t bytes) noexcept;
+  platform::TransportKind transport_kind() const noexcept { return transport_->kind(); }
   // Monotonic time a frame write started and has not finished; 0 while no write is under
   // way. A peer that stops reading leaves it set.
   std::int64_t writing_since() const noexcept { return writing_since_.load(); }
@@ -190,7 +205,7 @@ class Channel {
   Status read_payloads(Incoming& message, const std::vector<std::uint64_t>& lengths,
                        const BufferPool& pool);
 
-  platform::IpcStream stream_;
+  std::unique_ptr<platform::Transport> transport_;
   std::mutex send_mutex_;
   std::size_t chunk_bytes_;
   CopyStats* stats_;
@@ -267,6 +282,10 @@ struct Hello {
   std::uint64_t max_cpu_time_ns = 0;
   // The host's worker threads and their CPU placement (FR-CPU-009).
   ExecutionDomainOptions domain;
+  // Version 2 (sent when max_version >= 2): the transport the engine connected over and its
+  // capability bits (kTransport*). Unknown and 0 from a version 1 engine.
+  platform::TransportKind transport = platform::TransportKind::Unknown;
+  std::uint32_t transport_capabilities = 0;
 };
 
 void put_hello(detail::ByteWriter& out, const Hello& hello);
@@ -297,6 +316,12 @@ struct HelloReply {
   std::vector<std::string> limits_applied;
   std::vector<std::string> limits_unsupported;
   CpuMetrics cpu;
+  // Version 2 (sent when version >= 2): the transport as the host sees it, the host's
+  // capability bits (kTransport*) and the largest message (head or payload bytes) it
+  // accepts. Unknown, 0 and 0 from a version 1 host.
+  platform::TransportKind transport = platform::TransportKind::Unknown;
+  std::uint32_t transport_capabilities = 0;
+  std::uint64_t max_message_bytes = 0;
 };
 
 void put_hello_reply(detail::ByteWriter& out, const HelloReply& reply);

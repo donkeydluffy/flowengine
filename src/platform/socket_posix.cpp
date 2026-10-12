@@ -196,26 +196,34 @@ Result<std::size_t> TcpStream::read_some(void* data, std::size_t size,
 }
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): buffer, size, then a timeout.
-Status TcpStream::write_all(const void* data, std::size_t size, std::int64_t timeout_ns) const {
+Result<std::size_t> TcpStream::write_some(const void* data, std::size_t size,
+                                          std::int64_t timeout_ns) const {
   const int fd = static_cast<int>(handle_);
-  const auto* bytes = static_cast<const char*>(data);
-  while (size > 0) {
-    const ssize_t sent = ::send(fd, bytes, size, kSendFlags);
-    if (sent > 0) {
-      bytes += sent;
-      size -= static_cast<std::size_t>(sent);
-      continue;
+  for (;;) {
+    const ssize_t sent = ::send(fd, data, size, kSendFlags);
+    if (sent > 0 || (sent == 0 && size == 0)) {
+      return static_cast<std::size_t>(sent);
     }
     if (sent < 0 && errno == EINTR) {
       continue;
     }
     if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-      return {StatusCode::Unavailable, os_error("send", errno)};
+      return Status(StatusCode::Unavailable, os_error("send", errno));
     }
     FE_ASSIGN_OR_RETURN(const bool ready, wait_for(fd, POLLOUT, timeout_ns));
     if (!ready) {
-      return {StatusCode::DeadlineExceeded, "the peer did not read before the timeout"};
+      return Status(StatusCode::DeadlineExceeded, "the peer did not read before the timeout");
     }
+  }
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): buffer, size, then a timeout.
+Status TcpStream::write_all(const void* data, std::size_t size, std::int64_t timeout_ns) const {
+  const auto* bytes = static_cast<const char*>(data);
+  while (size > 0) {
+    FE_ASSIGN_OR_RETURN(const std::size_t sent, write_some(bytes, size, timeout_ns));
+    bytes += sent;
+    size -= sent;
   }
   return {};
 }
@@ -239,6 +247,9 @@ Result<TcpStream> TcpStream::connect(const std::string& host, std::uint16_t port
       continue;
     }
     configure(fd);
+    // Frames go out in several writes (header, head, payload chunks): no Nagle delay.
+    const int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     TcpStream stream = adopt(fd, host + ":" + std::to_string(port));
     if (::connect(fd, entry->ai_addr, entry->ai_addrlen) != 0 && errno != EINPROGRESS) {
       last = Status(StatusCode::Unavailable, os_error("connect", errno));

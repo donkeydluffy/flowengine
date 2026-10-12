@@ -165,25 +165,33 @@ Result<std::size_t> TcpStream::read_some(void* data, std::size_t size,
 }
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): buffer, size, then a timeout.
-Status TcpStream::write_all(const void* data, std::size_t size, std::int64_t timeout_ns) const {
+Result<std::size_t> TcpStream::write_some(const void* data, std::size_t size,
+                                          std::int64_t timeout_ns) const {
   const SOCKET socket = as_socket(handle_);
-  const auto* bytes = static_cast<const char*>(data);
-  while (size > 0) {
-    const int chunk = static_cast<int>(std::min<std::size_t>(size, 1U << 30U));
-    const int sent = ::send(socket, bytes, chunk, 0);
-    if (sent > 0) {
-      bytes += sent;
-      size -= static_cast<std::size_t>(sent);
-      continue;
+  const int chunk = static_cast<int>(std::min<std::size_t>(size, 1U << 30U));
+  for (;;) {
+    const int sent = ::send(socket, static_cast<const char*>(data), chunk, 0);
+    if (sent > 0 || (sent == 0 && chunk == 0)) {
+      return static_cast<std::size_t>(sent);
     }
     const int error = WSAGetLastError();
     if (sent == SOCKET_ERROR && error != WSAEWOULDBLOCK) {
-      return {StatusCode::Unavailable, wsa_error("send", error)};
+      return Status(StatusCode::Unavailable, wsa_error("send", error));
     }
     FE_ASSIGN_OR_RETURN(const bool ready, wait_for(socket, POLLWRNORM, timeout_ns));
     if (!ready) {
-      return {StatusCode::DeadlineExceeded, "the peer did not read before the timeout"};
+      return Status(StatusCode::DeadlineExceeded, "the peer did not read before the timeout");
     }
+  }
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): buffer, size, then a timeout.
+Status TcpStream::write_all(const void* data, std::size_t size, std::int64_t timeout_ns) const {
+  const auto* bytes = static_cast<const char*>(data);
+  while (size > 0) {
+    FE_ASSIGN_OR_RETURN(const std::size_t sent, write_some(bytes, size, timeout_ns));
+    bytes += sent;
+    size -= sent;
   }
   return {};
 }
@@ -208,6 +216,10 @@ Result<TcpStream> TcpStream::connect(const std::string& host, std::uint16_t port
       continue;
     }
     make_non_blocking(socket);
+    // Frames go out in several writes (header, head, payload chunks): no Nagle delay.
+    const BOOL one = TRUE;
+    setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one),
+               static_cast<int>(sizeof(one)));
     TcpStream stream = adopt(static_cast<std::intptr_t>(socket), host + ":" + std::to_string(port));
     if (::connect(socket, entry->ai_addr, static_cast<int>(entry->ai_addrlen)) == SOCKET_ERROR &&
         WSAGetLastError() != WSAEWOULDBLOCK) {

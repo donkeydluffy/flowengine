@@ -195,9 +195,29 @@ if(FE_WITH_PLUGINS)
   endif()
 endif()
 
+# fe_net (internal, not installed): TCP sockets (src/platform/socket.h) and the byte-stream
+# transports over them (src/platform/transport.h), shared by fe_service and
+# fe_process_plugins so that one executable can link both.
+if(FE_WITH_PROCESS_PLUGINS OR FE_WITH_SERVICE)
+  add_library(fe_net STATIC src/platform/transport.cpp)
+  if(WIN32)
+    target_sources(fe_net PRIVATE src/platform/socket_windows.cpp)
+    target_link_libraries(fe_net PUBLIC ws2_32)
+  else()
+    target_sources(fe_net PRIVATE src/platform/socket_posix.cpp)
+  endif()
+  target_link_libraries(fe_net PUBLIC fe_core)
+  target_include_directories(fe_net PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  fe_set_warnings(fe_net)
+  if(FE_NO_EXCEPTIONS)
+    fe_disable_exceptions(fe_net)
+  endif()
+endif()
+
 # fe_process_plugins: process plugins (PRD §15.3): the engine-side loader and node adapter,
-# the plugin host (tools/plugin_host) and their self-written protocol over a Unix domain
-# socket or a named pipe. Process and channel code lives in src/platform/.
+# the plugin host (tools/plugin_host) and their self-written protocol over a byte-stream
+# transport (a Unix domain socket, a named pipe or TCP). Process, channel and socket code
+# lives in src/platform/.
 if(FE_WITH_PROCESS_PLUGINS)
   add_library(fe_process_plugins
     src/process_plugin/host.cpp
@@ -213,7 +233,7 @@ if(FE_WITH_PROCESS_PLUGINS)
     target_sources(fe_process_plugins PRIVATE src/platform/ipc_posix.cpp
                                               src/platform/process_posix.cpp)
   endif()
-  target_link_libraries(fe_process_plugins PUBLIC fe_plugins)
+  target_link_libraries(fe_process_plugins PUBLIC fe_plugins PRIVATE fe_net)
   target_include_directories(fe_process_plugins PRIVATE ${PROJECT_SOURCE_DIR}/src)
   fe_set_warnings(fe_process_plugins)
   if(FE_NO_EXCEPTIONS)
@@ -280,13 +300,7 @@ if(FE_WITH_SERVICE)
     src/service/service.cpp
   )
   add_library(flowengine::service ALIAS fe_service)
-  if(WIN32)
-    target_sources(fe_service PRIVATE src/platform/socket_windows.cpp)
-    target_link_libraries(fe_service PRIVATE ws2_32)
-  else()
-    target_sources(fe_service PRIVATE src/platform/socket_posix.cpp)
-  endif()
-  target_link_libraries(fe_service PUBLIC fe_control)
+  target_link_libraries(fe_service PUBLIC fe_control PRIVATE fe_net)
   target_include_directories(fe_service PRIVATE ${PROJECT_SOURCE_DIR}/src)
   # Web Studio (web/studio) is embedded and served at / (docs/web-studio.md).
   file(GLOB fe_studio_files CONFIGURE_DEPENDS RELATIVE ${PROJECT_SOURCE_DIR}/web/studio

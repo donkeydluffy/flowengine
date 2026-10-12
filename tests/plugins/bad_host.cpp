@@ -2,6 +2,7 @@
 // real protocol (src/process_plugin/protocol.h) and serves one node type, fe.bad.forward,
 // until it breaks the rule the FE_BAD_HOST_MODE environment variable names:
 //   version    answers the handshake with protocol version 99
+//   old        answers as a protocol version 1 host (no transport fields), then serves
 //   refuse     refuses the handshake with an error status
 //   oversized  answers the first activation with a frame larger than the negotiated limit
 //   malformed  answers the first activation with a truncated Reply
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -70,16 +72,25 @@ int main(int argc, char** argv) {
   if (!pool.ok()) {
     return fail("no pool");
   }
-  pp::Channel channel(std::move(stream).value(), 1U << 16U, nullptr);
+  pp::Channel channel(std::make_unique<fe::platform::IpcStream>(std::move(stream).value()),
+                      1U << 16U, nullptr);
   auto hello = channel.receive(pp::FrameLimits{}, *pool);
   if (!hello.ok()) {
     return fail("no hello");
+  }
+  if (mode == "old") {
+    // A version 1 host refuses an engine that does not speak version 1.
+    pp::Hello asked;
+    fe::detail::ByteReader in = hello->reader();
+    if (!pp::get_hello(in, asked) || asked.min_version > 1) {
+      return fail("the engine does not speak protocol version 1");
+    }
   }
   pp::HelloReply reply;
   if (mode == "refuse") {
     reply.status = fe::Status(fe::StatusCode::PermissionDenied, "bad_host refuses to serve");
   } else {
-    reply.version = mode == "version" ? 99 : pp::kProtocolVersion;
+    reply.version = mode == "version" ? 99 : mode == "old" ? 1 : pp::kProtocolVersion;
     reply.pid = fe::platform::current_process_id();
     reply.capabilities = {"cancel"};
     reply.name = "fe.bad";
