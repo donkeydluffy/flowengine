@@ -293,7 +293,7 @@ class PointCloudComparator final : public OutputComparator {
       mismatch(std::to_string(a.size()) + " points against " + std::to_string(b.size()));
       return;
     }
-    const detail::CloudDistance distance = detail::cloud_distance(a, b, options_.brute_force_pairs);
+    const detail::CloudDistance distance = detail::cloud_distance(a, b, kPointCloudBruteForcePairs);
     ++measured_;
     sum_chamfer_ += distance.chamfer;
     max_chamfer_ = std::max(max_chamfer_, distance.chamfer);

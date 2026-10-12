@@ -185,8 +185,6 @@ struct PointCloudOptions {
   bool declared_layout = false;
   // Also require equal header content and metadata (packet_hash() fields other than payloads).
   bool compare_header_and_metadata = true;
-  // Above this many point pairs the grid is used (see kPointCloudBruteForcePairs).
-  std::uint64_t brute_force_pairs = kPointCloudBruteForcePairs;
 };
 
 // Chamfer and Hausdorff distance of each packet's cloud (all payloads concatenated, each a
