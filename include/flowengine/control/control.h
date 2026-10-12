@@ -332,6 +332,10 @@ struct ComparatorSpec {
 
 // Bound on a comparison's duration: it runs on the caller's thread (a service connection).
 inline constexpr std::int64_t kMaxCompareTimeoutNs = 30'000'000'000;
+// Bounds on the packets a comparison keeps for packet comparators (the service's memory):
+// CompareOptions::max_compared_packets and max_compared_bytes (256 MiB).
+inline constexpr std::size_t kMaxComparePackets = 100000;
+inline constexpr std::uint64_t kMaxCompareBytes = std::uint64_t{256} << 20U;
 
 // Replays one recording into a base and candidate revisions of the repository's graphs and
 // compares their outputs (FR-REPLAY-004; docs/control-api.md "Version comparison").
@@ -352,6 +356,10 @@ struct CompareRequest {
   bool allow_partial_packets = false;
   // Bound on the whole comparison, 1..kMaxCompareTimeoutNs nanoseconds.
   std::int64_t timeout_ns = kMaxCompareTimeoutNs;
+  // Packets kept per output and replay, 1..kMaxComparePackets, and bytes kept by the whole
+  // comparison, 1..kMaxCompareBytes; outputs beyond are compared by digest.
+  std::size_t max_compared_packets = kMaxComparePackets;
+  std::uint64_t max_compared_bytes = kMaxCompareBytes;
 };
 
 inline constexpr std::size_t kMaxCompareCandidates = 8;
@@ -439,6 +447,10 @@ struct ControlOptions {
   std::size_t audit_history = 1000;
   std::size_t run_history = 64;
 };
+
+// Ok when `pattern` is a valid ControlOptions::allowed_remote_peers entry, InvalidArgument
+// otherwise (what create() would refuse); lets a program check its arguments first.
+Status check_remote_peer_pattern(const std::string& pattern);
 
 namespace detail {
 class ControlCore;

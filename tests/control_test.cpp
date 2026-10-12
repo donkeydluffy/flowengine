@@ -980,6 +980,17 @@ TEST_CASE("replay.compare replays a recording into published revisions; debug on
                  "candidates": [{"graph": "scan"}]})") == fe::StatusCode::InvalidArgument);
   CHECK(code(R"({"recording": "cmp", "base": {"graph": "nope"},
                  "candidates": [{"graph": "scan"}]})") == fe::StatusCode::NotFound);
+  // Callers may lower the bounds on kept packets, not raise them beyond the service's.
+  const std::string bounds =
+      R"({"recording": "cmp", "base": {"graph": "scan"}, "candidates": [{"graph": "scan"}], )";
+  CHECK(code(bounds + R"("maxComparedPackets": 10, "maxComparedBytes": 4096})") ==
+        fe::StatusCode::Ok);
+  CHECK(code(bounds + R"("maxComparedBytes": )" +
+             std::to_string(fe::control::kMaxCompareBytes + 1) + "}") ==
+        fe::StatusCode::InvalidArgument);
+  CHECK(code(bounds + R"("maxComparedPackets": )" +
+             std::to_string(fe::control::kMaxComparePackets + 1) + "}") ==
+        fe::StatusCode::InvalidArgument);
 
   // Other roles are refused before the arguments are read; both outcomes are audited.
   for (const Role role : {Role::ReadOnly, Role::Operate, Role::Configure, Role::Publish}) {
@@ -996,8 +1007,8 @@ TEST_CASE("replay.compare replays a recording into published revisions; debug on
     });
   };
   CHECK(count("Access", "PermissionDenied") == 4);
-  CHECK(count("Debug", "Ok") == 1);
-  CHECK(count("Debug", "InvalidArgument") == 5);
+  CHECK(count("Debug", "Ok") == 2);
+  CHECK(count("Debug", "InvalidArgument") == 7);
   CHECK(count("Debug", "NotFound") == 1);
   const auto ok = std::find_if(lines.begin(), lines.end(), [](const JsonValue& line) {
     return line.find("action")->as_string() == "replay.compare" &&

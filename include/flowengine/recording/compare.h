@@ -198,6 +198,9 @@ struct PointCloudOptions {
 // or metadata). Passes when the last two are 0.
 ComparatorFactory point_cloud_comparator(PointCloudOptions options = {});
 
+// CompareOptions::max_compared_bytes by default: 1 GiB.
+inline constexpr std::uint64_t kDefaultMaxComparedBytes = std::uint64_t{1} << 30U;
+
 enum class PacketPairing : std::uint8_t {
   Order = 0,
   StreamFrame = 1,
@@ -208,7 +211,8 @@ std::string_view packet_pairing_name(PacketPairing pairing) noexcept;
 struct CompareOptions {
   // Options of every replay. max_output_packets is ignored (the comparison keeps what its
   // comparators need); on_output still receives every output packet of every replay.
-  // RemapToNow is refused: it gives each replay other event times.
+  // RemapToNow is refused: it gives each replay other event times. loops 0 and start_paused
+  // are refused whatever timeout_ns is: nothing stops or resumes the replays.
   ReplayOptions replay;
   // Each replay runs on its own engine created from these options, with a private CopyStats
   // and an allocator that tracks the peak (wrapping hooks.allocator).
@@ -220,6 +224,13 @@ struct CompareOptions {
   // comparison's own (not counted in ReplayCost). An output with more is compared by its
   // digests only (equal digests pass), with a detail saying so.
   std::size_t max_compared_packets = 100000;
+  // Bytes of the pool's blocks that hold kept packets, across every output and replay at once
+  // (the base's packets stay until the last candidate ran; a candidate's are released after
+  // its comparison). A payload takes the smallest of 256 B, 4 KiB, 64 KiB, ... 256 MiB that
+  // holds it. An output whose next packet would exceed the budget releases what it kept and
+  // is compared by its digests only, with a detail saying so; which output reaches the limit
+  // first can depend on the order the replays emit them. At least 1.
+  std::uint64_t max_compared_bytes = kDefaultMaxComparedBytes;
   // Bound on the whole comparison, nanoseconds (kWaitForever = none): the replay running at
   // the deadline is cancelled, comparators stop between pairs (the point cloud comparator
   // also within one), and compare_revisions() returns DeadlineExceeded.
@@ -294,9 +305,9 @@ struct RevisionComparison {
 
 // Replays the recording into `base` and then into each candidate, one at a time, each on its
 // own engine, and compares every candidate's graph outputs with the base's. InvalidArgument
-// without candidates, for RemapToNow, a bad rule or options, or an output a comparator refuses
-// (before any replay runs); a replay that cannot be created or does not complete fails the call
-// with its status, naming the revision; DeadlineExceeded after timeout_ns.
+// without candidates, for RemapToNow, loops 0 or start_paused, a bad rule or options, or an output
+// a comparator refuses (before any replay runs); a replay that cannot be created or does not
+// complete fails the call with its status, naming the revision; DeadlineExceeded after timeout_ns.
 Result<RevisionComparison> compare_revisions(const RecordingReader& reader,
                                              const GraphRevision& base,
                                              const std::vector<GraphRevision>& candidates,

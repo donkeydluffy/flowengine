@@ -161,7 +161,7 @@ prints this list from the binary.
 | `recording.validate` | read | `policy`, `level` | the policy's canonical form, or the error `recording.start` would return; creates nothing |
 | `recordings.list` | read | — | `[{name, active, segments, bytes}]`: the recordings under the recording root |
 | `recording.timeline` | read | `recording` (a name; absent = the active or last one), `kinds`, `after`, `limit` (1..1000, default 200), `fromTimeNs`, `toTimeNs`, `buckets` (≤ 2000) | `{recording, entries, next, complete, scanned, overview}` (see [Recording timeline](#recording-timeline)) |
-| `replay.compare` | debug | `recording` (a name; absent = the active or last one), `base` and `candidates` (1..8 of `{graph, revision}`, published revisions), `comparators` (≤ 64), `pairing`, `timeMode`, `allowPartialPackets`, `timeoutNs` (≤ 30 s; 0 = 30 s) | `{recording, timeMode, pairing, pass, base, candidates}` (see [Version comparison](#version-comparison)) |
+| `replay.compare` | debug | `recording` (a name; absent = the active or last one), `base` and `candidates` (1..8 of `{graph, revision}`, published revisions), `comparators` (≤ 64), `pairing`, `timeMode`, `allowPartialPackets`, `timeoutNs` (≤ 30 s; 0 = 30 s), `maxComparedPackets` (≤ 100 000; 0 = 100 000), `maxComparedBytes` (≤ 256 MiB; 0 = 256 MiB) | `{recording, timeMode, pairing, pass, base, candidates}` (see [Version comparison](#version-comparison)) |
 | `diagnostics.export` | debug | `includeDocuments`, `includeLogs` | the diagnostic bundle |
 | `tokens.list` | admin | — | `[{name, role}]` |
 | `tokens.create` | admin | `name`, `role` | `{name, role, token}` (the token is shown once) |
@@ -305,6 +305,11 @@ engine's, but each replay has its own in-memory state store), and compares every
 | `comparators[]` | `output` (required), `kind`: `exact` (default for every output without a comparator), `float` (`absTolerance`, `relTolerance`, `element`: `f32` / `f64` to declare the layout of a data type other than `fe.float32[]` / `fe.float64[]`), `pointcloud` (`maxChamfer`, `maxHausdorff`, `declaredLayout`: outputs of a data type other than `fe.points.xyz_f32` hold xyz float32 points) |
 | `pairing` | `order` (default) or `frame` (by stream key and frame ID) |
 | `timeMode` | `deterministic` (default), `original` or `virtual`; replays run unpaced |
+| `maxComparedPackets`, `maxComparedBytes` | Bounds on the packets kept for `float` and `pointcloud` comparators (`CompareOptions::max_compared_packets` per output and replay, `max_compared_bytes` of pool blocks for the whole comparison). A caller may lower them, not exceed the service's maximum (`kMaxComparePackets` = 100 000, `kMaxCompareBytes` = 256 MiB, also the defaults): a larger value is `InvalidArgument`. An output beyond either bound is compared by its digests only, and its `detail` names the bound |
+
+Every replay of a comparison runs one pass and starts running: the request has no loop or
+pause member, as `compare_revisions()` refuses an endless loop and a paused start (nothing
+would end them before `timeoutNs`).
 
 The result has, for the base and each candidate, `graph`, `revision` (the repository
 revision), `packets` replayed, `runState`, `status` and `cost` (`latencyP50SumNs`,

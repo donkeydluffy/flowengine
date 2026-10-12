@@ -777,6 +777,13 @@ Result<JsonValue> replay_compare(ControlPlane& plane, const Principal& caller, A
   request.allow_partial_packets = args.boolean("allowPartialPackets", false);
   const std::int64_t timeout = args.i64("timeoutNs", 0);
   request.timeout_ns = timeout == 0 ? kMaxCompareTimeoutNs : timeout;
+  const std::uint64_t packets = args.u64("maxComparedPackets", false, 0);
+  request.max_compared_packets = packets == 0
+                                     ? kMaxComparePackets
+                                     : static_cast<std::size_t>(std::min<std::uint64_t>(
+                                           packets, std::numeric_limits<std::size_t>::max()));
+  const std::uint64_t bytes = args.u64("maxComparedBytes", false, 0);
+  request.max_compared_bytes = bytes == 0 ? kMaxCompareBytes : bytes;
   FE_RETURN_IF_ERROR(args.finish());
   return plane.compare_revisions(caller, request);
 }

@@ -254,13 +254,13 @@ class ControlCore {
 
   Status init();
 
-  // Records an audited action with `status` as its outcome; returns `status`.
   // Connects the remote peers of `profile` (ControlOptions::connect_remote_peers) and adds
   // them to `detail` (audit). With ControlOptions::restrict_remote_peers, a peer the
   // allow-list refuses fails it first (nothing is connected) and, when `caller` is given, is
   // audited as an Access refusal of `action`.
   Status connect_peers(const Principal* caller, std::string_view action,
                        const text::DeploymentDocument& profile, std::string& detail);
+  // Records an audited action with `status` as its outcome; returns `status`.
   Status audit(const Principal& caller, AuditClass audit_class, std::string_view action,
                std::string target, const Status& status, std::string detail = {});
   Status authorize(const Principal& caller, Permission permission, std::string_view action);

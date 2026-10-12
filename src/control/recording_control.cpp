@@ -984,6 +984,14 @@ Result<recording::CompareOptions> compare_options(const CompareRequest& request)
   if (request.timeout_ns <= 0 || request.timeout_ns > kMaxCompareTimeoutNs) {
     return invalid_argument_error("timeoutNs must be 1.." + std::to_string(kMaxCompareTimeoutNs));
   }
+  if (request.max_compared_packets == 0 || request.max_compared_packets > kMaxComparePackets) {
+    return invalid_argument_error("maxComparedPackets must be 1.." +
+                                  std::to_string(kMaxComparePackets));
+  }
+  if (request.max_compared_bytes == 0 || request.max_compared_bytes > kMaxCompareBytes) {
+    return invalid_argument_error("maxComparedBytes must be 1.." +
+                                  std::to_string(kMaxCompareBytes));
+  }
   recording::CompareOptions options;
   if (request.pairing == "frame") {
     options.pairing = recording::PacketPairing::StreamFrame;
@@ -1002,6 +1010,8 @@ Result<recording::CompareOptions> compare_options(const CompareRequest& request)
   options.replay.speed = 0.0;
   options.replay.allow_partial_packets = request.allow_partial_packets;
   options.timeout_ns = request.timeout_ns;
+  options.max_compared_packets = request.max_compared_packets;
+  options.max_compared_bytes = request.max_compared_bytes;
   for (const ComparatorSpec& spec : request.comparators) {
     FE_ASSIGN_OR_RETURN(recording::ComparatorRule rule, comparator_rule(spec));
     options.comparators.push_back(std::move(rule));

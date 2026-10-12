@@ -498,4 +498,9 @@ std::vector<std::string> TokenStore::values() const {
 }
 
 }  // namespace detail
+
+Status check_remote_peer_pattern(const std::string& pattern) {
+  return detail::check_peer_pattern(pattern);
+}
+
 }  // namespace fe::control

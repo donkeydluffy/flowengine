@@ -355,6 +355,49 @@ TEST_CASE("packet count mismatches are reported per side and fail the output") {
   }
 }
 
+TEST_CASE("kept packets are bounded in bytes across the comparison") {
+  const VectorFixture f;
+  // Every packet is one payload of kValues floats (192 bytes): one 256-byte block of the
+  // comparison's pool. 8 packets per replay.
+  constexpr std::uint64_t kBlock = 256;
+  rec::CompareOptions options;
+  options.comparators.push_back(
+      rec::ComparatorRule::for_output("out", rec::float_tolerance_comparator()));
+  const std::vector<fe::GraphRevision> candidates = {f.revision(), f.revision({1e-4, 0})};
+
+  // The base's 8 blocks plus one candidate's 8: each candidate's are released after its
+  // comparison, so the second fits too.
+  options.max_compared_bytes = 16 * kBlock;
+  const rec::RevisionComparison fits = f.compare(candidates, options);
+  for (const rec::CandidateComparison& candidate : fits.candidates) {
+    CHECK(candidate.outputs[0].pairing.pairs == 8);
+    CHECK(candidate.outputs[0].detail.find("max_compared_bytes") == std::string::npos);
+  }
+  CHECK(fits.candidates[0].pass);
+  CHECK_FALSE(fits.candidates[1].pass);
+
+  // One block less: each candidate's last packet would exceed it.
+  options.max_compared_bytes = (16 * kBlock) - 1;
+  const rec::RevisionComparison tight = f.compare(candidates, options);
+  // A budget below the base's packets: every candidate is compared by digest.
+  options.max_compared_bytes = 3 * kBlock;
+  const rec::RevisionComparison small = f.compare(candidates, options);
+  for (const rec::RevisionComparison* comparison : {&tight, &small}) {
+    CHECK(comparison->candidates[0].pass);  // equal digests
+    CHECK_FALSE(comparison->candidates[1].pass);
+    for (const rec::CandidateComparison& candidate : comparison->candidates) {
+      CHECK(candidate.outputs[0].pairing.pairs == 0);
+      CHECK(candidate.outputs[0].detail.find(
+                "bytes (max_compared_bytes): compared by digest only") != std::string::npos);
+    }
+  }
+
+  options.max_compared_bytes = 0;
+  options.replay.time_mode = rec::ReplayTimeMode::DeterministicStep;
+  CHECK(rec::compare_revisions(*f.reader, f.revision(), candidates, options).status().code() ==
+        fe::StatusCode::InvalidArgument);
+}
+
 TEST_CASE("comparators refuse unknown payload layouts before any replay") {
   const VectorFixture f(".raw");
   rec::CompareOptions options;
@@ -553,4 +596,39 @@ TEST_CASE("the two-revision compare_replays forwards to compare_revisions") {
   REQUIRE(differs.ok());
   CHECK_FALSE(differs->equal);
   CHECK(differs->candidate.outputs[0].digest.packets == 8);
+}
+
+TEST_CASE("replays that end only when stopped or resumed are refused up front") {
+  const VectorFixture f;
+  // Nothing in a comparison stops an endless loop or resumes a paused replay: with or without
+  // a timeout they are InvalidArgument before any replay runs. (The bounded timeout comes
+  // first so that a missing check fails here instead of hanging.)
+  for (const std::int64_t timeout_ns : {std::int64_t{2'000'000'000}, fe::kWaitForever}) {
+    rec::CompareOptions endless;
+    endless.replay.time_mode = rec::ReplayTimeMode::DeterministicStep;
+    endless.replay.loops = 0;
+    endless.timeout_ns = timeout_ns;
+    const fe::Status looped =
+        rec::compare_revisions(*f.reader, f.revision(), {f.revision()}, endless).status();
+    CHECK(looped.code() == fe::StatusCode::InvalidArgument);
+    CHECK(looped.message().find("loops") != std::string::npos);
+
+    rec::CompareOptions paused;
+    paused.replay.time_mode = rec::ReplayTimeMode::DeterministicStep;
+    paused.replay.start_paused = true;
+    paused.timeout_ns = timeout_ns;
+    const fe::Status held =
+        rec::compare_revisions(*f.reader, f.revision(), {f.revision()}, paused).status();
+    CHECK(held.code() == fe::StatusCode::InvalidArgument);
+    CHECK(held.message().find("start_paused") != std::string::npos);
+  }
+  rec::ReplayOptions replay;
+  replay.time_mode = rec::ReplayTimeMode::DeterministicStep;
+  replay.loops = 0;
+  CHECK(rec::compare_replays(*f.reader, f.revision(), f.revision(), replay).status().code() ==
+        fe::StatusCode::InvalidArgument);
+  replay.loops = 1;
+  replay.start_paused = true;
+  CHECK(rec::compare_replays(*f.reader, f.revision(), f.revision(), replay).status().code() ==
+        fe::StatusCode::InvalidArgument);
 }
