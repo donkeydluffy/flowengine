@@ -1,8 +1,9 @@
 # Web Studio
 
-The browser UI of PRD §18.1–18.6 and §18.8, served by `flowengine-service` from the same
-origin as the Control API ([control-api.md](control-api.md)). Recording, replay and debugging
-screens (§18.7) are not part of it yet.
+The browser UI of PRD §18.1–18.6, §18.8 and the recording part of §18.7 (FR-WEB-060/061),
+served by `flowengine-service` from the same origin as the Control API
+([control-api.md](control-api.md)). Replay, the debugger and version comparison (FR-WEB-062)
+are not part of it yet.
 
 ```bash
 flowengine-service --data-dir ./flowengine-data      # then open http://127.0.0.1:8410/
@@ -17,6 +18,7 @@ TOKEN=$(awk '$1 == "admin" {print $3}' flowengine-data/tokens)
 | `core.js` | logic without the DOM: SSE parsing, resynchronization, layout, collapsing, culling, rates, paging (tested by `tests/studio/core_test.js` with Node.js) |
 | `dom.js`, `api.js`, `graph.js` | DOM helpers, Control API client and event stream, graph canvas |
 | `studio.js`, `editors.js`, `operations.js` | shell, workspace and access; graph, Run Plan and profile editors; publishing and running |
+| `recording.js`, `timeline.js` | recording policy panel of the graph editor's record mode; recording timeline and the 录制 view |
 
 No build step, no packages and no third-party code: the files are plain scripts. They are
 **embedded in `fe_service` at build time** (`cmake/EmbedStudio.cmake` writes them into a
@@ -79,6 +81,7 @@ in the browser, and at most 120 samples per node or edge are kept. The browser k
 | 部署与 CPU | engine domains, CPU topology (package, NUMA, core, SMT, P/E, allowed), Requested / Resolved / Effective with reasons, Domain inspector, Deployment Profile editor (FR-WEB-030..032, 052) |
 | 发布 | Draft (semantic diff) → Validate → Publish → Deploy → Start for graphs, and Publish → Start for Run Plans; rollback (FR-WEB-040) |
 | 运行 | start, pause, resume, drain, stop, delete; Run Plan stop-phase and cancel; progress, node and edge status, alerts, events (FR-WEB-041/042) |
+| 录制 | recordings under the service's recording root (`recordings.list`) and the timeline of the chosen one (FR-WEB-061) |
 | 权限与审计 | role matrix; for admins, tokens (create, shown once; revoke) and the audit log |
 
 **Large graphs.** The layout is layered (longest path, barycenter ordering). Node IDs that
@@ -109,3 +112,37 @@ bandwidth; choosing a deployment profile there adds its declared `maxBandwidthBy
 node inspector's 部署 tab and the edge inspector show the same. Unsaved edits are not in the
 report until the draft is saved; saving and 校验 refresh it.
 
+
+## Recording policy and timeline (FR-WEB-060, FR-WEB-061)
+
+**Record mode.** The graph editor's 录制 mode puts a toggle (a ring, filled when on) on every
+edge (an `Edge` recording point), beside every output port (`OutputPort`: each packet once,
+whatever the fan-out) and every input port (`InputPort`). Points are listed in the right-hand
+policy panel with their level (Header only, Header + Metadata, full Payload). The panel also
+sets whole-run (`Run`) and phase (`Phase`) points of the graph, the timeline and artifact
+manifest points, filters (stream keys, devices, frame IDs, event times, 1-in-N sampling),
+continuous or triggered mode with the pre/post window, ring bounds and the error codes that
+trigger, and capacity, write bandwidth, retention, segment count, disk-full and queue-full
+policies. Expression filters, compression and encryption are shown disabled: the engine has
+no expression filter and ships no codec, and recording encryption is out of milestone C
+scope (`docs/plan-milestone-c.md`). 校验策略 calls `recording.validate`; 开始录制 calls
+`recording.start` with the policy (`debug` permission; the button is disabled and names the
+permission otherwise). The panel shows the active recording's counters (polled once a second
+while it runs), stops it, and loads its policy back into the form.
+
+A recording covers graph instances created after it started: the panel's 部署当前版本并启动
+creates a deployment of the current revision and starts it (`publish` and `operate`). The
+editable policy is kept per graph while the page lives; it is not stored on the service.
+
+**Timeline.** The editor's drawer (时间线 tab, opened by record mode) and the 录制 view show a
+recording's timeline with lanes for phase and run-state transitions, Packets, errors,
+Barriers (Barrier control packets and checkpoints), Config Epoch commits, Operations and other
+events and markers. The browser never loads a whole recording: the Packet lane is the
+service's overview of the visible window (`buckets`, estimated from the chunk index), and
+entries are fetched page by page (300 per call, at most 5000 held) for the visible window
+only; 加载更多 continues from the cursor. The wheel zooms around the pointer, dragging pans,
+and the window is refetched 160 ms after it stops moving. Kind chips filter the lanes and the
+list (Packets are listed one by one only when their chip is on). Selecting an entry on a lane
+or in the list shows its header and metadata, the channel it was recorded on and, through
+the recording's clock sync, its wall time; payloads are not shown. The source can also be the
+live event stream (the last 1000 events the browser holds), for a run that is not recorded.
