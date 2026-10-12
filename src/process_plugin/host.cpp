@@ -4,6 +4,10 @@
 // engine asked for (FR-CPU-009). Plugin node types are loaded and driven by the B7 code
 // (fe::PluginLoader, the plugin node adapter): the node semantics are the same in both
 // process models (FR-PLUGIN-001).
+//
+// A remote host (C2) serves each engine session with the same Host: a second reader thread
+// takes the data channel, every Reply, Emit and Log of a call goes out on the channel its
+// Request came in on, and when the engine goes away the session ends instead of the process.
 #include "process_plugin/host.h"
 
 #include <algorithm>
@@ -53,38 +57,27 @@
 #include "process_plugin/protocol.h"
 
 namespace fe::process_plugin {
+
+// NOLINTNEXTLINE(*-avoid-non-const-global-variables): set once before any thread starts.
+const char* g_host_program = "flowengine-plugin-host";
+
+void say(const std::string& message) noexcept {
+  std::fputs((std::string(g_host_program) + ": " + message + "\n").c_str(), stderr);
+}
+
 namespace {
 
 using detail::ByteReader;
 using detail::ByteWriter;
 
-// A line on the host's stderr, which the engine captures into its log.
-void say(const std::string& message) noexcept {
-  std::fputs(("flowengine-plugin-host: " + message + "\n").c_str(), stderr);
-}
-
-constexpr int kExitShutdown = 0;
 // Longest log message forwarded to the engine.
 constexpr std::size_t kMaxLogLine = std::size_t{16} << 10U;
-constexpr int kExitProtocol = 2;
-constexpr int kExitHeartbeat = 3;
-constexpr int kExitHandshake = 4;
 
-// The call this worker thread is serving (0 outside of calls): Log messages carry it, so
-// the engine logs them with the context of that call.
-thread_local std::uint64_t t_call = 0;  // NOLINT(*-avoid-non-const-global-variables)
-
-class Host;
-
-// Sends the plugin's log records to the engine.
-class ForwardingSink final : public LogSink {
- public:
-  explicit ForwardingSink(Host& host) noexcept : host_(host) {}
-  void write(const LogRecord& record) noexcept override;
-
- private:
-  Host& host_;
-};
+// The call this worker thread is serving (0 outside of calls) and the channel its request
+// came in on: Log messages carry the call, so the engine logs them with the context of that
+// call, and travel on that channel.
+thread_local std::uint64_t t_call = 0;      // NOLINT(*-avoid-non-const-global-variables)
+thread_local Channel* t_channel = nullptr;  // NOLINT(*-avoid-non-const-global-variables)
 
 // A node instance the engine created.
 struct Instance {
@@ -110,87 +103,11 @@ bool get_config(ByteReader& in, CallConfig& out) {
   return in.get(out.config->epoch) && get_params(in, out.config->values);
 }
 
-class Host {
- public:
-  Host() : sink_(*this) { hooks_.log_sink = &sink_; }
-  Host(const Host&) = delete;
-  Host& operator=(const Host&) = delete;
-  Host(Host&&) = delete;
-  Host& operator=(Host&&) = delete;
-  ~Host() = default;
-
-  int run(const std::string& endpoint);
-
-  // Sends a Log message (best effort: a broken channel ends the host anyway).
-  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): component, then message.
-  void send_log(std::uint64_t call, LogLevel level, std::string_view component,
-                std::string_view message) noexcept;
-  Status send(const Outgoing& message) { return channel_->send(message); }
-  // Waits for room in the call's Emit window, then sends the packet.
-  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): call, then port.
-  Status emit(std::uint64_t call, std::size_t port, const PacketRef& packet);
-  std::shared_ptr<Instance> instance(std::uint64_t id);
-
- private:
-  Status handshake(Hello& hello, HelloReply& reply);
-  Status start_workers(const Hello& hello, HelloReply& reply);
-  void worker(std::uint32_t index, const detail::PlacementPlan& plan);
-  // Reader loop; returns the exit code.
-  int serve();
-  void watchdog();
-  void execute(const Incoming& request);
-  Status call(CallKind kind, std::uint64_t id, ByteReader& in, const Incoming& request,
-              ByteWriter& results);
-  Status validate(ByteReader& in);
-  Status create(std::uint64_t id, ByteReader& in);
-  static Status configure(Instance& target, ByteReader& in);
-  Status initialize_state(Instance& target, ByteReader& in);
-  Status lifecycle(CallKind kind, Instance& target, ByteReader& in);
-  Status update(CallKind kind, Instance& target, ByteReader& in);
-  Status invoke(Instance& target, ByteReader& in, ByteWriter& results);
-  Status process(const std::shared_ptr<Instance>& instance, bool flush, ByteReader& in,
-                 const Incoming& request);
-  Status snapshot(const std::shared_ptr<Instance>& instance, ByteReader& in, ByteWriter& results);
-  void stop_workers() noexcept;
-  [[noreturn]] static void end(int code) noexcept;
-
-  ForwardingSink sink_;
-  RuntimeHooks hooks_;
-  std::unique_ptr<Channel> channel_;
-  BufferPool pool_;
-  FrameLimits limits_;
-  std::uint64_t emit_window_ = 0;
-  std::int64_t heartbeat_timeout_ns_ = 0;
-  std::atomic<std::int64_t> last_heard_ns_{0};
-  std::atomic<bool> watching_{false};
-  // The HelloReply was sent: Log messages may follow.
-  std::atomic<bool> serving_{false};
-  std::thread watchdog_;
-
-  NodeRegistry registry_;
-  std::unique_ptr<PluginLoader> loader_;
-
-  std::mutex instances_mutex_;
-  std::map<std::uint64_t, std::shared_ptr<Instance>> instances_;
-  std::mutex credits_mutex_;
-  std::map<std::uint64_t, std::shared_ptr<EmitCredit>> credits_;
-
-  std::mutex queue_mutex_;
-  std::condition_variable queue_ready_;
-  std::deque<Incoming> queue_;
-  bool stopping_ = false;
-  std::vector<std::thread> workers_;
-
-  // Worker placement results, collected before the HelloReply.
-  std::mutex placement_mutex_;
-  std::condition_variable placed_;
-  std::uint32_t placed_count_ = 0;
-  std::vector<detail::WorkerPlacement> placements_;
+// A Request and the channel it came in on (its Reply goes back there).
+struct Job {
+  Incoming request;
+  Channel* channel = nullptr;
 };
-
-void ForwardingSink::write(const LogRecord& record) noexcept {
-  host_.send_log(t_call, record.level, record.component, record.message);
-}
 
 // What a Process/Flush request says about the engine's activation.
 struct Activation {
@@ -204,15 +121,151 @@ struct Activation {
   std::string group_id;
 };
 
+Status malformed(CallKind kind) {
+  return {StatusCode::DataLoss, std::string("malformed ") + call_kind_name(kind) + " request"};
+}
+
+}  // namespace
+
+class Host {
+ public:
+  // A plugin host process (B8) without `remote`; a remote host's session with it.
+  explicit Host(const RemoteSessionSetup* remote);
+  Host(const Host&) = delete;
+  Host& operator=(const Host&) = delete;
+  Host(Host&&) = delete;
+  Host& operator=(Host&&) = delete;
+  ~Host();
+
+  // B8: connects to the engine at `endpoint` and serves it; returns the exit code.
+  int run(const std::string& endpoint);
+  // A remote session (RemoteSession::run()).
+  int run_session(std::unique_ptr<Channel> control, const Hello& hello);
+  Status attach(std::unique_ptr<Channel>& data, const Hello& hello);
+
+  // Sends a Log message on `channel` (null: the control channel); best effort: a broken
+  // channel ends the host or session anyway.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): component, then message.
+  void send_log(Channel* channel, std::uint64_t call, LogLevel level, std::string_view component,
+                std::string_view message) noexcept;
+  // Waits for room in the call's Emit window, then sends the packet on `channel`.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): call, then port.
+  Status emit(Channel& channel, std::uint64_t call, std::size_t port, const PacketRef& packet);
+  std::shared_ptr<Instance> instance(std::uint64_t id);
+  // Ends a remote session (RemoteSession::end(), a lost channel, a watchdog): shuts the
+  // channels down, cancels every instance and wakes every waiting Emit. A plugin host ends its
+  // process instead (end()).
+  void finish(int code) noexcept;
+
+ private:
+  class ForwardingSink;
+
+  // Answers the engine's Hello (`reply` is sent whatever this returns).
+  Status handshake(const Hello& hello, HelloReply& reply);
+  Status start_workers(const Hello& hello, HelloReply& reply);
+  void worker(std::uint32_t index, const detail::PlacementPlan& plan);
+  // Reader loop of one channel; returns the exit code (kExitShutdown after a Shutdown).
+  int serve(Channel& channel);
+  void watchdog();
+  void execute(const Job& job);
+  Status call(CallKind kind, std::uint64_t id, ByteReader& in, const Job& job, ByteWriter& results);
+  Status validate(ByteReader& in);
+  Status create(std::uint64_t id, ByteReader& in);
+  static Status configure(Instance& target, ByteReader& in);
+  Status initialize_state(Instance& target, ByteReader& in);
+  Status lifecycle(CallKind kind, Instance& target, ByteReader& in);
+  Status update(CallKind kind, Instance& target, ByteReader& in);
+  Status invoke(Instance& target, ByteReader& in, ByteWriter& results);
+  Status process(const std::shared_ptr<Instance>& instance, bool flush, ByteReader& in,
+                 const Job& job);
+  Status snapshot(const std::shared_ptr<Instance>& instance, ByteReader& in, ByteWriter& results);
+  // Waits up to the stuck timeout for the workers to finish what they run; ends the process
+  // (kExitStuck) when plugin code does not return.
+  void settle_workers() noexcept;
+  void stop_workers() noexcept;
+  void stop_watchdog() noexcept;
+  // The engine is gone, hangs or broke the protocol: a plugin host ends its process at once
+  // (plugin code may still run on the workers), a remote session ends itself.
+  void end(int code) noexcept;
+  // Answers a Hello with `reply` on `channel`.
+  static Status answer(Channel& channel, const HelloReply& reply);
+
+  const bool remote_;
+  RemoteSessionSetup setup_;
+  std::unique_ptr<ForwardingSink> sink_;
+  RuntimeHooks hooks_;
+  std::unique_ptr<Channel> channel_;
+  BufferPool pool_;
+  FrameLimits limits_;
+  std::uint64_t emit_window_ = 0;
+  std::int64_t heartbeat_timeout_ns_ = 0;
+  std::atomic<std::int64_t> last_heard_ns_{0};
+  std::atomic<std::int64_t> data_heard_ns_{0};
+  std::atomic<bool> watching_{false};
+  // The HelloReply was sent: Log messages may follow.
+  std::atomic<bool> serving_{false};
+  std::thread watchdog_;
+
+  // Remote: the data channel and its reader.
+  std::mutex data_mutex_;
+  std::unique_ptr<Channel> data_;
+  std::thread data_reader_;
+  std::int64_t replied_at_ns_ = 0;
+  // Remote: the session ended (finish()).
+  std::atomic<bool> ended_{false};
+  std::atomic<int> end_code_{kExitShutdown};
+
+  NodeRegistry registry_;
+  std::unique_ptr<PluginLoader> loader_;
+
+  std::mutex instances_mutex_;
+  std::map<std::uint64_t, std::shared_ptr<Instance>> instances_;
+  std::mutex credits_mutex_;
+  std::map<std::uint64_t, std::shared_ptr<EmitCredit>> credits_;
+
+  std::mutex queue_mutex_;
+  std::condition_variable queue_ready_;
+  std::deque<Job> queue_;
+  bool stopping_ = false;
+  // Jobs being executed.
+  std::uint32_t busy_ = 0;
+  std::condition_variable idle_;
+  std::vector<std::thread> workers_;
+
+  // Worker placement results, collected before the HelloReply.
+  std::mutex placement_mutex_;
+  std::condition_variable placed_;
+  std::uint32_t placed_count_ = 0;
+  std::vector<detail::WorkerPlacement> placements_;
+};
+
+// Sends the plugin's log records to the engine.
+class Host::ForwardingSink final : public LogSink {
+ public:
+  explicit ForwardingSink(Host& host) noexcept : host_(host) {}
+  void write(const LogRecord& record) noexcept override {
+    host_.send_log(t_channel, t_call, record.level, record.component, record.message);
+  }
+
+ private:
+  Host& host_;
+};
+
+namespace {
+
 // The engine's activation as the plugin sees it.
 class RemoteSink final : public plugin_host::ActivationSink {
  public:
-  RemoteSink(Host& host, std::uint64_t call, std::shared_ptr<Instance> instance,
+  RemoteSink(Host& host, Channel& channel, std::uint64_t call, std::shared_ptr<Instance> instance,
              const Activation& activation) noexcept
-      : host_(host), call_(call), instance_(std::move(instance)), activation_(activation) {}
+      : host_(host),
+        channel_(channel),
+        call_(call),
+        instance_(std::move(instance)),
+        activation_(activation) {}
 
   void log(LogLevel level, std::string_view message) const noexcept override {
-    host_.send_log(call_, level, instance_->instance_id, message);
+    host_.send_log(&channel_, call_, level, instance_->instance_id, message);
   }
   std::uint64_t run_id() const noexcept override { return activation_.run_id; }
   std::uint64_t config_epoch() const noexcept override { return activation_.epoch; }
@@ -222,7 +275,7 @@ class RemoteSink final : public plugin_host::ActivationSink {
     if (packet == nullptr) {
       return invalid_argument_error("emit: empty packet");
     }
-    return host_.emit(call_, port, packet);
+    return host_.emit(channel_, call_, port, packet);
   }
   bool cancelled() const noexcept override {
     return activation_.cancelled || instance_->cancelled.load();
@@ -232,7 +285,7 @@ class RemoteSink final : public plugin_host::ActivationSink {
     Outgoing message;
     message.type = MessageType::SourceDone;
     message.call = call_;
-    static_cast<void>(host_.send(message));
+    static_cast<void>(channel_.send(message));
   }
   Status report_position(const SourcePosition& position) override {
     Outgoing message;
@@ -242,20 +295,42 @@ class RemoteSink final : public plugin_host::ActivationSink {
     message.head.put(position.range_begin);
     message.head.put(position.range_end);
     message.head.put(position.total);
-    return host_.send(message);
+    return channel_.send(message);
   }
 
  private:
   Host& host_;
+  Channel& channel_;
   std::uint64_t call_;
   std::shared_ptr<Instance> instance_;
   const Activation& activation_;
 };
 
+}  // namespace
+
+Host::Host(const RemoteSessionSetup* remote)
+    : remote_(remote != nullptr), sink_(std::make_unique<ForwardingSink>(*this)) {
+  if (remote != nullptr) {
+    setup_ = *remote;
+  }
+  hooks_.log_sink = sink_.get();
+}
+
+// A plugin host ends through end() or after run(); a remote session after run_session(),
+// which leaves nothing running.
+Host::~Host() {
+  finish(kExitShutdown);
+  stop_watchdog();
+  if (data_reader_.joinable()) {
+    data_reader_.join();
+  }
+  stop_workers();
+}
+
 // Allocation failure terminates (no exceptions); component, then message.
 // NOLINTNEXTLINE(bugprone-exception-escape, bugprone-easily-swappable-parameters)
-void Host::send_log(std::uint64_t call, LogLevel level, std::string_view component,
-                    std::string_view message) noexcept {
+void Host::send_log(Channel* channel, std::uint64_t call, LogLevel level,
+                    std::string_view component, std::string_view message) noexcept {
   if (!serving_.load()) {
     // Before the handshake ended the engine expects nothing but the HelloReply.
     say(std::string(component) + ": " + std::string(message));
@@ -269,11 +344,11 @@ void Host::send_log(std::uint64_t call, LogLevel level, std::string_view compone
   out.head.put(static_cast<std::uint8_t>(level));
   out.head.put_text(std::string(component.substr(0, room / 4)));
   out.head.put_text(std::string(message.substr(0, room)));
-  static_cast<void>(channel_->send(out));
+  static_cast<void>((channel != nullptr ? *channel : *channel_).send(out));
 }
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): call, then port.
-Status Host::emit(std::uint64_t call, std::size_t port, const PacketRef& packet) {
+Status Host::emit(Channel& channel, std::uint64_t call, std::size_t port, const PacketRef& packet) {
   std::shared_ptr<EmitCredit> credit;
   {
     const std::scoped_lock lock(credits_mutex_);
@@ -300,11 +375,15 @@ Status Host::emit(std::uint64_t call, std::size_t port, const PacketRef& packet)
   {
     // Bounded: at most the window's bytes are unacknowledged (one larger packet alone).
     std::unique_lock lock(credit->mutex);
-    credit->acked.wait(
-        lock, [&] { return credit->unacked == 0 || credit->unacked + bytes <= emit_window_; });
+    credit->acked.wait(lock, [&] {
+      return ended_.load() || credit->unacked == 0 || credit->unacked + bytes <= emit_window_;
+    });
+    if (ended_.load()) {
+      return {StatusCode::Unavailable, "the engine session ended"};
+    }
     credit->unacked += bytes;
   }
-  return channel_->send(message);
+  return channel.send(message);
 }
 
 std::shared_ptr<Instance> Host::instance(std::uint64_t id) {
@@ -314,17 +393,70 @@ std::shared_ptr<Instance> Host::instance(std::uint64_t id) {
 }
 
 void Host::end(int code) noexcept {
-  // Plugin code may still run on the workers: end the process without unwinding them.
-  std::fflush(stderr);
-  std::_Exit(code);
+  if (!remote_) {
+    // Plugin code may still run on the workers: end the process without unwinding them.
+    std::fflush(stderr);
+    std::_Exit(code);
+  }
+  finish(code);
 }
 
-Status Host::handshake(Hello& hello, HelloReply& reply) {
-  FE_ASSIGN_OR_RETURN(Incoming message, channel_->receive(limits_, pool_));
-  ByteReader in = message.reader();
-  if (message.type != MessageType::Hello || !get_hello(in, hello)) {
-    return {StatusCode::DataLoss, "expected a Hello message from the engine"};
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
+void Host::finish(int code) noexcept {
+  if (ended_.exchange(true)) {
+    return;
   }
+  end_code_.store(code);
+  if (channel_ != nullptr) {
+    channel_->shutdown();
+  }
+  {
+    const std::scoped_lock lock(data_mutex_);
+    if (data_ != nullptr) {
+      data_->shutdown();
+    }
+  }
+  {
+    // Queued calls are dropped: nobody waits for their replies.
+    const std::scoped_lock lock(queue_mutex_);
+    queue_.clear();
+  }
+  std::vector<std::shared_ptr<Instance>> instances;
+  {
+    const std::scoped_lock lock(instances_mutex_);
+    for (const auto& [id, instance] : instances_) {
+      instances.push_back(instance);
+    }
+  }
+  for (const std::shared_ptr<Instance>& instance : instances) {
+    instance->cancelled.store(true);
+    instance->node->on_cancel();
+  }
+  std::vector<std::shared_ptr<EmitCredit>> credits;
+  {
+    const std::scoped_lock lock(credits_mutex_);
+    for (const auto& [call, credit] : credits_) {
+      credits.push_back(credit);
+    }
+  }
+  for (const std::shared_ptr<EmitCredit>& credit : credits) {
+    // Under the credit's lock, so a waiter cannot miss the wake-up between its check and
+    // its wait.
+    {
+      const std::scoped_lock lock(credit->mutex);
+    }
+    credit->acked.notify_all();
+  }
+}
+
+Status Host::answer(Channel& channel, const HelloReply& reply) {
+  Outgoing message;
+  message.type = MessageType::HelloReply;
+  put_hello_reply(message.head, reply);
+  return channel.send(message);
+}
+
+Status Host::handshake(const Hello& hello, HelloReply& reply) {
   reply.pid = platform::current_process_id();
   if (hello.max_version < kOldestProtocolVersion || hello.min_version > kProtocolVersion ||
       hello.min_version > hello.max_version) {
@@ -333,6 +465,14 @@ Status Host::handshake(Hello& hello, HelloReply& reply) {
                                      std::to_string(hello.max_version) + ", this plugin host " +
                                      std::to_string(kOldestProtocolVersion) + " to " +
                                      std::to_string(kProtocolVersion));
+  }
+  if (remote_ && hello.max_version < kSessionFieldsVersion) {
+    return failed_precondition_error(
+        "a remote host needs protocol version " + std::to_string(kSessionFieldsVersion) +
+        " or later; the engine speaks up to " + std::to_string(hello.max_version));
+  }
+  if (remote_ && hello.channel != ChannelRole::Control) {
+    return failed_precondition_error("a session starts with its control connection");
   }
   reply.version = std::min(hello.max_version, kProtocolVersion);
   if (hello.max_message_bytes == 0 || hello.emit_window == 0) {
@@ -347,25 +487,42 @@ Status Host::handshake(Hello& hello, HelloReply& reply) {
   // host has no message limit of its own yet: it accepts the engine's.
   reply.transport = channel_->transport_kind();
   reply.max_message_bytes = hello.max_message_bytes;
+  reply.session = setup_.session;
 
-  // Resource limits first: the plugin's code runs under them (FR-SEC-009).
-  platform::ProcessLimits limits;
-  limits.memory_bytes = hello.max_memory_bytes;
-  limits.cpu_time_ns = hello.max_cpu_time_ns;
-  const platform::LimitReport applied = platform::apply_limits_to_self(limits);
-  reply.limits_applied = applied.applied;
-  reply.limits_unsupported = applied.unsupported;
+  PluginLoaderOptions options;
+  std::string library = hello.library;
+  if (remote_) {
+    // The host's operator sets a remote host's process limits (C3) and chooses its plugin
+    // and loader checks; the engine cannot.
+    if (hello.max_memory_bytes != 0) {
+      reply.limits_unsupported.emplace_back(
+          "memory: a remote host does not apply an engine's process limits");
+    }
+    if (hello.max_cpu_time_ns != 0) {
+      reply.limits_unsupported.emplace_back(
+          "cpu time: a remote host does not apply an engine's process limits");
+    }
+    options = setup_.loader;
+    library = setup_.library;
+  } else {
+    // Resource limits first: the plugin's code runs under them (FR-SEC-009).
+    platform::ProcessLimits limits;
+    limits.memory_bytes = hello.max_memory_bytes;
+    limits.cpu_time_ns = hello.max_cpu_time_ns;
+    const platform::LimitReport applied = platform::apply_limits_to_self(limits);
+    reply.limits_applied = applied.applied;
+    reply.limits_unsupported = applied.unsupported;
+    options.allow_dynamic_loading = hello.allow_dynamic_loading;
+    if (hello.has_allowlist) {
+      options.sha256_allowlist = hello.allowlist;
+    }
+    options.require_matching_build_mode = hello.require_matching_build_mode;
+  }
 
   FE_RETURN_IF_ERROR(start_workers(hello, reply));
 
-  PluginLoaderOptions options;
-  options.allow_dynamic_loading = hello.allow_dynamic_loading;
-  if (hello.has_allowlist) {
-    options.sha256_allowlist = hello.allowlist;
-  }
-  options.require_matching_build_mode = hello.require_matching_build_mode;
   loader_ = std::make_unique<PluginLoader>(registry_, std::move(options));
-  FE_ASSIGN_OR_RETURN(const PluginInfo info, loader_->load(hello.library));
+  FE_ASSIGN_OR_RETURN(const PluginInfo info, loader_->load(library));
   reply.name = info.name;
   reply.version_text = info.version;
   reply.vendor = info.vendor;
@@ -434,17 +591,34 @@ void Host::worker(std::uint32_t index, const detail::PlacementPlan& plan) {
   }
   placed_.notify_all();
   for (;;) {
-    Incoming request;
+    Job job;
     {
       std::unique_lock lock(queue_mutex_);
       queue_ready_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
       if (queue_.empty()) {
         return;
       }
-      request = std::move(queue_.front());
+      job = std::move(queue_.front());
       queue_.pop_front();
+      ++busy_;
     }
-    execute(request);
+    execute(job);
+    {
+      const std::scoped_lock lock(queue_mutex_);
+      --busy_;
+    }
+    idle_.notify_all();
+  }
+}
+
+void Host::settle_workers() noexcept {
+  std::unique_lock lock(queue_mutex_);
+  if (!idle_.wait_for(lock, std::chrono::nanoseconds(setup_.stuck_timeout_ns),
+                      [this] { return busy_ == 0; })) {
+    say("plugin code did not return " + std::to_string(setup_.stuck_timeout_ns / 1'000'000) +
+        " ms after its session ended; exiting");
+    std::fflush(stderr);
+    std::_Exit(kExitStuck);
   }
 }
 
@@ -461,32 +635,59 @@ void Host::stop_workers() noexcept {
   }
 }
 
+void Host::stop_watchdog() noexcept {
+  watching_.store(false);
+  if (watchdog_.joinable()) {
+    watchdog_.join();
+  }
+}
+
 void Host::watchdog() {
-  // The engine pings every heartbeat interval; silence beyond the timeout means it hangs or
-  // is gone without closing the stream.
+  // The engine pings every heartbeat interval on each channel; silence beyond the timeout
+  // means it hangs or is gone without closing the stream.
   const std::int64_t timeout = heartbeat_timeout_ns_;
   while (watching_.load()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    if (detail::monotonic_ns() - last_heard_ns_.load() > timeout) {
-      say("no heartbeat from the engine, exiting");
+    const std::int64_t now = detail::monotonic_ns();
+    bool attached = true;
+    if (remote_) {
+      const std::scoped_lock lock(data_mutex_);
+      attached = data_ != nullptr;
+    }
+    if (!attached && now - replied_at_ns_ > setup_.attach_timeout_ns) {
+      say("the engine did not open its data connection within " +
+          std::to_string(setup_.attach_timeout_ns / 1'000'000) + " ms; ending the session");
+      end(kExitHandshake);
+      return;
+    }
+    const std::int64_t heard = attached && remote_
+                                   ? std::min(last_heard_ns_.load(), data_heard_ns_.load())
+                                   : last_heard_ns_.load();
+    if (timeout > 0 && now - heard > timeout) {
+      say(remote_ ? "no heartbeat from the engine, ending the session"
+                  : "no heartbeat from the engine, exiting");
       end(kExitHeartbeat);
+      return;
     }
   }
 }
 
-void Host::execute(const Incoming& request) {
+void Host::execute(const Job& job) {
+  const Incoming& request = job.request;
   ByteReader in = request.reader();
   std::uint16_t raw_kind = 0;
   std::uint64_t id = 0;
   ByteWriter results;
   Status status;
   t_call = request.call;
+  t_channel = job.channel;
   if (!in.get(raw_kind) || raw_kind > kMaxCallKind || !in.get(id)) {
     status = Status(StatusCode::DataLoss, "malformed request");
   } else {
-    status = call(static_cast<CallKind>(raw_kind), id, in, request, results);
+    status = call(static_cast<CallKind>(raw_kind), id, in, job, results);
   }
   t_call = 0;
+  t_channel = nullptr;
   Outgoing reply;
   reply.type = MessageType::Reply;
   reply.call = request.call;
@@ -500,16 +701,12 @@ void Host::execute(const Incoming& request) {
       put_status(reply.head, fits);
     }
   }
-  if (!channel_->send(reply).ok()) {
-    end(kExitShutdown);
+  if (!job.channel->send(reply).ok()) {
+    end(remote_ ? kSessionLost : kExitShutdown);
   }
 }
 
-Status malformed(CallKind kind) {
-  return {StatusCode::DataLoss, std::string("malformed ") + call_kind_name(kind) + " request"};
-}
-
-Status Host::call(CallKind kind, std::uint64_t id, ByteReader& in, const Incoming& request,
+Status Host::call(CallKind kind, std::uint64_t id, ByteReader& in, const Job& job,
                   ByteWriter& results) {
   switch (kind) {
     case CallKind::ValidateParams:
@@ -533,7 +730,7 @@ Status Host::call(CallKind kind, std::uint64_t id, ByteReader& in, const Incomin
       return configure(*target, in);
     case CallKind::Process:
     case CallKind::Flush:
-      return process(target, kind == CallKind::Flush, in, request);
+      return process(target, kind == CallKind::Flush, in, job);
     case CallKind::Snapshot:
       return snapshot(target, in, results);
     case CallKind::InitializeState:
@@ -669,7 +866,8 @@ Status Host::invoke(Instance& target, ByteReader& in, ByteWriter& results) {
 }
 
 Status Host::process(const std::shared_ptr<Instance>& instance, bool flush, ByteReader& in,
-                     const Incoming& request) {
+                     const Job& job) {
+  const Incoming& request = job.request;
   CallConfig config;
   Activation activation;
   activation.flush = flush;
@@ -683,7 +881,7 @@ Status Host::process(const std::shared_ptr<Instance>& instance, bool flush, Byte
   if (ports > in.remaining()) {
     return {StatusCode::DataLoss, "malformed process request"};
   }
-  RemoteSink sink(*this, request.call, instance, activation);
+  RemoteSink sink(*this, *job.channel, request.call, instance, activation);
   std::vector<std::vector<PacketRef>> inputs(ports);
   for (std::vector<PacketRef>& port : inputs) {
     std::uint32_t count = 0;
@@ -739,10 +937,19 @@ Status Host::snapshot(const std::shared_ptr<Instance>& instance, ByteReader& in,
   return {};
 }
 
-int Host::serve() {
+int Host::serve(Channel& channel) {
+  std::atomic<std::int64_t>& heard = &channel == channel_.get() ? last_heard_ns_ : data_heard_ns_;
   for (;;) {
-    Result<Incoming> received = channel_->receive(limits_, pool_);
+    Result<Incoming> received = channel.receive(limits_, pool_);
     if (!received.ok()) {
+      if (remote_) {
+        // The engine closed or lost the connection, or broke the protocol.
+        if (received.status().code() != StatusCode::Unavailable) {
+          say(received.status().to_string());
+          return kExitProtocol;
+        }
+        return kSessionLost;
+      }
       if (received.status().code() == StatusCode::Unavailable) {
         // The engine went away: nothing is left to serve.
         end(kExitShutdown);
@@ -750,7 +957,7 @@ int Host::serve() {
       say(received.status().to_string());
       return kExitProtocol;
     }
-    last_heard_ns_.store(detail::monotonic_ns());
+    heard.store(detail::monotonic_ns());
     Incoming& message = *received;
     ByteReader in = message.reader();
     switch (message.type) {
@@ -758,7 +965,7 @@ int Host::serve() {
         Outgoing pong;
         pong.type = MessageType::Pong;
         pong.call = message.call;
-        static_cast<void>(channel_->send(pong));
+        static_cast<void>(channel.send(pong));
         break;
       }
       case MessageType::Shutdown:
@@ -800,7 +1007,10 @@ int Host::serve() {
       case MessageType::Request: {
         {
           const std::scoped_lock lock(queue_mutex_);
-          queue_.push_back(std::move(message));
+          if (ended_.load()) {
+            break;
+          }
+          queue_.push_back(Job{std::move(message), &channel});
         }
         queue_ready_.notify_one();
         break;
@@ -829,13 +1039,18 @@ int Host::run(const std::string& endpoint) {
                                 std::size_t{1} << 16U, nullptr);
   limits_.max_head = kHandshakeMaxHead;
   limits_.max_payload = 0;
-  Hello hello;
   HelloReply reply;
-  reply.status = handshake(hello, reply);
-  Outgoing answer;
-  answer.type = MessageType::HelloReply;
-  put_hello_reply(answer.head, reply);
-  const Status sent = channel_->send(answer);
+  Result<Incoming> message = channel_->receive(limits_, pool_);
+  Hello hello;
+  if (!message.ok()) {
+    reply.status = message.status();
+  } else {
+    ByteReader in = message->reader();
+    reply.status = message->type == MessageType::Hello && get_hello(in, hello)
+                       ? handshake(hello, reply)
+                       : Status(StatusCode::DataLoss, "expected a Hello message from the engine");
+  }
+  const Status sent = answer(*channel_, reply);
   if (!reply.status.ok() || !sent.ok()) {
     stop_workers();
     return kExitHandshake;
@@ -846,14 +1061,11 @@ int Host::run(const std::string& endpoint) {
     watching_.store(true);
     watchdog_ = std::thread(&Host::watchdog, this);
   }
-  const int code = serve();
+  const int code = serve(*channel_);
   if (code != kExitShutdown) {
     end(code);
   }
-  watching_.store(false);
-  if (watchdog_.joinable()) {
-    watchdog_.join();
-  }
+  stop_watchdog();
   // Shutdown: the engine destroyed every instance it created.
   stop_workers();
   {
@@ -864,7 +1076,91 @@ int Host::run(const std::string& endpoint) {
   return kExitShutdown;
 }
 
-}  // namespace
+int Host::run_session(std::unique_ptr<Channel> control, const Hello& hello) {
+  channel_ = std::move(control);
+  Result<BufferPool> pool = detail::restore_pool("remote_host_receive", hooks_);
+  HelloReply reply;
+  if (!pool.ok()) {
+    reply.status = pool.status();
+  } else {
+    pool_ = std::move(pool).value();
+    reply.status = handshake(hello, reply);
+  }
+  const Status sent = answer(*channel_, reply);
+  if (!reply.status.ok() || !sent.ok()) {
+    say("refused a session: " + (reply.status.ok() ? sent : reply.status).to_string());
+    finish(kExitHandshake);
+    stop_workers();
+    return kExitHandshake;
+  }
+  replied_at_ns_ = detail::monotonic_ns();
+  serving_.store(true);
+  last_heard_ns_.store(detail::monotonic_ns());
+  watching_.store(true);
+  watchdog_ = std::thread(&Host::watchdog, this);
+  const int code = serve(*channel_);
+  finish(code);
+  stop_watchdog();
+  {
+    const std::scoped_lock lock(data_mutex_);
+    // attach() starts no reader once the session ended.
+  }
+  if (data_reader_.joinable()) {
+    data_reader_.join();
+  }
+  // After a Shutdown the engine destroyed every instance it created; otherwise finish()
+  // cancelled them and plugin code must return before they go.
+  settle_workers();
+  stop_workers();
+  {
+    const std::scoped_lock lock(instances_mutex_);
+    instances_.clear();
+  }
+  loader_.reset();
+  return end_code_.load();
+}
+
+Status Host::attach(std::unique_ptr<Channel>& data, const Hello& hello) {
+  const std::scoped_lock lock(data_mutex_);
+  if (ended_.load() || !serving_.load() || data_ != nullptr) {
+    return failed_precondition_error("the session has its data connection or has ended");
+  }
+  HelloReply reply;
+  reply.pid = platform::current_process_id();
+  reply.version = std::min(hello.max_version, kProtocolVersion);
+  reply.transport = data->transport_kind();
+  reply.max_message_bytes = limits_.max_payload;
+  reply.session = setup_.session;
+  data->set_chunk_bytes(static_cast<std::size_t>(hello.chunk_bytes));
+  FE_RETURN_IF_ERROR(answer(*data, reply));
+  data_ = std::move(data);
+  data_heard_ns_.store(detail::monotonic_ns());
+  data_reader_ = std::thread([this] {
+    const int code = serve(*data_);
+    // A Shutdown comes on the control connection; anything that ends this one ends the
+    // session.
+    finish(code == kExitShutdown ? kSessionLost : code);
+  });
+  return {};
+}
+
+// ---- RemoteSession ----
+
+RemoteSession::RemoteSession(RemoteSessionSetup setup) : host_(std::make_unique<Host>(&setup)) {}
+
+RemoteSession::~RemoteSession() = default;
+
+int RemoteSession::run(std::unique_ptr<Channel> control, const Hello& hello) {
+  return host_->run_session(std::move(control), hello);
+}
+
+Status RemoteSession::attach(std::unique_ptr<Channel>& data, const Hello& hello) {
+  return host_->attach(data, hello);
+}
+
+void RemoteSession::end() noexcept {
+  host_->finish(kSessionLost);
+}
 
 int run_plugin_host(int argc, char** argv) {
   std::string endpoint;
@@ -881,7 +1177,7 @@ int run_plugin_host(int argc, char** argv) {
     return kExitProtocol;
   }
   // Leaked on purpose when the host ends through end(): the process is gone then.
-  auto host = std::make_unique<Host>();
+  auto host = std::make_unique<Host>(nullptr);
   return host->run(endpoint);
 }
 
