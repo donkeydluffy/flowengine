@@ -1,0 +1,263 @@
+// flowengine-service: the Control API over HTTP/1.1 + SSE (flowengine/service/service.h,
+// docs/control-api.md), with the reference nodes and optional dynamic plugins.
+//
+//   flowengine-service [--data-dir <dir>] [--host <address>] [--port <n>] [--allow-remote]
+//                      [--profile <deployment.json>] [--plugin <library>]...
+//
+// <dir> (default ./flowengine-data) holds the token file (tokens), the audit log
+// (audit.jsonl), the document repository (repository/) and recordings (recordings/). On
+// the first start an admin token is created in the token file. Stops on SIGINT / SIGTERM.
+#include <atomic>
+#include <cctype>
+#include <charconv>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "flowengine/control/control.h"
+#include "flowengine/node_registry.h"
+#include "flowengine/reference_nodes.h"
+#include "flowengine/service/service.h"
+#include "flowengine/status.h"
+#include "flowengine/text/documents.h"
+#include "flowengine/text/json.h"
+
+#ifdef FE_SERVICE_WITH_PLUGINS
+#include "flowengine/plugin_loader.h"
+#endif
+
+namespace {
+
+namespace fs = std::filesystem;
+
+constexpr int kOk = 0;
+constexpr int kFailed = 1;
+constexpr int kUsage = 2;
+
+constexpr std::string_view kUsageText =
+    R"(usage: flowengine-service [options]
+
+options:
+  --data-dir <dir>              tokens, audit log and repository (default ./flowengine-data)
+  --host <address>              address to listen on (default 127.0.0.1)
+  --port <n>                    port (default 8410; 0 = any free port)
+  --allow-remote                allows a non-loopback --host; put a trusted gateway that
+                                terminates TLS in front of it (the service has no TLS)
+  --profile <deployment.json>   execution domains of the engine
+  --plugin <library>            loads a dynamic plugin's node types (repeatable)
+
+On the first start an admin token is written to <dir>/tokens. Every request but GET
+/v1/health needs "Authorization: Bearer <token>". Stops on SIGINT or SIGTERM.
+)";
+
+std::atomic<bool> g_stop{false};  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+extern "C" void on_signal(int /*signal*/) {
+  g_stop.store(true);
+}
+
+struct Options {
+  std::string data_dir = "flowengine-data";
+  std::string host = "127.0.0.1";
+  std::uint16_t port = 8410;
+  bool allow_remote = false;
+  std::string profile;
+  std::vector<std::string> plugins;
+};
+
+int usage_error(const std::string& message) {
+  std::cerr << "flowengine-service: " << message << "\n" << kUsageText;
+  return kUsage;
+}
+
+std::optional<Options> parse(int argc, char** argv, std::string& error) {
+  Options options;
+  const std::vector<std::string> words(argv + 1, argv + argc);
+  for (std::size_t i = 0; i < words.size(); ++i) {
+    const std::string& word = words[i];
+    if (word == "--help" || word == "-h") {
+      error.clear();
+      return std::nullopt;
+    }
+    if (word == "--allow-remote") {
+      options.allow_remote = true;
+      continue;
+    }
+    if (i + 1 >= words.size()) {
+      error = "option '" + word + "' needs a value";
+      return std::nullopt;
+    }
+    const std::string& value = words[++i];
+    if (word == "--data-dir") {
+      options.data_dir = value;
+    } else if (word == "--host") {
+      options.host = value;
+    } else if (word == "--port") {
+      unsigned port = 0;
+      const auto [end, code] = std::from_chars(value.data(), value.data() + value.size(), port);
+      if (code != std::errc() || end != value.data() + value.size() || port > UINT16_MAX) {
+        error = "--port must be a number from 0 to 65535";
+        return std::nullopt;
+      }
+      options.port = static_cast<std::uint16_t>(port);
+    } else if (word == "--profile") {
+      options.profile = value;
+    } else if (word == "--plugin") {
+      options.plugins.push_back(value);
+    } else {
+      error = "unknown option '" + word + "'";
+      return std::nullopt;
+    }
+  }
+  return options;
+}
+
+fe::Result<fe::text::DeploymentDocument> load_profile(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    return fe::not_found_error("cannot read '" + path + "'");
+  }
+  std::ostringstream content;
+  content << in.rdbuf();
+  return fe::text::load_deployment(content.str());
+}
+
+// Secrets come from the environment: SecretRef "a/b" is FLOWENGINE_SECRET_A_B.
+fe::Result<std::string> environment_secret(std::string_view name) {
+  std::string variable = "FLOWENGINE_SECRET_";
+  for (const char c : name) {
+    const auto byte = static_cast<unsigned char>(c);
+    variable += std::isalnum(byte) != 0 ? static_cast<char>(std::toupper(byte)) : '_';
+  }
+  const char* value = std::getenv(variable.c_str());  // NOLINT(concurrency-mt-unsafe)
+  if (value == nullptr) {
+    return fe::not_found_error("secret '" + std::string(name) + "' is not set (" + variable + ")");
+  }
+  return std::string(value);
+}
+
+int serve(const Options& options, const fe::NodeRegistry& registry) {
+  std::error_code error;
+  fs::create_directories(options.data_dir, error);
+  if (error) {
+    std::cerr << "flowengine-service: cannot create '" << options.data_dir
+              << "': " << error.message() << "\n";
+    return kFailed;
+  }
+  fe::control::ControlOptions control;
+  control.registry = &registry;
+  control.repository_directory = (fs::path(options.data_dir) / "repository").string();
+  control.audit_log = (fs::path(options.data_dir) / "audit.jsonl").string();
+  control.token_file = (fs::path(options.data_dir) / "tokens").string();
+  control.recording_root = (fs::path(options.data_dir) / "recordings").string();
+  control.engine.secret_resolver = environment_secret;
+  if (!options.profile.empty()) {
+    fe::Result<fe::text::DeploymentDocument> profile = load_profile(options.profile);
+    if (!profile.ok()) {
+      std::cerr << "flowengine-service: " << options.profile << ": " << profile.status().to_string()
+                << "\n";
+      return kFailed;
+    }
+    control.engine.domains = profile->domains;
+    control.engine.default_domain_workers = profile->default_domain_workers;
+  }
+  fe::Result<std::unique_ptr<fe::control::ControlPlane>> plane =
+      fe::control::ControlPlane::create(std::move(control));
+  if (!plane.ok()) {
+    std::cerr << "flowengine-service: " << plane.status().to_string() << "\n";
+    return kFailed;
+  }
+  fe::service::ServiceOptions service_options;
+  service_options.host = options.host;
+  service_options.port = options.port;
+  service_options.allow_remote = options.allow_remote;
+  fe::Result<std::unique_ptr<fe::service::Service>> service =
+      fe::service::Service::start(**plane, std::move(service_options));
+  if (!service.ok()) {
+    std::cerr << "flowengine-service: " << service.status().to_string() << "\n";
+    return kFailed;
+  }
+  // First start: an admin token, written to the token file only (once the service runs, so a
+  // refused address leaves no token behind).
+  const fe::control::Principal bootstrap{"flowengine-service", fe::control::Role::Admin};
+  const fe::Result<std::vector<fe::control::TokenInfo>> tokens = (*plane)->tokens(bootstrap);
+  if (tokens.ok() && tokens->empty()) {
+    const fe::Result<std::string> created =
+        (*plane)->create_token(bootstrap, "admin", fe::control::Role::Admin);
+    if (!created.ok()) {
+      std::cerr << "flowengine-service: " << created.status().to_string() << "\n";
+      return kFailed;
+    }
+    std::cerr << "flowengine-service: created token 'admin' in "
+              << (fs::path(options.data_dir) / "tokens").string() << "\n";
+  }
+  if (options.allow_remote && options.host != "127.0.0.1" && options.host != "localhost") {
+    std::cerr << "flowengine-service: listening beyond loopback; serve it only through a "
+                 "trusted gateway that terminates TLS\n";
+  }
+  std::cout << "flowengine-service listening on http://" << options.host << ":"
+            << (*service)->port() << std::endl;  // NOLINT(performance-avoid-endl): flushed.
+  std::signal(SIGINT, on_signal);
+  std::signal(SIGTERM, on_signal);
+  while (!g_stop.load()) {
+    constexpr auto kTick = std::chrono::milliseconds(200);
+    std::this_thread::sleep_for(kTick);
+  }
+  (*service)->stop();
+  std::cout << "flowengine-service stopped" << std::endl;  // NOLINT(performance-avoid-endl)
+  return kOk;
+}
+
+int run(int argc, char** argv) {
+  std::string error;
+  const std::optional<Options> options = parse(argc, argv, error);
+  if (!options.has_value()) {
+    if (error.empty()) {
+      std::cout << kUsageText;
+      return kOk;
+    }
+    return usage_error(error);
+  }
+  fe::NodeRegistry registry;
+  const fe::Status registered = fe::reference_nodes::register_all(registry);
+  if (!registered.ok()) {
+    std::cerr << "flowengine-service: " << registered.to_string() << "\n";
+    return kFailed;
+  }
+#ifdef FE_SERVICE_WITH_PLUGINS
+  // Declared after the registry: unloaded (and unregistered) before it goes away.
+  fe::PluginLoader loader(registry);
+  for (const std::string& path : options->plugins) {
+    const fe::Result<fe::PluginInfo> plugin = loader.load(path);
+    if (!plugin.ok()) {
+      std::cerr << "flowengine-service: " << plugin.status().to_string() << "\n";
+      return kUsage;
+    }
+  }
+#else
+  if (!options->plugins.empty()) {
+    return usage_error("--plugin: this build has no dynamic plugin support (FE_WITH_PLUGINS=OFF)");
+  }
+#endif
+  return serve(*options, registry);
+}
+
+}  // namespace
+
+// NOLINTNEXTLINE(bugprone-exception-escape): an allocation failure may terminate the tool.
+int main(int argc, char** argv) {
+  return run(argc, argv);
+}

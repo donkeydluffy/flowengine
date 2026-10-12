@@ -1,0 +1,836 @@
+// JSON commands of the Control API (flowengine/control/commands.h, docs/control-api.md).
+#include "flowengine/control/commands.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "flowengine/config.h"
+#include "flowengine/control/control.h"
+#include "flowengine/engine.h"
+#include "flowengine/event.h"
+#include "flowengine/log.h"
+#include "flowengine/node.h"
+#include "flowengine/operation.h"
+#include "flowengine/run_plan.h"
+#include "flowengine/status.h"
+#include "flowengine/text/diff.h"
+#include "flowengine/text/documents.h"
+#include "flowengine/text/json.h"
+#include "flowengine/text/validation.h"
+#include "flowengine/version.h"
+
+#include "control/control_core.h"
+#include "control/json_forms.h"
+
+namespace fe::control {
+
+namespace {
+
+using text::JsonValue;
+
+constexpr std::size_t kMaxEventsPerCall = 1000;
+// Bound on the waits of runs.wait, deployments.watchOperation and events.list, so a
+// request never holds its connection (and a service stop) longer; clients wait again.
+constexpr std::int64_t kMaxWaitNs = 30'000'000'000;
+
+// Reads the members of a command's argument object; the first problem is kept and
+// finish() rejects members nobody read.
+class Args {
+ public:
+  Args(const JsonValue& value, std::string_view command) : value_(&value), command_(command) {
+    if (!value.is_null() && !value.is_object()) {
+      fail("arguments must be a JSON object");
+    }
+  }
+
+  const JsonValue* member(std::string_view key) {
+    read_.insert(std::string(key));
+    const JsonValue* found = value_->find(key);
+    return found != nullptr && !found->is_null() ? found : nullptr;
+  }
+
+  std::string string(std::string_view key, bool required, std::string fallback = {}) {
+    const JsonValue* found = member(key);
+    if (found == nullptr) {
+      if (required) {
+        fail("missing \"" + std::string(key) + "\"");
+      }
+      return fallback;
+    }
+    if (!found->is_string()) {
+      fail("\"" + std::string(key) + "\" must be a string");
+      return fallback;
+    }
+    return found->as_string();
+  }
+
+  std::uint64_t u64(std::string_view key, bool required, std::uint64_t fallback = 0) {
+    const JsonValue* found = member(key);
+    if (found == nullptr) {
+      if (required) {
+        fail("missing \"" + std::string(key) + "\"");
+      }
+      return fallback;
+    }
+    const bool non_negative = found->type() == text::JsonType::UInt ||
+                              (found->type() == text::JsonType::Int && found->as_int() >= 0);
+    if (!non_negative) {
+      fail("\"" + std::string(key) + "\" must be a non-negative integer");
+      return fallback;
+    }
+    return found->as_uint();
+  }
+
+  std::int64_t i64(std::string_view key, std::int64_t fallback) {
+    const JsonValue* found = member(key);
+    if (found == nullptr) {
+      return fallback;
+    }
+    if (found->type() != text::JsonType::Int) {
+      fail("\"" + std::string(key) + "\" must be an integer");
+      return fallback;
+    }
+    return found->as_int();
+  }
+
+  bool boolean(std::string_view key, bool fallback) {
+    const JsonValue* found = member(key);
+    if (found == nullptr) {
+      return fallback;
+    }
+    if (!found->is_bool()) {
+      fail("\"" + std::string(key) + "\" must be true or false");
+      return fallback;
+    }
+    return found->as_bool();
+  }
+
+  // A wait in nanoseconds, 0..kMaxWaitNs (absent = 0; negative = the maximum).
+  std::int64_t wait(std::string_view key) {
+    const std::int64_t value = i64(key, 0);
+    return value < 0 ? kMaxWaitNs : std::min(value, kMaxWaitNs);
+  }
+
+  // A document revision: a number, "draft", or absent (0 = current).
+  std::uint64_t revision(std::string_view key) {
+    const JsonValue* found = member(key);
+    if (found != nullptr && found->is_string()) {
+      if (found->as_string() != "draft") {
+        fail("\"" + std::string(key) + R"(" must be a revision number or "draft")");
+      }
+      return kDraft;
+    }
+    return u64(key, false, 0);
+  }
+
+  text::DocumentKind kind() {
+    const std::string name = string("kind", true);
+    if (!status_.ok()) {
+      return text::DocumentKind::Graph;
+    }
+    Result<text::DocumentKind> kind = detail::parse_kind(name);
+    if (!kind.ok()) {
+      fail(kind.status().message());
+      return text::DocumentKind::Graph;
+    }
+    return *kind;
+  }
+
+  // An enumerator named by `name_of` over [0, count).
+  template <typename E, typename NameOf>
+  E enumeration(std::string_view key, E fallback, std::size_t count, NameOf name_of) {
+    const std::string name = string(key, false);
+    if (name.empty()) {
+      return fallback;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+      if (name_of(static_cast<E>(i)) == name) {
+        return static_cast<E>(i);
+      }
+    }
+    fail("unknown \"" + std::string(key) + "\" value '" + name + "'");
+    return fallback;
+  }
+
+  void fail(std::string message) {
+    if (status_.ok()) {
+      status_ = invalid_argument_error(std::string(command_) + ": " + std::move(message));
+    }
+  }
+
+  // The first problem, or InvalidArgument naming a member nobody read.
+  Status finish() {
+    if (status_.ok() && value_->is_object()) {
+      for (const auto& [key, member] : value_->members()) {
+        if (read_.count(key) == 0) {
+          fail("unknown argument \"" + key + "\"");
+          break;
+        }
+      }
+    }
+    return status_;
+  }
+
+ private:
+  const JsonValue* value_;
+  std::string_view command_;
+  std::set<std::string, std::less<>> read_;
+  Status status_;
+};
+
+JsonValue empty_result() {
+  return JsonValue::object();
+}
+
+JsonValue id_result(std::uint64_t id) {
+  JsonValue out = JsonValue::object();
+  out.set("id", JsonValue::unsigned_integer(id));
+  return out;
+}
+
+template <typename T, typename ToJson>
+JsonValue list_json(const std::vector<T>& items, ToJson to_json) {
+  JsonValue out = JsonValue::array();
+  for (const T& item : items) {
+    out.push_back(to_json(item));
+  }
+  return out;
+}
+
+Result<JsonValue> done(const Status& status, JsonValue result = empty_result()) {
+  if (!status.ok()) {
+    return status;
+  }
+  return result;
+}
+
+Result<ParamSet> param_set(const JsonValue& value, const std::string& where) {
+  if (!value.is_object()) {
+    return invalid_argument_error(where + " must be an object of parameter values");
+  }
+  ParamSet params;
+  for (const auto& [id, item] : value.members()) {
+    Result<ParamValue> parsed = text::param_value_from_json(item);
+    if (!parsed.ok()) {
+      std::string message = where;
+      message += "." + id + ": " + parsed.status().message();
+      return invalid_argument_error(std::move(message));
+    }
+    params.set(id, std::move(parsed).value());
+  }
+  return params;
+}
+
+// ---- Handlers ----
+
+using Handler = Result<JsonValue> (*)(ControlPlane& plane, const Principal& caller, Args& args);
+
+Result<JsonValue> engine_info(ControlPlane& plane, const Principal& caller, Args& args) {
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const EngineInfo info, plane.engine_info(caller));
+  JsonValue out = JsonValue::object();
+  out.set("apiVersion", JsonValue::string(std::to_string(kApiVersionMajor) + "." +
+                                          std::to_string(kApiVersionMinor) + "." +
+                                          std::to_string(kApiVersionPatch)));
+  out.set("capabilities", detail::capabilities_json(info.capabilities));
+  out.set("domains", list_json(info.domains, detail::domain_metrics_json));
+  return out;
+}
+
+Result<JsonValue> snapshot(ControlPlane& plane, const Principal& caller, Args& args) {
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const Snapshot snapshot, plane.snapshot(caller));
+  JsonValue out = JsonValue::object();
+  out.set("eventSequence", JsonValue::unsigned_integer(snapshot.event_sequence));
+  out.set("deployments", list_json(snapshot.deployments, detail::deployment_json));
+  out.set("runs", list_json(snapshot.runs, detail::plan_run_json));
+  out.set("recording", detail::recording_json(snapshot.recording));
+  return out;
+}
+
+Result<EventKindMask> event_kinds(const JsonValue* kinds) {
+  if (kinds == nullptr) {
+    return kAllEventKinds;
+  }
+  if (!kinds->is_array()) {
+    return invalid_argument_error("\"kinds\" must be an array of event kind names");
+  }
+  EventKindMask mask = 0;
+  for (const JsonValue& item : kinds->items()) {
+    bool known = false;
+    for (std::size_t i = 0; i < kEventKindCount; ++i) {
+      const auto kind = static_cast<EventKind>(i);
+      if (item.is_string() && item.as_string() == event_kind_name(kind)) {
+        mask |= event_kind_bit(kind);
+        known = true;
+      }
+    }
+    if (!known) {
+      return invalid_argument_error("unknown event kind " + text::write_json(item, {0}));
+    }
+  }
+  return mask;
+}
+
+// Events after "after" (retained history first), waiting up to "timeoutNs" for the first.
+Result<JsonValue> events_list(ControlPlane& plane, const Principal& caller, Args& args) {
+  SubscribeOptions options;
+  options.replay = true;
+  const std::uint64_t after = args.u64("after", false, 0);
+  options.replay_after = after;
+  const std::uint64_t limit =
+      std::min<std::uint64_t>(args.u64("limit", false, 100), kMaxEventsPerCall);
+  const std::int64_t timeout_ns = args.wait("timeoutNs");
+  Result<EventKindMask> kinds = event_kinds(args.member("kinds"));
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_RETURN_IF_ERROR(kinds.status());
+  options.kinds = *kinds;
+  options.capacity = kMaxEventsPerCall;
+  FE_ASSIGN_OR_RETURN(const std::unique_ptr<EventSubscription> subscription,
+                      plane.subscribe(caller, std::move(options)));
+  JsonValue events = JsonValue::array();
+  std::uint64_t last = after;
+  for (std::int64_t wait = timeout_ns; events.size() < limit; wait = 0) {
+    Result<Event> event = subscription->poll(wait);
+    if (!event.ok()) {
+      break;
+    }
+    last = std::max(last, event->sequence);
+    events.push_back(event_to_json(plane, *event));
+  }
+  JsonValue out = JsonValue::object();
+  out.set("events", std::move(events));
+  out.set("lastSequence", JsonValue::unsigned_integer(last));
+  return out;
+}
+
+Result<JsonValue> documents_list(ControlPlane& plane, const Principal& caller, Args& args) {
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const std::vector<DocumentInfo> documents, plane.list_documents(caller));
+  return list_json(documents, detail::document_info_json);
+}
+
+Result<JsonValue> documents_get(ControlPlane& plane, const Principal& caller, Args& args) {
+  const text::DocumentKind kind = args.kind();
+  const std::string name = args.string("name", true);
+  const std::uint64_t revision = args.revision("revision");
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const std::string json, plane.get_document(caller, kind, name, revision));
+  JsonValue out = JsonValue::object();
+  out.set("kind", detail::string_json(detail::kind_name(kind)));
+  out.set("name", JsonValue::string(name));
+  Result<JsonValue> parsed = text::parse_json(json);
+  // A draft need not be valid JSON for its document form; return it as text then.
+  out.set("document", parsed.ok() ? std::move(parsed).value() : JsonValue::string(json));
+  return out;
+}
+
+Result<JsonValue> documents_put(ControlPlane& plane, const Principal& caller, Args& args) {
+  const text::DocumentKind kind = args.kind();
+  const std::string name = args.string("name", true);
+  const JsonValue* document = args.member("document");
+  FE_RETURN_IF_ERROR(args.finish());
+  if (document == nullptr || !(document->is_object() || document->is_string())) {
+    return invalid_argument_error("documents.put: \"document\" must be an object or its text");
+  }
+  const std::string json =
+      document->is_string() ? document->as_string() : text::write_json(*document);
+  return done(plane.put_draft(caller, kind, name, json));
+}
+
+Result<JsonValue> documents_validate(ControlPlane& plane, const Principal& caller, Args& args) {
+  const text::DocumentKind kind = args.kind();
+  const std::string name = args.string("name", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const text::ValidationReport report,
+                      plane.validate_draft(caller, kind, name));
+  return text::diagnostics_to_json(report);
+}
+
+Result<JsonValue> documents_publish(ControlPlane& plane, const Principal& caller, Args& args) {
+  const text::DocumentKind kind = args.kind();
+  const std::string name = args.string("name", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const std::uint64_t revision, plane.publish(caller, kind, name));
+  JsonValue out = JsonValue::object();
+  out.set("revision", JsonValue::unsigned_integer(revision));
+  return out;
+}
+
+Result<JsonValue> documents_rollback(ControlPlane& plane, const Principal& caller, Args& args) {
+  const text::DocumentKind kind = args.kind();
+  const std::string name = args.string("name", true);
+  const std::uint64_t revision = args.u64("revision", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.rollback(caller, kind, name, revision));
+}
+
+Result<JsonValue> documents_diff(ControlPlane& plane, const Principal& caller, Args& args) {
+  const text::DocumentKind kind = args.kind();
+  const std::string name = args.string("name", true);
+  const std::uint64_t from = args.revision("from");
+  const std::uint64_t to = args.revision("to");
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const std::vector<text::DiffEntry> entries,
+                      plane.diff(caller, kind, name, from, to));
+  return text::diff_to_json(entries);
+}
+
+Result<JsonValue> deployments_create(ControlPlane& plane, const Principal& caller, Args& args) {
+  DeployRequest request;
+  request.graph = args.string("graph", true);
+  request.revision = args.u64("revision", false, 0);
+  request.profile = args.string("profile", false);
+  request.run_config = args.string("runConfig", false);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const std::uint64_t id, plane.deploy(caller, request));
+  return id_result(id);
+}
+
+Result<JsonValue> deployments_delete(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.undeploy(caller, id));
+}
+
+Result<JsonValue> deployments_list(ControlPlane& plane, const Principal& caller, Args& args) {
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const std::vector<DeploymentInfo> deployments, plane.deployments(caller));
+  return list_json(deployments, detail::deployment_json);
+}
+
+Result<JsonValue> deployments_get(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const DeploymentInfo info, plane.deployment(caller, id));
+  return detail::deployment_json(info);
+}
+
+Result<JsonValue> deployments_metrics(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const DeploymentMetrics metrics, plane.deployment_metrics(caller, id));
+  JsonValue out = JsonValue::object();
+  out.set("nodes", list_json(metrics.nodes, detail::node_metrics_json));
+  out.set("edges", list_json(metrics.edges, detail::edge_metrics_json));
+  return out;
+}
+
+Result<JsonValue> deployments_start(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  const RunMode mode = args.enumeration("mode", RunMode::ContinuousStream, 3, run_mode_name);
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.start(caller, id, mode));
+}
+
+Result<JsonValue> deployments_pause(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.pause(caller, id));
+}
+
+Result<JsonValue> deployments_resume(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.resume(caller, id));
+}
+
+Result<JsonValue> deployments_drain(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.drain(caller, id));
+}
+
+Result<JsonValue> deployments_stop(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  StopRequest request;
+  request.mode = args.enumeration("mode", StopMode::Graceful, 3, stop_mode_name);
+  request.timeout_ns = args.i64("timeoutNs", 0);
+  request.escalate_to = args.enumeration("escalateTo", StopMode::Immediate, 3, stop_mode_name);
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.stop(caller, id, request));
+}
+
+Result<ConfigTransaction> transaction(Args& args) {
+  ConfigTransaction transaction;
+  transaction.expected_epoch = args.u64("expectedEpoch", true);
+  transaction.boundary =
+      args.enumeration("boundary", EffectBoundary::NextFrameBarrier, 6, effect_boundary_name);
+  transaction.barrier_name = args.string("barrierName", false);
+  transaction.timestamp_ns = args.i64("timestampNs", 0);
+  // Bounded like the waits: a Warm drain never holds a request longer (0 = the maximum).
+  const std::int64_t warm = args.i64("warmTimeoutNs", 0);
+  transaction.warm_timeout_ns = warm <= 0 ? kMaxWaitNs : std::min(warm, kMaxWaitNs);
+  const JsonValue* set = args.member("set");
+  const JsonValue* reset = args.member("reset");
+  FE_RETURN_IF_ERROR(args.finish());
+  if (set != nullptr) {
+    if (!set->is_object()) {
+      return invalid_argument_error("deployments.config: \"set\" must be an object by node ID");
+    }
+    for (const auto& [node, params] : set->members()) {
+      FE_ASSIGN_OR_RETURN(transaction.set[node], param_set(params, "set." + node));
+    }
+  }
+  if (reset != nullptr) {
+    if (!reset->is_object()) {
+      return invalid_argument_error("deployments.config: \"reset\" must be an object by node ID");
+    }
+    for (const auto& [node, params] : reset->members()) {
+      for (const JsonValue& param : params.items()) {
+        transaction.reset[node].push_back(param.as_string());
+      }
+      if (!params.is_array() || std::any_of(params.items().begin(), params.items().end(),
+                                            [](const JsonValue& p) { return !p.is_string(); })) {
+        return invalid_argument_error("deployments.config: \"reset." + node +
+                                      "\" must be an array of parameter IDs");
+      }
+    }
+  }
+  return transaction;
+}
+
+Result<JsonValue> deployments_config(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  FE_ASSIGN_OR_RETURN(ConfigTransaction request, transaction(args));
+  FE_ASSIGN_OR_RETURN(const ConfigCommit commit,
+                      plane.commit_config(caller, id, std::move(request)));
+  return detail::config_commit_json(commit);
+}
+
+Result<JsonValue> deployments_provenance(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  const std::string node = args.string("node", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const std::vector<ParamProvenance> params,
+                      plane.config_provenance(caller, id, node));
+  return list_json(params, detail::provenance_json);
+}
+
+Result<JsonValue> deployments_operation(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  OperationRequest request;
+  request.node = args.string("node", true);
+  request.operation = args.string("operation", true);
+  request.idempotency_key = args.string("idempotencyKey", false);
+  const JsonValue* operation_args = args.member("args");
+  FE_RETURN_IF_ERROR(args.finish());
+  if (operation_args != nullptr) {
+    FE_ASSIGN_OR_RETURN(request.args, param_set(*operation_args, "args"));
+  }
+  FE_ASSIGN_OR_RETURN(const OperationRecord record,
+                      plane.invoke_operation(caller, id, std::move(request)));
+  return detail::operation_record_json(record);
+}
+
+Result<JsonValue> deployments_watch(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  const std::uint64_t operation = args.u64("operation", true);
+  const std::int64_t timeout_ns = args.wait("timeoutNs");
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const OperationRecord record,
+                      plane.watch_operation(caller, id, operation, timeout_ns));
+  return detail::operation_record_json(record);
+}
+
+Result<JsonValue> runs_start(ControlPlane& plane, const Principal& caller, Args& args) {
+  PlanRunRequest request;
+  request.plan = args.string("plan", true);
+  request.revision = args.u64("revision", false, 0);
+  request.profile = args.string("profile", false);
+  // A run config name, or a run config document for this Run only.
+  const JsonValue* run_config = args.member("runConfig");
+  FE_RETURN_IF_ERROR(args.finish());
+  if (run_config != nullptr && run_config->is_object()) {
+    FE_ASSIGN_OR_RETURN(request.run_config_document, text::load_run_config(*run_config));
+  } else if (run_config != nullptr && run_config->is_string()) {
+    request.run_config = run_config->as_string();
+  } else if (run_config != nullptr) {
+    return invalid_argument_error("runs.start: \"runConfig\" must be a name or a document");
+  }
+  FE_ASSIGN_OR_RETURN(const std::uint64_t id, plane.start_run(caller, request));
+  return id_result(id);
+}
+
+Result<JsonValue> runs_cancel(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.cancel_run(caller, id));
+}
+
+Result<JsonValue> runs_stop_phase(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  const std::int64_t timeout_ns = args.i64("timeoutNs", 0);
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.stop_phase(caller, id, timeout_ns));
+}
+
+Result<JsonValue> runs_list(ControlPlane& plane, const Principal& caller, Args& args) {
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const std::vector<PlanRunInfo> runs, plane.runs(caller));
+  return list_json(runs, detail::plan_run_json);
+}
+
+Result<JsonValue> runs_get(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const PlanRunInfo info, plane.run(caller, id));
+  return detail::plan_run_json(info);
+}
+
+Result<JsonValue> runs_wait(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  const std::int64_t timeout_ns = args.wait("timeoutNs");
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const PlanRunResult result, plane.wait_run(caller, id, timeout_ns));
+  return detail::plan_run_result_json(result);
+}
+
+Result<JsonValue> recording_start(ControlPlane& plane, const Principal& caller, Args& args) {
+  RecordingRequest request;
+  request.directory = args.string("directory", true);
+  request.level = args.string("level", false, "metadata");
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.start_recording(caller, request));
+}
+
+Result<JsonValue> recording_stop(ControlPlane& plane, const Principal& caller, Args& args) {
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const RecordingInfo info, plane.stop_recording(caller));
+  return detail::recording_json(info);
+}
+
+Result<JsonValue> recording_status(ControlPlane& plane, const Principal& caller, Args& args) {
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const RecordingInfo info, plane.recording(caller));
+  return detail::recording_json(info);
+}
+
+Result<JsonValue> diagnostics_export(ControlPlane& plane, const Principal& caller, Args& args) {
+  DiagnosticOptions options;
+  options.include_documents = args.boolean("includeDocuments", true);
+  options.include_logs = args.boolean("includeLogs", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  return plane.export_diagnostics(caller, options);
+}
+
+Result<JsonValue> tokens_list(ControlPlane& plane, const Principal& caller, Args& args) {
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const std::vector<TokenInfo> tokens, plane.tokens(caller));
+  return list_json(tokens, [](const TokenInfo& token) {
+    JsonValue out = JsonValue::object();
+    out.set("name", JsonValue::string(token.name));
+    out.set("role", detail::string_json(role_name(token.role)));
+    return out;
+  });
+}
+
+Result<JsonValue> tokens_create(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::string name = args.string("name", true);
+  const std::string role_text = args.string("role", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const Role role, parse_role(role_text));
+  FE_ASSIGN_OR_RETURN(std::string token, plane.create_token(caller, name, role));
+  JsonValue out = JsonValue::object();
+  out.set("name", JsonValue::string(name));
+  out.set("role", detail::string_json(role_name(role)));
+  out.set("token", JsonValue::string(std::move(token)));
+  return out;
+}
+
+Result<JsonValue> tokens_revoke(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::string name = args.string("name", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.revoke_token(caller, name));
+}
+
+Result<JsonValue> audit_list(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t after = args.u64("after", false, 0);
+  const std::uint64_t limit =
+      std::min<std::uint64_t>(args.u64("limit", false, 100), kMaxEventsPerCall);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const std::vector<AuditRecord> records,
+                      plane.audit(caller, after, static_cast<std::size_t>(limit)));
+  return list_json(records, audit_record_to_json);
+}
+
+struct Command {
+  CommandInfo info;
+  Handler handler = nullptr;
+};
+
+const std::vector<Command>& command_table() {
+  using P = Permission;
+  // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): built once, read-only.
+  static const std::vector<Command> kCommands = {
+      {{"engine.info", P::Read, "API version, capabilities and execution domains"}, engine_info},
+      {{"snapshot", P::Read, "deployments, runs and recording with the event sequence"}, snapshot},
+      {{"events.list", P::Read, "events after a sequence (long poll)"}, events_list},
+      {{"documents.list", P::Read, "documents with their revisions"}, documents_list},
+      {{"documents.get", P::Read, "a revision or the draft of a document"}, documents_get},
+      {{"documents.put", P::Publish, "saves a draft"}, documents_put},
+      {{"documents.validate", P::Read, "static validation of a draft"}, documents_validate},
+      {{"documents.publish", P::Publish, "publishes the draft as the next revision"},
+       documents_publish},
+      {{"documents.rollback", P::Publish, "makes an earlier revision current"}, documents_rollback},
+      {{"documents.diff", P::Read, "semantic diff of two revisions"}, documents_diff},
+      {{"deployments.create", P::Publish, "instantiates a published graph"}, deployments_create},
+      {{"deployments.delete", P::Publish, "stops and removes a deployment"}, deployments_delete},
+      {{"deployments.list", P::Read, "every deployment"}, deployments_list},
+      {{"deployments.get", P::Read, "one deployment"}, deployments_get},
+      {{"deployments.metrics", P::Read, "node and edge metrics"}, deployments_metrics},
+      {{"deployments.start", P::Operate, "starts a run"}, deployments_start},
+      {{"deployments.pause", P::Operate, "pauses the run"}, deployments_pause},
+      {{"deployments.resume", P::Operate, "resumes the run"}, deployments_resume},
+      {{"deployments.drain", P::Operate, "drains the run"}, deployments_drain},
+      {{"deployments.stop", P::Operate, "stops the run"}, deployments_stop},
+      {{"deployments.config", P::Configure, "commits a runtime config transaction"},
+       deployments_config},
+      {{"deployments.provenance", P::Read, "parameter values and their layers"},
+       deployments_provenance},
+      {{"deployments.operation", P::Operate, "invokes an Operation"}, deployments_operation},
+      {{"deployments.watchOperation", P::Read, "waits for an Operation's result"},
+       deployments_watch},
+      {{"runs.start", P::Operate, "starts a Run of a published Run Plan"}, runs_start},
+      {{"runs.cancel", P::Operate, "cancels a Run"}, runs_cancel},
+      {{"runs.stopPhase", P::Operate, "ends the current phase gracefully"}, runs_stop_phase},
+      {{"runs.list", P::Read, "every kept Run"}, runs_list},
+      {{"runs.get", P::Read, "one Run"}, runs_get},
+      {{"runs.wait", P::Read, "waits for a Run's result"}, runs_wait},
+      {{"recording.start", P::Debug, "starts recording new instances and Runs"}, recording_start},
+      {{"recording.stop", P::Debug, "stops the recording"}, recording_stop},
+      {{"recording.status", P::Read, "the active or last recording"}, recording_status},
+      {{"diagnostics.export", P::Debug, "the redacted diagnostic bundle"}, diagnostics_export},
+      {{"tokens.list", P::Admin, "token names and roles"}, tokens_list},
+      {{"tokens.create", P::Admin, "creates a token"}, tokens_create},
+      {{"tokens.revoke", P::Admin, "revokes a token"}, tokens_revoke},
+      {{"audit.list", P::Admin, "audit records after a sequence"}, audit_list},
+  };
+  return kCommands;
+}
+
+const Command* find(std::string_view name) {
+  const std::vector<Command>& table = command_table();
+  const auto it = std::find_if(table.begin(), table.end(), [name](const Command& command) {
+    return command.info.name == name;
+  });
+  return it != table.end() ? &*it : nullptr;
+}
+
+}  // namespace
+
+const std::vector<CommandInfo>& commands() {
+  // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): built once, read-only.
+  static const std::vector<CommandInfo> kInfos = [] {
+    std::vector<CommandInfo> infos;
+    for (const Command& command : command_table()) {
+      infos.push_back(command.info);
+    }
+    return infos;
+  }();
+  return kInfos;
+}
+
+const CommandInfo* find_command(std::string_view name) {
+  const Command* command = find(name);
+  return command != nullptr ? &command->info : nullptr;
+}
+
+Result<JsonValue> dispatch(ControlPlane& plane, const Principal& caller, std::string_view command,
+                           const JsonValue& args) {
+  const Command* found = find(command);
+  if (found == nullptr) {
+    return not_found_error("unknown command '" + std::string(command) + "'");
+  }
+  FE_RETURN_IF_ERROR(plane.authorize(caller, found->info.permission, found->info.name));
+  Args reader(args, found->info.name);
+  return found->handler(plane, caller, reader);
+}
+
+JsonValue status_to_json(const Status& status) {
+  JsonValue out = JsonValue::object();
+  out.set("code", detail::string_json(status_code_name(status.code())));
+  out.set("message", JsonValue::string(status.message()));
+  return out;
+}
+
+namespace {
+
+JsonValue run_event_json(const RunEvent& event) {
+  JsonValue out = JsonValue::object();
+  out.set("kind", detail::string_json(run_event_kind_name(event.kind)));
+  out.set("phase", event.phase.has_value() ? detail::string_json(phase_kind_name(*event.phase))
+                                           : JsonValue::null());
+  out.set("state", detail::string_json(phase_state_name(event.state)));
+  out.set("attempt", JsonValue::unsigned_integer(event.attempt));
+  out.set("trigger", JsonValue::string(event.trigger));
+  out.set("error", status_to_json(event.error));
+  out.set("detail", JsonValue::string(event.detail));
+  return out;
+}
+
+}  // namespace
+
+namespace {
+
+// The event as published; event_to_json() redacts it.
+JsonValue event_json(const Event& event) {
+  JsonValue out = JsonValue::object();
+  out.set("sequence", JsonValue::unsigned_integer(event.sequence));
+  out.set("kind", detail::string_json(event_kind_name(event.kind)));
+  out.set("severity", detail::string_json(log_level_name(event.severity)));
+  out.set("timeNs", JsonValue::integer(event.time_ns));
+  out.set("wallTimeNs", JsonValue::integer(event.wall_time_ns));
+  out.set("runId", JsonValue::unsigned_integer(event.run_id));
+  out.set("planRunId", JsonValue::unsigned_integer(event.plan_run_id));
+  out.set("phase", event.phase.has_value() ? detail::string_json(phase_kind_name(*event.phase))
+                                           : JsonValue::null());
+  out.set("graph", JsonValue::string(event.graph));
+  out.set("node", JsonValue::string(event.node));
+  out.set("domain", JsonValue::string(event.domain));
+  out.set("configEpoch", JsonValue::unsigned_integer(event.config_epoch));
+  out.set("component", JsonValue::string(event.component));
+  out.set("message", JsonValue::string(event.message));
+  out.set("error", status_to_json(event.error));
+  if (event.kind == EventKind::RunStateChanged) {
+    out.set("runState", detail::string_json(run_state_name(event.run_state)));
+    out.set("runMode", detail::string_json(run_mode_name(event.run_mode)));
+  }
+  if (event.run_event.has_value()) {
+    out.set("runEvent", run_event_json(*event.run_event));
+  }
+  if (event.config.has_value()) {
+    out.set("config", detail::config_commit_json(*event.config));
+  }
+  if (event.operation.has_value()) {
+    out.set("operation", detail::operation_record_json(*event.operation));
+  }
+  if (event.checkpoint.has_value()) {
+    JsonValue checkpoint = JsonValue::object();
+    checkpoint.set("id", JsonValue::unsigned_integer(event.checkpoint->id));
+    checkpoint.set("name", JsonValue::string(event.checkpoint->name));
+    checkpoint.set("location", JsonValue::string(event.checkpoint->location));
+    out.set("checkpoint", std::move(checkpoint));
+  }
+  if (event.kind == EventKind::Gap) {
+    out.set("dropped", JsonValue::unsigned_integer(event.dropped));
+  }
+  return out;
+}
+
+}  // namespace
+
+JsonValue event_to_json(const ControlPlane& plane, const Event& event) {
+  return detail::redact_json(plane, event_json(event));
+}
+
+}  // namespace fe::control

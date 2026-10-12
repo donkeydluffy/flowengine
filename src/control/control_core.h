@@ -1,0 +1,293 @@
+// Internals of the Control API (flowengine/control/control.h).
+//
+// Locking: each component below has its own mutex and never calls out while holding it,
+// except LogRing and RecordingTap, which forward to the active recorder under their mutex
+// (so stop_recording() cannot destroy it mid-call; a recorder never calls back).
+// ControlCore::mutex_ guards the deployment and Run tables only; engine, instance and Run
+// calls (which may wait or publish events) are made on shared_ptr copies taken under it,
+// with no control plane lock held.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "flowengine/control/control.h"
+#include "flowengine/engine.h"
+#include "flowengine/log.h"
+#include "flowengine/packet.h"
+#include "flowengine/packet_tap.h"
+#include "flowengine/run_plan.h"
+#include "flowengine/status.h"
+#include "flowengine/text/documents.h"
+
+#ifdef FE_CONTROL_RECORDING
+#include "flowengine/recording/recording.h"
+#endif
+
+namespace fe::control::detail {
+
+// Wall clock (system_clock since the epoch), nanoseconds.
+std::int64_t wall_ns() noexcept;
+
+// Short document kind names, also the repository's directory names: "graph", "runplan",
+// "deployment", "runconfig". parse_kind() also accepts the documents' "kind" values.
+std::string_view kind_name(text::DocumentKind kind) noexcept;
+Result<text::DocumentKind> parse_kind(std::string_view name);
+
+// Letters, digits, '_', '-' and '.', 1..128 characters, not starting with '.'.
+bool valid_name(std::string_view name) noexcept;
+
+// Values to redact: resolved secrets and tokens (at least kMinSecretLength characters;
+// shorter values would mangle unrelated text and are not redacted).
+class Secrets {
+ public:
+  static constexpr std::size_t kMinSecretLength = 4;
+
+  void add(std::string value);
+  std::string redact(std::string_view text) const;
+
+ private:
+  mutable std::mutex mutex_;
+  // Distinct values, longest first, so a secret containing a shorter one is replaced whole.
+  std::vector<std::string> values_;
+};
+
+// Audit records: appended to the file (if any) and kept in memory.
+class AuditLog {
+ public:
+  AuditLog() = default;
+  AuditLog(const AuditLog&) = delete;
+  AuditLog& operator=(const AuditLog&) = delete;
+  AuditLog(AuditLog&&) = delete;
+  AuditLog& operator=(AuditLog&&) = delete;
+  ~AuditLog();
+
+  Status open(const std::string& path, std::size_t history);
+  // Assigns the sequence and time; a write failure is reported to `sink`.
+  void append(AuditRecord record, LogSink& sink);
+  std::vector<AuditRecord> after(std::uint64_t after, std::size_t limit) const;
+
+ private:
+  mutable std::mutex mutex_;
+  std::FILE* file_ = nullptr;
+  std::string path_;
+  std::size_t history_ = 0;
+  std::deque<AuditRecord> records_;
+  std::uint64_t next_sequence_ = 1;
+};
+
+// Tokens by principal name, persisted to the token file (if any).
+class TokenStore {
+ public:
+  Status open(const std::string& path);
+  std::optional<Principal> authenticate(std::string_view token) const;
+  // Returns the new token (AlreadyExists for a name in use).
+  Result<std::string> create(const std::string& name, Role role);
+  Status revoke(const std::string& name);
+  std::vector<TokenInfo> list() const;
+  // Every token (for redaction).
+  std::vector<std::string> values() const;
+
+ private:
+  struct Entry {
+    std::string name;
+    Role role = Role::ReadOnly;
+    std::string token;
+  };
+  Status save_locked() const;
+
+  mutable std::mutex mutex_;
+  std::string path_;
+  std::vector<Entry> entries_;
+};
+
+// Drafts and revisions of documents, optionally mirrored in a directory:
+//   <dir>/<kind>/<name>/draft.json, r<N>.json, index.json ({"current", "revisions"}).
+class Repository {
+ public:
+  Status open(const std::string& directory);
+  std::vector<DocumentInfo> list() const;
+  // The text of `revision` (0 = current, kDraft); `resolved` receives the revision number.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): kind, name, revision.
+  Result<std::string> get(text::DocumentKind kind, const std::string& name, std::uint64_t revision,
+                          std::uint64_t* resolved = nullptr) const;
+  Status put_draft(text::DocumentKind kind, const std::string& name, const std::string& json);
+  // Stores `canonical` as the next revision and makes it current.
+  Result<std::uint64_t> add_revision(text::DocumentKind kind, const std::string& name,
+                                     const std::string& canonical, const std::string& publisher);
+  Status set_current(text::DocumentKind kind, const std::string& name, std::uint64_t revision);
+
+ private:
+  struct Revision {
+    DocumentRevision info;
+    std::string text;
+  };
+  struct Document {
+    std::optional<std::string> draft;
+    std::vector<Revision> revisions;
+    std::uint64_t current = 0;
+  };
+  using Key = std::pair<text::DocumentKind, std::string>;
+
+  Status load_document(text::DocumentKind kind, const std::string& name);
+  Status save_index_locked(const Key& key, const Document& document) const;
+  std::string document_directory(const Key& key) const;
+
+  mutable std::mutex mutex_;
+  std::string directory_;
+  std::map<Key, Document> documents_;
+};
+
+// Kept log records (diagnostics), forwarded to the configured sink and the recording.
+struct LoggedRecord {
+  std::int64_t wall_time_ns = 0;
+  LogLevel level = LogLevel::Info;
+  std::string component;
+  std::string message;
+  StatusCode code = StatusCode::Ok;
+  std::uint64_t run_id = 0;
+  std::uint64_t plan_run_id = 0;
+  std::string graph;
+  std::string node;
+};
+
+// Every record's message is redacted before it is forwarded or kept.
+// Discards records: the recorder's forward target, as LogRing already forwards them.
+class NullSink final : public LogSink {
+ public:
+  void write(const LogRecord& /*record*/) noexcept override {}
+};
+
+class LogRing final : public LogSink {
+ public:
+  LogRing(LogSink& downstream, const Secrets& secrets, std::size_t capacity)
+      : downstream_(downstream), secrets_(secrets), capacity_(capacity) {}
+
+  void write(const LogRecord& record) noexcept override;
+  // The recording's sink (null = none).
+  void set_recording_sink(LogSink* sink) noexcept;
+  std::vector<LoggedRecord> records() const;
+
+ private:
+  LogSink& downstream_;
+  const Secrets& secrets_;
+  const std::size_t capacity_;
+  mutable std::mutex mutex_;
+  std::deque<LoggedRecord> records_;
+  LogSink* recording_ = nullptr;
+};
+
+// The engine's packet tap: forwards the edges of instances created while a recording is
+// active to its recorder.
+class RecordingTap final : public PacketTap {
+ public:
+  TapToken wants(const TapPoint& point) override;
+  void on_packet(TapToken token, const PacketRef& packet) noexcept override;
+  // The tap of the active recording (null = none); edges of other taps are forgotten.
+  void set(PacketTap* tap);
+
+ private:
+  struct Entry {
+    PacketTap* tap = nullptr;
+    TapToken token = kNoTap;
+  };
+  std::mutex mutex_;
+  PacketTap* current_ = nullptr;
+  std::map<TapToken, Entry> entries_;
+  TapToken next_token_ = 1;
+};
+
+struct Deployment {
+  std::uint64_t id = 0;
+  std::string graph;
+  std::uint64_t graph_revision = 0;
+  std::string profile;
+  std::string run_config;
+  std::map<std::string, std::vector<Packet>> inputs;
+
+  std::mutex mutex;
+  std::map<std::string, std::uint64_t> outputs;
+  bool has_result = false;
+  Status result;
+  // The graph run `result` belongs to.
+  std::uint64_t result_run = 0;
+  // Last: destroyed first, so its output callback never sees the members above gone.
+  std::unique_ptr<GraphInstance> instance;
+};
+
+struct PlanRunEntry {
+  std::uint64_t id = 0;
+  std::string plan_name;
+  // Repository revision.
+  std::uint64_t plan_revision = 0;
+  RunPlan plan;
+  std::unique_ptr<Run> run;
+};
+
+class ControlCore {
+ public:
+  explicit ControlCore(ControlOptions options);
+  ControlCore(const ControlCore&) = delete;
+  ControlCore& operator=(const ControlCore&) = delete;
+  ControlCore(ControlCore&&) = delete;
+  ControlCore& operator=(ControlCore&&) = delete;
+  ~ControlCore();
+
+  Status init();
+
+  // Records an audited action with `status` as its outcome; returns `status`.
+  Status audit(const Principal& caller, AuditClass audit_class, std::string_view action,
+               std::string target, const Status& status, std::string detail = {});
+  Status authorize(const Principal& caller, Permission permission, std::string_view action);
+
+  Result<std::shared_ptr<Deployment>> find_deployment(std::uint64_t id) const;
+  Result<std::shared_ptr<PlanRunEntry>> find_run(std::uint64_t id) const;
+  static DeploymentInfo describe(Deployment& deployment);
+  static PlanRunInfo describe(const PlanRunEntry& entry);
+  RecordingInfo recording_info() const;
+
+  // The current revision of a profile / run config document (empty name = none).
+  Result<text::DeploymentDocument> load_profile(const std::string& name) const;
+  Result<text::RunConfigDocument> load_run_config(const std::string& name) const;
+  text::LoadOptions load_options() const;
+  // Validation options of the repository's documents (registry, graph references).
+  text::ValidationOptions validation_options() const;
+  // Loads `json` of `kind` and returns its canonical text (publish).
+  Result<std::string> canonical(text::DocumentKind kind, const std::string& json) const;
+
+  ControlOptions options_;
+  Secrets secrets_;
+  AuditLog audit_;
+  TokenStore tokens_;
+  Repository repository_;
+  // Declared before the engine: the engine's hooks point at them.
+  LogRing logs_;
+  RecordingTap tap_;
+  NullSink null_sink_;
+  std::unique_ptr<Engine> engine_;
+
+  mutable std::mutex mutex_;
+  std::map<std::uint64_t, std::shared_ptr<Deployment>> deployments_;
+  std::map<std::uint64_t, std::shared_ptr<PlanRunEntry>> runs_;
+  std::uint64_t next_deployment_ = 1;
+
+  // The active (or last) recording.
+  mutable std::mutex recording_mutex_;
+#ifdef FE_CONTROL_RECORDING
+  std::unique_ptr<recording::Recorder> recorder_;
+#endif
+  bool recording_active_ = false;
+  RecordingInfo last_recording_;
+};
+
+}  // namespace fe::control::detail

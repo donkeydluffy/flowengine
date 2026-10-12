@@ -1,0 +1,295 @@
+# Control API and `flowengine-service`
+
+The control plane of PRD §5.1 and §13.7: the in-process C++ Control API
+(`include/flowengine/control/control.h`, library `fe_control`), its JSON commands
+(`include/flowengine/control/commands.h`) and their HTTP/1.1 + Server-Sent Events transport
+(`include/flowengine/service/service.h`, library `fe_service`, executable
+`flowengine-service`). Web Studio (B10) and any other remote client use the HTTP endpoints
+below; the `flowengine` CLI and embedding applications call the same commands in process.
+
+```
+ Web Studio ──HTTP/SSE──▶ flowengine-service (fe_service) ──▶ ControlPlane (fe_control) ──▶ Engine
+                                                                  ▲
+                                       flowengine CLI, tests ─────┘
+```
+
+`fe_service` only authenticates, parses HTTP and streams events. Permission checks, audit,
+redaction and every state change happen in `fe_control`, so the CLI, the service and C++
+callers behave the same.
+
+## Build and run
+
+| Option | Default | Builds |
+|---|---|---|
+| `FE_WITH_SERVICE` | ON on Windows, macOS, Linux (needs `FE_WITH_TEXT`); OFF on Android, iOS | `fe_service`, `flowengine-service` |
+
+`fe_control` is built whenever the CLI or the service is. It needs `fe_text`; it uses
+`fe_recording` for recording control when that module is built. `fe_core` depends on
+neither module.
+
+```bash
+flowengine-service --data-dir ./flowengine-data --port 8410 [--profile deployment.json]
+```
+
+The data directory holds `tokens` (owner read/write only), `audit.jsonl`,
+`repository/` and `recordings/`. On the first start an `admin` token is written to `tokens`:
+
+```bash
+TOKEN=$(awk '$1 == "admin" {print $3}' flowengine-data/tokens)
+curl -s -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8410/v1/snapshot
+```
+
+`--profile` sets the engine's execution domains (they are fixed while the engine runs).
+Secrets referenced as `{"secretRef": "a/b"}` resolve from the environment variable
+`FLOWENGINE_SECRET_A_B`.
+
+### Remote access and TLS
+
+The service binds to `127.0.0.1` by default and refuses a non-loopback `--host` unless
+`--allow-remote` is given. It implements no TLS (FR-SEC-003 lets a trusted gateway terminate
+it). For remote access, keep the service on loopback and put a reverse proxy that terminates
+TLS (nginx, Caddy, a cloud load balancer) on the same host in front of it. The proxy must
+pass the `Authorization` header through, must not buffer `text/event-stream` responses
+(nginx: `proxy_buffering off;`) and should allow idle reads longer than the 15-second
+keepalive interval.
+
+## Authentication and permissions
+
+Every request except `GET /v1/health` needs `Authorization: Bearer <token>`, checked as soon
+as the headers arrive (before `100 Continue` or any body is read). Browsers'
+`EventSource` cannot set headers, so `GET /v1/events` also accepts `?token=<token>` (prefer a
+`fetch()` stream with the header; query strings can end up in proxy logs). A missing or
+unknown token is answered `401` with `WWW-Authenticate: Bearer` and recorded in the audit
+log. Tokens are compared in constant time.
+
+Each token belongs to a principal with one role. A role grants a fixed set of permissions;
+each command needs exactly one:
+
+| Role | read | operate | configure | publish | debug | admin |
+|---|---|---|---|---|---|---|
+| `read-only` | ✓ | | | | | |
+| `operate` | ✓ | ✓ | | | | |
+| `configure` | ✓ | ✓ | ✓ | | | |
+| `publish` | ✓ | ✓ | ✓ | ✓ | | |
+| `debug` | ✓ | | | | ✓ | |
+| `admin` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+
+A call the role does not allow fails with `PermissionDenied` (`403`) before its arguments
+are read, and is audited (class `Access`). Operations receive the caller's permission names
+as their permission tags: an Operation whose descriptor requires `configure` needs a role
+holding `configure` (admin holds every tag). The CLI runs in local trust mode as `admin`.
+
+## HTTP endpoints
+
+| Method and path | Auth | Body | Response |
+|---|---|---|---|
+| `GET /v1/health` | none | — | `200 {"status":"ok"}` |
+| `POST /v1/<command>` | Bearer | JSON object of arguments (empty = none) | `200` and the command's JSON result |
+| `GET /v1/events` | Bearer or `?token=` | — | `200 text/event-stream` (see Events) |
+
+Errors have the body `{"error": {"code": "<StatusCode>", "message": "..."}}`:
+
+| Status | When |
+|---|---|
+| 400 | malformed HTTP or JSON, bad arguments (`InvalidArgument`, `OutOfRange`) |
+| 401 | missing or unknown token (code `Unauthenticated`) |
+| 403 | `PermissionDenied` |
+| 404 | unknown path or command, `NotFound` |
+| 405 | wrong method (`Allow` names the right one) |
+| 408 | the request was not received within the request timeout (10 s) |
+| 409 | `FailedPrecondition`, `AlreadyExists`, `EpochConflict`, `RequiresNewGraphRevision`, `Aborted`, `Cancelled` |
+| 413 / 431 | body over 16 MiB / request line and headers over 16 KiB or 64 headers |
+| 417 | an `Expect` other than `100-continue` (which is answered with `100 Continue`) |
+| 429 | `ResourceExhausted` |
+| 501 | `Transfer-Encoding` (send `Content-Length`), `Unimplemented` |
+| 503 | over 64 connections or 16 event streams, `Unavailable` |
+| 504 | `DeadlineExceeded` |
+| 505 | an HTTP version other than 1.0 / 1.1 |
+
+Every response carries `Connection: close`: one request per connection. There is no CORS
+support; Web Studio is served from the same origin (B10).
+
+## Commands
+
+Arguments are JSON object members; unknown members are rejected. `kind` is `graph`,
+`runplan`, `deployment` or `runconfig`; a `revision` is a number (0 or absent = current) or
+`"draft"`. IDs are the numbers earlier results returned. `flowengine control commands`
+prints this list from the binary.
+
+| Command | Permission | Arguments | Result |
+|---|---|---|---|
+| `engine.info` | read | — | `apiVersion`, `capabilities`, `domains` |
+| `snapshot` | read | — | `eventSequence`, `deployments`, `runs`, `recording` |
+| `events.list` | read | `after`, `limit` (≤ 1000), `timeoutNs` (≤ 30 s), `kinds` | `events`, `lastSequence` |
+| `documents.list` | read | — | `[{kind, name, hasDraft, current, revisions}]` |
+| `documents.get` | read | `kind`, `name`, `revision` | `{kind, name, document}` |
+| `documents.put` | publish | `kind`, `name`, `document` (object or text) | `{}` |
+| `documents.validate` | read | `kind`, `name` | the draft's diagnostics (`ok`, `errors`, `diagnostics`) |
+| `documents.publish` | publish | `kind`, `name` | `{revision}` |
+| `documents.rollback` | publish | `kind`, `name`, `revision` | `{}` |
+| `documents.diff` | read | `kind`, `name`, `from`, `to` | semantic diff entries |
+| `deployments.create` | publish | `graph`, `revision`, `profile`, `runConfig` | `{id}` |
+| `deployments.delete` | publish | `id` | `{}` |
+| `deployments.list` | read | — | deployments |
+| `deployments.get` | read | `id` | `{id, graph, graphRevision, profile, runConfig, progress, result, outputs}` |
+| `deployments.metrics` | read | `id` | `{nodes, edges}` |
+| `deployments.start` | operate | `id`, `mode` (`ContinuousStream`, `FiniteBatch`) | `{}` |
+| `deployments.pause` / `resume` / `drain` | operate | `id` | `{}` |
+| `deployments.stop` | operate | `id`, `mode` (`Graceful`, `Immediate`, `Abort`), `timeoutNs`, `escalateTo` | `{}` |
+| `deployments.config` | configure | `id`, `expectedEpoch`, `set` (`{node: {param: value}}`), `reset` (`{node: [param]}`), `boundary`, `barrierName`, `timestampNs`, `warmTimeoutNs` (≤ 30 s; 0 = 30 s) | `{epoch, mode, boundary, barrierId, applied, nodes}` |
+| `deployments.provenance` | read | `id`, `node` | parameter values and their layers |
+| `deployments.operation` | operate | `id`, `node`, `operation`, `args`, `idempotencyKey` | the Operation record |
+| `deployments.watchOperation` | read | `id`, `operation`, `timeoutNs` (≤ 30 s) | the Operation record (`504` while it runs) |
+| `runs.start` | operate | `plan`, `revision`, `profile`, `runConfig` (a name or a run config document) | `{id}` |
+| `runs.cancel` | operate | `id` | `{}` |
+| `runs.stopPhase` | operate | `id`, `timeoutNs` | `{}` |
+| `runs.list` | read | — | runs |
+| `runs.get` | read | `id` | `{id, plan, planRevision, outcome, currentPhase, done, status}` |
+| `runs.wait` | read | `id`, `timeoutNs` (≤ 30 s) | `{runId, outcome, status, phases}` (`504` while it runs) |
+| `recording.start` | debug | `directory` (service: a name under `<data-dir>/recordings`), `level` (`header`, `metadata`, `payload`) | `{}` |
+| `recording.stop` | debug | — | the recording's final state |
+| `recording.status` | read | — | `{active, directory, packetsRecorded, ...}` |
+| `diagnostics.export` | debug | `includeDocuments`, `includeLogs` | the diagnostic bundle |
+| `tokens.list` | admin | — | `[{name, role}]` |
+| `tokens.create` | admin | `name`, `role` | `{name, role, token}` (the token is shown once) |
+| `tokens.revoke` | admin | `name` | `{}` |
+| `audit.list` | admin | `after`, `limit` | audit records |
+
+Notes:
+
+- Publishing loads the draft through the builders and stores its canonical form; a Run
+  Plan's graph references (`{"file": "x.json"}`) resolve to the current revision of graph
+  `x` and are stored inline, so a published revision never changes.
+- A deployment instantiates a published graph (Configure → Prepare → InitializeState →
+  Warmup) with the deployment profile's and run config's parameter layers; its runs get the
+  run config's `Main` input packets. Graph outputs are counted (`outputs`), not collected.
+  A deployment document's `executionDomains` are not applied there: the engine's domains are
+  fixed when the service starts (`--profile`).
+- A recording covers the deployments and Runs created after `recording.start`.
+- Config transactions use optimistic concurrency: read `progress.configEpoch` from
+  `deployments.get`, then commit with `expectedEpoch`; a stale epoch is `409 EpochConflict`.
+
+## Events
+
+`GET /v1/events` streams the engine's event stream (`include/flowengine/event.h`):
+
+```
+retry: 3000
+
+id: 42
+event: RunStateChanged
+data: {"sequence":42,"kind":"RunStateChanged","severity":"INFO","runId":7,"runState":"Running",...}
+
+event: gap
+data: {"sequence":0,"kind":"Gap","dropped":12,...}
+
+: keepalive
+```
+
+- `id` is the event sequence: engine-wide, increasing. `event` is the event kind
+  (`RunStateChanged`, `RunPlan`, `Alert`, `ConfigCommitted`, `ConfigRejected`,
+  `Operation`, `CpuDegraded`, `Checkpoint`, `DiskPressure`, `Recording`, `PluginProcess`).
+- `?kinds=RunStateChanged,Operation` filters by kind.
+- `?after=<sequence>` or the `Last-Event-ID` header first replays the retained events after
+  that sequence (the engine keeps the last 256 events other than Alerts), then continues
+  live. Without either, the stream starts live.
+- `event: gap` (no `id`) marks lost events: the client's queue overflowed (1024 events) or the
+  replay reached past the retained history. `dropped` is how many.
+- A comment line is sent after 15 s without events; a client that sees nothing for longer
+  should reconnect.
+- Strings in events (messages, errors) are redacted like the diagnostic bundle.
+- A stream ends when its token is revoked.
+
+### Resynchronization after a reconnect (FR-WEB-071)
+
+1. `POST /v1/snapshot` → state plus `eventSequence`.
+2. `GET /v1/events?after=<eventSequence>` (or `Last-Event-ID`) → every event after the
+   snapshot, then live events.
+3. Apply events in sequence order and ignore sequences already applied: the snapshot is
+   taken after `eventSequence` was read, so it may already reflect some of the replayed
+   events (delivery is at-least-once, never with a silent hole).
+4. On `event: gap`, or when the connection drops, go back to 1.
+
+`events.list` is the same as a long poll (`after`, `limit`, `timeoutNs`) for clients without
+streaming.
+
+## Audit log
+
+`audit.jsonl` (`ControlOptions::audit_log`) gets one JSON object per line, flushed per
+record; sequences continue across restarts (a line cut short by a crash is closed and
+skipped):
+
+```json
+{"sequence":17,"wallTimeNs":1791775091694506000,"class":"Config","action":"deployments.config",
+ "principal":"alice","role":"configure","target":"deployment 3","outcome":"Ok",
+ "detail":"set source.gain=2.5; boundary NextPacket; expected epoch 1; committed epoch 2"}
+```
+
+| Class | Recorded for |
+|---|---|
+| `Publish` | `documents.put`, `documents.publish`, `deployments.create`, `deployments.delete` |
+| `Rollback` | `documents.rollback` |
+| `RunStart` | `deployments.start`, `deployments.resume`, `runs.start` |
+| `RunStop` | `deployments.pause`, `deployments.drain`, `deployments.stop`, `runs.cancel`, `runs.stopPhase` |
+| `Config` | `deployments.config` |
+| `Operation` | `deployments.operation` |
+| `Debug` | `recording.start`, `recording.stop` |
+| `Export` | `diagnostics.export` |
+| `Permission` | `tokens.create`, `tokens.revoke` |
+| `Access` | calls refused for lack of permission, failed authentications |
+
+Successful and failed attempts are both recorded (`outcome` is the status code). Details
+show parameter values the way `param_value_to_string` does (SecretRefs by name) and are
+redacted. Engine-level audit trails stay where they are: the Run Plan phase audit
+(`RunEvent`) and the Operation audit (`operation_audit()`, `deployments.operation` results).
+
+## Diagnostic bundle
+
+`diagnostics.export` (CLI: `flowengine control diagnostics.export > bundle.json`) returns one
+JSON document:
+
+| Member | Contents |
+|---|---|
+| `kind` | `"flowengine.diagnostics"` |
+| `version` | API version, document schema version, compiler |
+| `system` | OS, architecture, hardware concurrency, capabilities, CPU topology summary |
+| `config` | execution domains (with CPU placement) and every document with its current revision |
+| `deployments` | each deployment's status, node metrics and edge metrics (topology) |
+| `runs`, `recording` | Run Plan runs and the recording state |
+| `logs`, `events` | the last 1000 log records and the retained events (`includeLogs`) |
+| `redaction` | the policy applied |
+
+Redaction (FR-SEC-004): documents hold only SecretRefs; every value the secret resolver
+returned and every token are replaced by `[REDACTED]` wherever they appear (log messages,
+event messages, audit details, any string of the bundle); string members whose name contains
+`token`, `password` or `secret` are replaced as well. Log records are redacted before they
+reach the configured log sink. Values shorter than four characters are not treated as
+secrets (they would mangle unrelated text).
+
+## CLI
+
+```bash
+flowengine control commands                         # the command table
+flowengine control documents.list --repo ./repo     # one command; --repo keeps documents
+flowengine control documents.put --repo ./repo \
+    --args '{"kind": "graph", "name": "g", "document": {...}}'
+flowengine control --script steps.json              # a session in one process
+```
+
+A script is `[{"command": ..., "args": {...}, "as": "<role>", "expect": "<code>"}]`; an
+argument `"$<n>.<member>"` takes a member of step `n`'s result (`"$3.id"`). The CLI exits 1
+when a step's outcome differs from `expect` (default `Ok`). `tests/cli/control_script.json`
+calls every command. `flowengine run <plan.json>` publishes the plan and runs it through the
+same Control API.
+
+## Limitations
+
+- One request per connection (no keep-alive), no CORS, no TLS (gateway), no WebSocket.
+- Tokens are stored in the token file in plain text, readable by the owner only; there is
+  no enterprise identity integration yet (FR-SEC-001, milestone C/D).
+- Recordings store the engine's event timeline as published; nodes must not log secrets
+  (the control plane redacts what it forwards, not what a recorder writes).
+- Windows sockets (`src/platform/socket_windows.cpp`) are built by the Windows CI job only.
+- Failed authentications are audited without a rate limit; the audit log grows with them.
+- Repository and token files are replaced by rename without fsync: readers never see half a
+  file, but a power loss right after a write can lose that write.

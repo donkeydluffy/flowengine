@@ -26,6 +26,13 @@ Milestone A (this release) covers:
 - the optional `fe_recording` module: recordings ([docs/recording-format.md](docs/recording-format.md))
   and their replay into a graph with playback control, time modes, mid-graph injection,
   side-effect isolation and version comparison ([docs/replay.md](docs/replay.md));
+- the Control API (`fe_control`, `include/flowengine/control/`): document repository with
+  publish and rollback, deployments with run control, config transactions, Operations, Run
+  Plan runs, recording control, events, role-based permissions, an audit log and redacted
+  diagnostic bundles, used by the CLI (`flowengine control`, `flowengine run`);
+- the optional `fe_service` module and `flowengine-service`: the Control API over a
+  self-written HTTP/1.1 + Server-Sent Events endpoint with token authentication, loopback by
+  default ([docs/control-api.md](docs/control-api.md));
 - the Node Test Harness (`node_test_harness.h`) for testing one node type in isolation.
 - `flowengine-soak` and `flowengine-bench`: long-run stability (no sustained RSS / handle /
   thread growth) and the reference throughput graph ([docs/benchmarking.md](docs/benchmarking.md)).
@@ -45,6 +52,8 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 | `src/` | `fe_core` implementation; `src/text/` is `fe_text`, `src/plugin/` is `fe_plugins`, `src/process_plugin/` is `fe_process_plugins`, `src/reference/` the reference nodes |
 | `tools/cli/` | the `flowengine` command-line tool |
 | `tools/plugin_host/` | `flowengine-plugin-host`, the process that runs a process plugin |
+| `include/flowengine/control/`, `src/control/` | `fe_control`: the in-process Control API and its JSON commands |
+| `include/flowengine/service/`, `src/service/`, `tools/service/` | `fe_service` and `flowengine-service`: HTTP/1.1 + SSE transport of the Control API |
 | `examples/basic_graph/` | per-platform minimal example (C++) and its JSON documents |
 | `examples/plugin/` | example dynamic plugin and a run plan that uses it |
 | `tests/` | doctest unit tests and CLI tests |
@@ -61,6 +70,7 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 | `FE_WITH_PLUGINS` | ON on Windows, macOS, Linux; OFF on Android, iOS | optional `fe_plugins` module (dynamic library plugins); `fe_core` never depends on it |
 | `FE_WITH_PROCESS_PLUGINS` | as `FE_WITH_PLUGINS` (needs it) | optional `fe_process_plugins` module and `flowengine-plugin-host` (process plugins); `fe_core` never depends on it |
 | `FE_WITH_RECORDING` | ON | optional `fe_recording` module (recorder, reader, replay) and the CLI's `run --record`, `recording` and `replay`; `fe_core` never depends on it |
+| `FE_WITH_SERVICE` | ON on Windows, macOS, Linux (needs `FE_WITH_TEXT`); OFF on Android, iOS | optional `fe_service` module and `flowengine-service` ([docs/control-api.md](docs/control-api.md)); `fe_control` is built with it or the CLI; `fe_core` depends on neither |
 | `FE_BUILD_TOOLS` | ON when top level on Windows, macOS, Linux; OFF on Android, iOS | `flowengine-soak` and `flowengine-bench` (long-run stability and reference throughput, [docs/benchmarking.md](docs/benchmarking.md)); need only `fe_core` |
 | `FE_SANITIZE` | empty | `address`, `undefined` or `thread` for all targets |
 | `FE_DEBUG_BUFFER_TRACKING` | OFF | buffer allocation/reference tracking and leak reports |

@@ -314,6 +314,11 @@ void EventBus::publish(Event event) {
   }
 }
 
+std::uint64_t EventBus::last_sequence() const {
+  const std::scoped_lock lock(mutex_);
+  return next_sequence_ - 1;
+}
+
 Result<std::shared_ptr<EventSubscriber>> EventBus::subscribe(SubscribeOptions options) {
   FE_RETURN_IF_ERROR(check_options(options));
   const bool replay = options.replay;

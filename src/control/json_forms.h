@@ -1,0 +1,38 @@
+// JSON forms of Control API results, shared by the commands (commands.cpp) and the
+// diagnostic bundle (diagnostics.cpp). Member names are the C++ member names in
+// lowerCamelCase, enumerations their C++ enumerator names, as in documents.
+#pragma once
+
+#include <string_view>
+
+#include "flowengine/config.h"
+#include "flowengine/control/control.h"
+#include "flowengine/engine.h"
+#include "flowengine/operation.h"
+#include "flowengine/run_plan.h"
+#include "flowengine/text/json.h"
+
+namespace fe::control::detail {
+
+text::JsonValue string_json(std::string_view text);
+text::JsonValue capabilities_json(const EngineCapabilities& capabilities);
+text::JsonValue domain_metrics_json(const DomainMetrics& domain);
+text::JsonValue node_metrics_json(const NodeMetrics& node);
+text::JsonValue edge_metrics_json(const EdgeMetrics& edge);
+text::JsonValue progress_json(const RunProgress& progress);
+text::JsonValue deployment_json(const DeploymentInfo& info);
+text::JsonValue plan_run_json(const PlanRunInfo& info);
+text::JsonValue plan_run_result_json(const PlanRunResult& result);
+text::JsonValue recording_json(const RecordingInfo& info);
+text::JsonValue document_info_json(const DocumentInfo& info);
+text::JsonValue operation_record_json(const OperationRecord& record);
+text::JsonValue config_commit_json(const ConfigCommit& commit);
+text::JsonValue provenance_json(const ParamProvenance& provenance);
+text::JsonValue param_set_json(const ParamSet& params);
+
+// `value` with every string (keys included) passed through `plane.redact()`, and the
+// values of members whose key names a credential ("token", "password", "secret", "key";
+// any case) replaced unless they are SecretRef objects.
+text::JsonValue redact_json(const ControlPlane& plane, const text::JsonValue& value);
+
+}  // namespace fe::control::detail

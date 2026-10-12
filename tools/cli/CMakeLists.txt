@@ -1,8 +1,8 @@
-# flowengine CLI (FE_BUILD_CLI): validate / report / diff / run (and recording with
-# fe_recording), with the reference nodes.
+# flowengine CLI (FE_BUILD_CLI): validate / report / diff, run and control through the
+# Control API (fe_control), recording with fe_recording, with the reference nodes.
 add_executable(fe_cli main.cpp)
 set_target_properties(fe_cli PROPERTIES OUTPUT_NAME flowengine)
-target_link_libraries(fe_cli PRIVATE fe_text fe_reference_nodes)
+target_link_libraries(fe_cli PRIVATE fe_control fe_reference_nodes)
 fe_set_warnings(fe_cli)
 # fe_process_plugins links fe_plugins itself.
 if(TARGET fe_process_plugins)

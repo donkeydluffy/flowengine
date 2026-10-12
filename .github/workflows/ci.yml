@@ -198,7 +198,7 @@ jobs:
         run: >
           cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON
           -DFE_WITH_TEXT=OFF -DFE_WITH_RECORDING=OFF -DFE_BUILD_CLI=OFF -DFE_WITH_PLUGINS=OFF
-          -DFE_WITH_PROCESS_PLUGINS=OFF
+          -DFE_WITH_PROCESS_PLUGINS=OFF -DFE_WITH_SERVICE=OFF
           -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
       - name: Build
         run: cmake --build build
@@ -212,6 +212,8 @@ jobs:
           test ! -e build/libfe_recording.a
           test ! -e build/libfe_plugins.a
           test ! -e build/libfe_process_plugins.a
+          test ! -e build/libfe_control.a
+          test ! -e build/libfe_service.a
 
   windows:
     name: windows (MSVC)
