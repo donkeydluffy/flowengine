@@ -17,6 +17,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "flowengine/buffer.h"
 #include "flowengine/hooks.h"
@@ -42,6 +43,8 @@ constexpr std::int64_t kAttachTimeoutNs = 10'000'000'000;
 // Plugin code must return this long after its session ended.
 constexpr std::int64_t kStuckTimeoutNs = 10'000'000'000;
 constexpr std::size_t kHandshakeChunk = std::size_t{1} << 16U;
+// Connections whose Hello is awaited at once; more are closed at once.
+constexpr std::size_t kMaxPendingHellos = 16;
 
 struct Arguments {
   std::string listen;
@@ -130,20 +133,41 @@ class Server {
   Server& operator=(const Server&) = delete;
   Server(Server&&) = delete;
   Server& operator=(Server&&) = delete;
-  ~Server() { reap(true); }
+  ~Server() {
+    join_hellos(true);
+    const std::scoped_lock lock(mutex_);
+    reap(true);
+  }
 
   int run();
 
  private:
-  // Reads the Hello of an accepted connection and acts on it.
+  // A connection whose Hello is read on its own thread, so a silent one never delays others
+  // (a session's data connection above all).
+  struct PendingHello {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+  };
+
+  // Reads the Hello of an accepted connection (on its thread) and acts on it.
   void handle(platform::TcpStream stream);
-  // Joins a session that ended (or, with `all`, ends and joins the current one).
+  // With mutex_ held: starts a session, attaches a data connection or refuses.
+  void dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& hello,
+                const std::string& peer);
+  // Joins the Hello threads that finished (or, with `all`, every one).
+  void join_hellos(bool all) noexcept;
+  // With mutex_ held: joins a session that ended (or, with `all`, ends and joins the current
+  // one).
   void reap(bool all) noexcept;
   bool busy() const noexcept { return session_ != nullptr && !session_done_.load(); }
   static void refuse(pp::Channel& channel, const Status& why);
 
   const Arguments arguments_;
   BufferPool pool_;
+  // Only the accept thread touches it.
+  std::vector<PendingHello> hellos_;
+  // Guards the session fields below.
+  std::mutex mutex_;
   std::unique_ptr<pp::RemoteSession> session_;
   std::uint64_t session_token_ = 0;
   std::string session_peer_;
@@ -184,13 +208,27 @@ int Server::run() {
   std::fputs((std::string(pp::g_host_program) + ": listening on " + bound + "\n").c_str(), stdout);
   std::fflush(stdout);
   for (;;) {
-    reap(false);
-    if (arguments_.max_sessions != 0 && sessions_ended_ >= arguments_.max_sessions) {
-      return pp::kExitShutdown;
+    join_hellos(false);
+    {
+      const std::scoped_lock lock(mutex_);
+      reap(false);
+      if (arguments_.max_sessions != 0 && sessions_ended_ >= arguments_.max_sessions) {
+        return pp::kExitShutdown;
+      }
     }
     Result<platform::TcpStream> accepted = listener->accept(kAcceptSliceNs);
     if (accepted.ok()) {
-      handle(std::move(accepted).value());
+      if (hellos_.size() >= kMaxPendingHellos) {
+        pp::say("closed a connection from " + accepted->peer() + ": too many pending handshakes");
+        continue;
+      }
+      auto done = std::make_shared<std::atomic<bool>>(false);
+      // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates.
+      std::thread thread([this, done, stream = std::move(accepted).value()]() mutable {
+        handle(std::move(stream));
+        done->store(true);
+      });
+      hellos_.push_back(PendingHello{std::move(thread), std::move(done)});
     } else if (accepted.status().code() != StatusCode::DeadlineExceeded) {
       pp::say("accept failed: " + accepted.status().to_string());
     }
@@ -247,6 +285,12 @@ void Server::handle(platform::TcpStream stream) {
                                                std::to_string(hello.max_version)));
     return;
   }
+  const std::scoped_lock lock(mutex_);
+  dispatch(channel, hello, peer);
+}
+
+void Server::dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& hello,
+                      const std::string& peer) {
   if (hello.channel == pp::ChannelRole::Data) {
     Status attached = busy() && hello.session == session_token_
                           ? session_->attach(channel, hello)
@@ -281,6 +325,17 @@ void Server::handle(platform::TcpStream stream) {
     pp::say("session from " + peer + " ended: " + ending(code));
     session_done_.store(true);
   });
+}
+
+void Server::join_hellos(bool all) noexcept {
+  for (auto it = hellos_.begin(); it != hellos_.end();) {
+    if (all || it->done->load()) {
+      it->thread.join();
+      it = hellos_.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 void Server::reap(bool all) noexcept {

@@ -98,12 +98,17 @@ sends or receives counts as one copy with `CopyReason::Ipc` (`copy_stats`).
 | inputs in flight per session | `max_inflight_bytes` | an activation waits until the session has room (one larger activation passes alone); `RemotePeerInfo::peak_inflight_bytes` reports the most it held |
 | connecting | `connect_timeout_ns` | `DeadlineExceeded` |
 | handshake | `handshake_timeout_ns` | `DeadlineExceeded` |
-| each call | `call_timeout_ns` (0 = none) | the node is cancelled and the call fails with `DeadlineExceeded` |
+| each call | `call_timeout_ns` (0 = none) | the call fails with `DeadlineExceeded`; the node is cancelled until the next run starts (parameter validation just fails) |
 | heartbeats | `heartbeat_interval_ns`, `heartbeat_timeout_ns` | both sides ping on both connections; silence on either one ends the session (`DeadlineExceeded`) |
 
 If a cancelled call (a run cancel, an activation or lifecycle timeout, or a call timeout) has
 not returned `heartbeat_timeout_ns` later, the engine ends the session. A remote host therefore
 cannot hold a run.
+
+Heartbeats are frames, so a peer is heard only between frames, and the engine also ends a
+session whose frame write has not finished within `heartbeat_timeout_ns`. Over a slow link,
+choose `max_message_bytes` and `heartbeat_timeout_ns` so that the largest message crosses the
+link within the timeout. The defaults (64 MiB, 5 s) need about 13 MB/s.
 
 When a session ends, the activation in flight and every later call of its nodes fail with the
 reason. This is the `FailRun` policy of process plugins. The reason is `Unavailable` for a

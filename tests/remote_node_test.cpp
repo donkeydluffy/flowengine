@@ -33,6 +33,7 @@
 #include "internal/clock.h"
 #include "internal/engine_access.h"
 #include "platform/process.h"
+#include "platform/socket.h"
 #include "stream_support.h"
 #include "test_support.h"
 
@@ -415,6 +416,21 @@ TEST_CASE("A peer that stops answering misses its heartbeats") {
   REQUIRE(kill(static_cast<pid_t>(host.pid()), SIGCONT) == 0);
 }
 #endif
+
+TEST_CASE("A connection that never says Hello does not delay a session") {
+  RemoteHost host;
+  const std::size_t colon = host.endpoint().rfind(':');
+  const auto port = static_cast<std::uint16_t>(std::stoi(host.endpoint().substr(colon + 1)));
+  // Silent for longer than the engine's handshake timeout below.
+  auto silent = platform::TcpStream::connect("127.0.0.1", port, 5 * kSecond);
+  REQUIRE(silent.ok());
+  fe::RemoteNodeOptions options = remote_options();
+  options.handshake_timeout_ns = 3 * kSecond;
+  const auto before = std::chrono::steady_clock::now();
+  RemotePeer peer(host, options);
+  CHECK(peer.info.connected);
+  CHECK(std::chrono::steady_clock::now() - before < std::chrono::seconds(3));
+}
 
 TEST_CASE("Endpoints outside the loopback interface need trusted_network") {
   fe::NodeRegistry registry;

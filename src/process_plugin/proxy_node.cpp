@@ -491,16 +491,36 @@ class ProxyNode final : public Node {
     static_cast<void>(connection.send(cancel));
   }
 
-  // A call without its Reply after the plugin's call timeout (remote nodes): the node is
-  // cancelled like on_cancel(), so overdue() ends the session when the host does not answer
-  // within the grace either. Sets `expired` once the call timed out.
-  void time_out(Connection& connection, std::int64_t started, bool& expired) {
+  // The call timeout of one call (remote nodes).
+  struct CallClock {
+    std::int64_t started = 0;
+    bool expired = false;
+    // The cancel time the timeout set (0 when the node was cancelled already).
+    std::int64_t stamp = 0;
+  };
+
+  // A call without its Reply after the plugin's call timeout: the node is cancelled like
+  // on_cancel() (until the next run starts), so overdue() ends the session when the host does
+  // not answer within the grace either.
+  void time_out(Connection& connection, CallClock& clock) {
     const std::int64_t limit = plugin_->remote().call_timeout_ns;
-    if (!expired && limit > 0 && detail::monotonic_ns() - started > limit) {
-      expired = true;
+    if (!clock.expired && limit > 0 && detail::monotonic_ns() - clock.started > limit) {
+      clock.expired = true;
       std::int64_t expected = 0;
-      cancelled_at_.compare_exchange_strong(expected, detail::monotonic_ns());
+      const std::int64_t now = detail::monotonic_ns();
+      if (cancelled_at_.compare_exchange_strong(expected, now)) {
+        clock.stamp = now;
+      }
       send_cancel(connection);
+    }
+  }
+
+  // The timed-out call answered within the grace: its cancel is done, so overdue() must not
+  // hold it against later calls of the node.
+  void settle_timeout(std::int64_t stamp) {
+    if (stamp != 0) {
+      std::int64_t expected = stamp;
+      cancelled_at_.compare_exchange_strong(expected, 0);
     }
   }
 
@@ -556,8 +576,8 @@ class ProxyNode final : public Node {
     }
     const std::shared_ptr<PendingCall>& pending = *begun;
     const std::uint64_t id = request.call;
-    const std::int64_t started = detail::monotonic_ns();
-    bool expired = false;
+    CallClock clock;
+    clock.started = detail::monotonic_ns();
     Status emit_error;
     for (;;) {
       Incoming message;
@@ -566,12 +586,12 @@ class ProxyNode final : public Node {
         while (!pending->ready.wait_for(
             lock, kCancelPoll, [&] { return !pending->inbox.empty() || pending->ended; })) {
           lock.unlock();
-          time_out(connection, started, expired);
+          time_out(connection, clock);
           overdue(connection);
           lock.lock();
         }
         if (pending->inbox.empty()) {
-          return lost_answer(connection, request, expired);
+          return lost_answer(connection, request, clock.expired);
         }
         message = std::move(pending->inbox.front());
         pending->inbox.pop_front();
@@ -584,7 +604,8 @@ class ProxyNode final : public Node {
         if (!get_status(in, status)) {
           return broken(connection, "malformed Reply");
         }
-        if (expired) {
+        if (clock.expired) {
+          settle_timeout(clock.stamp);
           answer.status = expired_status(request);
         } else {
           answer.status = status.ok() ? emit_error : status;
@@ -597,6 +618,10 @@ class ProxyNode final : public Node {
       if (problem != nullptr) {
         return broken(connection, problem);
       }
+      // Checked after every frame too, not only after a quiet poll: a host that keeps sending
+      // cannot hold an overdue call.
+      time_out(connection, clock);
+      overdue(connection);
     }
   }
 
@@ -685,11 +710,23 @@ Status validate_remote(Plugin& plugin, const std::string& type_id, const ParamSe
   FE_RETURN_IF_ERROR(connection->check_size(request));
   FE_ASSIGN_OR_RETURN(const std::shared_ptr<PendingCall> pending,
                       connection->begin(request, false));
+  const std::int64_t limit = plugin.remote().call_timeout_ns;
+  const std::int64_t deadline =
+      limit > 0 ? detail::saturating_add(detail::monotonic_ns(), limit) : 0;
   for (;;) {
     Incoming message;
     {
       std::unique_lock lock(pending->mutex);
-      pending->ready.wait(lock, [&] { return !pending->inbox.empty() || pending->ended; });
+      while (!pending->ready.wait_for(lock, kCancelPoll,
+                                      [&] { return !pending->inbox.empty() || pending->ended; })) {
+        if (deadline != 0 && detail::monotonic_ns() > deadline) {
+          // The call stays registered: its late Reply is dropped with it when the session ends.
+          return {StatusCode::DeadlineExceeded,
+                  "parameter validation of '" + type_id + "' did not complete within the " +
+                      std::to_string(limit / 1'000'000) + " ms call timeout of " + plugin.noun() +
+                      " '" + plugin.library() + "'"};
+        }
+      }
       if (pending->inbox.empty()) {
         return connection->failure();
       }

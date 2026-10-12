@@ -1109,6 +1109,11 @@ int Host::run_session(std::unique_ptr<Channel> control, const Hello& hello) {
     pool_ = std::move(pool).value();
     reply.status = handshake(hello, reply);
   }
+  if (reply.status.ok()) {
+    // Before the reply goes out: the engine may open its data connection at once.
+    replied_at_ns_ = detail::monotonic_ns();
+    serving_.store(true);
+  }
   const Status sent = answer(*channel_, reply);
   if (!reply.status.ok() || !sent.ok()) {
     say("refused a session: " + (reply.status.ok() ? sent : reply.status).to_string());
@@ -1116,8 +1121,6 @@ int Host::run_session(std::unique_ptr<Channel> control, const Hello& hello) {
     stop_workers();
     return kExitHandshake;
   }
-  replied_at_ns_ = detail::monotonic_ns();
-  serving_.store(true);
   last_heard_ns_.store(detail::monotonic_ns());
   watching_.store(true);
   watchdog_ = std::thread(&Host::watchdog, this);
