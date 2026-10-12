@@ -323,8 +323,15 @@ PlanRunInfo ControlCore::describe(const PlanRunEntry& entry) {
     Result<PlanRunResult> result = entry.run->wait(0);
     if (result.ok()) {
       info.status = result->status;
+      info.debug_tainted = result->debug_tainted;
     }
   }
+  std::shared_ptr<DebugSession> debug;
+  {
+    const std::scoped_lock lock(entry.debug_mutex);
+    debug = entry.debug;
+  }
+  info.debug_tainted = info.debug_tainted || (debug != nullptr && debug->tainted());
   return info;
 }
 
@@ -886,8 +893,11 @@ Result<std::uint64_t> ControlPlane::start_run(const Principal& caller,
   if (!run.ok()) {
     return fail(run.status());
   }
-  auto entry = std::make_shared<PlanRunEntry>(
-      PlanRunEntry{(*run)->id(), request.plan, revision, *plan, std::move(run).value()});
+  auto entry = std::make_shared<PlanRunEntry>(*plan);
+  entry->id = (*run)->id();
+  entry->plan_name = request.plan;
+  entry->plan_revision = revision;
+  entry->run = std::move(run).value();
   std::vector<std::shared_ptr<PlanRunEntry>> evicted;
   {
     const std::scoped_lock lock(core_->mutex_);

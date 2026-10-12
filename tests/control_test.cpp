@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -17,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/buffer.h"
+#include "flowengine/buffer_view.h"
 #include "flowengine/config.h"
 #include "flowengine/control/commands.h"
 #include "flowengine/engine.h"
@@ -28,6 +31,7 @@
 #include "control/json_forms.h"
 #include "control_support.h"
 #include "doctest/doctest.h"
+#include "test_support.h"
 
 namespace {
 
@@ -174,6 +178,15 @@ TEST_CASE("Every command is allowed or denied per role, and denials are audited"
       {"recording.timeline", Permission::Read},
       {"replay.compare", Permission::Debug},
       {"diagnostics.export", Permission::Debug},
+      {"debug.open", Permission::Debug},
+      {"debug.close", Permission::Debug},
+      {"debug.status", Permission::Read},
+      {"debug.break", Permission::Debug},
+      {"debug.unbreak", Permission::Debug},
+      {"debug.resume", Permission::Debug},
+      {"debug.step", Permission::Debug},
+      {"debug.inspect", Permission::Debug},
+      {"debug.wait", Permission::Debug},
       {"tokens.list", Permission::Admin},
       {"tokens.create", Permission::Admin},
       {"tokens.revoke", Permission::Admin},
@@ -1190,4 +1203,185 @@ TEST_CASE("Document names that differ only in case are refused") {
   upper.replace(upper.find("\"scan\""), 6, "\"Scan\"");
   CHECK(plane->put_draft(kAdmin, DocumentKind::Graph, "Scan", upper).code() ==
         fe::StatusCode::AlreadyExists);
+}
+
+namespace {
+
+// "c.leak": forwards its input with the device secret in metadata "note" and in the bytes of
+// a payload, as a careless node might.
+void register_leak_type(fe::NodeRegistry& registry, const fe::BufferPool& pool) {
+  fe_test::NodeHooks hooks;
+  hooks.process = [pool](fe::ProcessContext& ctx) {
+    fe::Packet packet = *ctx.input(0);
+    REQUIRE(
+        packet.metadata().set_string("note", std::string("key ") + fe_test::kDeviceSecret).ok());
+    fe::Result<fe::WritableLease> lease = pool.acquire(64);
+    REQUIRE(lease.ok());
+    const std::string bytes = std::string("<<") + fe_test::kDeviceSecret + ">>";
+    std::memcpy(lease->data(), bytes.data(), bytes.size());
+    REQUIRE(
+        packet
+            .add_payload(
+                fe::BufferView::create(std::move(lease).value().publish(), 0, bytes.size()).value())
+            .ok());
+    const fe::Status status = ctx.emit(0, std::move(packet));
+    return status.code() == fe::StatusCode::Cancelled ? fe::Status() : status;
+  };
+  fe_test::add_type(registry, fe_test::describe("c.leak", {"in"}, {"out"}), hooks);
+}
+
+constexpr const char* kLeakGraph = R"({
+  "schemaVersion": 1, "kind": "flowengine.graph", "name": "leaky",
+  "nodes": [ {"id": "source", "type": "c.source"}, {"id": "leak", "type": "c.leak"},
+             {"id": "sink", "type": "c.sink"} ],
+  "edges": [ {"from": "source.out", "to": "leak.in"}, {"from": "leak.out", "to": "sink.in"} ]
+})";
+
+std::string hex_of(const std::string& text) {
+  constexpr std::string_view kDigits = "0123456789abcdef";
+  std::string out;
+  for (const char c : text) {
+    const auto byte = static_cast<unsigned char>(c);
+    out.push_back(kDigits[byte >> 4U]);
+    out.push_back(kDigits[byte & 0x0FU]);
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_CASE("Debug sessions over the Control API: break, wait, inspect redacted, resume, audit") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  const fe::BufferPool pool = fe_test::make_pool(64, 64);
+  register_leak_type(registry, pool);
+  TempDir dir("fe-control-debug");
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.audit_log = dir.file("audit.jsonl");
+  auto plane = fe_test::make_control(std::move(options));
+  REQUIRE(plane->put_draft(kAdmin, DocumentKind::Graph, "leaky", kLeakGraph).ok());
+  REQUIRE(plane->publish(kAdmin, DocumentKind::Graph, "leaky").ok());
+  const std::uint64_t id =
+      id_of(call(*plane, kAdmin, "deployments.create", R"({"graph": "leaky"})"));
+  const std::string target = R"({"deployment": )" + std::to_string(id);
+  const fe::control::Principal debugger = fe_test::as(Role::Debug);
+
+  const JsonValue opened = call(*plane, debugger, "debug.open", target + "}");
+  CHECK(opened.find("open")->as_bool());
+  CHECK(opened.find("intrusive")->as_bool());
+  const std::uint64_t breakpoint = id_of(
+      call(*plane, debugger, "debug.break",
+           target + R"(, "kind": "BeforeActivation", "node": "sink", "condition": "frame >= 3"})"));
+  call(*plane, kAdmin, "deployments.start", R"({"id": )" + std::to_string(id) + "}");
+  const JsonValue waited =
+      call(*plane, debugger, "debug.wait", target + R"(, "timeoutNs": 30000000000})");
+  const JsonValue* stop = waited.find("stop");
+  REQUIRE(stop != nullptr);
+  REQUIRE(stop->is_object());
+  CHECK(stop->find("node")->as_string() == "sink");
+  CHECK(stop->find("point")->as_string() == "BeforeActivation");
+  CHECK(stop->find("breakpoint")->as_uint() == breakpoint);
+  CHECK(stop->find("packet")->find("frame")->as_uint() == 3);
+  const std::uint64_t stop_id = stop->find("id")->as_uint();
+
+  const JsonValue inspection =
+      call(*plane, debugger, "debug.inspect",
+           target + R"(, "stop": )" + std::to_string(stop_id) + R"(, "maxBytes": 64})");
+  const std::string text = fe::text::write_json(inspection);
+  CHECK(text.find(fe_test::kDeviceSecret) == std::string::npos);
+  CHECK(text.find(hex_of(fe_test::kDeviceSecret)) == std::string::npos);
+  const JsonValue& view = inspection.find("bundle")->items().at(0).items().at(0);
+  CHECK(view.find("frame")->as_uint() == 3);
+  CHECK(view.find("metadata")->find("note")->as_string().find("[REDACTED]") != std::string::npos);
+  const JsonValue& payload = view.find("payloads")->items().at(0);
+  CHECK(payload.find("readable")->as_bool());
+  CHECK(payload.find("hex")->as_string().rfind(hex_of("<<"), 0) == 0);  // the rest is redacted
+
+  const JsonValue deployment =
+      call(*plane, kAdmin, "deployments.get", R"({"id": )" + std::to_string(id) + "}");
+  CHECK(deployment.find("progress")->find("debugTainted")->as_bool());
+  CHECK(deployment.find("progress")->find("debugStops")->as_uint() == 1);
+  const JsonValue events =
+      call(*plane, kAdmin, "events.list", R"({"kinds": ["Debug"], "limit": 100})");
+  bool stopped = false;
+  bool tainted = false;
+  for (const JsonValue& event : events.find("events")->items()) {
+    const std::string action = event.find("debug")->find("action")->as_string();
+    stopped = stopped || action == "Stopped";
+    tainted = tainted || action == "Tainted";
+  }
+  CHECK(stopped);
+  CHECK(tainted);
+
+  call(*plane, debugger, "debug.unbreak",
+       target + R"(, "id": )" + std::to_string(breakpoint) + "}");
+  call(*plane, debugger, "debug.resume", target + R"(, "stop": )" + std::to_string(stop_id) + "}");
+  const JsonValue status = call(*plane, fe_test::as(Role::ReadOnly), "debug.status", target + "}");
+  CHECK(status.find("stops")->size() == 0);
+  CHECK(status.find("tainted")->as_bool());
+  call(*plane, debugger, "debug.close", target + "}");
+  CHECK_FALSE(call(*plane, debugger, "debug.status", target + "}").find("open")->as_bool());
+  call(*plane, kAdmin, "deployments.stop", R"({"id": )" + std::to_string(id) + "}");
+  wait_state(*plane, id, fe::RunState::Completed);
+
+  std::set<std::string> audited;
+  for (const JsonValue& line : read_lines(dir.file("audit.jsonl"))) {
+    if (line.find("class")->as_string() == "Debug") {
+      audited.insert(line.find("action")->as_string());
+      CHECK(line.find("principal")->as_string() == "debug");
+    }
+  }
+  CHECK(audited == std::set<std::string>{"debug.open", "debug.break", "debug.inspect",
+                                         "debug.unbreak", "debug.resume", "debug.close"});
+}
+
+TEST_CASE("Safe mode refuses intrusive debug calls with a clear status; refusals are audited") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  TempDir dir("fe-control-safe");
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.audit_log = dir.file("audit.jsonl");
+  options.engine.debug.safe_mode = true;
+  auto plane = fe_test::make_control(std::move(options));
+  fe_test::publish_control_documents(*plane);
+  const std::uint64_t id =
+      id_of(call(*plane, kAdmin, "deployments.create", R"({"graph": "scan"})"));
+  const std::string target = R"({"deployment": )" + std::to_string(id);
+  const fe::control::Principal debugger = fe_test::as(Role::Debug);
+
+  for (const Role role : {Role::ReadOnly, Role::Operate, Role::Configure, Role::Publish}) {
+    CHECK(fe::control::dispatch(*plane, fe_test::as(role), "debug.open", parse(target + "}"))
+              .status()
+              .code() == fe::StatusCode::PermissionDenied);
+  }
+  const JsonValue opened = call(*plane, debugger, "debug.open", target + "}");
+  CHECK_FALSE(opened.find("intrusive")->as_bool());
+  const fe::Result<JsonValue> refused =
+      fe::control::dispatch(*plane, debugger, "debug.break",
+                            parse(target + R"(, "kind": "BeforeActivation", "node": "sink"})"));
+  CHECK(refused.status().code() == fe::StatusCode::FailedPrecondition);
+  CHECK(refused.status().message().find("safe mode") != std::string::npos);
+  CHECK(fe::control::dispatch(*plane, debugger, "debug.step",
+                              parse(target + R"(, "kind": "Packet"})"))
+            .status()
+            .code() == fe::StatusCode::FailedPrecondition);
+  CHECK(fe::control::dispatch(*plane, debugger, "debug.resume", parse(target + "}"))
+            .status()
+            .code() == fe::StatusCode::FailedPrecondition);
+  // Read-only inspection of a live node stays allowed.
+  call(*plane, debugger, "debug.inspect", target + R"(, "node": "sink"})");
+
+  const std::vector<JsonValue> lines = read_lines(dir.file("audit.jsonl"));
+  const auto refusal = std::find_if(lines.begin(), lines.end(), [](const JsonValue& line) {
+    return line.find("action")->as_string() == "debug.break";
+  });
+  REQUIRE(refusal != lines.end());
+  CHECK(refusal->find("class")->as_string() == "Debug");
+  CHECK(refusal->find("outcome")->as_string() == "FailedPrecondition");
+  CHECK(refusal->find("detail")->as_string().find("safe mode") != std::string::npos);
+  const auto denied = std::count_if(lines.begin(), lines.end(), [](const JsonValue& line) {
+    return line.find("class")->as_string() == "Access" &&
+           line.find("action")->as_string() == "debug.open";
+  });
+  CHECK(denied == 4);
 }

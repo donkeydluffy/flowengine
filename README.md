@@ -40,6 +40,10 @@ Milestone A (this release) covers:
 - Web Studio (`web/studio/`), served by `flowengine-service` at `/`: workspace, Run Plan and
   graph editors, Deployment Profile and CPU views, publish-to-start flow, run control and
   on-graph monitoring ([docs/web-studio.md](docs/web-studio.md));
+- debug sessions (`debug.h`) on graph instances and Run Plan Runs: breakpoints (before/after
+  a node's activation, on an edge, conditional, by packet ID, before a phase), stepping by
+  packet, bundle, activation and phase, data inspection, the debug-tainted mark of a run and
+  a production safe mode ([docs/debugging.md](docs/debugging.md));
 - the Node Test Harness (`node_test_harness.h`) for testing one node type in isolation.
 - `flowengine-soak` and `flowengine-bench`: long-run stability (no sustained RSS / handle /
   thread growth) and the reference throughput graph ([docs/benchmarking.md](docs/benchmarking.md)).

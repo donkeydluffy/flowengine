@@ -8,6 +8,7 @@
 #include "flowengine/config.h"
 #include "flowengine/control/control.h"
 #include "flowengine/cpu.h"
+#include "flowengine/debug.h"
 #include "flowengine/engine.h"
 #include "flowengine/node.h"
 #include "flowengine/operation.h"
@@ -34,6 +35,13 @@ text::JsonValue operation_record_json(const OperationRecord& record);
 text::JsonValue config_commit_json(const ConfigCommit& commit);
 text::JsonValue provenance_json(const ParamProvenance& provenance);
 text::JsonValue param_set_json(const ParamSet& params);
+// Debug sessions (docs/control-api.md "Debugging"); payload bytes as lowercase hex.
+text::JsonValue breakpoint_json(const BreakpointInfo& info);
+text::JsonValue debug_stop_json(const DebugStop& stop);
+text::JsonValue debug_session_json(const DebugSessionInfo& info);
+text::JsonValue debug_event_json(const DebugEvent& event);
+text::JsonValue packet_view_json(const PacketView& view);
+text::JsonValue inspection_json(const Inspection& inspection);
 
 // `value` with every string (keys included) passed through `plane.redact()`, and the
 // values of members whose key names a credential ("token", "password", "secret", "apiKey";

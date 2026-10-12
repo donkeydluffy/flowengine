@@ -1381,6 +1381,10 @@ bool DebugSession::tainted() const {
   return core_->tainted();
 }
 
+void DebugSession::close() {
+  core_->close();
+}
+
 // ---- GraphInstance ----
 
 Result<std::unique_ptr<DebugSession>> GraphInstance::open_debug_session() {

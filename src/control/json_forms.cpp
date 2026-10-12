@@ -3,10 +3,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "flowengine/buffer.h"
@@ -14,11 +18,13 @@
 #include "flowengine/control/commands.h"
 #include "flowengine/control/control.h"
 #include "flowengine/cpu.h"
+#include "flowengine/debug.h"
 #include "flowengine/engine.h"
 #include "flowengine/graph.h"
 #include "flowengine/input_group.h"
 #include "flowengine/node.h"
 #include "flowengine/operation.h"
+#include "flowengine/packet.h"
 #include "flowengine/run_plan.h"
 #include "flowengine/text/documents.h"
 #include "flowengine/text/json.h"
@@ -248,6 +254,8 @@ JsonValue progress_json(const RunProgress& progress) {
   out.set("nodes", u64(progress.nodes));
   out.set("fraction", JsonValue::number(progress.fraction));
   out.set("configEpoch", u64(progress.config_epoch));
+  out.set("debugTainted", JsonValue::boolean(progress.debug_tainted));
+  out.set("debugStops", u64(progress.debug_stops));
   return out;
 }
 
@@ -279,6 +287,7 @@ JsonValue plan_run_json(const PlanRunInfo& info) {
                               : JsonValue::null());
   out.set("done", JsonValue::boolean(info.done));
   out.set("status", info.done ? status_to_json(info.status) : JsonValue::null());
+  out.set("debugTainted", JsonValue::boolean(info.debug_tainted));
   return out;
 }
 
@@ -287,6 +296,7 @@ JsonValue plan_run_result_json(const PlanRunResult& result) {
   out.set("runId", u64(result.run_id));
   out.set("outcome", string_json(run_outcome_name(result.outcome)));
   out.set("status", status_to_json(result.status));
+  out.set("debugTainted", JsonValue::boolean(result.debug_tainted));
   JsonValue phases = JsonValue::array();
   for (const PhaseResult& phase : result.phases) {
     JsonValue item = JsonValue::object();
@@ -426,6 +436,205 @@ JsonValue redact_json(const ControlPlane& plane, const JsonValue& value) {
     default:
       return value;
   }
+}
+
+// ---- Debugging ----
+
+namespace {
+
+JsonValue optional_phase(const std::optional<PhaseKind>& phase) {
+  return phase.has_value() ? string_json(phase_kind_name(*phase)) : JsonValue::null();
+}
+
+JsonValue optional_step(const std::optional<StepKind>& step) {
+  return step.has_value() ? string_json(step_kind_name(*step)) : JsonValue::null();
+}
+
+JsonValue header_json(const PacketHeader& header) {
+  JsonValue out = JsonValue::object();
+  out.set("packetId", u64(header.packet_id));
+  out.set("runId", u64(header.run_id));
+  out.set("graphRevision", u64(header.graph_revision));
+  out.set("phaseId", u64(header.phase_id));
+  out.set("configEpoch", u64(header.config_epoch));
+  out.set("membershipEpoch", u64(header.membership_epoch));
+  out.set("streamKey", u64(header.stream_key));
+  out.set("frame", u64(header.sequence));
+  out.set("eventTimeNs", i64(header.event_time_ns));
+  out.set("ingestTimeNs", i64(header.ingest_time_ns));
+  out.set("schemaId", u64(header.schema_id));
+  out.set("schemaVersion", u64(header.schema_version));
+  out.set("flags", u64(static_cast<std::uint32_t>(header.flags)));
+  return out;
+}
+
+JsonValue metadata_json(const MetadataValue& value) {
+  if (const bool* flag = std::get_if<bool>(&value)) {
+    return JsonValue::boolean(*flag);
+  }
+  if (const std::int64_t* number = std::get_if<std::int64_t>(&value)) {
+    return JsonValue::integer(*number);
+  }
+  if (const double* real = std::get_if<double>(&value)) {
+    return std::isfinite(*real) ? JsonValue::number(*real)
+                                : JsonValue::string(std::to_string(*real));
+  }
+  return JsonValue::string(std::get<std::string>(value));
+}
+
+std::string hex(const std::string& bytes) {
+  constexpr std::string_view kDigits = "0123456789abcdef";
+  std::string out;
+  out.reserve(bytes.size() * 2);
+  for (const char c : bytes) {
+    const auto byte = static_cast<unsigned char>(c);
+    out.push_back(kDigits[byte >> 4U]);
+    out.push_back(kDigits[byte & 0x0FU]);
+  }
+  return out;
+}
+
+JsonValue views_json(const std::vector<PacketView>& views) {
+  JsonValue out = JsonValue::array();
+  for (const PacketView& view : views) {
+    out.push_back(packet_view_json(view));
+  }
+  return out;
+}
+
+}  // namespace
+
+JsonValue breakpoint_json(const BreakpointInfo& info) {
+  JsonValue out = JsonValue::object();
+  out.set("id", u64(info.id));
+  out.set("kind", string_json(breakpoint_kind_name(info.spec.kind)));
+  out.set("node", JsonValue::string(info.spec.node));
+  out.set("edge", JsonValue::string(info.spec.edge));
+  out.set("packetId", u64(info.spec.packet_id));
+  out.set("phase", optional_phase(info.spec.phase));
+  out.set("condition", JsonValue::string(info.spec.condition));
+  out.set("hits", u64(info.hits));
+  return out;
+}
+
+JsonValue debug_stop_json(const DebugStop& stop) {
+  JsonValue out = JsonValue::object();
+  out.set("id", u64(stop.id));
+  out.set("point", string_json(stop_point_name(stop.point)));
+  out.set("breakpoint", u64(stop.breakpoint));
+  out.set("step", optional_step(stop.step));
+  out.set("graph", JsonValue::string(stop.graph));
+  out.set("runId", u64(stop.run_id));
+  out.set("planRunId", u64(stop.plan_run_id));
+  out.set("phase", optional_phase(stop.phase));
+  out.set("node", JsonValue::string(stop.node));
+  out.set("edge", JsonValue::string(stop.edge));
+  out.set("packet", stop.packet.has_value() ? header_json(*stop.packet) : JsonValue::null());
+  out.set("timeNs", i64(stop.time_ns));
+  return out;
+}
+
+JsonValue debug_session_json(const DebugSessionInfo& info) {
+  JsonValue out = JsonValue::object();
+  out.set("deployment", u64(info.target.deployment));
+  out.set("run", u64(info.target.run));
+  out.set("open", JsonValue::boolean(info.open));
+  out.set("intrusive", JsonValue::boolean(info.intrusive));
+  out.set("tainted", JsonValue::boolean(info.tainted));
+  JsonValue breakpoints = JsonValue::array();
+  for (const BreakpointInfo& breakpoint : info.breakpoints) {
+    breakpoints.push_back(breakpoint_json(breakpoint));
+  }
+  out.set("breakpoints", std::move(breakpoints));
+  JsonValue stops = JsonValue::array();
+  for (const DebugStop& stop : info.stops) {
+    stops.push_back(debug_stop_json(stop));
+  }
+  out.set("stops", std::move(stops));
+  return out;
+}
+
+JsonValue debug_event_json(const DebugEvent& event) {
+  JsonValue out = JsonValue::object();
+  out.set("action", string_json(debug_action_name(event.action)));
+  out.set("stop", u64(event.stop));
+  out.set("breakpoint", u64(event.breakpoint));
+  out.set("point", string_json(stop_point_name(event.point)));
+  out.set("step", optional_step(event.step));
+  out.set("edge", JsonValue::string(event.edge));
+  return out;
+}
+
+JsonValue packet_view_json(const PacketView& view) {
+  JsonValue out = header_json(view.header);
+  out.set("control", string_json(control_kind_name(view.control)));
+  JsonValue metadata = JsonValue::object();
+  for (const auto& [key, value] : view.metadata) {
+    metadata.set(key, metadata_json(value));
+  }
+  out.set("metadata", std::move(metadata));
+  out.set("payloadBytes", u64(view.payload_bytes));
+  JsonValue payloads = JsonValue::array();
+  for (const PayloadPreview& payload : view.payloads) {
+    JsonValue item = JsonValue::object();
+    item.set("index", u64(payload.index));
+    item.set("length", u64(payload.length));
+    item.set("domain", string_json(memory_domain_name(payload.domain)));
+    item.set("plane", u64(payload.plane));
+    item.set("elementSize", u64(payload.element_size));
+    JsonValue shape = JsonValue::array();
+    for (const std::size_t dim : payload.shape) {
+      shape.push_back(u64(dim));
+    }
+    item.set("shape", std::move(shape));
+    item.set("readable", JsonValue::boolean(payload.readable));
+    item.set("stride", u64(payload.stride));
+    item.set("hex", JsonValue::string(hex(payload.bytes)));
+    payloads.push_back(std::move(item));
+  }
+  out.set("payloads", std::move(payloads));
+  return out;
+}
+
+JsonValue inspection_json(const Inspection& inspection) {
+  JsonValue out = JsonValue::object();
+  out.set("stop",
+          inspection.stop.has_value() ? debug_stop_json(*inspection.stop) : JsonValue::null());
+  out.set("node", JsonValue::string(inspection.node));
+  out.set("packet",
+          inspection.packet.has_value() ? packet_view_json(*inspection.packet) : JsonValue::null());
+  JsonValue bundle = JsonValue::array();
+  for (const std::vector<PacketView>& port : inspection.bundle) {
+    bundle.push_back(views_json(port));
+  }
+  out.set("bundle", std::move(bundle));
+  out.set("bundleGroup", JsonValue::string(inspection.bundle_group));
+  out.set("bundleReason", JsonValue::string(inspection.bundle_reason));
+  out.set("bundleKey", u64(inspection.bundle_key));
+  out.set("outputs", views_json(inspection.outputs));
+  JsonValue candidates = JsonValue::array();
+  for (const MatcherCandidate& candidate : inspection.candidates) {
+    JsonValue item = JsonValue::object();
+    item.set("group", JsonValue::string(candidate.group));
+    item.set("port", JsonValue::string(candidate.port));
+    item.set("used", JsonValue::boolean(candidate.used));
+    item.set("packet", packet_view_json(candidate.packet));
+    candidates.push_back(std::move(item));
+  }
+  out.set("candidates", std::move(candidates));
+  JsonValue inputs = JsonValue::array();
+  for (const EdgeInspection& edge : inspection.inputs) {
+    JsonValue item = JsonValue::object();
+    item.set("edge", JsonValue::string(edge.edge));
+    item.set("depth", u64(edge.depth));
+    item.set("bytes", u64(edge.bytes));
+    item.set("staged", u64(edge.staged));
+    item.set("head", views_json(edge.head));
+    inputs.push_back(std::move(item));
+  }
+  out.set("inputs", std::move(inputs));
+  out.set("truncated", u64(inspection.truncated));
+  return out;
 }
 
 }  // namespace fe::control::detail

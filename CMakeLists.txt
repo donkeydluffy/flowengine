@@ -313,6 +313,7 @@ if(FE_WITH_TEXT AND (FE_BUILD_CLI OR FE_WITH_SERVICE))
     src/control/access.cpp
     src/control/commands.cpp
     src/control/control.cpp
+    src/control/debug_control.cpp
     src/control/diagnostics.cpp
     src/control/json_forms.cpp
     src/control/recording_control.cpp

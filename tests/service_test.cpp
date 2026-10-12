@@ -546,3 +546,64 @@ TEST_CASE("Web Studio is served from the embedded files only, with security head
   CHECK(status_of(get(without.port(), "/")) == 404);
   CHECK(status_of(get(without.port(), "/studio.js")) == 404);
 }
+
+TEST_CASE("Debug commands work over HTTP and their stops stream as Debug events") {
+  Fixture fixture;
+  const std::uint16_t port = fixture.port();
+  const std::string debugger =
+      *fixture.plane->create_token(fe_test::kAdmin, "debugger", fe::control::Role::Debug);
+  fe::Result<fe::platform::TcpStream> stream =
+      fe::platform::TcpStream::connect("127.0.0.1", port, 5 * kSecond);
+  REQUIRE(stream.ok());
+  const std::string request =
+      "GET /v1/events?token=" + fixture.viewer + "&kinds=Debug HTTP/1.1\r\nHost: x\r\n\r\n";
+  REQUIRE(stream->write_all(request.data(), request.size(), 5 * kSecond).ok());
+  std::string received;
+  std::vector<char> buffer(4096);
+  const auto read_until = [&](std::string_view needle) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (received.find(needle) == std::string::npos &&
+           std::chrono::steady_clock::now() < deadline) {
+      const fe::Result<std::size_t> got =
+          stream->read_some(buffer.data(), buffer.size(), 200 * kMs);
+      if (got.ok() && *got == 0) {
+        break;
+      }
+      if (got.ok()) {
+        received.append(buffer.data(), *got);
+      }
+    }
+    return received.find(needle) != std::string::npos;
+  };
+  REQUIRE(read_until("retry: 3000"));
+
+  REQUIRE(status_of(post(port, "deployments.create", fixture.admin, R"({"graph": "scan"})")) ==
+          200);
+  CHECK(status_of(post(port, "debug.open", fixture.viewer, R"({"deployment": 1})")) == 403);
+  REQUIRE(status_of(post(port, "debug.open", debugger, R"({"deployment": 1})")) == 200);
+  const std::string added = post(
+      port, "debug.break", debugger,
+      R"({"deployment": 1, "kind": "Edge", "edge": "source.out->sink.in", "condition": "frame == 2"})");
+  REQUIRE(status_of(added) == 200);
+  const std::string bad = post(port, "debug.break", debugger,
+                               R"({"deployment": 1, "kind": "Edge", "edge": "source.out->sink.in",
+                                   "condition": "frame =="})");
+  CHECK(status_of(bad) == 400);
+  CHECK(body_of(bad).find("offset") != std::string::npos);
+  REQUIRE(status_of(post(port, "deployments.start", fixture.admin, R"({"id": 1})")) == 200);
+  REQUIRE(read_until("event: Debug"));
+  REQUIRE(read_until("\"action\":\"Stopped\""));
+  CHECK(read_until("\"action\":\"Tainted\""));
+  const std::string waited =
+      post(port, "debug.wait", debugger, R"({"deployment": 1, "timeoutNs": 1000000000})");
+  REQUIRE(status_of(waited) == 200);
+  CHECK(body_of(waited).find("\"point\":\"EdgePush\"") != std::string::npos);
+  const std::string inspected = post(port, "debug.inspect", debugger, R"({"deployment": 1})");
+  REQUIRE(status_of(inspected) == 200);
+  CHECK(body_of(inspected).find("\"frame\":2") != std::string::npos);
+  REQUIRE(status_of(post(port, "debug.resume", debugger, R"({"deployment": 1})")) == 200);
+  CHECK(read_until("\"action\":\"Resumed\""));
+  REQUIRE(status_of(post(port, "debug.close", debugger, R"({"deployment": 1})")) == 200);
+  REQUIRE(status_of(post(port, "deployments.stop", fixture.admin,
+                         R"({"id": 1, "mode": "Immediate"})")) == 200);
+}

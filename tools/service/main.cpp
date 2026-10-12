@@ -3,7 +3,8 @@
 //
 //   flowengine-service [--data-dir <dir>] [--host <address>] [--port <n>] [--allow-remote]
 //                      [--profile <deployment.json>] [--plugin <library>]...
-//                      [--allow-remote-peer <host>[:<port>]]...
+//                      [--allow-remote-peer <host>[:<port>]]... [--safe-mode]
+//                      [--no-debug]
 //
 // <dir> (default ./flowengine-data) holds the token file (tokens), the audit log
 // (audit.jsonl), the document repository (repository/) and recordings (recordings/). On
@@ -69,6 +70,9 @@ options:
                                 connect (repeatable; [<IPv6>] in brackets; no port = any
                                 port). Loopback peers and the peers of --profile are
                                 always allowed
+  --safe-mode                   production safe mode: breakpoints and stepping are refused
+                                (debug.inspect of a live node stays allowed)
+  --no-debug                    no debug sessions at all
 
 On the first start an admin token is written to <dir>/tokens. Every request but GET
 /v1/health needs "Authorization: Bearer <token>". Stops on SIGINT or SIGTERM.
@@ -88,6 +92,8 @@ struct Options {
   std::string profile;
   std::vector<std::string> plugins;
   std::vector<std::string> allowed_remote_peers;
+  bool safe_mode = false;
+  bool debug = true;
 };
 
 int usage_error(const std::string& message) {
@@ -106,6 +112,14 @@ std::optional<Options> parse(int argc, char** argv, std::string& error) {
     }
     if (word == "--allow-remote") {
       options.allow_remote = true;
+      continue;
+    }
+    if (word == "--safe-mode") {
+      options.safe_mode = true;
+      continue;
+    }
+    if (word == "--no-debug") {
+      options.debug = false;
       continue;
     }
     if (i + 1 >= words.size()) {
@@ -187,6 +201,8 @@ int serve(const Options& options, const fe::NodeRegistry& registry, const PeerCo
   control.token_file = (fs::path(options.data_dir) / "tokens").string();
   control.recording_root = (fs::path(options.data_dir) / "recordings").string();
   control.engine.secret_resolver = environment_secret;
+  control.engine.debug.safe_mode = options.safe_mode;
+  control.engine.debug.enabled = options.debug;
   if (!options.profile.empty()) {
     fe::Result<fe::text::DeploymentDocument> profile = load_profile(options.profile);
     if (!profile.ok()) {

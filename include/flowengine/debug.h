@@ -333,6 +333,10 @@ class DebugSession {
   // Some graph run (or the Run) was tainted since the session opened.
   bool tainted() const;
 
+  // Closes the session now, as destroying it does: its breakpoints are removed, its stops
+  // resumed, waiting wait_stop() calls return; later calls fail with FailedPrecondition.
+  void close();
+
  private:
   friend class GraphInstance;
   friend class Run;
