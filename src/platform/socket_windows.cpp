@@ -57,8 +57,9 @@ Result<bool> wait_for(SOCKET socket, SHORT events, std::int64_t timeout_ns) {
 std::string address_text(const sockaddr_storage& address) {
   char host[NI_MAXHOST] = {};
   char port[NI_MAXSERV] = {};
-  if (getnameinfo(reinterpret_cast<const sockaddr*>(&address), sizeof(address), host, sizeof(host),
-                  port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
+  if (getnameinfo(reinterpret_cast<const sockaddr*>(&address),
+                  static_cast<socklen_t>(sizeof(address)), host, static_cast<DWORD>(sizeof(host)),
+                  port, static_cast<DWORD>(sizeof(port)), NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
     return "unknown";
   }
   return address.ss_family == AF_INET6 ? "[" + std::string(host) + "]:" + port
@@ -215,7 +216,7 @@ Result<TcpStream> TcpStream::connect(const std::string& host, std::uint16_t port
     }
     FE_ASSIGN_OR_RETURN(const bool ready, wait_for(socket, POLLWRNORM, timeout_ns));
     int error = ready ? 0 : WSAETIMEDOUT;
-    int length = sizeof(error);
+    int length = static_cast<int>(sizeof(error));
     if (ready &&
         getsockopt(socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length) != 0) {
       error = WSAGetLastError();
@@ -270,7 +271,7 @@ Result<TcpListener> TcpListener::listen(const std::string& host, std::uint16_t p
     // Refuses a second listener on the same port (Windows' SO_REUSEADDR would allow it).
     const BOOL one = TRUE;
     setsockopt(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one),
-               sizeof(one));
+               static_cast<int>(sizeof(one)));
     if (::bind(socket, entry->ai_addr, static_cast<int>(entry->ai_addrlen)) == SOCKET_ERROR ||
         ::listen(socket, backlog) == SOCKET_ERROR) {
       last = Status(StatusCode::Unavailable,
@@ -279,7 +280,7 @@ Result<TcpListener> TcpListener::listen(const std::string& host, std::uint16_t p
       continue;
     }
     sockaddr_storage bound{};
-    int length = sizeof(bound);
+    int length = static_cast<int>(sizeof(bound));
     if (getsockname(socket, reinterpret_cast<sockaddr*>(&bound), &length) == 0) {
       listener.port_ = bound.ss_family == AF_INET6
                            ? ntohs(reinterpret_cast<const sockaddr_in6*>(&bound)->sin6_port)
@@ -297,7 +298,7 @@ Result<TcpStream> TcpListener::accept(std::int64_t timeout_ns) const {
     return Status(StatusCode::DeadlineExceeded, "no connection before the timeout");
   }
   sockaddr_storage address{};
-  int length = sizeof(address);
+  int length = static_cast<int>(sizeof(address));
   const SOCKET client = ::accept(socket, reinterpret_cast<sockaddr*>(&address), &length);
   if (client == INVALID_SOCKET) {
     const int error = WSAGetLastError();
@@ -307,7 +308,8 @@ Result<TcpStream> TcpListener::accept(std::int64_t timeout_ns) const {
   }
   make_non_blocking(client);
   const BOOL one = TRUE;
-  setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+  setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one),
+             static_cast<int>(sizeof(one)));
   return TcpStream::adopt(static_cast<std::intptr_t>(client), address_text(address));
 }
 

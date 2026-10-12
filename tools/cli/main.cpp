@@ -930,8 +930,8 @@ int cmd_control(const Args& args, const fe::NodeRegistry& registry) {
   if (!inputs.has_value()) {
     return input_error(error);
   }
-  fe::Result<std::unique_ptr<fe::control::ControlPlane>> control =
-      create_control(registry, *inputs, args.option("--repo"), reader_for(fs::current_path()));
+  fe::Result<std::unique_ptr<fe::control::ControlPlane>> control = create_control(
+      registry, *inputs, args.option("--repo"), reader_for(fs::current_path() / "."));
   if (!control.ok()) {
     return input_error("control: " + control.status().to_string());
   }

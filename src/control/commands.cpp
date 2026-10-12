@@ -38,6 +38,9 @@ namespace {
 using text::JsonValue;
 
 constexpr std::size_t kMaxEventsPerCall = 1000;
+// Bound on the waits of runs.wait, deployments.watchOperation and events.list, so a
+// request never holds its connection (and a service stop) longer; clients wait again.
+constexpr std::int64_t kMaxWaitNs = 30'000'000'000;
 
 // Reads the members of a command's argument object; the first problem is kept and
 // finish() rejects members nobody read.
@@ -109,6 +112,12 @@ class Args {
       return fallback;
     }
     return found->as_bool();
+  }
+
+  // A wait in nanoseconds, 0..kMaxWaitNs (absent = 0; negative = the maximum).
+  std::int64_t wait(std::string_view key) {
+    const std::int64_t value = i64(key, 0);
+    return value < 0 ? kMaxWaitNs : std::min(value, kMaxWaitNs);
   }
 
   // A document revision: a number, "draft", or absent (0 = current).
@@ -280,7 +289,7 @@ Result<JsonValue> events_list(ControlPlane& plane, const Principal& caller, Args
   options.replay_after = after;
   const std::uint64_t limit =
       std::min<std::uint64_t>(args.u64("limit", false, 100), kMaxEventsPerCall);
-  const std::int64_t timeout_ns = args.i64("timeoutNs", 0);
+  const std::int64_t timeout_ns = args.wait("timeoutNs");
   Result<EventKindMask> kinds = event_kinds(args.member("kinds"));
   FE_RETURN_IF_ERROR(args.finish());
   FE_RETURN_IF_ERROR(kinds.status());
@@ -290,7 +299,7 @@ Result<JsonValue> events_list(ControlPlane& plane, const Principal& caller, Args
                       plane.subscribe(caller, std::move(options)));
   JsonValue events = JsonValue::array();
   std::uint64_t last = after;
-  for (std::int64_t wait = std::max<std::int64_t>(timeout_ns, 0); events.size() < limit; wait = 0) {
+  for (std::int64_t wait = timeout_ns; events.size() < limit; wait = 0) {
     Result<Event> event = subscription->poll(wait);
     if (!event.ok()) {
       break;
@@ -524,7 +533,7 @@ Result<JsonValue> deployments_operation(ControlPlane& plane, const Principal& ca
 Result<JsonValue> deployments_watch(ControlPlane& plane, const Principal& caller, Args& args) {
   const std::uint64_t id = args.u64("id", true);
   const std::uint64_t operation = args.u64("operation", true);
-  const std::int64_t timeout_ns = args.i64("timeoutNs", 0);
+  const std::int64_t timeout_ns = args.wait("timeoutNs");
   FE_RETURN_IF_ERROR(args.finish());
   FE_ASSIGN_OR_RETURN(const OperationRecord record,
                       plane.watch_operation(caller, id, operation, timeout_ns));
@@ -578,7 +587,7 @@ Result<JsonValue> runs_get(ControlPlane& plane, const Principal& caller, Args& a
 
 Result<JsonValue> runs_wait(ControlPlane& plane, const Principal& caller, Args& args) {
   const std::uint64_t id = args.u64("id", true);
-  const std::int64_t timeout_ns = args.i64("timeoutNs", 0);
+  const std::int64_t timeout_ns = args.wait("timeoutNs");
   FE_RETURN_IF_ERROR(args.finish());
   FE_ASSIGN_OR_RETURN(const PlanRunResult result, plane.wait_run(caller, id, timeout_ns));
   return detail::plan_run_result_json(result);

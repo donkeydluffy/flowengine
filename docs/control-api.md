@@ -119,7 +119,7 @@ prints this list from the binary.
 |---|---|---|---|
 | `engine.info` | read | — | `apiVersion`, `capabilities`, `domains` |
 | `snapshot` | read | — | `eventSequence`, `deployments`, `runs`, `recording` |
-| `events.list` | read | `after`, `limit` (≤ 1000), `timeoutNs`, `kinds` | `events`, `lastSequence` |
+| `events.list` | read | `after`, `limit` (≤ 1000), `timeoutNs` (≤ 30 s), `kinds` | `events`, `lastSequence` |
 | `documents.list` | read | — | `[{kind, name, hasDraft, current, revisions}]` |
 | `documents.get` | read | `kind`, `name`, `revision` | `{kind, name, document}` |
 | `documents.put` | publish | `kind`, `name`, `document` (object or text) | `{}` |
@@ -138,13 +138,13 @@ prints this list from the binary.
 | `deployments.config` | configure | `id`, `expectedEpoch`, `set` (`{node: {param: value}}`), `reset` (`{node: [param]}`), `boundary`, `barrierName`, `timestampNs`, `warmTimeoutNs` | `{epoch, mode, boundary, barrierId, applied, nodes}` |
 | `deployments.provenance` | read | `id`, `node` | parameter values and their layers |
 | `deployments.operation` | operate | `id`, `node`, `operation`, `args`, `idempotencyKey` | the Operation record |
-| `deployments.watchOperation` | read | `id`, `operation`, `timeoutNs` | the Operation record |
+| `deployments.watchOperation` | read | `id`, `operation`, `timeoutNs` (≤ 30 s) | the Operation record (`504` while it runs) |
 | `runs.start` | operate | `plan`, `revision`, `profile`, `runConfig` (a name or a run config document) | `{id}` |
 | `runs.cancel` | operate | `id` | `{}` |
 | `runs.stopPhase` | operate | `id`, `timeoutNs` | `{}` |
 | `runs.list` | read | — | runs |
 | `runs.get` | read | `id` | `{id, plan, planRevision, outcome, currentPhase, done, status}` |
-| `runs.wait` | read | `id`, `timeoutNs` | `{runId, outcome, status, phases}` |
+| `runs.wait` | read | `id`, `timeoutNs` (≤ 30 s) | `{runId, outcome, status, phases}` (`504` while it runs) |
 | `recording.start` | debug | `directory`, `level` (`header`, `metadata`, `payload`) | `{}` |
 | `recording.stop` | debug | — | the recording's final state |
 | `recording.status` | read | — | `{active, directory, packetsRecorded, ...}` |
@@ -162,6 +162,8 @@ Notes:
 - A deployment instantiates a published graph (Configure → Prepare → InitializeState →
   Warmup) with the deployment profile's and run config's parameter layers; its runs get the
   run config's `Main` input packets. Graph outputs are counted (`outputs`), not collected.
+  A deployment document's `executionDomains` are not applied there: the engine's domains are
+  fixed when the service starts (`--profile`).
 - A recording covers the deployments and Runs created after `recording.start`.
 - Config transactions use optimistic concurrency: read `progress.configEpoch` from
   `deployments.get`, then commit with `expectedEpoch`; a stale epoch is `409 EpochConflict`.
