@@ -709,8 +709,8 @@ class RunRecording {
     if (!name.empty() && name != "header" && name != "metadata" && name != "payload") {
       return usage_error("--record-level must be header, metadata or payload");
     }
-    request_ =
-        fe::control::RecordingRequest{args.option("--record"), name.empty() ? "metadata" : name};
+    request_ = fe::control::RecordingRequest{
+        args.option("--record"), name.empty() ? "metadata" : name, {}};
 #else
     if (record || level) {
       return usage_error("this flowengine was built without recording (FE_WITH_RECORDING=OFF)");

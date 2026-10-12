@@ -1,6 +1,7 @@
-/* FlowEngine Web Studio: editors. Graph editor with Input Groups, monitoring and process,
+/* FlowEngine Web Studio: editors. Graph editor with Input Groups, monitoring, process,
    network, serialization and trust boundaries from the compile report (FR-WEB-020..023, 050,
-   051, FR-PLUGIN-003), Run Plan editor (FR-WEB-010..012), Deployment Profile and CPU views
+   051, FR-PLUGIN-003), and a record mode with the recording policy (recording.js) and the
+   recording timeline (timeline.js) in the drawer (FR-WEB-060/061), Run Plan editor (FR-WEB-010..012), Deployment Profile and CPU views
    (FR-WEB-030..032, 052). Edits change a working copy; "保存草稿" stores it with
    documents.put, "校验" validates the stored draft. */
 'use strict';
@@ -118,12 +119,12 @@
     let name = S.arg;
     if (!name) {
       if (!graphs.length) { replace(el, h('div', { class: 'page' }, h('h1', null, '图编辑'), empty('还没有 Graph。在工作空间新建一个。'))); return; }
-      go('graph', graphs[0].name);
+      go('graph', graphs[0].name, Object.keys(S.query).length ? S.query : null);
       return;
     }
     const info = docInfo('graph', name);
     const loaded = await loadDoc('graph', name, S.query.rev ? Number(S.query.rev) : 0);
-    const ed = { name, doc: loaded.doc, rev: loaded.rev, dirty: false, diag: null, sel: null, mode: S.query.dep ? 'monitor' : 'edit', dep: S.query.dep ? Number(S.query.dep) : null,
+    const ed = { name, doc: loaded.doc, rev: loaded.rev, dirty: false, diag: null, sel: null, mode: S.query.mode === 'record' ? 'record' : S.query.dep ? 'monitor' : 'edit', dep: S.query.dep ? Number(S.query.dep) : null,
       report: null, profile: '' };
     ed.doc.nodes = ed.doc.nodes || [];
     ed.doc.edges = ed.doc.edges || [];
@@ -148,6 +149,7 @@
         changed(true);
       },
       dropType: type => addNode(type, true),
+      toggleRecord: key => { App.Recording.toggle(name, key); recordChanged(); },
       moved: () => {},
       drawn: st => replace(vstat, h('span', { class: 'mono' }, String(st.nodes)), ' 节点 · 视口内 ', h('span', { class: 'mono' }, String(st.visibleNodes)),
         ' · ', h('span', { class: 'mono' }, `${st.ms.toFixed(1)} ms`), canvas.lod ? ' · 简化' : ''),
@@ -171,7 +173,34 @@
     search.addEventListener('keydown', e => { if (e.key === 'Enter' && !canvas.focusSearch()) toast('没有匹配的节点', 'warn'); });
 
     const monitor = new Monitor(m => { canvas.setMetrics(m); if (ed.sel && ed.mode === 'monitor') drawInspector(true); });
-    App.onLeave = () => { monitor.stop(); document.removeEventListener('keydown', onKey); App.canvas = null; };
+    // Record mode: the recording's counters, polled while it is active (FR-WEB-060).
+    let recTimer = 0;
+    let left = false;
+    function pollRecording() {
+      clearTimeout(recTimer);
+      if (ed.mode !== 'record' || left) return;
+      recTimer = setTimeout(async () => {
+        try { S.recording = await call('recording.status', {}, null); } catch (_) { /* shown on the next poll */ }
+        if (left) return;  // The view was left while the call was in flight.
+        const host = insp.querySelector('.recstatus');
+        if (ed.mode === 'record' && host) {
+          // A recording started or stopped elsewhere changes the form (start button); else
+          // only the counters are refreshed.
+          if (host.dataset.active !== String(!!(S.recording && S.recording.active)) && !insp.contains(document.activeElement)) drawInspector();
+          else App.Recording.status(name, recordCtx, host);
+        }
+        pollRecording();
+      }, S.recording && S.recording.active ? 1000 : 4000);
+    }
+    const recordCtx = { changed: () => recordChanged(), drawTimeline: rec => drawDrawer('timeline', rec) };
+    function recordChanged() {
+      canvas.setRecord(ed.mode === 'record' ? App.Recording.keys(name) : null);
+      drawInspector();
+    }
+    App.onLeave = () => {
+      left = true; monitor.stop(); clearTimeout(recTimer); document.removeEventListener('keydown', onKey); App.canvas = null;
+      if (timeline) timeline.dispose();
+    };
 
     // The compile report of the stored document (FR-PLUGIN-003, FR-GRAPH-012): its execution
     // boundaries are drawn on the canvas. A read-only revision reports itself; otherwise the
@@ -244,12 +273,15 @@
       const depSel = select([['', deps.length ? '选择部署…' : '没有此 Graph 的部署'], ...deps.map(d => [String(d.id), `#${d.id} r${d.graphRevision} · ${root.FEDom.STATE_ZH[d.progress.state] || d.progress.state}`])], ed.dep == null ? '' : String(ed.dep), { 'aria-label': '监控的部署' });
       depSel.addEventListener('change', () => { ed.dep = depSel.value ? Number(depSel.value) : null; monitor.watch(ed.dep); drawInspector(); });
       const modeSeg = h('div', { class: 'seg modes', role: 'group', 'aria-label': '画布模式' },
-        [['edit', '编辑', 'graph'], ['monitor', '监控', 'run']].map(([m, label, ic]) => h('button', {
+        [['edit', '编辑', 'graph'], ['monitor', '监控', 'run'], ['record', '录制', 'rec']].map(([m, label, ic]) => h('button', {
           type: 'button', 'aria-pressed': String(ed.mode === m), onclick: () => {
             ed.mode = m;
             if (m === 'monitor') monitor.watch(ed.dep); else monitor.watch(null);
             canvas.readonly = readonly();
-            drawBar(); drawInspector();
+            canvas.setRecord(m === 'record' ? App.Recording.keys(name) : null);
+            pollRecording();
+            drawBar(); drawInspector(); drawLib();
+            if (m === 'record') drawDrawer('timeline');
           },
         }, icon(ic), h('span', null, label))));
       const graphOpts = docsOf('graph').map(d => [d.name, d.name]);
@@ -322,6 +354,12 @@
     const provCache = new Map();
     function drawInspector(metricsOnly) {
       if (metricsOnly && insp.contains(document.activeElement)) return;  // Do not steal focus.
+      if (ed.mode === 'record') {
+        const top = insp.scrollTop;
+        replace(insp, App.Recording.panel(name, recordCtx));
+        insp.scrollTop = top;
+        return;
+      }
       const sel = ed.sel;
       if (!sel) { replace(insp, summary()); return; }
       if (sel.kind === 'group') {
@@ -564,9 +602,11 @@
       return [h('header', null, h('h2', null, '边'), h('p', { class: 'muted mono' }, key)), body];
     }
 
-    /* drawer: validation and events */
-    let drawerTab = 'diag';
-    function drawDrawer(tab) {
+    /* drawer: validation, events and the recording timeline */
+    let drawerTab = ed.mode === 'record' ? 'timeline' : 'diag';
+    let timeline = null;
+    const tlHost = h('div', { class: 'tlhost' });
+    function drawDrawer(tab, recording) {
       if (tab) drawerTab = tab;
       const diag = ed.diag;
       const evs = S.events.filter(e => e.graph === name).slice(-200).reverse();
@@ -574,9 +614,16 @@
         h('button', { type: 'button', class: 'tab', role: 'tab', 'aria-selected': String(drawerTab === 'diag'), onclick: () => drawDrawer('diag') }, '校验 / 资源检查',
           diag ? h('span', { class: `cnt ${diag.errors ? 'crit' : ''}` }, String(diag.errors + diag.warnings)) : null),
         h('button', { type: 'button', class: 'tab', role: 'tab', 'aria-selected': String(drawerTab === 'events'), onclick: () => drawDrawer('events') }, '事件', h('span', { class: 'cnt' }, String(evs.length))),
+        h('button', { type: 'button', class: 'tab', role: 'tab', 'aria-selected': String(drawerTab === 'timeline'), onclick: () => drawDrawer('timeline') }, icon('tl'), '时间线',
+          S.recording && S.recording.active ? h('span', { class: 'cnt crit' }, 'REC') : null),
         h('span', { class: 'grow' }));
       const body = h('div', { class: 'dbody' });
-      if (drawerTab === 'diag') {
+      drawer.classList.toggle('tall', drawerTab === 'timeline');
+      if (drawerTab === 'timeline') {
+        if (!timeline) timeline = new App.Timeline.Timeline(tlHost, { source: recording || '' });
+        else if (recording !== undefined) timeline.load(recording);
+        body.append(tlHost);
+      } else if (drawerTab === 'diag') {
         body.append(App.diagnostics(diag, d => {
           const mm = /nodes\[(\d+)\]/.exec(d.path);
           const node = mm && ed.doc.nodes[Number(mm[1])];
@@ -588,7 +635,11 @@
       replace(drawer, bar, body);
     }
 
-    App.onLive = () => { if (ed.mode === 'monitor') { drawBar(); if (!ed.sel) drawInspector(true); } if (drawerTab === 'events') drawDrawer(); };
+    App.onLive = () => {
+      if (ed.mode === 'monitor') { drawBar(); if (!ed.sel) drawInspector(true); }
+      if (drawerTab === 'events') drawDrawer();
+      if (drawerTab === 'timeline' && timeline) timeline.liveTick();
+    };
     canvas.setGraph(ed.doc, S.types, { readonly: readonly() });
     // Large graphs start collapsed by group so the first frame stays light.
     if (ed.doc.nodes.length > 150) canvas.collapseAll(true);
@@ -597,6 +648,7 @@
     requestAnimationFrame(() => canvas.fit());
     loadReport();
     if (ed.mode === 'monitor') monitor.watch(ed.dep);
+    if (ed.mode === 'record') { canvas.setRecord(App.Recording.keys(name)); pollRecording(); }
   };
 
   /* ---------- Run Plan editor ---------- */

@@ -260,5 +260,78 @@
     return x >= 1e6 ? (x / 1e6).toFixed(1) + 'M' : x >= 1e4 ? (x / 1e3).toFixed(1) + 'k' : String(x);
   }
 
-  root.FECore = { SseParser, EventSync, splitRef, edgeKey, groupOf, groups, collapse, layout, cull, Rates, page, fmtNs, fmtRate, fmtBytes, fmtCount };
+  /* ---------- recording timeline (FR-WEB-061) ---------- */
+
+  // Lanes and the entry kinds of recording.timeline (docs/control-api.md).
+  const TL_KINDS = ['phase', 'packet', 'error', 'barrier', 'config', 'operation', 'event', 'marker'];
+
+  // The timeline kind of a live event (as the service classifies recorded ones).
+  function tlClassify(ev) {
+    const error = !!(ev.error && ev.error.code && ev.error.code !== 'Ok') || ev.severity === 'ERROR';
+    const kind = { ConfigCommitted: 'config', Operation: 'operation', RunPlan: 'phase', RunStateChanged: 'phase', Checkpoint: 'barrier' }[ev.kind];
+    return { kind: kind || (error ? 'error' : 'event'), error };
+  }
+  // A live event as a timeline entry.
+  function tlFromEvent(ev) {
+    const c = tlClassify(ev);
+    return { sequence: ev.sequence, timeNs: ev.timeNs, kind: c.kind, error: c.error, entry: 'Timeline', event: ev, live: true };
+  }
+  // Whether `entry` passes the kind filter (a Set; empty = all); errors match "error".
+  const tlWanted = (entry, kinds) => !kinds.size || kinds.has(entry.kind) || (entry.error && kinds.has('error'));
+
+  // Zooms window {t0, t1} by `factor` (< 1 zooms in) around the point at fraction `at` of
+  // its width, kept inside `bounds` and no narrower than `minSpan`.
+  function tlZoom(win, factor, at, bounds, minSpan) {
+    const span = win.t1 - win.t0;
+    const full = bounds.t1 - bounds.t0;
+    const next = Math.min(full, Math.max(minSpan || 1, span * factor));
+    const anchor = win.t0 + span * Math.min(1, Math.max(0, at));
+    return tlClamp({ t0: anchor - (anchor - win.t0) * (next / span), t1: anchor + (win.t1 - anchor) * (next / span) }, bounds);
+  }
+  // Moves window {t0, t1} by `frac` of its width, inside `bounds`.
+  function tlPan(win, frac, bounds) {
+    const d = (win.t1 - win.t0) * frac;
+    return tlClamp({ t0: win.t0 + d, t1: win.t1 + d }, bounds);
+  }
+  function tlClamp(win, bounds) {
+    const span = Math.min(win.t1 - win.t0, bounds.t1 - bounds.t0);
+    let t0 = Math.max(bounds.t0, Math.min(win.t0, bounds.t1 - span));
+    if (!isFinite(t0)) t0 = bounds.t0;
+    return { t0, t1: t0 + span };
+  }
+  // About `n` round tick positions in [t0, t1] (1-2-5 steps of nanoseconds).
+  function tlTicks(t0, t1, n) {
+    const span = Math.max(1, t1 - t0);
+    const raw = span / Math.max(1, n);
+    const p = Math.pow(10, Math.floor(Math.log10(raw)));
+    const step = [1, 2, 5, 10].map(m => m * p).find(s => s >= raw) || 10 * p;
+    const out = [];
+    for (let t = Math.ceil(t0 / step) * step; t <= t1 && out.length < 1000; t += step) out.push(t);
+    return { step, ticks: out };
+  }
+  // Record time (recorder steady clock) to wall time in ms, through the recording's ClockSync.
+  const tlWallMs = (sync, t) => sync ? (sync.systemNs + (t - sync.steadyNs)) / 1e6 : null;
+  // The entry drawn nearest to time `t` within `tol` ns (entries sorted by time or not).
+  function tlNearest(entries, t, tol, filter) {
+    let best = null, bestD = Infinity;
+    for (const e of entries) {
+      if (filter && !filter(e)) continue;
+      const d = Math.abs(e.timeNs - t);
+      if (d <= tol && d < bestD) { best = e; bestD = d; }
+    }
+    return best;
+  }
+  // Offset of record time `t` from the recording start, for axes and lists: "+12.345 s".
+  function tlOffset(t, origin) {
+    const d = (t - origin) / 1e9;
+    const a = Math.abs(d);
+    const sign = d < 0 ? '−' : '+';
+    if (a < 1) return `${sign}${(a * 1e3).toFixed(3)} ms`;
+    return `${sign}${a >= 100 ? a.toFixed(1) : a.toFixed(3)} s`;
+  }
+
+  root.FECore = {
+    SseParser, EventSync, splitRef, edgeKey, groupOf, groups, collapse, layout, cull, Rates, page, fmtNs, fmtRate, fmtBytes, fmtCount,
+    TL_KINDS, tlClassify, tlFromEvent, tlWanted, tlZoom, tlPan, tlClamp, tlTicks, tlWallMs, tlNearest, tlOffset,
+  };
 })(typeof window !== 'undefined' ? window : globalThis);

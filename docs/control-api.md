@@ -152,9 +152,12 @@ prints this list from the binary.
 | `runs.list` | read | — | runs |
 | `runs.get` | read | `id` | `{id, plan, planRevision, outcome, currentPhase, done, status}` |
 | `runs.wait` | read | `id`, `timeoutNs` (≤ 30 s) | `{runId, outcome, status, phases}` (`504` while it runs) |
-| `recording.start` | debug | `directory` (service: a name under `<data-dir>/recordings`), `level` (`header`, `metadata`, `payload`) | `{}` |
+| `recording.start` | debug | `directory` (service: a name under `<data-dir>/recordings`), `level` (`header`, `metadata`, `payload`), `policy` (optional, see [Recording policy](#recording-policy)) | `{}` |
 | `recording.stop` | debug | — | the recording's final state |
-| `recording.status` | read | — | `{active, directory, packetsRecorded, ...}` |
+| `recording.status` | read | — | `{active, name, directory, policy, packetsRecorded, ...}` (the policy in its canonical form) |
+| `recording.validate` | read | `policy`, `level` | the policy's canonical form, or the error `recording.start` would return; creates nothing |
+| `recordings.list` | read | — | `[{name, active, segments, bytes}]`: the recordings under the recording root |
+| `recording.timeline` | read | `recording` (a name; absent = the active or last one), `kinds`, `after`, `limit` (1..1000, default 200), `fromTimeNs`, `toTimeNs`, `buckets` (≤ 2000) | `{recording, entries, next, complete, scanned, overview}` (see [Recording timeline](#recording-timeline)) |
 | `diagnostics.export` | debug | `includeDocuments`, `includeLogs` | the diagnostic bundle |
 | `tokens.list` | admin | — | `[{name, role}]` |
 | `tokens.create` | admin | `name`, `role` | `{name, role, token}` (the token is shown once) |
@@ -179,9 +182,92 @@ Notes:
   peers again (an unreachable peer is logged). A build without remote nodes refuses such a
   profile with `412 FailedPrecondition`. The endpoints and their `trustedNetwork` come from the profile, so the
   `publish` role decides which remote hosts the service connects to.
-- A recording covers the deployments and Runs created after `recording.start`.
+- A recording covers the deployments and Runs created after `recording.start`: start the
+  recording, then deploy (or start a Run Plan).
 - Config transactions use optimistic concurrency: read `progress.configEpoch` from
   `deployments.get`, then commit with `expectedEpoch`; a stale epoch is `409 EpochConflict`.
+
+## Recording policy
+
+`recording.start` and `recording.validate` take the policy of `fe::recording::RecordingPolicy`
+(`include/flowengine/recording/recording.h`, FR-REC-001..005) as JSON. Every member is
+optional except `points`; enumerations are the C++ enumerator names. Without `policy` the
+recording keeps every packet of every graph at `level`, plus the timeline and artifact
+manifests.
+
+```json
+{
+  "points": [
+    {"kind": "Edge", "graph": "scan", "edge": "source.out->sink.in", "level": "HeaderMetadata"},
+    {"kind": "OutputPort", "graph": "scan", "node": "source", "port": "out", "level": "HeaderOnly"},
+    {"kind": "Phase", "phase": "Main", "level": "FullPayload"},
+    {"kind": "Run", "level": "Timeline"}
+  ],
+  "filter": {"streamKeys": [7], "deviceKey": "device", "devices": ["cam1"], "minFrame": 0,
+             "maxFrame": null, "minEventTimeNs": null, "maxEventTimeNs": null, "sampleEvery": 1,
+             "expression": ""},
+  "recordControl": true,
+  "mode": "Triggered",
+  "trigger": {"preWindowNs": 5000000000, "postWindowNs": 5000000000, "ringPackets": 4096,
+              "ringBytes": 67108864, "onErrorEvents": true, "errorCodes": ["DataLoss"]},
+  "limits": {"queueRecords": 4096, "queueBytes": 67108864, "overflow": "DegradeLevel",
+             "chunkBytes": 1048576, "chunkIntervalNs": 100000000, "segmentBytes": 268435456,
+             "maxTotalBytes": 0, "diskFull": "StopRecording", "maxSegments": 0,
+             "retentionNs": 0, "writeBytesPerSecond": 0},
+  "redactMetadataKeys": [],
+  "compression": "none",
+  "encryption": "none"
+}
+```
+
+| Member | Values |
+|---|---|
+| `points[].kind` | `OutputPort` (`node`, `port`), `InputPort` (`node`, `port`), `Edge` (`edge`: the edge ID `from.port->to.port`), `Phase` (`phase`), `Run`; `graph` restricts a point to one graph (empty = any) |
+| `points[].level` | `HeaderOnly`, `HeaderMetadata`, `FullPayload`; `ArtifactManifest` and `Timeline` for `Phase` and `Run` points only |
+| `filter` | stream keys, devices (string metadata `deviceKey`), frame IDs and event times (inclusive; `null` = unbounded), `sampleEvery` (≥ 1). `expression` must be empty: expression filters are not implemented (`501 Unimplemented`) |
+| `mode`, `trigger` | `Continuous`, or `Triggered`: the pre/post window around an anomaly (an error event, or one of `errorCodes`), ring bounds |
+| `limits` | writer queue and `overflow` (`DropNewest`, `DegradeLevel`, `StopRecording`), chunk and segment size, capacity `maxTotalBytes` (0 = unbounded) and `diskFull` (`StopRecording`, `DropOldestSegment`, `DegradeLevel`), retention (`maxSegments`, `retentionNs`), `writeBytesPerSecond` |
+| `compression`, `encryption` | `"none"` only: no codec ships with this release (FR-REC-005; encryption is out of scope, see `docs/plan-milestone-c.md`); anything else is `501 Unimplemented` |
+
+`recording.status` and `recording.stop` return the policy in effect in its canonical form
+(every member present), which `recording.validate` also returns; the canonical form of a
+canonical policy is itself. The audit record of `recording.start` summarizes the points, the
+mode and the capacity.
+
+## Recording timeline
+
+`recording.timeline` reads a recording through `fe::recording::RecordingReader`
+(`include/flowengine/recording/reader.h`); the active recording can be read while it is
+written. With a recording root (the service) `recording` is a name, never a path.
+
+- `recording`: the header — `name`, `active`, `format`, `truncated`, `segments`, `chunks`,
+  `entries`, `packets`, `firstSequence`, `lastSequence`, `minTimeNs`, `maxTimeNs` (record
+  time, the recorder's steady clock), `clockSync` (`steadyNs` and `systemNs` read together,
+  to map record times to wall time), `metadata` (`fe.*` consistency metadata), `statistics`,
+  `graphs`, `plans`, `channels`.
+- `entries`: up to `limit` entries with a recording sequence above `after`, in recording
+  order, each `{sequence, timeNs, kind, error, entry}` and one of `packet` (channel, level,
+  control kind, packet ID, run, stream key, `frame`, event time, Config Epoch, payload count
+  and bytes, `metadata` — never payload bytes), `event` (the event as on the event stream,
+  with `log` and `details`), `loss`, `trigger`, `artifact`, `levelChange`.
+- `kind`: `packet`, `barrier` (Barrier control packets, one per recorded channel, and
+  `Checkpoint` events), `config` (`ConfigCommitted`: the Config Epoch timeline), `phase`
+  (`RunPlan` and `RunStateChanged`), `operation`, `error` (other events with an error or of
+  Error severity), `event`, `marker` (loss, trigger, artifact, level change). `error` is
+  true for every entry with an error, and the filter `"kinds": ["error"]` matches them
+  whatever their kind.
+- `next`, `complete`: pass `next` as `after` for the following page; `complete` (and
+  `next` null) once the end of the recording or of the window is reached (for the active
+  recording: the end of what was written when the call read it; read again for more). A
+  call decodes whole chunks, no more than 100 000 entries and 64 MiB of chunk data (at least
+  one chunk), whatever the filters drop: with a selective filter a page may come back short
+  (or empty) with `complete` false; continue from `next`. `scanned` is the number of
+  entries decoded.
+- `overview` (with `buckets`): `{fromNs, toNs, packets[], other[]}`, entry counts per bin
+  over the window, estimated from the chunk index (each chunk's entries are spread over its
+  time range) without reading any chunk, so it costs the same for any recording size.
+
+Reading needs only `read`, like `events.list`; pages are not audited.
 
 ## Events
 
@@ -247,7 +333,7 @@ skipped):
 | `RunStop` | `deployments.pause`, `deployments.drain`, `deployments.stop`, `runs.cancel`, `runs.stopPhase` |
 | `Config` | `deployments.config` |
 | `Operation` | `deployments.operation` |
-| `Debug` | `recording.start`, `recording.stop` |
+| `Debug` | `recording.start` (with a summary of the policy), `recording.stop` |
 | `Export` | `diagnostics.export` |
 | `Permission` | `tokens.create`, `tokens.revoke` |
 | `Access` | calls refused for lack of permission, failed authentications |

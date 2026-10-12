@@ -16,7 +16,9 @@
 //   Runs         executions of published Run Plans (Engine::start_run).
 //   Recording    one recording at a time (with fe_recording), of the graph instances and
 //                Runs created while it is active (a tap is chosen per edge when an
-//                instance is created, so instances created before it are not recorded).
+//                instance is created, so instances created before it are not recorded),
+//                with a policy of recording points, filters, trigger windows and limits;
+//                recordings are listed and their timelines read page by page.
 //   Events       subscriptions to the engine's event stream (flowengine/event.h), and the
 //                last event sequence for resynchronization after a reconnect.
 //   Diagnostics  a bundle of version, configuration, topology, metrics, logs and system
@@ -56,6 +58,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -240,13 +243,22 @@ struct RecordingRequest {
   // A directory that does not hold a recording yet. With ControlOptions::recording_root set,
   // a name (letters, digits, '_', '-', '.') of a directory under that root.
   std::string directory;
-  // Packet level: "header", "metadata" (default) or "payload".
+  // Packet level of the default policy: "header", "metadata" (default) or "payload".
   std::string level = "metadata";
+  // The recording policy in its JSON form (docs/control-api.md "Recording policy": points,
+  // filter, mode, trigger, limits); null = every packet of every graph at `level`, plus the
+  // timeline and artifact manifests (FR-REC-001..005).
+  text::JsonValue policy;
 };
 
 struct RecordingInfo {
   bool active = false;
+  // The name the recording was started with (RecordingRequest::directory) and the
+  // directory it is written to.
+  std::string name;
   std::string directory;
+  // The policy in effect, in its canonical JSON form (every member present).
+  text::JsonValue policy;
   std::uint64_t packets_recorded = 0;
   std::uint64_t packets_dropped = 0;
   std::uint64_t timeline_recorded = 0;
@@ -254,6 +266,44 @@ struct RecordingInfo {
   // Why the last recording stopped (OK for a normal stop).
   Status stop_reason;
 };
+
+// A recording directory under ControlOptions::recording_root.
+struct RecordingListing {
+  std::string name;
+  // The active recording.
+  bool active = false;
+  std::uint64_t segments = 0;
+  std::uint64_t bytes = 0;
+};
+
+// Timeline query over a recording (FR-WEB-061): its header, a page of entries and an
+// overview, read through flowengine/recording/reader.h. Packets appear with their header
+// and metadata only, never their payloads.
+struct TimelineQuery {
+  // A recording name under ControlOptions::recording_root (a path when the root is empty);
+  // empty = the active or last recording.
+  std::string recording;
+  // Entry kinds: "packet", "barrier", "error", "config", "phase", "operation", "event",
+  // "marker"; empty = all. "error" also matches errored entries of the other kinds.
+  std::vector<std::string> kinds;
+  // Entries with a recording sequence above `after` (the previous page's `next`).
+  std::uint64_t after = 0;
+  // Page size, 1..kMaxTimelinePage.
+  std::size_t limit = 200;
+  // Record time window (recorder clock, inclusive).
+  std::int64_t from_time_ns = std::numeric_limits<std::int64_t>::min();
+  std::int64_t to_time_ns = std::numeric_limits<std::int64_t>::max();
+  // Overview bins over the window (0 = none, at most kMaxTimelineBuckets), estimated from
+  // the chunk index without reading chunks.
+  std::size_t buckets = 0;
+};
+
+inline constexpr std::size_t kMaxTimelinePage = 1000;
+inline constexpr std::size_t kMaxTimelineBuckets = 2000;
+// Entries and raw chunk bytes a timeline query decodes before it returns an incomplete page
+// (whole chunks; at least one).
+inline constexpr std::size_t kTimelineScanLimit = 100000;
+inline constexpr std::uint64_t kTimelineScanBytes = std::uint64_t{64} << 20U;
 
 // ---- Snapshot (resynchronization) ----
 
@@ -430,6 +480,18 @@ class ControlPlane {
   // Stops the active recording and returns its final state (FailedPrecondition when none).
   Result<RecordingInfo> stop_recording(const Principal& caller);
   Result<RecordingInfo> recording(const Principal& caller);
+  // The canonical form of a policy (RecordingRequest::policy; null = the default at
+  // `level`) after the recorder's checks, creating nothing (read). InvalidArgument naming
+  // the problem, Unimplemented without fe_recording.
+  Result<text::JsonValue> validate_recording_policy(const Principal& caller,
+                                                    const text::JsonValue& policy,
+                                                    const std::string& level = "metadata");
+  // The recordings under ControlOptions::recording_root, by name (read; empty without a
+  // root).
+  Result<std::vector<RecordingListing>> recordings(const Principal& caller);
+  // A page of a recording's timeline (read; docs/control-api.md "Recording timeline"):
+  // {recording, entries, next, complete, scanned, overview}. Strings are redacted.
+  Result<text::JsonValue> recording_timeline(const Principal& caller, const TimelineQuery& query);
 
   // ---- Events and state (read) ----
 

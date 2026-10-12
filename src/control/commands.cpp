@@ -102,6 +102,27 @@ class Args {
     return found->as_int();
   }
 
+  // An array of strings (absent = empty).
+  std::vector<std::string> strings(std::string_view key) {
+    std::vector<std::string> out;
+    const JsonValue* found = member(key);
+    if (found == nullptr) {
+      return out;
+    }
+    if (!found->is_array()) {
+      fail("\"" + std::string(key) + "\" must be an array of strings");
+      return out;
+    }
+    for (const JsonValue& item : found->items()) {
+      if (!item.is_string()) {
+        fail("\"" + std::string(key) + "\" must be an array of strings");
+        return {};
+      }
+      out.push_back(item.as_string());
+    }
+    return out;
+  }
+
   bool boolean(std::string_view key, bool fallback) {
     const JsonValue* found = member(key);
     if (found == nullptr) {
@@ -632,8 +653,46 @@ Result<JsonValue> recording_start(ControlPlane& plane, const Principal& caller, 
   RecordingRequest request;
   request.directory = args.string("directory", true);
   request.level = args.string("level", false, "metadata");
+  if (const JsonValue* policy = args.member("policy")) {
+    request.policy = *policy;
+  }
   FE_RETURN_IF_ERROR(args.finish());
   return done(plane.start_recording(caller, request));
+}
+
+Result<JsonValue> recording_validate(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::string level = args.string("level", false, "metadata");
+  const JsonValue* policy = args.member("policy");
+  FE_RETURN_IF_ERROR(args.finish());
+  return plane.validate_recording_policy(caller, policy != nullptr ? *policy : JsonValue(), level);
+}
+
+Result<JsonValue> recordings_list(ControlPlane& plane, const Principal& caller, Args& args) {
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const std::vector<RecordingListing> list, plane.recordings(caller));
+  return list_json(list, [](const RecordingListing& listing) {
+    JsonValue out = JsonValue::object();
+    out.set("name", JsonValue::string(listing.name));
+    out.set("active", JsonValue::boolean(listing.active));
+    out.set("segments", JsonValue::unsigned_integer(listing.segments));
+    out.set("bytes", JsonValue::unsigned_integer(listing.bytes));
+    return out;
+  });
+}
+
+Result<JsonValue> recording_timeline(ControlPlane& plane, const Principal& caller, Args& args) {
+  TimelineQuery query;
+  query.recording = args.string("recording", false);
+  query.kinds = args.strings("kinds");
+  query.after = args.u64("after", false, 0);
+  query.limit = static_cast<std::size_t>(
+      std::min<std::uint64_t>(args.u64("limit", false, query.limit), kMaxTimelinePage + 1));
+  query.from_time_ns = args.i64("fromTimeNs", query.from_time_ns);
+  query.to_time_ns = args.i64("toTimeNs", query.to_time_ns);
+  query.buckets = static_cast<std::size_t>(
+      std::min<std::uint64_t>(args.u64("buckets", false, 0), kMaxTimelineBuckets + 1));
+  FE_RETURN_IF_ERROR(args.finish());
+  return plane.recording_timeline(caller, query);
 }
 
 Result<JsonValue> recording_stop(ControlPlane& plane, const Principal& caller, Args& args) {
@@ -746,6 +805,11 @@ const std::vector<Command>& command_table() {
       {{"recording.start", P::Debug, "starts recording new instances and Runs"}, recording_start},
       {{"recording.stop", P::Debug, "stops the recording"}, recording_stop},
       {{"recording.status", P::Read, "the active or last recording"}, recording_status},
+      {{"recording.validate", P::Read, "checks a recording policy, returns its canonical form"},
+       recording_validate},
+      {{"recordings.list", P::Read, "the recordings under the recording root"}, recordings_list},
+      {{"recording.timeline", P::Read, "a page of a recording's timeline, with an overview"},
+       recording_timeline},
       {{"diagnostics.export", P::Debug, "the redacted diagnostic bundle"}, diagnostics_export},
       {{"tokens.list", P::Admin, "token names and roles"}, tokens_list},
       {{"tokens.create", P::Admin, "creates a token"}, tokens_create},

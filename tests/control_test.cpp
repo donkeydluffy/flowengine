@@ -13,6 +13,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -167,6 +168,9 @@ TEST_CASE("Every command is allowed or denied per role, and denials are audited"
       {"recording.start", Permission::Debug},
       {"recording.stop", Permission::Debug},
       {"recording.status", Permission::Read},
+      {"recording.validate", Permission::Read},
+      {"recordings.list", Permission::Read},
+      {"recording.timeline", Permission::Read},
       {"diagnostics.export", Permission::Debug},
       {"tokens.list", Permission::Admin},
       {"tokens.create", Permission::Admin},
@@ -525,7 +529,7 @@ TEST_CASE("Recording control starts and stops a recording of new instances") {
   TempDir dir("fe-control-recording");
   auto plane = fe_test::make_control(fe_test::control_options(registry));
   fe_test::publish_control_documents(*plane);
-  fe::control::RecordingRequest request{dir.file("rec"), "metadata"};
+  fe::control::RecordingRequest request{dir.file("rec"), "metadata", {}};
   const fe::Status started = plane->start_recording(kAdmin, request);
   if (started.code() == fe::StatusCode::Unimplemented) {
     return;  // Built without fe_recording.
@@ -594,18 +598,307 @@ TEST_CASE("Recordings stay under the recording root") {
   options.recording_root = dir.file("recordings");
   auto plane = fe_test::make_control(std::move(options));
   for (const char* path : {"../escape", "/tmp/escape", "a/b", ".hidden", ""}) {
-    const fe::Status status = plane->start_recording(kAdmin, {path, "metadata"});
+    const fe::Status status = plane->start_recording(kAdmin, {path, "metadata", {}});
     INFO(path << ": " << status.to_string());
     CHECK((status.code() == fe::StatusCode::InvalidArgument ||
            status.code() == fe::StatusCode::Unimplemented));
   }
-  const fe::Status started = plane->start_recording(kAdmin, {"session-1", "metadata"});
+  const fe::Status started = plane->start_recording(kAdmin, {"session-1", "metadata", {}});
   if (started.code() == fe::StatusCode::Unimplemented) {
     return;
   }
   REQUIRE(started.ok());
   CHECK(fs::exists(dir.file("recordings/session-1")));
   REQUIRE(plane->stop_recording(kAdmin).ok());
+}
+
+// A policy as Web Studio sends it: an edge point, the timeline, filters, a trigger window
+// and limits (FR-WEB-060).
+const char* const kStudioPolicy = R"({
+  "points": [
+    {"kind": "Edge", "graph": "scan", "edge": "source.out->sink.in", "level": "HeaderMetadata"},
+    {"kind": "OutputPort", "graph": "scan", "node": "source", "port": "out", "level": "HeaderOnly"},
+    {"kind": "Run", "level": "Timeline"}
+  ],
+  "filter": {"streamKeys": [0, 7], "minFrame": 2, "sampleEvery": 2},
+  "mode": "Triggered",
+  "trigger": {"preWindowNs": 3000000000, "postWindowNs": 1000000000, "ringPackets": 512,
+              "errorCodes": ["DataLoss"]},
+  "limits": {"maxTotalBytes": 67108864, "diskFull": "DropOldestSegment", "maxSegments": 4,
+             "retentionNs": 86400000000000, "writeBytesPerSecond": 1048576},
+  "redactMetadataKeys": ["operator"]
+})";
+
+TEST_CASE("A recording policy round-trips through the Control API and is audited") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  TempDir dir("fe-control-policy");
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.recording_root = dir.file("recordings");
+  options.audit_log = dir.file("audit.jsonl");
+  auto plane = fe_test::make_control(std::move(options));
+  const std::string args = R"({"policy": )" + std::string(kStudioPolicy) + "}";
+  const fe::Result<JsonValue> validated =
+      fe::control::dispatch(*plane, fe_test::as(Role::ReadOnly), "recording.validate", parse(args));
+  if (validated.status().code() == fe::StatusCode::Unimplemented) {
+    return;  // Built without fe_recording.
+  }
+  REQUIRE(validated.ok());
+  // The canonical form has every member; it is a fixed point.
+  const JsonValue& canonical = *validated;
+  CHECK(canonical.find("points")->size() == 3);
+  CHECK(canonical.find("mode")->as_string() == "Triggered");
+  CHECK(canonical.find("filter")->find("sampleEvery")->as_uint() == 2);
+  CHECK(canonical.find("filter")->find("maxFrame")->is_null());
+  CHECK(canonical.find("trigger")->find("errorCodes")->items()[0].as_string() == "DataLoss");
+  CHECK(canonical.find("limits")->find("diskFull")->as_string() == "DropOldestSegment");
+  CHECK(canonical.find("limits")->find("overflow")->as_string() == "DegradeLevel");
+  CHECK(canonical.find("encryption")->as_string() == "none");
+  JsonValue again = JsonValue::object();
+  again.set("policy", canonical);
+  CHECK(call(*plane, kAdmin, "recording.validate", fe::text::write_json(again)) == canonical);
+
+  // Applied: recording.status reports the policy in effect and the recording's name.
+  call(*plane, kAdmin, "recording.start",
+       R"({"directory": "studio-1", "policy": )" + std::string(kStudioPolicy) + "}");
+  const JsonValue status = call(*plane, fe_test::as(Role::ReadOnly), "recording.status");
+  CHECK(status.find("active")->as_bool());
+  CHECK(status.find("name")->as_string() == "studio-1");
+  CHECK(*status.find("policy") == canonical);
+  const JsonValue stopped = call(*plane, kAdmin, "recording.stop");
+  CHECK(*stopped.find("policy") == canonical);
+  CHECK(*call(*plane, kAdmin, "recording.status").find("policy") == canonical);
+  const JsonValue list = call(*plane, fe_test::as(Role::ReadOnly), "recordings.list");
+  REQUIRE(list.size() == 1);
+  CHECK(list.items()[0].find("name")->as_string() == "studio-1");
+  CHECK(list.items()[0].find("segments")->as_uint() >= 1);
+
+  // The audit record summarizes the points, the mode and the capacity.
+  const std::vector<JsonValue> lines = read_lines(dir.file("audit.jsonl"));
+  const auto start = std::find_if(lines.begin(), lines.end(), [](const JsonValue& line) {
+    return line.find("action")->as_string() == "recording.start";
+  });
+  REQUIRE(start != lines.end());
+  CHECK(start->find("outcome")->as_string() == "Ok");
+  CHECK(start->find("target")->as_string() == "recording studio-1");
+  const std::string detail = start->find("detail")->as_string();
+  CHECK(detail.find("Edge source.out->sink.in of scan:HeaderMetadata") != std::string::npos);
+  CHECK(detail.find("Triggered") != std::string::npos);
+  CHECK(detail.find("capacity 67108864") != std::string::npos);
+
+  // Problems are named; what the engine does not implement is Unimplemented, not ignored.
+  const auto code_of = [&](const std::string& policy) {
+    return fe::control::dispatch(*plane, kAdmin, "recording.validate",
+                                 parse(R"({"policy": )" + policy + "}"))
+        .status()
+        .code();
+  };
+  CHECK(code_of(R"({"points": []})") == fe::StatusCode::InvalidArgument);
+  CHECK(code_of(R"({"points": [{"kind": "Edge", "level": "Timeline"}]})") ==
+        fe::StatusCode::InvalidArgument);
+  CHECK(code_of(R"({"points": [{"kind": "Run"}], "bogus": 1})") == fe::StatusCode::InvalidArgument);
+  CHECK(code_of(R"({"points": [{"kind": "Run", "level": "Everything"}]})") ==
+        fe::StatusCode::InvalidArgument);
+  CHECK(code_of(R"({"points": [{"kind": "Run"}], "limits": {"diskFull": "Panic"}})") ==
+        fe::StatusCode::InvalidArgument);
+  CHECK(code_of(R"({"points": [{"kind": "Run"}], "filter": {"sampleEvery": 0}})") ==
+        fe::StatusCode::InvalidArgument);
+  CHECK(code_of(R"({"points": [{"kind": "Run"}], "filter": {"expression": "fitness < 0.5"}})") ==
+        fe::StatusCode::Unimplemented);
+  CHECK(code_of(R"({"points": [{"kind": "Run"}], "encryption": "aes-256"})") ==
+        fe::StatusCode::Unimplemented);
+  CHECK(code_of(R"({"points": [{"kind": "Run"}], "compression": "none"})") == fe::StatusCode::Ok);
+}
+
+TEST_CASE("Applying a recording policy needs the debug permission; refusals are audited") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  TempDir dir("fe-control-policy-denied");
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.recording_root = dir.file("recordings");
+  options.audit_log = dir.file("audit.jsonl");
+  auto plane = fe_test::make_control(std::move(options));
+  const std::string args =
+      R"({"directory": "denied", "policy": )" + std::string(kStudioPolicy) + "}";
+  for (const Role role : {Role::ReadOnly, Role::Operate, Role::Configure, Role::Publish}) {
+    const fe::Result<JsonValue> result =
+        fe::control::dispatch(*plane, fe_test::as(role), "recording.start", parse(args));
+    CHECK(result.status().code() == fe::StatusCode::PermissionDenied);
+    CHECK(fe::control::dispatch(*plane, fe_test::as(role), "recording.stop", parse("{}"))
+              .status()
+              .code() == fe::StatusCode::PermissionDenied);
+  }
+  CHECK_FALSE(fs::exists(dir.file("recordings/denied")));
+  const std::vector<JsonValue> lines = read_lines(dir.file("audit.jsonl"));
+  const auto denied = std::count_if(lines.begin(), lines.end(), [](const JsonValue& line) {
+    return line.find("class")->as_string() == "Access" &&
+           line.find("outcome")->as_string() == "PermissionDenied" &&
+           line.find("action")->as_string().rfind("recording.", 0) == 0;
+  });
+  CHECK(denied == 8);
+  const auto operate = std::find_if(lines.begin(), lines.end(), [](const JsonValue& line) {
+    return line.find("action")->as_string() == "recording.start" &&
+           line.find("role")->as_string() == "operate";
+  });
+  REQUIRE(operate != lines.end());
+  CHECK(operate->find("principal")->as_string() == "operate");
+  // The debug role may.
+  const fe::Result<JsonValue> debug =
+      fe::control::dispatch(*plane, fe_test::as(Role::Debug), "recording.start", parse(args));
+  CHECK((debug.ok() || debug.status().code() == fe::StatusCode::Unimplemented));
+  if (debug.ok()) {
+    call(*plane, fe_test::as(Role::Debug), "recording.stop");
+  }
+}
+
+TEST_CASE("The timeline of a recording is paged by cursor and filtered by kind") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  TempDir dir("fe-control-timeline");
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.recording_root = dir.file("recordings");
+  auto plane = fe_test::make_control(std::move(options));
+  fe_test::publish_control_documents(*plane);
+  CHECK(fe::control::dispatch(*plane, kAdmin, "recording.timeline", parse("{}")).status().code() !=
+        fe::StatusCode::Ok);  // Nothing recorded yet.
+  const fe::Result<JsonValue> started = fe::control::dispatch(
+      *plane, kAdmin, "recording.start", parse(R"({"directory": "tl", "policy": {"points": [
+        {"kind": "Edge", "graph": "scan", "edge": "source.out->sink.in", "level": "HeaderMetadata"},
+        {"kind": "Run", "level": "Timeline"}],
+        "limits": {"chunkBytes": 4096}}})"));
+  if (started.status().code() == fe::StatusCode::Unimplemented) {
+    return;
+  }
+  REQUIRE(started.ok());
+  // A deployment created after the recording started: packets, run states, a config
+  // commit at a frame barrier (a Barrier control packet) and an Operation.
+  const std::uint64_t id =
+      id_of(call(*plane, kAdmin, "deployments.create", R"({"graph": "scan"})"));
+  const std::string target = R"({"id": )" + std::to_string(id);
+  call(*plane, kAdmin, "deployments.start", target + "}");
+  wait_state(*plane, id, fe::RunState::Running);
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  const std::uint64_t epoch = plane->deployment(kAdmin, id)->progress.config_epoch;
+  call(*plane, kAdmin, "deployments.config",
+       target + R"(, "expectedEpoch": )" + std::to_string(epoch) +
+           R"(, "set": {"source": {"gain": 2.0}}, "boundary": "NextFrameBarrier"})");
+  call(*plane, kAdmin, "deployments.operation",
+       target + R"(, "node": "source", "operation": "reset"})");
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  call(*plane, kAdmin, "deployments.stop", target + R"(, "mode": "Immediate"})");
+  wait_state(*plane, id, fe::RunState::Cancelled);
+
+  // The active recording can be read while it is written (live run).
+  const JsonValue live = call(*plane, kAdmin, "recording.timeline", R"({"limit": 5})");
+  CHECK(live.find("recording")->find("active")->as_bool());
+  CHECK(live.find("entries")->size() <= 5);
+  call(*plane, kAdmin, "recording.stop");
+
+  // Every entry once, in order, across pages of 7.
+  const JsonValue first = call(*plane, fe_test::as(Role::ReadOnly), "recording.timeline",
+                               R"({"recording": "tl", "limit": 7, "buckets": 40})");
+  const JsonValue& header = *first.find("recording");
+  CHECK_FALSE(header.find("active")->as_bool());
+  CHECK(header.find("name")->as_string() == "tl");
+  CHECK(header.find("channels")->size() >= 1);
+  const std::uint64_t total = header.find("entries")->as_uint();
+  const std::uint64_t packets = header.find("packets")->as_uint();
+  REQUIRE(packets > 10);
+  REQUIRE(total > packets);
+  // The overview: 40 bins whose counts add up to the recording's (rounded per bin).
+  const JsonValue& overview = *first.find("overview");
+  REQUIRE(overview.find("packets")->size() == 40);
+  std::uint64_t binned = 0;
+  for (const JsonValue& bin : overview.find("packets")->items()) {
+    binned += bin.as_uint();
+  }
+  CHECK(binned + 40 >= packets);
+  CHECK(binned <= packets + 40);
+  std::vector<std::uint64_t> sequences;
+  std::set<std::string> kinds;
+  JsonValue page = first;
+  for (int pages = 0;; ++pages) {
+    REQUIRE(pages < 10000);
+    CHECK(page.find("entries")->size() <= 7);
+    for (const JsonValue& entry : page.find("entries")->items()) {
+      sequences.push_back(entry.find("sequence")->as_uint());
+      kinds.insert(entry.find("kind")->as_string());
+      if (entry.find("kind")->as_string() == "packet") {
+        const JsonValue& packet = *entry.find("packet");
+        CHECK(packet.find("payloadCount") != nullptr);
+        CHECK(packet.find("payload") == nullptr);  // Header and metadata only.
+        CHECK(packet.find("metadata")->is_object());
+      }
+    }
+    if (page.find("complete")->as_bool()) {
+      CHECK(page.find("next")->is_null());
+      break;
+    }
+    page = call(*plane, kAdmin, "recording.timeline",
+                R"({"recording": "tl", "limit": 7, "after": )" +
+                    std::to_string(page.find("next")->as_uint()) + "}");
+  }
+  CHECK(sequences.size() == total);
+  CHECK(std::adjacent_find(sequences.begin(), sequences.end(),
+                           [](std::uint64_t a, std::uint64_t b) { return a >= b; }) ==
+        sequences.end());
+  for (const char* kind : {"packet", "barrier", "config", "phase", "operation"}) {
+    INFO(kind);
+    CHECK(kinds.count(kind) == 1);
+  }
+
+  // Kind filters: only those kinds; "error" also matches errored entries of other kinds.
+  const auto only = [&](const std::string& filter, const std::set<std::string>& allowed) {
+    std::size_t count = 0;
+    std::uint64_t after = 0;
+    for (;;) {
+      const JsonValue result = call(*plane, kAdmin, "recording.timeline",
+                                    R"({"recording": "tl", "limit": 3, "kinds": )" + filter +
+                                        R"(, "after": )" + std::to_string(after) + "}");
+      for (const JsonValue& entry : result.find("entries")->items()) {
+        const std::string kind = entry.find("kind")->as_string();
+        CHECK((allowed.count(kind) == 1 ||
+               (allowed.count("error") == 1 && entry.find("error")->as_bool())));
+        ++count;
+      }
+      if (result.find("complete")->as_bool()) {
+        return count;
+      }
+      after = result.find("next")->as_uint();
+    }
+  };
+  CHECK(only(R"(["config"])", {"config"}) >= 1);
+  CHECK(only(R"(["barrier", "operation"])", {"barrier", "operation"}) >= 2);
+  CHECK(only(R"(["error"])", {"error"}) < total);
+  CHECK(only(R"(["packet"])", {"packet"}) <= packets);
+
+  // A time window narrows the page; the cursor past the end is complete.
+  const std::int64_t min_ns = header.find("minTimeNs")->as_int();
+  const JsonValue window =
+      call(*plane, kAdmin, "recording.timeline",
+           R"({"recording": "tl", "limit": 1000, "toTimeNs": )" + std::to_string(min_ns) + "}");
+  for (const JsonValue& entry : window.find("entries")->items()) {
+    CHECK(entry.find("timeNs")->as_int() <= min_ns);
+  }
+  const JsonValue end = call(*plane, kAdmin, "recording.timeline",
+                             R"({"recording": "tl", "after": )" +
+                                 std::to_string(header.find("lastSequence")->as_uint()) + "}");
+  CHECK(end.find("entries")->size() == 0);
+  CHECK(end.find("complete")->as_bool());
+
+  // Bounds: page size, bins, kinds, names (never a path).
+  const auto code_of = [&](const std::string& args) {
+    return fe::control::dispatch(*plane, kAdmin, "recording.timeline", parse(args)).status().code();
+  };
+  CHECK(code_of(R"({"recording": "tl", "limit": 0})") == fe::StatusCode::InvalidArgument);
+  CHECK(code_of(R"({"recording": "tl", "limit": 1001})") == fe::StatusCode::InvalidArgument);
+  CHECK(code_of(R"({"recording": "tl", "limit": 1000})") == fe::StatusCode::Ok);
+  CHECK(code_of(R"({"recording": "tl", "buckets": 2001})") == fe::StatusCode::InvalidArgument);
+  CHECK(code_of(R"({"recording": "tl", "kinds": ["payload"]})") == fe::StatusCode::InvalidArgument);
+  CHECK(code_of(R"({"recording": "../tl"})") == fe::StatusCode::InvalidArgument);
+  CHECK(code_of(R"({"recording": "missing"})") == fe::StatusCode::NotFound);
+  CHECK(code_of(R"({"recording": "tl", "fromTimeNs": 5, "toTimeNs": 4})") ==
+        fe::StatusCode::InvalidArgument);
 }
 
 TEST_CASE("An audit log cut short by a crash keeps its sequence and stays parseable") {
