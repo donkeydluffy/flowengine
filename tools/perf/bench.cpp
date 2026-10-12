@@ -64,6 +64,8 @@ constexpr double kNsPerUs = 1e3;
 // NFR-PERF-003's initial target and NFR-PERF-004's bound.
 constexpr double kHopP99TargetUs = 200.0;
 constexpr double kMetricsOverheadBound = 0.05;
+// Frame rate of the jitter phase's load when the throughput phase is unpaced (--fps 0).
+constexpr double kReferenceFps = 30.0;
 
 constexpr std::string_view kUsageText = R"(usage: flowengine-bench [options]
 
@@ -481,7 +483,9 @@ class Bench {
     std::uint64_t waits = 0;
     for (const auto& s : w.sources) {
       const std::int64_t f = s->first_emit_ns.load();
-      first = first == 0 ? f : std::min(first, f);
+      if (f != 0) {  // 0: this source emitted nothing
+        first = first == 0 ? f : std::min(first, f);
+      }
       late += s->late_drops.load();
       pool += s->pool_drops.load();
       waits += s->pool_waits.load();
@@ -619,7 +623,9 @@ class Bench {
     std::int64_t first = 0;
     for (const auto& source : w.sources) {
       const std::int64_t f = source->first_emit_ns.load();
-      first = first == 0 ? f : std::min(first, f);
+      if (f != 0) {  // 0: this source emitted nothing
+        first = first == 0 ? f : std::min(first, f);
+      }
     }
     const double elapsed =
         static_cast<double>(w.sinks->last_receive_ns.load() - first) / kNsPerSecond;
@@ -669,13 +675,13 @@ class Bench {
     std::array<fe::LatencySummary, 2> results{};
     for (int mode = 0; mode < 2; ++mode) {
       const bool restrict = mode == 1;
-      // The load outlasts the probe (which stops it): paced for the probe's duration plus
-      // a margin, or --frames as fast as possible.
-      const std::uint64_t frames =
-          o_.fps > 0.0 ? static_cast<std::uint64_t>(o_.fps * (o_.jitter_duration_s + 5.0)) + 1
-                       : o_.frames;
+      // The load outlasts the probe (which stops it): paced for the probe's duration plus a
+      // margin; with --fps 0 at the reference 30 FPS, since an unpaced load of a few frames
+      // would end long before the probe.
+      const double fps = o_.fps > 0.0 ? o_.fps : kReferenceFps;
+      const auto frames = static_cast<std::uint64_t>(fps * (o_.jitter_duration_s + 5.0)) + 1;
       Workload load;
-      FE_RETURN_IF_ERROR(build_workload(load, o_, {o_.fps, frames}, o_.touch, "work"));
+      FE_RETURN_IF_ERROR(build_workload(load, o_, {fps, frames}, o_.touch, "work"));
       fe::EngineOptions options;
       fe::ExecutionDomainOptions work = domain("work", o_.workers);
       fe::ExecutionDomainOptions probe_domain = domain("probe", 1);
