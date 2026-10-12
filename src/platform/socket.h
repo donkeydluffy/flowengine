@@ -1,4 +1,5 @@
-// TCP sockets for fe_service (B9): the HTTP/SSE control endpoint. The only place that
+// TCP sockets for fe_service (B9): the HTTP/SSE control endpoint, and for the TCP transport of
+// the process plugin protocol (platform/transport.h, C1). The only place that
 // calls the OS socket APIs for TCP: BSD sockets on POSIX (socket_posix.cpp), Winsock on
 // Windows (socket_windows.cpp). Sockets are non-blocking; every wait is bounded by a
 // timeout so callers can notice a shutdown.
@@ -35,6 +36,10 @@ class TcpStream {
   // one: the count, 0 at end of stream. DeadlineExceeded on timeout, Unavailable on an
   // error or after shutdown().
   Result<std::size_t> read_some(void* data, std::size_t size, std::int64_t timeout_ns) const;
+  // Writes what fits, up to `size` bytes, waiting up to `timeout_ns` for room for at least
+  // one: the count. DeadlineExceeded on timeout, Unavailable when the peer is gone or after
+  // shutdown().
+  Result<std::size_t> write_some(const void* data, std::size_t size, std::int64_t timeout_ns) const;
   // Writes all `size` bytes, each wait for room bounded by `timeout_ns` (DeadlineExceeded).
   // Unavailable when the peer is gone or after shutdown().
   Status write_all(const void* data, std::size_t size, std::int64_t timeout_ns) const;

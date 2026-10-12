@@ -214,6 +214,7 @@ jobs:
           test ! -e build/libfe_process_plugins.a
           test ! -e build/libfe_control.a
           test ! -e build/libfe_service.a
+          test ! -e build/libfe_net.a
 
   windows:
     name: windows (MSVC)
