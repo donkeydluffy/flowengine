@@ -4,8 +4,9 @@ The control plane of PRD §5.1 and §13.7: the in-process C++ Control API
 (`include/flowengine/control/control.h`, library `fe_control`), its JSON commands
 (`include/flowengine/control/commands.h`) and their HTTP/1.1 + Server-Sent Events transport
 (`include/flowengine/service/service.h`, library `fe_service`, executable
-`flowengine-service`). Web Studio (B10) and any other remote client use the HTTP endpoints
-below; the `flowengine` CLI and embedding applications call the same commands in process.
+`flowengine-service`). Web Studio ([web-studio.md](web-studio.md)) and any other remote client
+use the HTTP endpoints below; the `flowengine` CLI and embedding applications call the same
+commands in process.
 
 ```
  Web Studio ──HTTP/SSE──▶ flowengine-service (fe_service) ──▶ ControlPlane (fe_control) ──▶ Engine
@@ -86,6 +87,7 @@ holding `configure` (admin holds every tag). The CLI runs in local trust mode as
 | `GET /v1/health` | none | — | `200 {"status":"ok"}` |
 | `POST /v1/<command>` | Bearer | JSON object of arguments (empty = none) | `200` and the command's JSON result |
 | `GET /v1/events` | Bearer or `?token=` | — | `200 text/event-stream` (see Events) |
+| `GET /` and `GET /<file>` | none | — | Web Studio ([web-studio.md](web-studio.md)): the files embedded in the binary, with a Content-Security-Policy; anything else `404` |
 
 Errors have the body `{"error": {"code": "<StatusCode>", "message": "..."}}`:
 
@@ -107,7 +109,7 @@ Errors have the body `{"error": {"code": "<StatusCode>", "message": "..."}}`:
 | 505 | an HTTP version other than 1.0 / 1.1 |
 
 Every response carries `Connection: close`: one request per connection. There is no CORS
-support; Web Studio is served from the same origin (B10).
+support; Web Studio is served from the same origin.
 
 ## Commands
 
@@ -118,7 +120,8 @@ prints this list from the binary.
 
 | Command | Permission | Arguments | Result |
 |---|---|---|---|
-| `engine.info` | read | — | `apiVersion`, `capabilities`, `domains` |
+| `engine.info` | read | — | `apiVersion`, `capabilities`, `domains`, `topology` (`source`, `cpus`, `notes`), `nodeTypes` (ports, parameters, Input Groups) |
+| `session` | read | — | the caller's `name`, `role` and `permissions` |
 | `snapshot` | read | — | `eventSequence`, `deployments`, `runs`, `recording` |
 | `events.list` | read | `after`, `limit` (≤ 1000), `timeoutNs` (≤ 30 s), `kinds` | `events`, `lastSequence` |
 | `documents.list` | read | — | `[{kind, name, hasDraft, current, revisions}]` |
