@@ -53,14 +53,14 @@ Result<std::unique_ptr<pp::Channel>> RemoteConnection::open() {
                   : std::string()) +
             ": " + stream.status().message());
   }
-  const ProcessPluginOptions& options = plugin_.options();
+  const ProcessPluginOptions& options = plugin().options();
   return std::make_unique<pp::Channel>(
       std::make_unique<platform::TcpTransport>(std::move(stream).value()), options.chunk_bytes,
       &pp::copy_stats_of(options));
 }
 
 pp::Hello RemoteConnection::hello(pp::ChannelRole role, std::uint64_t session) const {
-  const ProcessPluginOptions& options = plugin_.options();
+  const ProcessPluginOptions& options = plugin().options();
   pp::Hello hello;
   // A remote host speaks the version with the session fields and newer.
   hello.min_version = pp::kSessionFieldsVersion;
@@ -91,14 +91,7 @@ Status RemoteConnection::handshake_failure(const Status& read, bool answered,
 }
 
 Status RemoteConnection::start(pp::HelloReply& reply) {
-  const ProcessPluginOptions& options = plugin_.options();
-  if (options.receive_pool.valid()) {
-    pool_ = options.receive_pool;
-  } else {
-    RuntimeHooks hooks;
-    hooks.copy_stats = &pp::copy_stats_of(options);
-    FE_ASSIGN_OR_RETURN(pool_, detail::restore_pool("remote:" + endpoint_.text, hooks));
-  }
+  FE_RETURN_IF_ERROR(make_pool("remote:" + endpoint_.text));
   FE_RETURN_IF_ERROR(platform::init_sockets());
 
   FE_ASSIGN_OR_RETURN(std::unique_ptr<pp::Channel> control, open());
@@ -117,7 +110,7 @@ Status RemoteConnection::start(pp::HelloReply& reply) {
                 " without a session; remote nodes need version " +
                 std::to_string(pp::kSessionFieldsVersion) + " or later"};
   }
-  pid_ = reply.pid;
+  set_pid(reply.pid);
 
   // The data connection presents the session token; its HelloReply echoes it.
   FE_ASSIGN_OR_RETURN(std::unique_ptr<pp::Channel> data, open());

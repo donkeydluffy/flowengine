@@ -61,6 +61,7 @@ namespace fe::process_plugin {
 // NOLINTNEXTLINE(*-avoid-non-const-global-variables): set once before any thread starts.
 const char* g_host_program = "flowengine-plugin-host";
 
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
 void say(const std::string& message) noexcept {
   std::fputs((std::string(g_host_program) + ": " + message + "\n").c_str(), stderr);
 }
@@ -166,6 +167,12 @@ class Host {
   void worker(std::uint32_t index, const detail::PlacementPlan& plan);
   // Reader loop of one channel; returns the exit code (kExitShutdown after a Shutdown).
   int serve(Channel& channel);
+  // A channel's read failed with `status`: the exit code of serve().
+  int read_failed(const Status& status);
+  // A Cancel: cancels the instance it names. False when malformed.
+  bool cancel(ByteReader& in);
+  // An EmitAck for `call`: gives the call's Emit credit back. False when malformed.
+  bool acknowledge(std::uint64_t call, ByteReader& in);
   void watchdog();
   void execute(const Job& job);
   Status call(CallKind kind, std::uint64_t id, ByteReader& in, const Job& job, ByteWriter& results);
@@ -937,25 +944,65 @@ Status Host::snapshot(const std::shared_ptr<Instance>& instance, ByteReader& in,
   return {};
 }
 
+int Host::read_failed(const Status& status) {
+  if (remote_) {
+    // The engine closed or lost the connection, or broke the protocol.
+    if (status.code() == StatusCode::Unavailable) {
+      return kSessionLost;
+    }
+    say(status.to_string());
+    return kExitProtocol;
+  }
+  if (status.code() == StatusCode::Unavailable) {
+    // The engine went away: nothing is left to serve.
+    end(kExitShutdown);
+  }
+  say(status.to_string());
+  return kExitProtocol;
+}
+
+bool Host::cancel(ByteReader& in) {
+  std::uint64_t id = 0;
+  if (!in.get(id)) {
+    return false;
+  }
+  const std::shared_ptr<Instance> target = instance(id);
+  if (target != nullptr) {
+    target->cancelled.store(true);
+    target->node->on_cancel();
+  }
+  return true;
+}
+
+bool Host::acknowledge(std::uint64_t call, ByteReader& in) {
+  std::uint64_t bytes = 0;
+  if (!in.get(bytes)) {
+    return false;
+  }
+  std::shared_ptr<EmitCredit> credit;
+  {
+    const std::scoped_lock lock(credits_mutex_);
+    const auto it = credits_.find(call);
+    if (it != credits_.end()) {
+      credit = it->second;
+    }
+  }
+  if (credit != nullptr) {
+    {
+      const std::scoped_lock lock(credit->mutex);
+      credit->unacked -= std::min(bytes, credit->unacked);
+    }
+    credit->acked.notify_all();
+  }
+  return true;
+}
+
 int Host::serve(Channel& channel) {
   std::atomic<std::int64_t>& heard = &channel == channel_.get() ? last_heard_ns_ : data_heard_ns_;
   for (;;) {
     Result<Incoming> received = channel.receive(limits_, pool_);
     if (!received.ok()) {
-      if (remote_) {
-        // The engine closed or lost the connection, or broke the protocol.
-        if (received.status().code() != StatusCode::Unavailable) {
-          say(received.status().to_string());
-          return kExitProtocol;
-        }
-        return kSessionLost;
-      }
-      if (received.status().code() == StatusCode::Unavailable) {
-        // The engine went away: nothing is left to serve.
-        end(kExitShutdown);
-      }
-      say(received.status().to_string());
-      return kExitProtocol;
+      return read_failed(received.status());
     }
     heard.store(detail::monotonic_ns());
     Incoming& message = *received;
@@ -970,40 +1017,16 @@ int Host::serve(Channel& channel) {
       }
       case MessageType::Shutdown:
         return kExitShutdown;
-      case MessageType::Cancel: {
-        std::uint64_t id = 0;
-        if (!in.get(id)) {
+      case MessageType::Cancel:
+        if (!cancel(in)) {
           return kExitProtocol;
         }
-        const std::shared_ptr<Instance> target = instance(id);
-        if (target != nullptr) {
-          target->cancelled.store(true);
-          target->node->on_cancel();
-        }
         break;
-      }
-      case MessageType::EmitAck: {
-        std::uint64_t bytes = 0;
-        if (!in.get(bytes)) {
+      case MessageType::EmitAck:
+        if (!acknowledge(message.call, in)) {
           return kExitProtocol;
         }
-        std::shared_ptr<EmitCredit> credit;
-        {
-          const std::scoped_lock lock(credits_mutex_);
-          const auto it = credits_.find(message.call);
-          if (it != credits_.end()) {
-            credit = it->second;
-          }
-        }
-        if (credit != nullptr) {
-          {
-            const std::scoped_lock lock(credit->mutex);
-            credit->unacked -= std::min(bytes, credit->unacked);
-          }
-          credit->acked.notify_all();
-        }
         break;
-      }
       case MessageType::Request: {
         {
           const std::scoped_lock lock(queue_mutex_);

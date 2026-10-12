@@ -124,7 +124,7 @@ RemoteNodeLoader::~RemoteNodeLoader() {
 }
 
 Result<RemotePeerInfo> RemoteNodeLoader::connect(const std::string& endpoint,
-                                                 RemoteNodeOptions options) {
+                                                 const RemoteNodeOptions& options) {
   if (options.max_message_bytes < 4096 || options.max_message_bytes > (std::size_t{256} << 20U) ||
       options.chunk_bytes < 4096 || options.credit_window_bytes == 0 ||
       options.heartbeat_interval_ns <= 0 || options.heartbeat_timeout_ns <= 0 ||

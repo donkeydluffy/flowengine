@@ -49,21 +49,15 @@ Result<std::shared_ptr<Connection>> ProcessConnection::launch(Plugin& plugin,
 }
 
 std::string ProcessConnection::describe() const {
-  return "plugin host '" + plugin_.name() + "' (pid " + std::to_string(pid_) + ")";
+  return "plugin host '" + plugin().name() + "' (pid " + std::to_string(pid()) + ")";
 }
 
 Status ProcessConnection::start(HelloReply& reply) {
-  const ProcessPluginOptions& options = plugin_.options();
-  if (options.receive_pool.valid()) {
-    pool_ = options.receive_pool;
-  } else {
-    RuntimeHooks hooks;
-    hooks.copy_stats = &copy_stats_of(options);
-    FE_ASSIGN_OR_RETURN(pool_, detail::restore_pool("plugin_host:" + plugin_.name(), hooks));
-  }
+  const ProcessPluginOptions& options = plugin().options();
+  FE_RETURN_IF_ERROR(make_pool("plugin_host:" + plugin().name()));
   FE_ASSIGN_OR_RETURN(platform::IpcListener listener, platform::IpcListener::create());
   platform::SpawnOptions spawn;
-  spawn.executable = plugin_.host_executable();
+  spawn.executable = plugin().host_executable();
   spawn.args = {"--connect", listener.name()};
   spawn.limits.memory_bytes = options.max_memory_bytes;
   spawn.limits.cpu_time_ns =
@@ -72,7 +66,7 @@ Status ProcessConnection::start(HelloReply& reply) {
     FE_ASSIGN_OR_RETURN(platform::ChildProcess child, platform::ChildProcess::spawn(spawn));
     const std::scoped_lock lock(child_mutex_);
     child_ = std::move(child);
-    pid_ = child_.pid();
+    set_pid(child_.pid());
   }
   out_ = std::thread([this] { drain(child_.stdout_pipe(), false); });
   err_ = std::thread([this] { drain(child_.stderr_pipe(), true); });
@@ -81,19 +75,19 @@ Status ProcessConnection::start(HelloReply& reply) {
       detail::saturating_add(detail::monotonic_ns(), options.start_timeout_ns);
   FE_ASSIGN_OR_RETURN(platform::IpcStream stream, accept_host(listener, deadline));
   listener.close();
-  channel_ = std::make_unique<Channel>(std::make_unique<platform::IpcStream>(std::move(stream)),
-                                       options.chunk_bytes, &copy_stats_of(options));
-  FE_RETURN_IF_ERROR(handshake(deadline, reply));
-  serve(std::move(channel_), nullptr);
+  auto channel = std::make_unique<Channel>(std::make_unique<platform::IpcStream>(std::move(stream)),
+                                           options.chunk_bytes, &copy_stats_of(options));
+  FE_RETURN_IF_ERROR(handshake(*channel, deadline, reply));
+  serve(std::move(channel), nullptr);
   return {};
 }
 
 Result<platform::IpcStream> ProcessConnection::accept_host(platform::IpcListener& listener,
                                                            std::int64_t deadline) {
   // Accept in slices so that a host that exits at once is noticed before the timeout.
-  const ProcessPluginOptions& options = plugin_.options();
+  const ProcessPluginOptions& options = plugin().options();
   for (;;) {
-    Result<platform::IpcStream> accepted = listener.accept(kAcceptSliceNs, pid_);
+    Result<platform::IpcStream> accepted = listener.accept(kAcceptSliceNs, pid());
     if (accepted.ok() || accepted.status().code() != StatusCode::DeadlineExceeded) {
       return accepted;
     }
@@ -102,21 +96,21 @@ Result<platform::IpcStream> ProcessConnection::accept_host(platform::IpcListener
       return child_.wait(0);
     }();
     if (exited.ok()) {
-      return Status(StatusCode::Unavailable, "plugin host '" + plugin_.host_executable() +
+      return Status(StatusCode::Unavailable, "plugin host '" + plugin().host_executable() +
                                                  "' exited during start: " + exited->to_string());
     }
     if (detail::monotonic_ns() >= deadline) {
       return Status(StatusCode::DeadlineExceeded,
-                    "plugin host '" + plugin_.host_executable() + "' did not connect within " +
+                    "plugin host '" + plugin().host_executable() + "' did not connect within " +
                         std::to_string(options.start_timeout_ns / 1'000'000) + " ms");
     }
   }
 }
 
-Status ProcessConnection::handshake(std::int64_t deadline, HelloReply& reply) {
-  const ProcessPluginOptions& options = plugin_.options();
+Status ProcessConnection::handshake(Channel& channel, std::int64_t deadline, HelloReply& reply) {
+  const ProcessPluginOptions& options = plugin().options();
   Hello hello;
-  hello.library = plugin_.library();
+  hello.library = plugin().library();
   hello.allow_dynamic_loading = options.loader.allow_dynamic_loading;
   hello.has_allowlist = options.loader.sha256_allowlist.has_value();
   if (hello.has_allowlist) {
@@ -133,32 +127,32 @@ Status ProcessConnection::handshake(std::int64_t deadline, HelloReply& reply) {
       static_cast<std::uint64_t>(std::max<std::int64_t>(0, options.max_cpu_time_ns));
   hello.domain = options.host_domain;
   // No transport capability is offered yet: payloads are copied (FR-IPC-002).
-  hello.transport = channel_->transport_kind();
+  hello.transport = channel.transport_kind();
   bool answered = false;
-  Result<HelloReply> answer = exchange_hello(*channel_, hello, deadline, answered);
+  Result<HelloReply> answer = exchange_hello(channel, hello, deadline, answered);
   if (!answer.ok()) {
     if (answered) {
       return {StatusCode::DataLoss,
-              "plugin host for '" + plugin_.library() + "' sent a malformed handshake"};
+              "plugin host for '" + plugin().library() + "' sent a malformed handshake"};
     }
     return handshake_failure(answer.status(), deadline);
   }
   reply = std::move(answer).value();
-  return check_reply(reply, "plugin host for '" + plugin_.library() + "'");
+  return check_reply(reply, "plugin host for '" + plugin().library() + "'");
 }
 
 Status ProcessConnection::handshake_failure(const Status& read, std::int64_t deadline) {
   if (detail::monotonic_ns() >= deadline) {
     return {StatusCode::DeadlineExceeded,
-            "plugin host for '" + plugin_.library() + "' did not complete the handshake within " +
-                std::to_string(plugin_.options().start_timeout_ns / 1'000'000) + " ms"};
+            "plugin host for '" + plugin().library() + "' did not complete the handshake within " +
+                std::to_string(plugin().options().start_timeout_ns / 1'000'000) + " ms"};
   }
   Result<platform::ExitStatus> exited = [&] {
     const std::scoped_lock lock(child_mutex_);
     return child_.wait(kExitStatusWaitNs);
   }();
   return {read.code() == StatusCode::Unavailable ? StatusCode::Unavailable : StatusCode::DataLoss,
-          "plugin host for '" + plugin_.library() + "' failed the handshake: " + read.message() +
+          "plugin host for '" + plugin().library() + "' failed the handshake: " + read.message() +
               (exited.ok() ? " (host " + exited->to_string() + ")" : std::string())};
 }
 
@@ -174,8 +168,9 @@ ProcessConnection::~ProcessConnection() {
     // A clean shutdown ends with code 0; anything else (a crash in the plugin's deinit, a
     // sanitizer report in an instrumented host) is reported.
     if (exited.ok() && (exited->code != 0 || exited->signal != 0)) {
-      plugin_.report(LogLevel::Warn, describe() + " ended its shutdown with " + exited->to_string(),
-                     Status(StatusCode::Internal, exited->to_string()));
+      plugin().report(LogLevel::Warn,
+                      describe() + " ended its shutdown with " + exited->to_string(),
+                      Status(StatusCode::Internal, exited->to_string()));
     }
   }
   close_channels();
@@ -217,7 +212,7 @@ void ProcessConnection::drain(platform::IpcStream& pipe, bool is_stderr) {
   const LogLevel level = is_stderr ? LogLevel::Warn : LogLevel::Info;
   const auto emit = [&] {
     // The plugin's name is known once the handshake completed.
-    plugin_.log_line(level, plugin_.component() + (is_stderr ? " stderr" : " stdout"), line);
+    plugin().log_line(level, plugin().component() + (is_stderr ? " stderr" : " stdout"), line);
     line.clear();
   };
   for (;;) {

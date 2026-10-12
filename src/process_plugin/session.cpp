@@ -16,12 +16,14 @@
 #include "flowengine/buffer.h"
 #include "flowengine/copy_stats.h"
 #include "flowengine/event.h"
+#include "flowengine/hooks.h"
 #include "flowengine/log.h"
 #include "flowengine/node.h"
 #include "flowengine/process_plugin.h"
 #include "flowengine/status.h"
 
 #include "internal/clock.h"
+#include "internal/engine_access.h"
 #include "internal/event_bus.h"
 #include "internal/log_context.h"
 #include "process_plugin/protocol.h"
@@ -161,6 +163,18 @@ Result<HelloReply> Connection::exchange_hello(Channel& channel, const Hello& hel
     return Status(StatusCode::DataLoss, "malformed handshake answer");
   }
   return reply;
+}
+
+Status Connection::make_pool(const std::string& name) {
+  const ProcessPluginOptions& options = plugin_.options();
+  if (options.receive_pool.valid()) {
+    pool_ = options.receive_pool;
+    return {};
+  }
+  RuntimeHooks hooks;
+  hooks.copy_stats = &copy_stats_of(options);
+  FE_ASSIGN_OR_RETURN(pool_, detail::restore_pool(name, hooks));
+  return {};
 }
 
 void Connection::serve(std::unique_ptr<Channel> control, std::unique_ptr<Channel> data) {
@@ -526,13 +540,12 @@ Plugin::Plugin(std::string library, std::string name, ProcessPluginOptions optio
                RemoteSettings remote)
     : library_(std::move(library)),
       options_(std::move(options)),
+      host_(options_.host_executable),
+      name_(std::move(name)),
       bus_(std::move(bus)),
       launcher_(std::move(launcher)),
       labels_(std::move(labels)),
-      remote_(remote) {
-  host_ = options_.host_executable;
-  name_ = std::move(name);
-}
+      remote_(remote) {}
 
 std::string Plugin::name() const {
   const std::scoped_lock lock(mutex_);
@@ -558,17 +571,18 @@ Status Plugin::start() {
     report(LogLevel::Error, labels_.who + " failed to start", connection.status());
     return connection.status();
   }
-  std::string message;
+  const std::shared_ptr<Connection> started = std::move(connection).value();
   {
     const std::scoped_lock lock(mutex_);
     first_ = reply;
     current_ = std::move(reply);
     name_ = first_.name;
-    connection_ = std::move(connection).value();
+    connection_ = started;
     generation_ = 1;
   }
+  // describe() takes the lock (the plugin's name).
   report(LogLevel::Info,
-         connection_->describe() + " started (protocol " + std::to_string(first_.version) + ")",
+         started->describe() + " started (protocol " + std::to_string(first_.version) + ")",
          Status());
   return {};
 }

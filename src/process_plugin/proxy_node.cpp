@@ -517,6 +517,18 @@ class ProxyNode final : public Node {
                 "'; the node was cancelled"};
   }
 
+  // The call ended with its connection: why, a call timeout first unless the session itself
+  // timed out.
+  Answer lost_answer(const Connection& connection, const Outgoing& request, bool expired) const {
+    Answer answer;
+    const Status failure = connection.failure();
+    answer.status = expired && failure.code() != StatusCode::DeadlineExceeded
+                        ? expired_status(request)
+                        : failure;
+    answer.lost = true;
+    return answer;
+  }
+
   // The host sent a malformed frame for a call: it is killed, the call is lost.
   static Answer broken(Connection& connection, const std::string& what) {
     connection.violation(what);
@@ -559,11 +571,7 @@ class ProxyNode final : public Node {
           lock.lock();
         }
         if (pending->inbox.empty()) {
-          answer.status = expired && connection.failure().code() != StatusCode::DeadlineExceeded
-                              ? expired_status(request)
-                              : connection.failure();
-          answer.lost = true;
-          return answer;
+          return lost_answer(connection, request, expired);
         }
         message = std::move(pending->inbox.front());
         pending->inbox.pop_front();
@@ -576,7 +584,11 @@ class ProxyNode final : public Node {
         if (!get_status(in, status)) {
           return broken(connection, "malformed Reply");
         }
-        answer.status = expired ? expired_status(request) : status.ok() ? emit_error : status;
+        if (expired) {
+          answer.status = expired_status(request);
+        } else {
+          answer.status = status.ok() ? emit_error : status;
+        }
         answer.results = message.fields + in.offset();
         answer.reply = std::move(message);
         return answer;

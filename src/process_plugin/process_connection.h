@@ -40,13 +40,15 @@ class ProcessConnection final : public Connection {
   static Result<std::shared_ptr<Connection>> launch(Plugin& plugin, std::uint32_t generation,
                                                     HelloReply& reply);
 
- private:
+ protected:
   void kill() noexcept override;
   // Dies with the host's exit status when it has exited, so a crash reads the same whether a
   // write or the reader noticed it first.
   Status loss(const std::string& cause) override;
+
+ private:
   Result<platform::IpcStream> accept_host(platform::IpcListener& listener, std::int64_t deadline);
-  Status handshake(std::int64_t deadline, HelloReply& reply);
+  Status handshake(Channel& channel, std::int64_t deadline, HelloReply& reply);
   Status handshake_failure(const Status& read, std::int64_t deadline);
   void drain(platform::IpcStream& pipe, bool is_stderr);
   // The next output of the host's pipe into `buffer`; 0 at its end or once draining is done.

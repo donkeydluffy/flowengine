@@ -44,8 +44,10 @@ class RemoteConnection final : public process_plugin::Connection {
   // Plugin::Launcher of a remote peer.
   static process_plugin::Plugin::Launcher launcher(Endpoint endpoint);
 
- private:
+ protected:
   Status loss(const std::string& cause) override;
+
+ private:
   // A connected channel to the endpoint.
   Result<std::unique_ptr<process_plugin::Channel>> open();
   process_plugin::Hello hello(process_plugin::ChannelRole role, std::uint64_t session) const;

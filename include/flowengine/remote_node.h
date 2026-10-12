@@ -157,7 +157,8 @@ class RemoteNodeLoader {
   // protocol, the host's status when its plugin does not load, AlreadyExists for an endpoint
   // already connected or a node type ID already registered. Nothing stays registered or
   // connected when it fails.
-  Result<RemotePeerInfo> connect(const std::string& endpoint, RemoteNodeOptions options = {});
+  Result<RemotePeerInfo> connect(const std::string& endpoint,
+                                 const RemoteNodeOptions& options = {});
   // Unregisters the peer's node types and ends its session. NotFound for an unknown
   // endpoint; FailedPrecondition while node instances or graph revisions use it (it then
   // stays).

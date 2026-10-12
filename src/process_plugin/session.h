@@ -149,13 +149,11 @@ class Connection {
   void close_channels() noexcept;
   void join_readers() noexcept;
 
-  Plugin& plugin_;
-  std::int64_t pid_ = 0;
-  BufferPool pool_;
-  FrameLimits limits_;
-  std::uint64_t emit_window_ = 0;
-  // Before serve(): the control channel of the handshake.
-  std::unique_ptr<Channel> channel_;
+  Plugin& plugin() const noexcept { return plugin_; }
+  void set_pid(std::int64_t pid) noexcept { pid_ = pid; }
+  // The pool received payloads are copied into: the options' receive_pool, or a new one
+  // named `name` counting in the options' copy stats.
+  Status make_pool(const std::string& name);
 
  private:
   // The channel to the host broke (`cause`): dies with loss(cause).
@@ -165,7 +163,13 @@ class Connection {
   void route(Incoming message);
   const char* admit(PendingCall& call, Incoming& message) const;
 
+  Plugin& plugin_;
   const std::uint32_t generation_;
+  std::int64_t pid_ = 0;
+  BufferPool pool_;
+  FrameLimits limits_;
+  std::uint64_t emit_window_ = 0;
+  std::unique_ptr<Channel> channel_;
   std::unique_ptr<Channel> data_;
 
   std::atomic<bool> dead_{false};

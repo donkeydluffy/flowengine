@@ -181,7 +181,7 @@ int Server::run() {
   pool_ = std::move(pool).value();
   const std::string bound = (host.find(':') != std::string::npos ? "[" + host + "]" : host) + ":" +
                             std::to_string(listener->port());
-  std::fprintf(stdout, "%s: listening on %s\n", pp::g_host_program, bound.c_str());
+  std::fputs((std::string(pp::g_host_program) + ": listening on " + bound + "\n").c_str(), stdout);
   std::fflush(stdout);
   for (;;) {
     reap(false);
@@ -275,6 +275,7 @@ void Server::handle(platform::TcpStream stream) {
   session_done_.store(false);
   session_ = std::make_unique<pp::RemoteSession>(std::move(setup));
   pp::say("session from " + peer + " started");
+  // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
   session_thread_ = std::thread([this, peer, hello, control = std::move(channel)]() mutable {
     const int code = session_->run(std::move(control), hello);
     pp::say("session from " + peer + " ended: " + ending(code));
