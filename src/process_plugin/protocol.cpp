@@ -326,6 +326,17 @@ bool get_transport_kind(ByteReader& in, platform::TransportKind& kind) {
   return true;
 }
 
+// A connection's role (u8). Unlike the transport kind it decides what the host does with the
+// connection: an unknown role is malformed.
+bool get_channel_role(ByteReader& in, ChannelRole& role) {
+  std::uint8_t raw = 0;
+  if (!in.get(raw) || raw > static_cast<std::uint8_t>(ChannelRole::Data)) {
+    return false;
+  }
+  role = static_cast<ChannelRole>(raw);
+  return true;
+}
+
 Status corrupt(const std::string& what) {
   return {StatusCode::DataLoss, "plugin host protocol violation: " + what};
 }
@@ -1071,6 +1082,10 @@ void put_hello(ByteWriter& out, const Hello& hello) {
     put_enum(out, hello.transport);
     out.put(hello.transport_capabilities);
   }
+  if (hello.max_version >= kSessionFieldsVersion) {
+    put_enum(out, hello.channel);
+    out.put(hello.session);
+  }
 }
 
 bool get_hello(ByteReader& in, Hello& hello) {
@@ -1082,7 +1097,9 @@ bool get_hello(ByteReader& in, Hello& hello) {
          in.get(hello.heartbeat_timeout_ns) && in.get(hello.max_memory_bytes) &&
          in.get(hello.max_cpu_time_ns) && get_domain(in, hello.domain) &&
          (hello.max_version < kTransportFieldsVersion ||
-          (get_transport_kind(in, hello.transport) && in.get(hello.transport_capabilities)));
+          (get_transport_kind(in, hello.transport) && in.get(hello.transport_capabilities))) &&
+         (hello.max_version < kSessionFieldsVersion || get_channel_role(in, hello.channel)) &&
+         (hello.max_version < kSessionFieldsVersion || in.get(hello.session));
 }
 
 void put_hello_reply(ByteWriter& out, const HelloReply& reply) {
@@ -1110,6 +1127,9 @@ void put_hello_reply(ByteWriter& out, const HelloReply& reply) {
     put_enum(out, reply.transport);
     out.put(reply.transport_capabilities);
     out.put(reply.max_message_bytes);
+  }
+  if (reply.version >= kSessionFieldsVersion) {
+    out.put(reply.session);
   }
 }
 
@@ -1140,7 +1160,8 @@ bool get_hello_reply(ByteReader& in, HelloReply& reply) {
          // with that version in the message: its fields are not read.
          (reply.version < kTransportFieldsVersion || reply.version > kProtocolVersion ||
           (get_transport_kind(in, reply.transport) && in.get(reply.transport_capabilities) &&
-           in.get(reply.max_message_bytes)));
+           in.get(reply.max_message_bytes) &&
+           (reply.version < kSessionFieldsVersion || in.get(reply.session))));
 }
 
 }  // namespace fe::process_plugin
