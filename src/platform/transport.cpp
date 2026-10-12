@@ -1,4 +1,4 @@
-// Transport kinds and the TCP transport (platform/transport.h). Portable: the OS calls are in
+// The TCP transport (platform/transport.h). Portable: the OS calls are in
 // socket_posix.cpp and socket_windows.cpp.
 #include "platform/transport.h"
 
@@ -19,20 +19,6 @@ Status shut_down() {
 }
 
 }  // namespace
-
-const char* transport_kind_name(TransportKind kind) noexcept {
-  switch (kind) {
-    case TransportKind::Unknown:
-      return "unknown";
-    case TransportKind::UnixSocket:
-      return "unix-socket";
-    case TransportKind::NamedPipe:
-      return "named-pipe";
-    case TransportKind::Tcp:
-      return "tcp";
-  }
-  return "unknown";
-}
 
 // ---- TcpTransport ----
 

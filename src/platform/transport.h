@@ -8,7 +8,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <utility>
 
 #include "flowengine/status.h"
@@ -26,7 +25,6 @@ enum class TransportKind : std::uint8_t {
 };
 
 inline constexpr std::uint8_t kMaxTransportKind = 3;
-const char* transport_kind_name(TransportKind kind) noexcept;
 
 // One connected byte stream. One thread may read while another writes; shutdown() may be
 // called from any thread. Reads and writes block until they are done, the stream fails or
@@ -63,8 +61,6 @@ class TcpTransport final : public Transport {
   Status write_all(const void* data, std::size_t size) const override;
   Status read_exact(void* data, std::size_t size) const override;
   void shutdown() noexcept override;
-  // "address:port" of the peer.
-  const std::string& peer() const noexcept { return stream_.peer(); }
 
  private:
   TcpStream stream_;

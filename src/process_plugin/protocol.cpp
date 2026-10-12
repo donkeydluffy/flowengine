@@ -314,6 +314,18 @@ bool get_selector(ByteReader& in, CpuSelector& s) {
          get_u32s(in, s.include) && get_u32s(in, s.exclude);
 }
 
+// A transport kind (u8). A kind this build does not know reads as Unknown: the field is
+// informational, and a newer peer may name a transport added after this version.
+bool get_transport_kind(ByteReader& in, platform::TransportKind& kind) {
+  std::uint8_t raw = 0;
+  if (!in.get(raw)) {
+    return false;
+  }
+  kind = raw <= platform::kMaxTransportKind ? static_cast<platform::TransportKind>(raw)
+                                            : platform::TransportKind::Unknown;
+  return true;
+}
+
 Status corrupt(const std::string& what) {
   return {StatusCode::DataLoss, "plugin host protocol violation: " + what};
 }
@@ -1070,8 +1082,7 @@ bool get_hello(ByteReader& in, Hello& hello) {
          in.get(hello.heartbeat_timeout_ns) && in.get(hello.max_memory_bytes) &&
          in.get(hello.max_cpu_time_ns) && get_domain(in, hello.domain) &&
          (hello.max_version < kTransportFieldsVersion ||
-          (get_enum(in, hello.transport, platform::kMaxTransportKind) &&
-           in.get(hello.transport_capabilities)));
+          (get_transport_kind(in, hello.transport) && in.get(hello.transport_capabilities)));
 }
 
 void put_hello_reply(ByteWriter& out, const HelloReply& reply) {
@@ -1125,9 +1136,11 @@ bool get_hello_reply(ByteReader& in, HelloReply& reply) {
   }
   return get_strings(in, reply.limits_applied) && get_strings(in, reply.limits_unsupported) &&
          get_cpu_metrics(in, reply.cpu) &&
-         (reply.version < kTransportFieldsVersion ||
-          (get_enum(in, reply.transport, platform::kMaxTransportKind) &&
-           in.get(reply.transport_capabilities) && in.get(reply.max_message_bytes)));
+         // A version this build does not speak is refused after decoding (check_reply()),
+         // with that version in the message: its fields are not read.
+         (reply.version < kTransportFieldsVersion || reply.version > kProtocolVersion ||
+          (get_transport_kind(in, reply.transport) && in.get(reply.transport_capabilities) &&
+           in.get(reply.max_message_bytes)));
 }
 
 }  // namespace fe::process_plugin

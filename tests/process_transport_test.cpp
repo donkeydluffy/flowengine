@@ -143,14 +143,14 @@ TEST_CASE("A Channel over TCP carries frames and chunked payloads") {
   const fe::BufferPool pool = make_pool("tcp_transport_test");
   constexpr std::size_t kLarge = (std::size_t{1} << 20U) + 123;
 
-  // Larger than the socket buffers: the write completes only while the other end reads.
+  // Typically larger than the socket buffers: the write completes while the other end reads.
+  pp::Outgoing sent_request;
+  sent_request.type = pp::MessageType::Request;
+  sent_request.call = 7;
+  sent_request.head.put(std::uint64_t{42});
+  sent_request.payloads = {pattern(pool, kLarge, 1), pattern(pool, 0, 2), pattern(pool, 10, 3)};
   std::thread writer([&] {
-    pp::Outgoing request;
-    request.type = pp::MessageType::Request;
-    request.call = 7;
-    request.head.put(std::uint64_t{42});
-    request.payloads = {pattern(pool, kLarge, 1), pattern(pool, 0, 2), pattern(pool, 10, 3)};
-    CHECK(pair.client->send(request).ok());
+    CHECK(pair.client->send(sent_request).ok());
     pp::Outgoing ping;
     ping.type = pp::MessageType::Ping;
     ping.call = 8;
@@ -224,7 +224,11 @@ TEST_CASE("shutdown() wakes a TCP Channel's blocked reader and writer") {
   fe::Status write_status;
   std::thread writer([&] {
     auto lease = pool.acquire(std::size_t{16} << 20U);
-    REQUIRE(lease.ok());
+    CHECK(lease.ok());  // REQUIRE would throw outside the test thread.
+    if (!lease.ok()) {
+      write_done.store(true);
+      return;
+    }
     std::memset(lease->data(), 0, lease->size());
     pp::Outgoing big;
     big.type = pp::MessageType::Emit;
@@ -286,12 +290,14 @@ TEST_CASE("Version 2 appends the transport fields to Hello and HelloReply") {
       REQUIRE(v1[i] == v2[i]);
     }
 
-    // An unknown transport kind is malformed.
-    std::vector<std::uint8_t> bad = v2;
-    bad[bad.size() - 5] = 9;
-    pp::Hello rejected;
-    fe::detail::ByteReader bad_in(bad.data(), bad.size());
-    CHECK_FALSE(pp::get_hello(bad_in, rejected));
+    // A transport kind added after this version reads as Unknown.
+    std::vector<std::uint8_t> newer = v2;
+    newer[newer.size() - 5] = 9;
+    pp::Hello later;
+    fe::detail::ByteReader newer_in(newer.data(), newer.size());
+    REQUIRE(pp::get_hello(newer_in, later));
+    CHECK(later.transport == platform::TransportKind::Unknown);
+    CHECK(later.transport_capabilities == pp::kTransportSharedMemory);
   }
   SUBCASE("HelloReply") {
     pp::HelloReply reply;
