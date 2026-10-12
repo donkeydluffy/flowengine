@@ -99,6 +99,9 @@ class Connection {
   Result<platform::IpcStream> accept_host(platform::IpcListener& listener, std::int64_t deadline);
   Status handshake(std::int64_t deadline, HelloReply& reply);
   Status handshake_failure(const Status& read, std::int64_t deadline);
+  // The channel to the host broke (`cause`): dies with the host's exit status when it has
+  // exited, so a crash reads the same whether a write or the reader noticed it first.
+  void lost(const std::string& cause);
   void reader();
   void heartbeat();
   void drain(platform::IpcStream& pipe, bool is_stderr);

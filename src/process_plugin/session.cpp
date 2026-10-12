@@ -309,9 +309,7 @@ Status Connection::send(const Outgoing& message) {
   }
   const Status sent = channel_->send(message);
   if (!sent.ok()) {
-    // The reader reports why the host is gone; a failed write alone means the same.
-    die(Status(StatusCode::Unavailable,
-               "plugin host '" + plugin_.name() + "' is unreachable: " + sent.message()));
+    lost(sent.message());
     return failure();
   }
   return {};
@@ -339,6 +337,20 @@ Result<std::shared_ptr<PendingCall>> Connection::begin(Outgoing& request, bool a
 void Connection::finish(std::uint64_t call) noexcept {
   const std::scoped_lock lock(mutex_);
   calls_.erase(call);
+}
+
+void Connection::lost(const std::string& cause) {
+  if (dead_.load()) {
+    return;
+  }
+  // Its exit status says how the host went.
+  Result<platform::ExitStatus> exited = [&] {
+    const std::scoped_lock lock(child_mutex_);
+    return child_.wait(kExitStatusWaitNs);
+  }();
+  die(Status(StatusCode::Unavailable,
+             "plugin host '" + plugin_.name() + "' (pid " + std::to_string(pid_) + ") " +
+                 (exited.ok() ? "ended: " + exited->to_string() : "is unreachable: " + cause)));
 }
 
 void Connection::die(const Status& reason, bool notify) noexcept {
@@ -401,15 +413,8 @@ void Connection::reader() {
                        "), which was killed: " + received.status().message()));
         return;
       }
-      // End of stream: the host exited or crashed. Its exit status says how.
-      Result<platform::ExitStatus> exited = [&] {
-        const std::scoped_lock lock(child_mutex_);
-        return child_.wait(kExitStatusWaitNs);
-      }();
-      die(Status(StatusCode::Unavailable,
-                 "plugin host '" + plugin_.name() + "' (pid " + std::to_string(pid_) + ") " +
-                     (exited.ok() ? "ended: " + exited->to_string()
-                                  : "closed its channel: " + received.status().message())));
+      // End of stream: the host exited or crashed.
+      lost(received.status().message());
       return;
     }
     last_heard_ns_.store(detail::monotonic_ns());
@@ -556,8 +561,7 @@ void Connection::heartbeat() {
     ping.type = MessageType::Ping;
     Status sent;
     if (channel_->try_send(ping, sent) && !sent.ok()) {
-      die(Status(StatusCode::Unavailable,
-                 "plugin host '" + plugin_.name() + "' is unreachable: " + sent.message()));
+      lost(sent.message());
       return;
     }
     lock.lock();
