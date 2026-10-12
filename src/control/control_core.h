@@ -16,7 +16,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -59,7 +58,8 @@ class Secrets {
 
  private:
   mutable std::mutex mutex_;
-  std::set<std::string, std::less<>> values_;
+  // Distinct values, longest first, so a secret containing a shorter one is replaced whole.
+  std::vector<std::string> values_;
 };
 
 // Audit records: appended to the file (if any) and kept in memory.
@@ -162,6 +162,12 @@ struct LoggedRecord {
 };
 
 // Every record's message is redacted before it is forwarded or kept.
+// Discards records: the recorder's forward target, as LogRing already forwards them.
+class NullSink final : public LogSink {
+ public:
+  void write(const LogRecord& /*record*/) noexcept override {}
+};
+
 class LogRing final : public LogSink {
  public:
   LogRing(LogSink& downstream, const Secrets& secrets, std::size_t capacity)
@@ -213,6 +219,8 @@ struct Deployment {
   std::map<std::string, std::uint64_t> outputs;
   bool has_result = false;
   Status result;
+  // The graph run `result` belongs to.
+  std::uint64_t result_run = 0;
   // Last: destroyed first, so its output callback never sees the members above gone.
   std::unique_ptr<GraphInstance> instance;
 };
@@ -265,6 +273,7 @@ class ControlCore {
   // Declared before the engine: the engine's hooks point at them.
   LogRing logs_;
   RecordingTap tap_;
+  NullSink null_sink_;
   std::unique_ptr<Engine> engine_;
 
   mutable std::mutex mutex_;

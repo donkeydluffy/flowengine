@@ -236,7 +236,8 @@ struct PlanRunInfo {
 // ---- Recording ----
 
 struct RecordingRequest {
-  // A directory that does not hold a recording yet.
+  // A directory that does not hold a recording yet. With ControlOptions::recording_root set,
+  // a name (letters, digits, '_', '-', '.') of a directory under that root.
   std::string directory;
   // Packet level: "header", "metadata" (default) or "payload".
   std::string level = "metadata";
@@ -297,6 +298,9 @@ struct ControlOptions {
   // Token file ("<name> <role> <token>" per line, owner read/write only); empty = tokens
   // live in memory only. Created when missing.
   std::string token_file;
+  // Where recordings go: recording.start then takes a directory name under it, never a
+  // path (remote callers cannot write elsewhere). Empty = any path (local trust, the CLI).
+  std::string recording_root;
   // Resolves {"file": ...} graph references of Run Plan drafts that name no graph of the
   // repository (a reference "x.json" or "x" names the current revision of graph "x").
   text::FileReader read_file;

@@ -128,7 +128,13 @@ void Secrets::add(std::string value) {
     return;
   }
   const std::scoped_lock lock(mutex_);
-  values_.insert(std::move(value));
+  if (std::find(values_.begin(), values_.end(), value) != values_.end()) {
+    return;
+  }
+  const auto at = std::find_if(values_.begin(), values_.end(), [&value](const std::string& other) {
+    return other.size() < value.size();
+  });
+  values_.insert(at, std::move(value));
 }
 
 std::string Secrets::redact(std::string_view text) const {
@@ -155,23 +161,33 @@ namespace {
 
 // The sequence of the last record of an existing audit log (0 = none), so sequences keep
 // increasing across restarts.
-std::uint64_t last_audit_sequence(const std::string& path) {
+struct AuditTail {
+  // The highest sequence among the last complete lines (0 = none).
+  std::uint64_t sequence = 0;
+  // The file ends in a partial line (a write cut short): the next record starts a new line.
+  bool torn = false;
+};
+
+AuditTail read_audit_tail(const std::string& path) {
   constexpr std::streamoff kTail = std::streamoff{64} * 1024;
+  AuditTail out;
   std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in) {
-    return 0;
+    return out;
   }
   const std::streamoff size = in.tellg();
   in.seekg(std::max<std::streamoff>(0, size - kTail));
-  std::string tail((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  while (!tail.empty() && tail.back() == '\n') {
-    tail.pop_back();
+  const std::string tail((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  out.torn = !tail.empty() && tail.back() != '\n';
+  std::istringstream lines(tail);
+  for (std::string line; std::getline(lines, line);) {
+    const Result<text::JsonValue> record = text::parse_json(line);
+    const text::JsonValue* sequence = record.ok() ? record->find("sequence") : nullptr;
+    if (sequence != nullptr) {
+      out.sequence = std::max(out.sequence, sequence->as_uint());
+    }
   }
-  const std::size_t start = tail.find_last_of('\n');
-  const Result<text::JsonValue> line =
-      text::parse_json(start == std::string::npos ? tail : tail.substr(start + 1));
-  const text::JsonValue* sequence = line.ok() ? line->find("sequence") : nullptr;
-  return sequence != nullptr ? sequence->as_uint() : 0;
+  return out;
 }
 
 }  // namespace
@@ -183,12 +199,17 @@ Status AuditLog::open(const std::string& path, std::size_t history) {
   if (path.empty()) {
     return {};
   }
-  next_sequence_ = last_audit_sequence(path) + 1;
+  const AuditTail tail = read_audit_tail(path);
+  next_sequence_ = tail.sequence + 1;
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): closed by the destructor.
   file_ = std::fopen(path.c_str(), "ab");
   if (file_ == nullptr) {
     return {StatusCode::Unavailable,
             "cannot open audit log '" + path + "': " + std::generic_category().message(errno)};
+  }
+  if (tail.torn) {
+    std::fputc('\n', file_);
+    std::fflush(file_);
   }
   return {};
 }

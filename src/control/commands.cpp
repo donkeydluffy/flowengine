@@ -467,7 +467,9 @@ Result<ConfigTransaction> transaction(Args& args) {
       args.enumeration("boundary", EffectBoundary::NextFrameBarrier, 6, effect_boundary_name);
   transaction.barrier_name = args.string("barrierName", false);
   transaction.timestamp_ns = args.i64("timestampNs", 0);
-  transaction.warm_timeout_ns = args.i64("warmTimeoutNs", 0);
+  // Bounded like the waits: a Warm drain never holds a request longer (0 = the maximum).
+  const std::int64_t warm = args.i64("warmTimeoutNs", 0);
+  transaction.warm_timeout_ns = warm <= 0 ? kMaxWaitNs : std::min(warm, kMaxWaitNs);
   const JsonValue* set = args.member("set");
   const JsonValue* reset = args.member("reset");
   FE_RETURN_IF_ERROR(args.finish());
@@ -778,7 +780,10 @@ JsonValue run_event_json(const RunEvent& event) {
 
 }  // namespace
 
-JsonValue event_to_json(const ControlPlane& plane, const Event& event) {
+namespace {
+
+// The event as published; event_to_json() redacts it.
+JsonValue event_json(const Event& event) {
   JsonValue out = JsonValue::object();
   out.set("sequence", JsonValue::unsigned_integer(event.sequence));
   out.set("kind", detail::string_json(event_kind_name(event.kind)));
@@ -794,8 +799,8 @@ JsonValue event_to_json(const ControlPlane& plane, const Event& event) {
   out.set("domain", JsonValue::string(event.domain));
   out.set("configEpoch", JsonValue::unsigned_integer(event.config_epoch));
   out.set("component", JsonValue::string(event.component));
-  out.set("message", JsonValue::string(plane.redact(event.message)));
-  out.set("error", status_to_json(Status(event.error.code(), plane.redact(event.error.message()))));
+  out.set("message", JsonValue::string(event.message));
+  out.set("error", status_to_json(event.error));
   if (event.kind == EventKind::RunStateChanged) {
     out.set("runState", detail::string_json(run_state_name(event.run_state)));
     out.set("runMode", detail::string_json(run_mode_name(event.run_mode)));
@@ -820,6 +825,12 @@ JsonValue event_to_json(const ControlPlane& plane, const Event& event) {
     out.set("dropped", JsonValue::unsigned_integer(event.dropped));
   }
   return out;
+}
+
+}  // namespace
+
+JsonValue event_to_json(const ControlPlane& plane, const Event& event) {
+  return detail::redact_json(plane, event_json(event));
 }
 
 }  // namespace fe::control

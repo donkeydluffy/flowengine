@@ -135,7 +135,17 @@ class ServiceCore {
   // Joins finished connection threads; returns the open connections.
   std::size_t reap();
   void serve(platform::TcpStream& stream);
-  void handle(const HttpRequest& request, platform::TcpStream& stream);
+  // Answers `request`; `caller` is set for every path that needs authentication.
+  // After a read: authenticates once the headers are in and answers Expect: 100-continue.
+  // False when the connection must end (401 sent).
+  struct Admission {
+    bool checked = false;
+    bool continued = false;
+    std::optional<control::Principal> caller;
+  };
+  bool admit(const RequestParser& parser, platform::TcpStream& stream, Admission& admission);
+  void handle(const HttpRequest& request, const std::optional<control::Principal>& caller,
+              platform::TcpStream& stream);
   void send(platform::TcpStream& stream, const std::string& response) const;
   // The caller of `request` (Authorization: Bearer, or ?token= when `allow_query`); answers
   // 401 and audits when there is none.
@@ -146,7 +156,9 @@ class ServiceCore {
   void events(const HttpRequest& request, const control::Principal& caller,
               platform::TcpStream& stream);
   // Streams `subscription` until the client or the service goes away.
-  void stream_events(EventSubscription& subscription, platform::TcpStream& stream);
+  // Ends when the token stops authenticating `caller` (revoked).
+  void stream_events(EventSubscription& subscription, const control::Principal& caller,
+                     const std::string& token, platform::TcpStream& stream);
 
   control::ControlPlane& plane_;
   const ServiceOptions options_;
@@ -239,7 +251,7 @@ void ServiceCore::serve(platform::TcpStream& stream) {
   RequestParser parser(limits);
   const std::int64_t deadline = now_ns() + options_.request_timeout_ns;
   std::array<char, kReadBuffer> buffer{};
-  bool continued = false;
+  Admission admission;
   while (parser.state() == RequestParser::State::NeedMore) {
     const std::int64_t remaining = deadline - now_ns();
     if (stopping_.load()) {
@@ -261,10 +273,8 @@ void ServiceCore::serve(platform::TcpStream& stream) {
       return;
     }
     parser.feed(std::string_view(buffer.data(), *got));
-    if (parser.state() == RequestParser::State::NeedMore && parser.expects_continue() &&
-        !continued) {
-      continued = true;
-      send(stream, "HTTP/1.1 100 Continue\r\n\r\n");
+    if (!admit(parser, stream, admission)) {
+      return;
     }
   }
   if (parser.state() == RequestParser::State::Error) {
@@ -272,10 +282,36 @@ void ServiceCore::serve(platform::TcpStream& stream) {
                                 parser.error_message()));
     return;
   }
-  handle(parser.request(), stream);
+  handle(parser.request(), admission.caller, stream);
 }
 
-void ServiceCore::handle(const HttpRequest& request, platform::TcpStream& stream) {
+bool ServiceCore::admit(const RequestParser& parser, platform::TcpStream& stream,
+                        Admission& admission) {
+  if (parser.state() == RequestParser::State::Error || !parser.headers_complete()) {
+    return true;
+  }
+  // Authenticate as soon as the headers are in: an unknown caller never gets to send a body.
+  if (!admission.checked) {
+    admission.checked = true;
+    const std::string& path = parser.request().path;
+    if (path != "/v1/health" && starts_with(path, "/v1/")) {
+      admission.caller = authenticate(parser.request(), stream, path == "/v1/events");
+      if (!admission.caller.has_value()) {
+        return false;
+      }
+    }
+  }
+  if (parser.state() == RequestParser::State::NeedMore && parser.expects_continue() &&
+      !admission.continued) {
+    admission.continued = true;
+    send(stream, "HTTP/1.1 100 Continue\r\n\r\n");
+  }
+  return true;
+}
+
+void ServiceCore::handle(const HttpRequest& request,
+                         const std::optional<control::Principal>& caller,
+                         platform::TcpStream& stream) {
   const std::string& path = request.path;
   if (path == "/v1/health") {
     if (request.method != "GET") {
@@ -289,12 +325,10 @@ void ServiceCore::handle(const HttpRequest& request, platform::TcpStream& stream
     send(stream, error_response(404, "NotFound", "no such resource"));
     return;
   }
-  const bool event_stream = path == "/v1/events";
-  const std::optional<control::Principal> caller = authenticate(request, stream, event_stream);
   if (!caller.has_value()) {
-    return;
+    return;  // serve() answered 401.
   }
-  if (event_stream) {
+  if (path == "/v1/events") {
     if (request.method != "GET") {
       send(stream, error_response(405, "InvalidArgument", "use GET", "Allow: GET\r\n"));
       return;
@@ -314,21 +348,26 @@ void ServiceCore::handle(const HttpRequest& request, platform::TcpStream& stream
   command(request, *caller, name, stream);
 }
 
-std::optional<control::Principal> ServiceCore::authenticate(const HttpRequest& request,
-                                                            platform::TcpStream& stream,
-                                                            bool allow_query) {
-  std::string token;
+namespace {
+
+// Authorization: Bearer <token>, else ?token= when `allow_query`; empty when neither.
+std::string bearer_token(const HttpRequest& request, bool allow_query) {
   if (const std::string* header = request.header("authorization")) {
     constexpr std::size_t kScheme = 7;  // "Bearer "
     std::string scheme = header->substr(0, kScheme);
     std::transform(scheme.begin(), scheme.end(), scheme.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (scheme == "bearer ") {
-      token = header->substr(kScheme);
-    }
-  } else if (allow_query) {
-    token = request.query_parameter("token");
+    return scheme == "bearer " ? header->substr(kScheme) : std::string();
   }
+  return allow_query ? request.query_parameter("token") : std::string();
+}
+
+}  // namespace
+
+std::optional<control::Principal> ServiceCore::authenticate(const HttpRequest& request,
+                                                            platform::TcpStream& stream,
+                                                            bool allow_query) {
+  const std::string token = bearer_token(request, allow_query);
   std::optional<control::Principal> caller;
   if (!token.empty()) {
     caller = plane_.authenticate(token);
@@ -406,12 +445,13 @@ void ServiceCore::events(const HttpRequest& request, const control::Principal& c
   if (!subscription.ok()) {
     send(stream, status_response(subscription.status()));
   } else {
-    stream_events(**subscription, stream);
+    stream_events(**subscription, caller, bearer_token(request, true), stream);
   }
   event_streams_.fetch_sub(1);
 }
 
-void ServiceCore::stream_events(EventSubscription& subscription, platform::TcpStream& stream) {
+void ServiceCore::stream_events(EventSubscription& subscription, const control::Principal& caller,
+                                const std::string& token, platform::TcpStream& stream) {
   const std::string head =
       "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
       "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\nretry: 3000\n\n";
@@ -420,6 +460,10 @@ void ServiceCore::stream_events(EventSubscription& subscription, platform::TcpSt
   }
   std::int64_t quiet_since = now_ns();
   while (!stopping_.load()) {
+    const std::optional<control::Principal> still = plane_.authenticate(token);
+    if (!still.has_value() || still->name != caller.name || still->role != caller.role) {
+      return;  // The token was revoked.
+    }
     Result<Event> event = subscription.poll(kPollSliceNs);
     std::string frame;
     if (event.ok() && event->kind == EventKind::Gap) {

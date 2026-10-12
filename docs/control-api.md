@@ -31,8 +31,8 @@ neither module.
 flowengine-service --data-dir ./flowengine-data --port 8410 [--profile deployment.json]
 ```
 
-The data directory holds `tokens` (owner read/write only), `audit.jsonl` and
-`repository/`. On the first start an `admin` token is written to `tokens`:
+The data directory holds `tokens` (owner read/write only), `audit.jsonl`,
+`repository/` and `recordings/`. On the first start an `admin` token is written to `tokens`:
 
 ```bash
 TOKEN=$(awk '$1 == "admin" {print $3}' flowengine-data/tokens)
@@ -55,7 +55,8 @@ keepalive interval.
 
 ## Authentication and permissions
 
-Every request except `GET /v1/health` needs `Authorization: Bearer <token>`. Browsers'
+Every request except `GET /v1/health` needs `Authorization: Bearer <token>`, checked as soon
+as the headers arrive (before `100 Continue` or any body is read). Browsers'
 `EventSource` cannot set headers, so `GET /v1/events` also accepts `?token=<token>` (prefer a
 `fetch()` stream with the header; query strings can end up in proxy logs). A missing or
 unknown token is answered `401` with `WWW-Authenticate: Bearer` and recorded in the audit
@@ -135,7 +136,7 @@ prints this list from the binary.
 | `deployments.start` | operate | `id`, `mode` (`ContinuousStream`, `FiniteBatch`) | `{}` |
 | `deployments.pause` / `resume` / `drain` | operate | `id` | `{}` |
 | `deployments.stop` | operate | `id`, `mode` (`Graceful`, `Immediate`, `Abort`), `timeoutNs`, `escalateTo` | `{}` |
-| `deployments.config` | configure | `id`, `expectedEpoch`, `set` (`{node: {param: value}}`), `reset` (`{node: [param]}`), `boundary`, `barrierName`, `timestampNs`, `warmTimeoutNs` | `{epoch, mode, boundary, barrierId, applied, nodes}` |
+| `deployments.config` | configure | `id`, `expectedEpoch`, `set` (`{node: {param: value}}`), `reset` (`{node: [param]}`), `boundary`, `barrierName`, `timestampNs`, `warmTimeoutNs` (≤ 30 s; 0 = 30 s) | `{epoch, mode, boundary, barrierId, applied, nodes}` |
 | `deployments.provenance` | read | `id`, `node` | parameter values and their layers |
 | `deployments.operation` | operate | `id`, `node`, `operation`, `args`, `idempotencyKey` | the Operation record |
 | `deployments.watchOperation` | read | `id`, `operation`, `timeoutNs` (≤ 30 s) | the Operation record (`504` while it runs) |
@@ -145,7 +146,7 @@ prints this list from the binary.
 | `runs.list` | read | — | runs |
 | `runs.get` | read | `id` | `{id, plan, planRevision, outcome, currentPhase, done, status}` |
 | `runs.wait` | read | `id`, `timeoutNs` (≤ 30 s) | `{runId, outcome, status, phases}` (`504` while it runs) |
-| `recording.start` | debug | `directory`, `level` (`header`, `metadata`, `payload`) | `{}` |
+| `recording.start` | debug | `directory` (service: a name under `<data-dir>/recordings`), `level` (`header`, `metadata`, `payload`) | `{}` |
 | `recording.stop` | debug | — | the recording's final state |
 | `recording.status` | read | — | `{active, directory, packetsRecorded, ...}` |
 | `diagnostics.export` | debug | `includeDocuments`, `includeLogs` | the diagnostic bundle |
@@ -197,6 +198,7 @@ data: {"sequence":0,"kind":"Gap","dropped":12,...}
 - A comment line is sent after 15 s without events; a client that sees nothing for longer
   should reconnect.
 - Strings in events (messages, errors) are redacted like the diagnostic bundle.
+- A stream ends when its token is revoked.
 
 ### Resynchronization after a reconnect (FR-WEB-071)
 
@@ -214,7 +216,8 @@ streaming.
 ## Audit log
 
 `audit.jsonl` (`ControlOptions::audit_log`) gets one JSON object per line, flushed per
-record; sequences continue across restarts:
+record; sequences continue across restarts (a line cut short by a crash is closed and
+skipped):
 
 ```json
 {"sequence":17,"wallTimeNs":1791775091694506000,"class":"Config","action":"deployments.config",
@@ -287,3 +290,6 @@ same Control API.
 - Recordings store the engine's event timeline as published; nodes must not log secrets
   (the control plane redacts what it forwards, not what a recorder writes).
 - Windows sockets (`src/platform/socket_windows.cpp`) are built by the Windows CI job only.
+- Failed authentications are audited without a rate limit; the audit log grows with them.
+- Repository and token files are replaced by rename without fsync: readers never see half a
+  file, but a power loss right after a write can lose that write.

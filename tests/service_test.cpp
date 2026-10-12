@@ -428,3 +428,39 @@ TEST_CASE("Only loopback addresses are served unless remote access is allowed") 
   CHECK(fe::service::Service::start(*plane, options).status().code() ==
         fe::StatusCode::InvalidArgument);
 }
+
+TEST_CASE("Unauthenticated bodies are refused before 100 Continue, revoked streams end") {
+  Fixture fixture;
+  const std::uint16_t port = fixture.port();
+  const std::string refused =
+      round_trip(port,
+                 "POST /v1/snapshot HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n"
+                 "Content-Length: 1000000\r\n\r\n");
+  CHECK(refused.rfind("HTTP/1.1 401", 0) == 0);
+
+  fe::Result<fe::platform::TcpStream> stream =
+      fe::platform::TcpStream::connect("127.0.0.1", port, 5 * kSecond);
+  REQUIRE(stream.ok());
+  const std::string request =
+      "GET /v1/events HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + fixture.viewer + "\r\n\r\n";
+  REQUIRE(stream->write_all(request.data(), request.size(), 5 * kSecond).ok());
+  std::string received;
+  std::vector<char> buffer(1024);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  bool revoked = false;
+  bool ended = false;
+  while (!ended && std::chrono::steady_clock::now() < deadline) {
+    const fe::Result<std::size_t> got = stream->read_some(buffer.data(), buffer.size(), 200 * kMs);
+    if (got.ok() && *got == 0) {
+      ended = true;
+    } else if (got.ok()) {
+      received.append(buffer.data(), *got);
+    }
+    if (!revoked && received.find("retry: 3000") != std::string::npos) {
+      REQUIRE(fixture.plane->revoke_token(fe_test::kAdmin, "viewer").ok());
+      revoked = true;
+    }
+  }
+  CHECK(revoked);
+  CHECK(ended);
+}

@@ -1,5 +1,7 @@
 // Document repository: drafts and immutable revisions, optionally mirrored on disk.
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -233,6 +235,18 @@ Status Repository::put_draft(text::DocumentKind kind, const std::string& name,
                              const std::string& json) {
   const std::scoped_lock lock(mutex_);
   const Key key{kind, name};
+  // Names differing only in case would share a directory on macOS and Windows.
+  const auto lower = [](std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return text;
+  };
+  for (const auto& [other, document] : documents_) {
+    if (other.first == kind && other.second != name && lower(other.second) == lower(name)) {
+      return {StatusCode::AlreadyExists,
+              describe(kind, other.second) + " differs from '" + name + "' only in case"};
+    }
+  }
   if (!directory_.empty()) {
     const fs::path dir = document_directory(key);
     std::error_code error;

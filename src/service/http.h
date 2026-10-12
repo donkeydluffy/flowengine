@@ -59,6 +59,8 @@ class RequestParser {
   State state() const noexcept { return state_; }
   // The headers were read and the client waits for "100 Continue" before the body.
   bool expects_continue() const noexcept { return expects_continue_; }
+  // The request line and headers were read (request() has them; the body may follow).
+  bool headers_complete() const noexcept { return headers_done_; }
   const HttpRequest& request() const noexcept { return request_; }
   int error_status() const noexcept { return error_status_; }
   const std::string& error_message() const noexcept { return error_message_; }

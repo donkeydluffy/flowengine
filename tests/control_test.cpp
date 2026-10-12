@@ -560,3 +560,57 @@ TEST_CASE("The CLI control script calls every command") {
   }
 }
 #endif
+
+TEST_CASE("Recordings stay under the recording root") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  TempDir dir("fe-control-recording-root");
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.recording_root = dir.file("recordings");
+  auto plane = fe_test::make_control(std::move(options));
+  for (const char* path : {"../escape", "/tmp/escape", "a/b", ".hidden", ""}) {
+    const fe::Status status = plane->start_recording(kAdmin, {path, "metadata"});
+    INFO(path << ": " << status.to_string());
+    CHECK((status.code() == fe::StatusCode::InvalidArgument ||
+           status.code() == fe::StatusCode::Unimplemented));
+  }
+  const fe::Status started = plane->start_recording(kAdmin, {"session-1", "metadata"});
+  if (started.code() == fe::StatusCode::Unimplemented) {
+    return;
+  }
+  REQUIRE(started.ok());
+  CHECK(fs::exists(dir.file("recordings/session-1")));
+  REQUIRE(plane->stop_recording(kAdmin).ok());
+}
+
+TEST_CASE("An audit log cut short by a crash keeps its sequence and stays parseable") {
+  fe::NodeRegistry registry;
+  TempDir dir("fe-control-audit-torn");
+  {
+    std::ofstream out(dir.file("audit.jsonl"));
+    out << R"({"sequence":5,"class":"Access"})" << "\n" << R"({"sequence":6,"cla)";
+  }
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.audit_log = dir.file("audit.jsonl");
+  auto plane = fe_test::make_control(std::move(options));
+  CHECK_FALSE(plane->authorize(fe_test::as(Role::ReadOnly), Permission::Admin, "test").ok());
+  std::ifstream in(dir.file("audit.jsonl"));
+  std::vector<std::string> lines;
+  for (std::string line; std::getline(in, line);) {
+    lines.push_back(line);
+  }
+  REQUIRE(lines.size() == 3);
+  const JsonValue last = parse(lines.back());
+  CHECK(last.find("sequence")->as_uint() == 6);
+}
+
+TEST_CASE("Document names that differ only in case are refused") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  auto plane = fe_test::make_control(fe_test::control_options(registry));
+  REQUIRE(plane->put_draft(kAdmin, DocumentKind::Graph, "scan", fe_test::kControlGraph).ok());
+  std::string upper = fe_test::kControlGraph;
+  upper.replace(upper.find("\"scan\""), 6, "\"Scan\"");
+  CHECK(plane->put_draft(kAdmin, DocumentKind::Graph, "Scan", upper).code() ==
+        fe::StatusCode::AlreadyExists);
+}

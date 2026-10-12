@@ -5,8 +5,8 @@
 //                      [--profile <deployment.json>] [--plugin <library>]...
 //
 // <dir> (default ./flowengine-data) holds the token file (tokens), the audit log
-// (audit.jsonl) and the document repository (repository/). On the first start an admin
-// token is created in the token file. Stops on SIGINT / SIGTERM.
+// (audit.jsonl), the document repository (repository/) and recordings (recordings/). On
+// the first start an admin token is created in the token file. Stops on SIGINT / SIGTERM.
 #include <atomic>
 #include <cctype>
 #include <charconv>
@@ -162,6 +162,7 @@ int serve(const Options& options, const fe::NodeRegistry& registry) {
   control.repository_directory = (fs::path(options.data_dir) / "repository").string();
   control.audit_log = (fs::path(options.data_dir) / "audit.jsonl").string();
   control.token_file = (fs::path(options.data_dir) / "tokens").string();
+  control.recording_root = (fs::path(options.data_dir) / "recordings").string();
   control.engine.secret_resolver = environment_secret;
   if (!options.profile.empty()) {
     fe::Result<fe::text::DeploymentDocument> profile = load_profile(options.profile);
@@ -179,7 +180,18 @@ int serve(const Options& options, const fe::NodeRegistry& registry) {
     std::cerr << "flowengine-service: " << plane.status().to_string() << "\n";
     return kFailed;
   }
-  // First start: an admin token, written to the token file only.
+  fe::service::ServiceOptions service_options;
+  service_options.host = options.host;
+  service_options.port = options.port;
+  service_options.allow_remote = options.allow_remote;
+  fe::Result<std::unique_ptr<fe::service::Service>> service =
+      fe::service::Service::start(**plane, std::move(service_options));
+  if (!service.ok()) {
+    std::cerr << "flowengine-service: " << service.status().to_string() << "\n";
+    return kFailed;
+  }
+  // First start: an admin token, written to the token file only (once the service runs, so a
+  // refused address leaves no token behind).
   const fe::control::Principal bootstrap{"flowengine-service", fe::control::Role::Admin};
   const fe::Result<std::vector<fe::control::TokenInfo>> tokens = (*plane)->tokens(bootstrap);
   if (tokens.ok() && tokens->empty()) {
@@ -191,16 +203,6 @@ int serve(const Options& options, const fe::NodeRegistry& registry) {
     }
     std::cerr << "flowengine-service: created token 'admin' in "
               << (fs::path(options.data_dir) / "tokens").string() << "\n";
-  }
-  fe::service::ServiceOptions service_options;
-  service_options.host = options.host;
-  service_options.port = options.port;
-  service_options.allow_remote = options.allow_remote;
-  fe::Result<std::unique_ptr<fe::service::Service>> service =
-      fe::service::Service::start(**plane, std::move(service_options));
-  if (!service.ok()) {
-    std::cerr << "flowengine-service: " << service.status().to_string() << "\n";
-    return kFailed;
   }
   if (options.allow_remote && options.host != "127.0.0.1" && options.host != "localhost") {
     std::cerr << "flowengine-service: listening beyond loopback; serve it only through a "

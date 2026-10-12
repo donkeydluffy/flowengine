@@ -294,11 +294,13 @@ DeploymentInfo ControlCore::describe(Deployment& deployment) {
       const std::scoped_lock lock(deployment.mutex);
       deployment.has_result = true;
       deployment.result = result->status;
+      deployment.result_run = result->stats.run_id;
     }
   }
   const std::scoped_lock lock(deployment.mutex);
-  info.has_result = deployment.has_result;
-  info.result = deployment.result;
+  // A result belongs to the run the progress shows (not to one a later start() replaced).
+  info.has_result = deployment.has_result && deployment.result_run == info.progress.run_id;
+  info.result = info.has_result ? deployment.result : Status();
   info.outputs = deployment.outputs;
   return info;
 }
@@ -915,9 +917,23 @@ Status ControlPlane::start_recording(const Principal& caller, const RecordingReq
         failed_precondition_error("a recording is active (" + core_->recorder_->directory() + ")"),
         detail);
   }
-  Result<recording::RecordingPolicy> policy = recording_policy(request);
+  RecordingRequest resolved = request;
+  const std::string& root = core_->options_.recording_root;
+  if (!root.empty() && !detail::valid_name(request.directory)) {
+    return core_->audit(caller, AuditClass::Debug, kAction, target,
+                        invalid_argument_error("recording directory must be a name under the "
+                                               "recording root, not a path"),
+                        detail);
+  }
+  if (!root.empty()) {
+    resolved.directory = root + "/" + request.directory;
+  }
+  Result<recording::RecordingPolicy> policy = recording_policy(resolved);
+  recording::RecorderOptions recorder_options;
+  // LogRing already forwards every record to the configured sink.
+  recorder_options.forward_log_sink = &core_->null_sink_;
   Result<std::unique_ptr<recording::Recorder>> recorder =
-      policy.ok() ? recording::Recorder::create(std::move(policy).value())
+      policy.ok() ? recording::Recorder::create(std::move(policy).value(), recorder_options)
                   : Result<std::unique_ptr<recording::Recorder>>(policy.status());
   Status status = recorder.ok() ? (*recorder)->attach(*core_->engine_) : recorder.status();
   if (status.ok()) {
