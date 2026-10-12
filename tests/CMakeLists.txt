@@ -341,9 +341,17 @@ if(TARGET fe_perf)
                    -DEXPECT_CODE=0 -DWORKDIR=${fe_perf_dir}
                    "-DEXPECT_OUTPUT=checkpoints [1-9][0-9]* \\(0 failed\\)|config commits [1-9][0-9]* \\(0 failed\\)|violations 0|verdict: PASS"
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
+  # Scaled down: 2 sources x 512 KiB x 30 FPS; the gates are the run itself, zero payload
+  # copies and the memory budget, never a rate.
+  add_test(NAME perf_bench_smoke
+           COMMAND ${CMAKE_COMMAND} -DCLI=$<TARGET_FILE:fe_bench>
+                   "-DARGS=--channels|2|--payload-kib|512|--duration|2|--latency-duration|1|--overhead-frames|200|--overhead-rounds|1|--jitter-duration|1|--report|${fe_perf_dir}/bench_smoke_report|--label|ctest"
+                   -DEXPECT_CODE=0 -DWORKDIR=${fe_perf_dir}
+                   "-DEXPECT_OUTPUT=payload copies: 0 \\(0 bytes\\)|latency: single hop|jitter: |verdict: PASS"
+                   -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
   add_test(NAME perf_soak_usage
            COMMAND ${CMAKE_COMMAND} -DCLI=$<TARGET_FILE:fe_soak> "-DARGS=--duration|0"
                    -DEXPECT_CODE=2 "-DEXPECT_OUTPUT=--duration must be a number"
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
-  set_tests_properties(perf_soak_smoke PROPERTIES LABELS perf TIMEOUT 180)
+  set_tests_properties(perf_soak_smoke perf_bench_smoke PROPERTIES LABELS perf TIMEOUT 180)
 endif()

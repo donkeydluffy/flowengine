@@ -1,5 +1,6 @@
-# Long-run stability tool (FE_BUILD_TOOLS): flowengine-soak, and fe_perf, the code shared
-# with the tools (growth detection, report writer, paced source / forwarder / sink nodes, process resource sampling). Only fe_core is required; the
+# Long-run stability and throughput tools (FE_BUILD_TOOLS): flowengine-soak and
+# flowengine-bench, and fe_perf, the code they share (growth detection, report writer, paced
+# source / forwarder / sink nodes, process resource sampling). Only fe_core is required; the
 # optional modules that are built add JSON reports (fe_text), recording (fe_recording) and
 # plugin nodes (fe_plugins). The FlowEngine libraries never depend on these targets.
 add_library(fe_perf STATIC
@@ -48,3 +49,8 @@ target_link_libraries(fe_soak PRIVATE fe_perf)
 target_include_directories(fe_soak PRIVATE ${PROJECT_SOURCE_DIR}/src)
 fe_set_warnings(fe_soak)
 
+add_executable(fe_bench bench.cpp)
+set_target_properties(fe_bench PROPERTIES OUTPUT_NAME flowengine-bench)
+target_link_libraries(fe_bench PRIVATE fe_perf)
+target_include_directories(fe_bench PRIVATE ${PROJECT_SOURCE_DIR}/src)
+fe_set_warnings(fe_bench)
