@@ -218,7 +218,7 @@
 
   const NAV = [
     ['workspace', '工作空间', 'ws'], ['runplan', 'Run Plan', 'plan'], ['graph', '图编辑', 'graph'],
-    ['deploy', '部署与 CPU', 'cpu'], ['publish', '发布', 'pub'], ['run', '运行', 'run'], ['access', '权限与审计', 'shield'],
+    ['deploy', '部署与 CPU', 'cpu'], ['publish', '发布', 'pub'], ['run', '运行', 'run'], ['recordings', '录制', 'rec'], ['access', '权限与审计', 'shield'],
   ];
   let topEl, navEl, mainEl, bannerEl, viewEl;
   function mountShell() {
@@ -371,8 +371,9 @@
           h('div', { class: 'panel pad' }, h('h3', null, `节点类型与插件（${S.types.size}）`),
             h('div', { class: 'typelist' }, [...S.types.values()].map(t => h('div', null, h('span', { class: 'mono' }, t.type), h('span', { class: 'muted mono' }, ` ${t.version}`),
               h('span', { class: 'muted' }, `  入 ${t.inputs.length} · 出 ${t.outputs.length} · 参数 ${t.params.length}`)))),
-            h('p', { class: 'muted' }, '动态库插件由服务以 --plugin 加载；录制与回放界面属于 §18.7，不在本版范围。'),
-            S.recording ? kv([['录制', S.recording.active ? `进行中 · ${S.recording.directory}` : '未进行'], ['已录 Packet', C.fmtCount(S.recording.packetsRecorded)]]) : null)));
+            h('p', { class: 'muted' }, '动态库插件由服务以 --plugin 加载。录制策略在图编辑器的“录制”模式中配置，时间线见“录制”；回放与调试界面属于后续切片。'),
+            S.recording ? kv([['录制', S.recording.active ? `进行中 · ${S.recording.name}` : S.recording.name ? `已停止 · ${S.recording.name}` : '未进行'], ['已录 Packet', C.fmtCount(S.recording.packetsRecorded)],
+              ['时间线', S.recording.name ? h('a', { href: `#/recordings?name=${encodeURIComponent(S.recording.name)}` }, '打开') : '—']]) : null)));
     };
     replace(el, h('div', { class: 'page' },
       h('div', { class: 'phead' }, h('div', null, h('h1', null, '工作空间'),

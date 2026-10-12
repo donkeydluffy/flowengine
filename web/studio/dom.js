@@ -74,6 +74,8 @@
     left: '<path d="M10 3.5L5.5 8l4.5 4.5"/>',
     right: '<path d="M6 3.5L10.5 8 6 12.5"/>',
     out: '<path d="M6 3H3v10h10v-3M9 2.5h4.5V7M13.5 2.5L7.5 8.5"/>',
+    rec: '<circle cx="8" cy="8" r="6.2"/><circle cx="8" cy="8" r="2.4" fill="currentColor" stroke="none"/>',
+    tl: '<path d="M2 4h12M2 8h12M2 12h12"/><circle cx="5" cy="4" r="1.3" fill="currentColor"/><circle cx="10" cy="8" r="1.3" fill="currentColor"/><circle cx="7" cy="12" r="1.3" fill="currentColor"/>',
   };
   const iconCache = new Map();
   function icon(name) {
