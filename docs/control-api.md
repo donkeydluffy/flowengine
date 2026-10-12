@@ -175,7 +175,7 @@ retry: 3000
 
 id: 42
 event: RunStateChanged
-data: {"sequence":42,"kind":"RunStateChanged","severity":"Info","runId":7,"runState":"Running",...}
+data: {"sequence":42,"kind":"RunStateChanged","severity":"INFO","runId":7,"runState":"Running",...}
 
 event: gap
 data: {"sequence":0,"kind":"Gap","dropped":12,...}
