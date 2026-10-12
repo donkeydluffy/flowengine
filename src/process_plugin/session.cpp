@@ -1,7 +1,6 @@
 #include "process_plugin/session.h"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -12,214 +11,138 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <thread>
 #include <utility>
-#include <vector>
 
 #include "flowengine/buffer.h"
 #include "flowengine/copy_stats.h"
 #include "flowengine/event.h"
-#include "flowengine/hooks.h"
 #include "flowengine/log.h"
 #include "flowengine/node.h"
 #include "flowengine/process_plugin.h"
 #include "flowengine/status.h"
 
 #include "internal/clock.h"
-#include "internal/engine_access.h"
 #include "internal/event_bus.h"
 #include "internal/log_context.h"
-#include "platform/ipc.h"
-#include "platform/process.h"
 #include "process_plugin/protocol.h"
 
-namespace fe::process_plugin {
-namespace {
+namespace fe {
 
-constexpr std::int64_t kShutdownGraceNs = 2'000'000'000;
-constexpr std::int64_t kExitStatusWaitNs = 1'000'000'000;
-constexpr std::int64_t kAcceptSliceNs = 50'000'000;
-constexpr std::int64_t kDrainSliceNs = 100'000'000;
-// Longest host output line kept (longer lines are split).
-constexpr std::size_t kMaxLine = 4096;
-
-CopyStats& copy_stats_of(const ProcessPluginOptions& options) noexcept {
-  return options.copy_stats != nullptr ? *options.copy_stats : global_copy_stats();
+std::string_view plugin_failure_policy_name(PluginFailurePolicy policy) noexcept {
+  switch (policy) {
+    case PluginFailurePolicy::FailRun:
+      return "FailRun";
+    case PluginFailurePolicy::Restart:
+      return "Restart";
+    case PluginFailurePolicy::Bypass:
+      return "Bypass";
+  }
+  return "Unknown";
 }
 
+namespace process_plugin {
+namespace {
+
 // FailedPrecondition when the host does not offer a capability its node types need.
-Status require(const std::set<std::string>& offered, const std::string& library,
-               const char* capability, bool needed) {
+Status require(const std::set<std::string>& offered, const std::string& who, const char* capability,
+               bool needed) {
   if (needed && offered.count(capability) == 0) {
-    return failed_precondition_error("plugin host for '" + library + "' does not offer the '" +
-                                     capability + "' capability its node types need");
+    return failed_precondition_error(who + " does not offer the '" + capability +
+                                     "' capability its node types need");
   }
   return {};
 }
 
 // A node type the host serves: validated like a local one (the host is less trusted).
 Status check_type(const NodeDescriptor& d, const std::set<std::string>& offered,
-                  const std::string& library) {
+                  const std::string& who) {
   const Status valid = validate_descriptor(d);
   if (!valid.ok()) {
     return {StatusCode::DataLoss,
-            "plugin host sent an invalid descriptor for '" + d.type_id + "': " + valid.message()};
+            who + " sent an invalid descriptor for '" + d.type_id + "': " + valid.message()};
   }
   if (d.concurrency.model == ConcurrencyModel::ExternalAsync) {
     return {StatusCode::Unimplemented,
             "node type '" + d.type_id + "': ExternalAsync is not available to plugins"};
   }
-  FE_RETURN_IF_ERROR(require(offered, library, "checkpoint",
+  FE_RETURN_IF_ERROR(require(offered, who, "checkpoint",
                              d.state != StateKind::Stateless && d.state != StateKind::RunScoped));
-  return require(offered, library, "operations", !d.operations.empty());
+  return require(offered, who, "operations", !d.operations.empty());
 }
 
-// Checks the host's answer against what the engine asked for (FR-PLUGIN-002).
-Status check_reply(const HelloReply& reply, const std::string& library) {
+}  // namespace
+
+CopyStats& copy_stats_of(const ProcessPluginOptions& options) noexcept {
+  return options.copy_stats != nullptr ? *options.copy_stats : global_copy_stats();
+}
+
+Status check_reply(const HelloReply& reply, const std::string& who) {
   if (!reply.status.ok()) {
     return reply.status;
   }
   if (reply.version < kOldestProtocolVersion || reply.version > kProtocolVersion) {
     return failed_precondition_error(
-        "plugin host for '" + library + "' chose protocol version " +
-        std::to_string(reply.version) + ", this engine speaks versions " +
-        std::to_string(kOldestProtocolVersion) + " to " + std::to_string(kProtocolVersion));
+        who + " chose protocol version " + std::to_string(reply.version) +
+        ", this engine speaks versions " + std::to_string(kOldestProtocolVersion) + " to " +
+        std::to_string(kProtocolVersion));
   }
   const std::set<std::string> offered(reply.capabilities.begin(), reply.capabilities.end());
-  FE_RETURN_IF_ERROR(require(offered, library, "cancel", true));
+  FE_RETURN_IF_ERROR(require(offered, who, "cancel", true));
   std::set<std::string> ids;
   for (const RemoteType& type : reply.types) {
     if (!ids.insert(type.descriptor.type_id).second) {
       return {StatusCode::DataLoss,
-              "plugin host sent node type '" + type.descriptor.type_id + "' twice"};
+              who + " sent node type '" + type.descriptor.type_id + "' twice"};
     }
-    FE_RETURN_IF_ERROR(check_type(type.descriptor, offered, library));
+    FE_RETURN_IF_ERROR(check_type(type.descriptor, offered, who));
   }
   return {};
 }
-
-}  // namespace
 
 // ---- Connection ----
 
 Connection::Connection(Plugin& plugin, std::uint32_t generation) noexcept
     : plugin_(plugin), generation_(generation) {}
 
+// Subclasses ran the teardown steps; this only joins what a failed start left behind.
+Connection::~Connection() {
+  stop_heartbeat();
+  close_channels();
+  join_readers();
+}
+
 const ProcessPluginOptions& Connection::options() const noexcept {
   return plugin_.options();
 }
 
-Status Connection::start(HelloReply& reply) {
-  const ProcessPluginOptions& options = plugin_.options();
-  if (options.receive_pool.valid()) {
-    pool_ = options.receive_pool;
-  } else {
-    RuntimeHooks hooks;
-    hooks.copy_stats = &copy_stats_of(options);
-    FE_ASSIGN_OR_RETURN(pool_, detail::restore_pool("plugin_host:" + plugin_.name(), hooks));
-  }
-  FE_ASSIGN_OR_RETURN(platform::IpcListener listener, platform::IpcListener::create());
-  platform::SpawnOptions spawn;
-  spawn.executable = plugin_.host_executable();
-  spawn.args = {"--connect", listener.name()};
-  spawn.limits.memory_bytes = options.max_memory_bytes;
-  spawn.limits.cpu_time_ns =
-      static_cast<std::uint64_t>(std::max<std::int64_t>(0, options.max_cpu_time_ns));
-  {
-    FE_ASSIGN_OR_RETURN(platform::ChildProcess child, platform::ChildProcess::spawn(spawn));
-    const std::scoped_lock lock(child_mutex_);
-    child_ = std::move(child);
-    pid_ = child_.pid();
-  }
-  out_ = std::thread([this] { drain(child_.stdout_pipe(), false); });
-  err_ = std::thread([this] { drain(child_.stderr_pipe(), true); });
-
-  const std::int64_t deadline =
-      detail::saturating_add(detail::monotonic_ns(), options.start_timeout_ns);
-  FE_ASSIGN_OR_RETURN(platform::IpcStream stream, accept_host(listener, deadline));
-  listener.close();
-  channel_ = std::make_unique<Channel>(std::make_unique<platform::IpcStream>(std::move(stream)),
-                                       options.chunk_bytes, &copy_stats_of(options));
-  FE_RETURN_IF_ERROR(handshake(deadline, reply));
-  limits_.max_head = options.max_message_bytes;
-  limits_.max_payload = options.max_message_bytes;
-  emit_window_ = options.max_inflight_bytes;
-  last_heard_ns_.store(detail::monotonic_ns());
-  reader_ = std::thread([this] { reader(); });
-  heartbeat_ = std::thread([this] { heartbeat(); });
-  return {};
-}
-
-Result<platform::IpcStream> Connection::accept_host(platform::IpcListener& listener,
-                                                    std::int64_t deadline) {
-  // Accept in slices so that a host that exits at once is noticed before the timeout.
-  const ProcessPluginOptions& options = plugin_.options();
-  for (;;) {
-    Result<platform::IpcStream> accepted = listener.accept(kAcceptSliceNs, pid_);
-    if (accepted.ok() || accepted.status().code() != StatusCode::DeadlineExceeded) {
-      return accepted;
-    }
-    Result<platform::ExitStatus> exited = [&] {
-      const std::scoped_lock lock(child_mutex_);
-      return child_.wait(0);
-    }();
-    if (exited.ok()) {
-      return Status(StatusCode::Unavailable, "plugin host '" + plugin_.host_executable() +
-                                                 "' exited during start: " + exited->to_string());
-    }
-    if (detail::monotonic_ns() >= deadline) {
-      return Status(StatusCode::DeadlineExceeded,
-                    "plugin host '" + plugin_.host_executable() + "' did not connect within " +
-                        std::to_string(options.start_timeout_ns / 1'000'000) + " ms");
-    }
-  }
-}
-
-Status Connection::handshake(std::int64_t deadline, HelloReply& reply) {
-  const ProcessPluginOptions& options = plugin_.options();
-  Hello hello;
-  hello.library = plugin_.library();
-  hello.allow_dynamic_loading = options.loader.allow_dynamic_loading;
-  hello.has_allowlist = options.loader.sha256_allowlist.has_value();
-  if (hello.has_allowlist) {
-    hello.allowlist = *options.loader.sha256_allowlist;
-  }
-  hello.require_matching_build_mode = options.loader.require_matching_build_mode;
-  hello.max_message_bytes = options.max_message_bytes;
-  hello.chunk_bytes = options.chunk_bytes;
-  hello.emit_window = options.max_inflight_bytes;
-  hello.heartbeat_interval_ns = options.heartbeat_interval_ns;
-  hello.heartbeat_timeout_ns = options.heartbeat_timeout_ns;
-  hello.max_memory_bytes = options.max_memory_bytes;
-  hello.max_cpu_time_ns =
-      static_cast<std::uint64_t>(std::max<std::int64_t>(0, options.max_cpu_time_ns));
-  hello.domain = options.host_domain;
-  // No transport capability is offered yet: payloads are copied (FR-IPC-002).
-  hello.transport = channel_->transport_kind();
+Result<HelloReply> Connection::exchange_hello(Channel& channel, const Hello& hello,
+                                              std::int64_t deadline, bool& answered) {
+  answered = false;
   Outgoing message;
   message.type = MessageType::Hello;
   put_hello(message.head, hello);
-  FE_RETURN_IF_ERROR(channel_->send(message));
+  FE_RETURN_IF_ERROR(channel.send(message));
 
-  // The handshake read is bounded by the start timeout: past it the host is killed, which
-  // ends the read.
+  // The handshake read is bounded by the deadline: past it the channel is shut down and the
+  // host killed, which ends the read.
   std::mutex done_mutex;
   std::condition_variable done_cv;
   bool done = false;
+  bool expired = false;
   std::thread timer([&] {
     std::unique_lock lock(done_mutex);
     const std::int64_t left = std::max<std::int64_t>(0, deadline - detail::monotonic_ns());
     if (!done_cv.wait_for(lock, std::chrono::nanoseconds(left), [&] { return done; })) {
+      expired = true;
       // Killing the host is not enough when another process holds its end of the stream.
-      channel_->shutdown();
-      const std::scoped_lock child_lock(child_mutex_);
-      child_.kill();
+      channel.shutdown();
+      kill();
     }
   });
   FrameLimits limits;
   limits.max_head = kHandshakeMaxHead;
-  Result<Incoming> answer = channel_->receive(limits, pool_);
+  Result<Incoming> answer = channel.receive(limits, pool_);
   {
     const std::scoped_lock lock(done_mutex);
     done = true;
@@ -227,34 +150,37 @@ Status Connection::handshake(std::int64_t deadline, HelloReply& reply) {
   done_cv.notify_all();
   timer.join();
   if (!answer.ok()) {
-    return handshake_failure(answer.status(), deadline);
+    if (expired) {
+      return Status(StatusCode::DeadlineExceeded, "no handshake answer in time");
+    }
+    return answer.status();
   }
+  answered = true;
   detail::ByteReader in = answer->reader();
+  HelloReply reply;
   if (answer->type != MessageType::HelloReply || !get_hello_reply(in, reply)) {
-    return {StatusCode::DataLoss,
-            "plugin host for '" + plugin_.library() + "' sent a malformed handshake"};
+    return Status(StatusCode::DataLoss, "malformed handshake answer");
   }
-  return check_reply(reply, plugin_.library());
+  return reply;
 }
 
-Status Connection::handshake_failure(const Status& read, std::int64_t deadline) {
-  if (detail::monotonic_ns() >= deadline) {
-    return {StatusCode::DeadlineExceeded,
-            "plugin host for '" + plugin_.library() + "' did not complete the handshake within " +
-                std::to_string(plugin_.options().start_timeout_ns / 1'000'000) + " ms"};
+void Connection::serve(std::unique_ptr<Channel> control, std::unique_ptr<Channel> data) {
+  channel_ = std::move(control);
+  data_ = std::move(data);
+  const ProcessPluginOptions& options = plugin_.options();
+  limits_.max_head = options.max_message_bytes;
+  limits_.max_payload = options.max_message_bytes;
+  emit_window_ = options.max_inflight_bytes;
+  last_heard_ns_.store(detail::monotonic_ns());
+  data_heard_ns_.store(detail::monotonic_ns());
+  reader_ = std::thread([this] { reader(*channel_, last_heard_ns_); });
+  if (data_ != nullptr) {
+    data_reader_ = std::thread([this] { reader(*data_, data_heard_ns_); });
   }
-  Result<platform::ExitStatus> exited = [&] {
-    const std::scoped_lock lock(child_mutex_);
-    return child_.wait(kExitStatusWaitNs);
-  }();
-  return {read.code() == StatusCode::Unavailable ? StatusCode::Unavailable : StatusCode::DataLoss,
-          "plugin host for '" + plugin_.library() + "' failed the handshake: " + read.message() +
-              (exited.ok() ? " (host " + exited->to_string() + ")" : std::string())};
+  heartbeat_ = std::thread([this] { heartbeat(); });
 }
 
-// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
-Connection::~Connection() {
-  // The heartbeat stops first: nothing may report the host's planned exit as a failure.
+void Connection::stop_heartbeat() noexcept {
   {
     const std::scoped_lock lock(beat_mutex_);
     stopping_ = true;
@@ -263,37 +189,29 @@ Connection::~Connection() {
   if (heartbeat_.joinable()) {
     heartbeat_.join();
   }
+}
+
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
+bool Connection::say_shutdown() noexcept {
   const bool was_alive = !dead_.exchange(true);
-  if (was_alive && channel_ != nullptr) {
-    Outgoing shutdown;
-    shutdown.type = MessageType::Shutdown;
-    if (channel_->send(shutdown).ok()) {
-      Result<platform::ExitStatus> exited = [&] {
-        const std::scoped_lock lock(child_mutex_);
-        return child_.wait(kShutdownGraceNs);
-      }();
-      // A clean shutdown ends with code 0; anything else (a crash in the plugin's
-      // deinit, a sanitizer report in an instrumented host) is reported.
-      if (exited.ok() && (exited->code != 0 || exited->signal != 0)) {
-        plugin_.report(LogLevel::Warn,
-                       "plugin host '" + plugin_.name() + "' (pid " + std::to_string(pid_) +
-                           ") ended its shutdown with " + exited->to_string(),
-                       Status(StatusCode::Internal, exited->to_string()));
-      }
+  if (!was_alive || channel_ == nullptr) {
+    return false;
+  }
+  Outgoing shutdown;
+  shutdown.type = MessageType::Shutdown;
+  return channel_->send(shutdown).ok();
+}
+
+void Connection::close_channels() noexcept {
+  for (const std::unique_ptr<Channel>* channel : {&channel_, &data_}) {
+    if (*channel != nullptr) {
+      (*channel)->shutdown();
     }
   }
-  if (channel_ != nullptr) {
-    channel_->shutdown();
-  }
-  {
-    const std::scoped_lock lock(child_mutex_);
-    if (child_.valid()) {
-      child_.kill();
-      static_cast<void>(child_.wait(-1));
-    }
-  }
-  draining_done_.store(true);
-  for (std::thread* thread : {&reader_, &out_, &err_}) {
+}
+
+void Connection::join_readers() noexcept {
+  for (std::thread* thread : {&reader_, &data_reader_}) {
     if (thread->joinable()) {
       thread->join();
     }
@@ -309,7 +227,8 @@ Status Connection::send(const Outgoing& message) {
   if (!alive()) {
     return failure();
   }
-  const Status sent = channel_->send(message);
+  Channel& channel = message.type == MessageType::EmitAck && data_ != nullptr ? *data_ : *channel_;
+  const Status sent = channel.send(message);
   if (!sent.ok()) {
     lost(sent.message());
     return failure();
@@ -328,7 +247,16 @@ Result<std::shared_ptr<PendingCall>> Connection::begin(Outgoing& request, bool a
     }
     calls_.emplace(request.call, call);
   }
-  const Status sent = send(request);
+  Status sent;
+  if (activation && data_ != nullptr) {
+    sent = data_->send(request);
+    if (!sent.ok()) {
+      lost(sent.message());
+      sent = failure();
+    }
+  } else {
+    sent = send(request);
+  }
   if (!sent.ok()) {
     finish(request.call);
     return sent;
@@ -341,18 +269,39 @@ void Connection::finish(std::uint64_t call) noexcept {
   calls_.erase(call);
 }
 
+void Connection::acquire(std::uint64_t bytes) {
+  const std::uint64_t limit = plugin_.remote().session_inflight_bytes;
+  std::unique_lock lock(credit_mutex_);
+  while (limit != 0 && inflight_ != 0 && inflight_ + bytes > limit && alive()) {
+    credit_cv_.wait_for(lock, std::chrono::milliseconds(50));
+  }
+  inflight_ += bytes;
+  peak_inflight_ = std::max(peak_inflight_, inflight_);
+}
+
+void Connection::release(std::uint64_t bytes) {
+  {
+    const std::scoped_lock lock(credit_mutex_);
+    inflight_ -= std::min(inflight_, bytes);
+  }
+  credit_cv_.notify_all();
+}
+
+std::uint64_t Connection::inflight_bytes() const {
+  const std::scoped_lock lock(credit_mutex_);
+  return inflight_;
+}
+
+std::uint64_t Connection::peak_inflight_bytes() const {
+  const std::scoped_lock lock(credit_mutex_);
+  return peak_inflight_;
+}
+
 void Connection::lost(const std::string& cause) {
   if (dead_.load()) {
     return;
   }
-  // Its exit status says how the host went.
-  Result<platform::ExitStatus> exited = [&] {
-    const std::scoped_lock lock(child_mutex_);
-    return child_.wait(kExitStatusWaitNs);
-  }();
-  die(Status(StatusCode::Unavailable,
-             "plugin host '" + plugin_.name() + "' (pid " + std::to_string(pid_) + ") " +
-                 (exited.ok() ? "ended: " + exited->to_string() : "is unreachable: " + cause)));
+  die(loss(cause));
 }
 
 void Connection::die(const Status& reason, bool notify) noexcept {
@@ -365,13 +314,8 @@ void Connection::die(const Status& reason, bool notify) noexcept {
     failure_ = reason;
     calls.swap(calls_);
   }
-  if (channel_ != nullptr) {
-    channel_->shutdown();
-  }
-  {
-    const std::scoped_lock lock(child_mutex_);
-    child_.kill();
-  }
+  close_channels();
+  kill();
   for (auto& [id, call] : calls) {
     {
       const std::scoped_lock lock(call->mutex);
@@ -379,6 +323,7 @@ void Connection::die(const Status& reason, bool notify) noexcept {
     }
     call->ready.notify_all();
   }
+  credit_cv_.notify_all();
   {
     const std::scoped_lock lock(beat_mutex_);
     stopping_ = true;
@@ -391,14 +336,13 @@ void Connection::die(const Status& reason, bool notify) noexcept {
 
 // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
 void Connection::violation(const std::string& what) noexcept {
-  die(Status(StatusCode::DataLoss, "plugin host '" + plugin_.name() + "' (pid " +
-                                       std::to_string(pid_) +
-                                       ") broke the protocol and was killed: " + what));
+  die(Status(StatusCode::DataLoss,
+             describe() + " broke the protocol and was " + dropped() + ": " + what));
 }
 
-void Connection::reader() {
+void Connection::reader(Channel& channel, std::atomic<std::int64_t>& heard) {
   for (;;) {
-    Result<Incoming> received = channel_->receive(limits_, pool_);
+    Result<Incoming> received = channel.receive(limits_, pool_);
     if (!received.ok()) {
       if (dead_.load()) {
         return;
@@ -409,17 +353,15 @@ void Connection::reader() {
       }
       if (received.status().code() != StatusCode::Unavailable) {
         // The receive pool could not take a payload: the stream cannot continue mid-frame.
-        die(Status(received.status().code(),
-                   "cannot receive from plugin host '" + plugin_.name() + "' (pid " +
-                       std::to_string(pid_) +
-                       "), which was killed: " + received.status().message()));
+        die(Status(received.status().code(), "cannot receive from " + describe() + ", which was " +
+                                                 dropped() + ": " + received.status().message()));
         return;
       }
-      // End of stream: the host exited or crashed.
+      // End of stream: the host exited, crashed or went away.
       lost(received.status().message());
       return;
     }
-    last_heard_ns_.store(detail::monotonic_ns());
+    heard.store(detail::monotonic_ns());
     route(std::move(received).value());
     if (dead_.load()) {
       return;
@@ -443,8 +385,7 @@ void Connection::route(Incoming message) {
           return;
         }
         // The host names its own component under its plugin's, never an engine's.
-        plugin_.log_line(static_cast<LogLevel>(level),
-                         "plugin-host:" + plugin_.name() + "/" + component, text);
+        plugin_.log_line(static_cast<LogLevel>(level), plugin_.component() + "/" + component, text);
         return;
       }
       break;
@@ -541,95 +482,57 @@ void Connection::heartbeat() {
     // Silence is checked first and the ping never waits: a frame stuck in a write to a
     // stalled host must not hide the stall (die() then unblocks that write).
     const std::int64_t now = detail::monotonic_ns();
-    const std::int64_t writing = channel_->writing_since();
-    if (writing != 0 && now - writing > options.heartbeat_timeout_ns) {
-      // A host that stops reading would block every sender forever; dying shuts the
-      // stream down, which ends the stuck write.
-      die(Status(StatusCode::DeadlineExceeded, "plugin host '" + plugin_.name() + "' (pid " +
-                                                   std::to_string(pid_) + ") stopped reading for " +
-                                                   std::to_string((now - writing) / 1'000'000) +
-                                                   " ms and was killed"));
-      return;
+    for (const Channel* channel : {channel_.get(), data_.get()}) {
+      const std::int64_t writing = channel != nullptr ? channel->writing_since() : 0;
+      if (writing != 0 && now - writing > options.heartbeat_timeout_ns) {
+        // A host that stops reading would block every sender forever; dying shuts the
+        // stream down, which ends the stuck write.
+        die(Status(StatusCode::DeadlineExceeded, describe() + " stopped reading for " +
+                                                     std::to_string((now - writing) / 1'000'000) +
+                                                     " ms and was " + dropped()));
+        return;
+      }
     }
-    const std::int64_t silent = now - last_heard_ns_.load();
+    // Both channels must be heard from: either may stall on its own.
+    const std::int64_t heard = data_ != nullptr
+                                   ? std::min(last_heard_ns_.load(), data_heard_ns_.load())
+                                   : last_heard_ns_.load();
+    const std::int64_t silent = now - heard;
     if (silent > options.heartbeat_timeout_ns) {
-      die(Status(StatusCode::DeadlineExceeded,
-                 "plugin host '" + plugin_.name() + "' (pid " + std::to_string(pid_) +
-                     ") missed its heartbeats for " + std::to_string(silent / 1'000'000) +
-                     " ms and was killed"));
+      die(Status(StatusCode::DeadlineExceeded, describe() + " missed its heartbeats for " +
+                                                   std::to_string(silent / 1'000'000) +
+                                                   " ms and was " + dropped()));
       return;
     }
-    Outgoing ping;
-    ping.type = MessageType::Ping;
-    Status sent;
-    if (channel_->try_send(ping, sent) && !sent.ok()) {
-      lost(sent.message());
-      return;
-    }
-    lock.lock();
-  }
-}
-
-void Connection::drain(platform::IpcStream& pipe, bool is_stderr) {
-  std::array<char, 4096> buffer{};
-  std::string line;
-  const LogLevel level = is_stderr ? LogLevel::Warn : LogLevel::Info;
-  const auto emit = [&] {
-    // The plugin's name is known once the handshake completed.
-    plugin_.log_line(level, "plugin-host:" + plugin_.name() + (is_stderr ? " stderr" : " stdout"),
-                     line);
-    line.clear();
-  };
-  for (;;) {
-    const std::size_t n = read_output(pipe, buffer);
-    if (n == 0) {
-      break;
-    }
-    for (std::size_t i = 0; i < n; ++i) {
-      const char c = buffer.at(i);
-      if (c != '\n' && line.size() < kMaxLine) {
-        line.push_back(c);
+    for (const std::unique_ptr<Channel>* channel : {&channel_, &data_}) {
+      if (*channel == nullptr) {
         continue;
       }
-      if (!line.empty() && line.back() == '\r') {
-        line.pop_back();
+      Outgoing ping;
+      ping.type = MessageType::Ping;
+      Status sent;
+      if ((*channel)->try_send(ping, sent) && !sent.ok()) {
+        lost(sent.message());
+        return;
       }
-      emit();
-      if (c != '\n') {
-        line.push_back(c);
-      }
     }
-  }
-  if (!line.empty()) {
-    emit();
-  }
-}
-
-std::size_t Connection::read_output(const platform::IpcStream& pipe,
-                                    std::array<char, 4096>& buffer) const {
-  for (;;) {
-    // Polled, so the destructor can end this reader once the host was reaped even when a
-    // process the host started still holds the pipe open.
-    Result<bool> readable = pipe.wait_readable(kDrainSliceNs);
-    if (!readable.ok()) {
-      return 0;
-    }
-    if (*readable) {
-      Result<std::size_t> n = pipe.read_some(buffer.data(), buffer.size());
-      return n.ok() ? *n : 0;
-    }
-    if (draining_done_.load()) {
-      return 0;
-    }
+    lock.lock();
   }
 }
 
 // ---- Plugin ----
 
 Plugin::Plugin(std::string library, ProcessPluginOptions options,
-               std::shared_ptr<detail::EventBus> bus)
-    : library_(std::move(library)), options_(std::move(options)), bus_(std::move(bus)) {
-  host_ = options_.host_executable.empty() ? default_plugin_host_path() : options_.host_executable;
+               std::shared_ptr<detail::EventBus> bus, Launcher launcher, std::string noun,
+               std::string component, RemoteSettings remote)
+    : library_(std::move(library)),
+      options_(std::move(options)),
+      bus_(std::move(bus)),
+      launcher_(std::move(launcher)),
+      noun_(std::move(noun)),
+      component_(std::move(component)),
+      remote_(remote) {
+  host_ = options_.host_executable;
   name_ = std::filesystem::u8path(library_).stem().u8string();
 }
 
@@ -638,30 +541,23 @@ std::string Plugin::name() const {
   return name_;
 }
 
+std::string Plugin::component() const {
+  return component_ + ":" + name();
+}
+
 Plugin::~Plugin() {
   stop();
 }
 
 Result<std::shared_ptr<Connection>> Plugin::launch(std::uint32_t generation, HelloReply& reply) {
-  auto connection = std::make_shared<Connection>(*this, generation);
-  const Status started = connection->start(reply);
-  if (!started.ok()) {
-    connection->die(started, false);
-    return started;
-  }
-  return connection;
+  return launcher_(*this, generation, reply);
 }
 
 Status Plugin::start() {
-  std::error_code ec;
-  if (host_.empty() || !std::filesystem::is_regular_file(std::filesystem::u8path(host_), ec)) {
-    return not_found_error("plugin host executable '" + host_ + "' does not exist");
-  }
   HelloReply reply;
   Result<std::shared_ptr<Connection>> connection = launch(1, reply);
   if (!connection.ok()) {
-    report(LogLevel::Error, "plugin host for '" + library_ + "' failed to start",
-           connection.status());
+    report(LogLevel::Error, noun_ + " for '" + library_ + "' failed to start", connection.status());
     return connection.status();
   }
   std::string message;
@@ -672,10 +568,10 @@ Status Plugin::start() {
     name_ = first_.name;
     connection_ = std::move(connection).value();
     generation_ = 1;
-    message = "plugin host for '" + name_ + "' started (pid " + std::to_string(connection_->pid()) +
-              ", protocol " + std::to_string(first_.version) + ")";
   }
-  report(LogLevel::Info, message, Status());
+  report(LogLevel::Info,
+         connection_->describe() + " started (protocol " + std::to_string(first_.version) + ")",
+         Status());
   return {};
 }
 
@@ -687,14 +583,14 @@ Result<std::shared_ptr<Connection>> Plugin::connection(bool restart) {
   if (connection_ != nullptr && connection_->alive()) {
     return connection_;
   }
-  const Status down = connection_ != nullptr ? connection_->failure()
-                                             : Status(StatusCode::Unavailable,
-                                                      "plugin host '" + label + "' is stopped");
-  if (!restart) {
+  const Status down = connection_ != nullptr
+                          ? connection_->failure()
+                          : Status(StatusCode::Unavailable, noun_ + " '" + label + "' is stopped");
+  if (!restart || options_.max_restarts == 0) {
     return down;
   }
   if (restarts_ >= options_.max_restarts) {
-    return Status(StatusCode::Unavailable, "plugin host '" + label + "' is down and its " +
+    return Status(StatusCode::Unavailable, noun_ + " '" + label + "' is down and its " +
                                                std::to_string(options_.max_restarts) +
                                                " restart(s) are used up (" + down.message() + ")");
   }
@@ -723,7 +619,7 @@ Result<std::shared_ptr<Connection>> Plugin::connection(bool restart) {
     }
     if (before != after) {
       started = Status(StatusCode::FailedPrecondition,
-                       "restarted plugin host '" + label + "' serves other node types");
+                       "restarted " + noun_ + " '" + label + "' serves other node types");
     }
   }
   lock.lock();
@@ -736,14 +632,13 @@ Result<std::shared_ptr<Connection>> Plugin::connection(bool restart) {
   restarted_.notify_all();
   if (!started.ok()) {
     report(LogLevel::Error,
-           "plugin host '" + label + "' restart " + std::to_string(attempt) + " failed",
+           noun_ + " '" + label + "' restart " + std::to_string(attempt) + " failed",
            started.status());
     return started.status();
   }
   report(LogLevel::Warn,
-         "plugin host '" + label + "' restarted (attempt " + std::to_string(attempt) + " of " +
-             std::to_string(options_.max_restarts) + ", pid " + std::to_string((*started)->pid()) +
-             ")",
+         (*started)->describe() + " restarted (attempt " + std::to_string(attempt) + " of " +
+             std::to_string(options_.max_restarts) + ")",
          Status());
   return started;
 }
@@ -774,14 +669,14 @@ void Plugin::on_death(const Connection& connection, const Status& reason) noexce
     last_failure_ = reason.message();
   }
   report(LogLevel::Error,
-         "plugin host '" + name() + "' (pid " + std::to_string(connection.pid()) +
-             ") is down; policy " + std::string(plugin_failure_policy_name(options_.on_failure)),
+         connection.describe() + " is down; policy " +
+             std::string(plugin_failure_policy_name(options_.on_failure)),
          reason);
 }
 
 // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
 void Plugin::report(LogLevel level, const std::string& message, const Status& error) noexcept {
-  const std::string component = "plugin-host:" + name();
+  const std::string component = this->component();
   LogRecord record;
   record.level = level;
   record.component = component;
@@ -803,6 +698,16 @@ void Plugin::log_line(LogLevel level, std::string_view component,
   record.message = message;
   LogSink& sink = options_.log_sink != nullptr ? *options_.log_sink : default_log_sink();
   sink.write(record);
+}
+
+HelloReply Plugin::current_reply() const {
+  const std::scoped_lock lock(mutex_);
+  return current_;
+}
+
+std::string Plugin::last_failure() const {
+  const std::scoped_lock lock(mutex_);
+  return last_failure_;
 }
 
 ProcessPluginInfo Plugin::info() const {
@@ -832,4 +737,5 @@ ProcessPluginInfo Plugin::info() const {
   return info;
 }
 
-}  // namespace fe::process_plugin
+}  // namespace process_plugin
+}  // namespace fe
