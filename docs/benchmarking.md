@@ -1,0 +1,266 @@
+# Soak and benchmark tools
+
+Two programs produce the evidence for long-run stability and reference throughput:
+`flowengine-soak` (NFR-STAB-001, NFR-STAB-003, PRD §24.1 #20) and `flowengine-bench`
+(NFR-PERF-001..005, §24.2). Sources: `tools/perf/`; process sampling:
+`src/platform/process_stats*.cpp`. A 72-hour run and 960 MiB/s on reference hardware cannot
+be CI gates, so CI runs short smokes with loose bounds and a manual workflow runs the real
+thing on a machine the user provides (see [CI](#ci)).
+
+## Building
+
+The tools are built with `FE_BUILD_TOOLS` (default ON for top-level desktop builds, OFF on
+Android and iOS). They need only `fe_core`; the optional modules that are built add features:
+
+| Module | Adds |
+|---|---|
+| `fe_text` (`FE_WITH_TEXT`) | JSON reports; without it the report is CSV (`path,value` lines) |
+| `fe_recording` (`FE_WITH_RECORDING`) | the soak records into a bounded pre-record ring |
+| `fe_plugins` (`FE_WITH_PLUGINS`) | the soak can insert a plugin node (`--plugin`) |
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target fe_soak fe_bench fe_example_plugin
+./build/tools/perf/flowengine-soak --help
+./build/tools/perf/flowengine-bench --help
+```
+
+Measure with a Release build; Debug and sanitizer builds are only good for checking that the
+tools run. Neither tool is linked into a library, and `fe_core` does not depend on them.
+
+## flowengine-soak
+
+Runs a representative real-time graph as a ContinuousStream for `--duration` seconds:
+
+```
+cam_l (60 Hz, 256 KiB pooled payloads) ─┬─ left ─────────┐
+                                        └─ pose_frame ───┤
+cam_r (60 Hz, 256 KiB)                 ─┬─ right ────────┤  fusion: Input Groups
+                                        └─ calib_frame ──┤    stereo       ExactKey (sequence)
+imu (240 Hz)                           ──── imu ─────────┤    pose         NearestTimestamp
+calib (10 Hz)                          ──── calib ───────┘    calibration  LatestBefore
+fusion.frames ─┬─ [plugin node] ─ frame_sink (reads every page)
+               ├─ preview (LatestOnly edge, drops by design)
+               └─ (recording tap: Triggered, bounded ring)
+fusion.poses ── accumulator (Checkpointable, Hot "gain") ── pose_sink
+```
+
+Sources are paced, camera-like nodes on their own threads: they fill a block of their bounded
+pool in place and drop the frame when no block is free or when they were activated a whole
+period late, as a camera would. Incomplete matches are dropped after a timeout, so a dropped
+frame never holds the other inputs back. While the graph runs the tool:
+
+- takes a checkpoint every `--checkpoint-interval` s (default 30) into an in-memory state
+  store and deletes all but the newest two, so the store stays bounded;
+- commits a Hot config transaction every `--config-interval` s (default 5), alternating the
+  NextPacket and Immediate boundaries;
+- drains an event subscription (capacity 256, DropOldest) on its own thread;
+- with `fe_recording`, records `fusion.frames` at FullPayload in Triggered mode (ring of half
+  the camera pool, 0.5 s pre/post window, capacity `--record-max-mib` with
+  DropOldestSegment) and triggers it every `--trigger-interval` s (default 60); the
+  recording goes to a new temporary directory, removed at the end unless `--record-dir` is
+  given; `--no-record` turns it off;
+- with `--plugin <library>` (and `--plugin-node`, default `example.checksum`), runs that
+  plugin node between `fusion.frames` and `frame_sink`;
+- samples every `--interval` s (default `max(1, duration / 4096)`, so a 72-hour run keeps
+  about 4096 samples): process RSS and its high-water mark, open file descriptors (Windows:
+  kernel handles), threads, buffer pool bytes and blocks in use, edge queue depths, Input
+  Group buffers, edge / source / event / recording drop counters, frames and sink packets.
+
+Stop the run early with Ctrl-C only if you do not need the report; the report is written
+after a graceful stop at the end of `--duration`.
+
+### Pass criteria
+
+Exit code 0 when every check below passes, 1 when one fails, 2 for usage or setup errors.
+
+**No sustained growth** of RSS, open handles and threads (NFR-STAB-001). For each metric,
+over the samples taken after the warm-up (`--warmup`, default 10% of the duration clamped to
+[2 s, 30 min]):
+
+| Quantity | Definition |
+|---|---|
+| baseline | median of the first `max(3, n/10)` samples after the warm-up |
+| growth | `max(samples after warm-up) − baseline`; fails above *max growth* |
+| trend | least-squares slope over the second half of the post-warm-up samples, per hour; fails when it exceeds *max slope* **and** the rise it projects over the second half exceeds `max(noise floor, 3 × residual standard deviation)` |
+| evaluated | fewer than 4 samples after the warm-up fail the metric |
+
+The second trend condition keeps noise and one-off allocator steps of short runs from reading
+as a trend; on long runs the slope bound dominates. With the RSS defaults, a 30-minute run
+(warm-up 3 min) flags a leak by its trend from about 35 MiB/h (8 MiB over the 13.5-minute
+second half) and by growth from about 140 MiB/h; a 72-hour run (warm-up 30 min) flags one by
+its trend from 4 MiB/h and by growth from about 0.9 MiB/h (64 MiB over 71.5 hours).
+
+| Metric | max growth | max slope | noise floor | Options |
+|---|---|---|---|---|
+| RSS | 64 MiB | 4 MiB/h | 8 MiB | `--max-rss-growth-mib`, `--max-rss-slope-mib-h`, `--rss-floor-mib` |
+| open handles | 8 | 1/h | 2 | `--max-handle-growth`, `--max-handle-slope-h`, `--handle-floor` |
+| threads | 4 | 1/h | 2 | `--max-thread-growth`, `--max-thread-slope-h`, `--thread-floor` |
+
+A metric the platform cannot measure is reported as `unsupported` (and listed under
+`unsupported`), never estimated, and is not judged: open file descriptors on iOS, every metric
+on platforms without an implementation in `src/platform/process_stats_*.cpp`.
+
+**Bounded resources** (NFR-STAB-003), checked at every sample: no edge queue above its
+capacity (or staged packets above `max_staged_packets`), no Input Group buffer above its
+`max_packets`, no pool above its block bound.
+
+**The run itself:** it completes (graceful stop → `Completed`), every checkpoint and every
+config commit succeeds, the recording does not stop by itself, and packets keep reaching the
+sinks in the second half of the run (a stalled graph would grow nothing).
+
+### Reading the report
+
+`--report` (default `flowengine-soak-report.json`, or `.csv` without `fe_text`) holds:
+
+| Key | Content |
+|---|---|
+| `verdict`, `failures` | `pass` / `fail` and why |
+| `host` | `--label`, OS, architecture, compiler, logical CPUs, what `openHandles` counts |
+| `config` | the run's options |
+| `metrics.<rss\|openHandles\|threads>` | `baseline`, `max`, `last`, `growth`, `slopePerHour`, `projectedRise`, `residualStddev`, the `bounds` applied, `verdict` and `reason`; `rss` in MiB |
+| `observed` | peaks (RSS, pool bytes, queue depth, edge depth, group buffers), frames, drops, sink packets, matches per Input Group, events (delivered, gaps, dropped), checkpoints, config commits, recording counters |
+| `bounds` | violations of the bounded-resource checks |
+| `run` | final run state and status |
+
+`--samples <file.csv>` appends one row per sample while the run goes on (flushed each time),
+so a run that dies at hour 60 still leaves its data. Columns: `t_s`, `rss_bytes`,
+`peak_rss_bytes`, `open_handles`, `threads`, `pool_allocated_bytes`, `pool_in_use_blocks`,
+`queue_depth`, `group_buffered`, `edge_dropped`, `source_drops`, `frames_emitted`,
+`sink_packets`, `events_delivered`, `events_dropped`, `recording_dropped`, `recording_bytes`
+(an unsupported metric is an empty field). Plot RSS against `t_s` to see the shape the
+verdict summarizes.
+
+The samples the tool keeps in memory are reserved up front, so its own bookkeeping does not
+show up as growth.
+
+## flowengine-bench
+
+Four phases, each on a fresh engine. Defaults are the NFR-PERF-002 reference graph.
+
+1. **Throughput** (NFR-PERF-001/002). `--channels` (8) paced sources, `--payload-kib` (4096)
+   per frame at `--fps` (30) for `--duration` s (20), each with a pool of `--pool-frames` (8)
+   blocks, feed a zero-copy forwarder whose output fans out to `--fanout` (2) read-only sinks.
+   Forwarders and sinks run on a `work` domain of `--workers` threads. `--touch` decides how
+   much of each payload the source writes and the sinks read: `stamp` (8 bytes), `pages` (one
+   word per 4 KiB page, the default: every page is touched at little CPU cost) or `full`
+   (every byte). `--fps 0` runs as fast as possible (`--frames` per source; backpressure and
+   the pool bound the rate). Reported: achieved input rate (frames emitted × payload ÷ time
+   from the first emit to the last delivery), the offered rate, the consumed rate, frame drops
+   (late activations, no free pool block), lost deliveries, source→sink latency under load,
+   payload copies, and peak RSS above the RSS at start against the static budget
+   `channels × pool-frames × payload + --memory-overhead-mib` (128 MiB).
+2. **Latency** (NFR-PERF-003). One source at `--latency-rate` Hz (1000) → one no-op node on
+   its own one-worker domain, nothing else running, for `--latency-duration` s (5): the
+   single-hop scheduling latency (source emit → the node's `process()`), P50/P95/P99/max,
+   after `--warmup` s (1), against the initial 200 µs P99 target.
+3. **Metrics overhead** (NFR-PERF-004). The throughput topology as fast as possible with 4 KiB
+   stamped payloads (`--overhead-frames` per source, 2000), with every metric off
+   (`node_latency_metrics = false`, `event_history = 0`) and with the defaults, interleaved for
+   `--overhead-rounds` (3), best rate of each: the same setups as
+   `tests/observability_overhead_test.cpp`. Reported against the 5% bound.
+4. **Placement jitter** (NFR-PERF-005, §24.2). The latency probe while the throughput graph
+   runs, for `--jitter-duration` s (10) per mode: first with every domain Automatic, then with
+   the probe's domain Restrict to the last allowed CPU and the `work` domain Restrict to the
+   others. The jitter is P99 − P50 of the hop latency; the verdict is `improved`, `not worse`
+   (within 10%) or `worse (analyse ...)`. Where the platform cannot bind workers (macOS, iOS;
+   `EngineCapabilities::placement_restrict` false) or fewer than two CPUs are allowed, the
+   phase reports `applicable: false` with the reason instead of numbers. A `worse` verdict
+   calls for an analysis (§24.2): look at what else runs on the probe CPU (interrupts, the
+   sources' own threads, which are not placed), SMT siblings and frequency scaling.
+
+Set a phase's duration or frame count to 0 to skip it.
+
+### Gates
+
+Exit code 0 when the throughput run completes with every delivery made, zero payload bytes
+were copied (the bench's own `CopyStats` and the global counter, NFR-PERF-001), peak memory
+stays within the static budget, and, if `--min-throughput-fraction` is given, the achieved
+rate reaches that fraction of the offered rate. 1 otherwise, 2 for usage or setup errors.
+Latency, overhead and jitter are reported, never gated: they depend on the machine.
+
+### Reading the report
+
+`--report` (default `flowengine-bench-report.json`): `host`, `config`, `throughput`
+(`achievedMiBps`, `offeredMiBps`, `consumedMiBps`, `framesPlanned`, `framesEmitted`,
+`drops`, `deliveriesLost`, `pipelineLatency`), `copies`, `memory` (`budgetBytes`,
+`peakAboveStartBytes`, `withinBudget`, `processHighWaterBytes`), `latency.singleHop`,
+`overhead` (`throughputLoss`, `withinBound`), `jitter` (`applicable`, `automatic`,
+`restrict`, `verdict`), `verdict`, `failures`. Latencies are in microseconds; histogram
+percentiles are at most 12.5% above the true value (`flowengine/metrics.h`).
+
+## CI
+
+| Where | What |
+|---|---|
+| `ci.yml` → every ctest run | `perf_growth_test` (growth detection on synthetic series, the sampler on the runner's platform, the report writer); `perf_soak_smoke` (15 s, loose RSS bounds) and `perf_bench_smoke` (2 × 512 KiB × 30 FPS, 2 s), labelled `perf`: exclude them with `ctest -LE perf` |
+| `ci.yml` → `perf-smoke` | Release build on ubuntu-latest: a 3-minute soak with the default criteria and the example plugin, a 4 × 1 MiB bench; reports uploaded as artifacts |
+| `soak.yml` → `soak-30min` | nightly and on demand (`mode: smoke-30min`): a 30-minute soak on ubuntu-latest |
+| `soak.yml` → `reference` | on demand only (`mode: reference`): the full bench and the 72-hour soak on a self-hosted runner |
+
+### Running the reference workflow
+
+The reference run needs the reference machine registered as a
+[self-hosted runner](https://docs.github.com/actions/hosting-your-own-runners) of the
+repository; GitHub-hosted jobs stop after 6 hours and are not reference hardware, and the job
+refuses to run on one. The runner needs CMake ≥ 3.20, Ninja, a C++17 compiler and bash (Git
+Bash on Windows). Give it a label (default `flowengine-reference`), then run *Soak and
+reference benchmark* with `mode: reference`, `runner_labels` (a JSON array, default
+`["self-hosted", "flowengine-reference"]`), `soak_hours` (72), `bench_seconds` (600) and
+`label` (the hardware description written into the reports). Keep the machine otherwise idle
+for the duration. The reports are uploaded as the `reference-reports` artifact.
+
+## Results
+
+Fill one table per machine from the reports. Label every result with the hardware; numbers
+from anything but the reference machine are not acceptance evidence.
+
+### Template
+
+| | |
+|---|---|
+| Hardware label | `host.label` |
+| CPU / cores / memory / OS | |
+| Build | compiler (`host.compiler`), build type, commit |
+| **Soak** duration / interval / warm-up | `config.durationS` / `config.intervalS` / `config.warmupS` |
+| RSS baseline → max, growth, trend | `metrics.rss.*` |
+| Open handles baseline → max | `metrics.openHandles.*` |
+| Threads baseline → max | `metrics.threads.*` |
+| Frames, source drops, checkpoints, config commits | `observed.*` |
+| Soak verdict | `verdict` |
+| **Bench** offered → achieved MiB/s | `throughput.offeredMiBps` → `throughput.achievedMiBps` |
+| Frame drops (late / no buffer), lost deliveries | `throughput.drops.*`, `throughput.deliveriesLost` |
+| Payload copies | `copies.payloadCopies` (must be 0) |
+| Peak memory above start / budget | `memory.peakAboveStartBytes` / `memory.budgetBytes` |
+| Single-hop P50 / P99 (target P99 ≤ 200 µs) | `latency.singleHop.*` |
+| Default-metrics throughput loss (bound 5%) | `overhead.throughputLoss` |
+| Jitter P99 − P50 Automatic / Restrict, verdict | `jitter.*` |
+| Bench verdict | `verdict` |
+
+### Developer measurements (not reference hardware)
+
+Measured while developing B11 (the B11 PR's code; on macOS the default build without
+`CMAKE_BUILD_TYPE`, i.e. unoptimized Apple clang 17; in the container RelWithDebInfo GCC 13). They show that the tools work end to end and
+what the numbers look like; they are **not** acceptance evidence.
+
+| | Developer Mac | Docker Linux VM on the same Mac |
+|---|---|---|
+| Hardware label | Apple Silicon, 8 logical CPUs, macOS 26 | Ubuntu 24.04 container, arm64, 8 CPUs, 16 GiB |
+| Soak duration / interval / warm-up | 600 s / 1 s / 60 s | 180 s / 1 s / 18 s |
+| RSS baseline → max, growth, trend | 16.6 → 27.0 MiB, +10.4 MiB, +22 MiB/h (projected rise 1.7 MiB < 8 MiB floor) | 15.5 → 21.7 MiB, +6.2 MiB, −103 MiB/h |
+| Open fds baseline → max | 5 → 5 | 5 → 5 |
+| Threads baseline → max | 13 → 13 | 13 → 13 |
+| Frames (source drops), checkpoints, config commits | 220 393 (1 613), 19, 119 (none failed) | 66 455 (147), 5, 35 (none failed) |
+| Soak verdict | pass | pass |
+| Bench offered → achieved | 960 → 960.5 MiB/s (60 s) | 960 → 961.0 MiB/s (30 s) |
+| Frame drops, lost deliveries | 0 / 14 400, 0 | 0 / 7 200, 0 |
+| Payload copies | 0 | 0 |
+| Peak memory above start / budget | 34.3 / 384 MiB | 33.7 / 384 MiB |
+| Single-hop P50 / P99 (idle, 1 kHz) | 74 / 492 µs | 82 / 328 µs |
+| Default-metrics throughput loss | 0.3% | −4.6% (noise: defaults ran faster) |
+| Jitter P99 − P50 Automatic / Restrict | not applicable (macOS cannot bind) | 594 / 340 µs: improved |
+| Bench verdict | pass | pass |
+
+The single-hop P99 is above the initial 200 µs target on both: neither is the reference
+machine nor tuned for latency (no isolated CPUs, a VM, desktop power management); NFR-PERF-003
+expects the threshold to be calibrated on the reference hardware.
