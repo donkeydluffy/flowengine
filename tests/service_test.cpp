@@ -464,3 +464,75 @@ TEST_CASE("Unauthenticated bodies are refused before 100 Continue, revoked strea
   CHECK(revoked);
   CHECK(ended);
 }
+
+namespace {
+
+std::string get(std::uint16_t port, const std::string& target) {
+  return round_trip(port, "GET " + target + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+}
+
+// The value of response header `name` (as the service writes it), empty when absent.
+std::string header_of(const std::string& response, const std::string& name) {
+  const std::size_t end = response.find("\r\n\r\n");
+  const std::size_t at = response.find("\r\n" + name + ": ");
+  if (at == std::string::npos || at > end) {
+    return {};
+  }
+  const std::size_t start = at + name.size() + 4;
+  return response.substr(start, response.find("\r\n", start) - start);
+}
+
+}  // namespace
+
+TEST_CASE("Web Studio is served from the embedded files only, with security headers") {
+  Fixture fixture;
+  const std::uint16_t port = fixture.port();
+  const std::vector<std::pair<std::string, std::string>> files = {
+      {"/", "text/html; charset=utf-8"},
+      {"/index.html", "text/html; charset=utf-8"},
+      {"/studio.css", "text/css; charset=utf-8"},
+      {"/studio.js", "text/javascript; charset=utf-8"},
+  };
+  for (const auto& file : files) {
+    const std::string& target = file.first;
+    const std::string& type = file.second;
+    INFO(target);
+    // No token: the page signs in itself.
+    const std::string response = get(port, target);
+    REQUIRE(status_of(response) == 200);
+    CHECK(header_of(response, "Content-Type") == type);
+    CHECK(header_of(response, "X-Content-Type-Options") == "nosniff");
+    CHECK(header_of(response, "X-Frame-Options") == "DENY");
+    CHECK(header_of(response, "Referrer-Policy") == "no-referrer");
+    const std::string policy = header_of(response, "Content-Security-Policy");
+    CHECK(policy.find("default-src 'none'") != std::string::npos);
+    CHECK(policy.find("script-src 'self'") != std::string::npos);
+    CHECK(policy.find("frame-ancestors 'none'") != std::string::npos);
+    CHECK(policy.find("unsafe") == std::string::npos);
+    CHECK(std::to_string(body_of(response).size()) == header_of(response, "Content-Length"));
+  }
+  CHECK(body_of(get(port, "/")) == body_of(get(port, "/index.html")));
+  CHECK(body_of(get(port, "/")).find("studio.js") != std::string::npos);
+
+  // Only the embedded names: nothing is decoded, normalized or read from disk.
+  for (const char* target :
+       {"/../tokens", "/..%2ftokens", "/%2e%2e/%2e%2e/etc/passwd", "//etc/passwd", "/./index.html",
+        "/index.html/", "/index.html/../studio.js", "/studio.js%00", "/STUDIO.JS",
+        "/web/studio/index.html", "/tokens", "/audit.jsonl", "/repository/", "/.git/config",
+        "/index.html%20", "/%69ndex.html"}) {
+    INFO(target);
+    CHECK(status_of(get(port, target)) == 404);
+  }
+  // Paths under /v1/ stay API paths (authenticated), never files.
+  CHECK(status_of(get(port, "/v1/../index.html")) == 401);
+  const std::string posted =
+      round_trip(port, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
+  CHECK(status_of(posted) == 405);
+  CHECK(header_of(posted, "Allow") == "GET");
+
+  fe::service::ServiceOptions off;
+  off.studio = false;
+  Fixture without(off);
+  CHECK(status_of(get(without.port(), "/")) == 404);
+  CHECK(status_of(get(without.port(), "/studio.js")) == 404);
+}

@@ -157,6 +157,19 @@ if(TARGET fe_service)
   fe_add_test(service_test fe_service)
   target_include_directories(service_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
   set_tests_properties(service_test PROPERTIES TIMEOUT 300)
+  # Web Studio (web/studio): the browser-free logic and the syntax of every script, when
+  # Node.js is installed (no packages needed).
+  find_program(FE_NODE node)
+  if(FE_NODE)
+    add_test(NAME studio_core_test
+             COMMAND ${FE_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/studio/core_test.js
+                     ${PROJECT_SOURCE_DIR}/web/studio/core.js)
+    file(GLOB fe_studio_scripts ${PROJECT_SOURCE_DIR}/web/studio/*.js)
+    foreach(script IN LISTS fe_studio_scripts)
+      get_filename_component(script_name ${script} NAME_WE)
+      add_test(NAME studio_syntax_${script_name} COMMAND ${FE_NODE} --check ${script})
+    endforeach()
+  endif()
 endif()
 
 # CLI tests (tools/cli): run the binary on fixtures and check exit codes and output through
