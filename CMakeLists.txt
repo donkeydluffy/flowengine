@@ -35,6 +35,10 @@ include(CMakeDependentOption)
 cmake_dependent_option(FE_WITH_PROCESS_PLUGINS
                        "Build the optional fe_process_plugins module and flowengine-plugin-host (needs FE_WITH_PLUGINS)"
                        ${FE_PLUGINS_DEFAULT} "FE_WITH_PLUGINS" OFF)
+# Remote nodes (fixed-peer remote hosts over TCP, PRD §15.4): the client side is on every
+# platform (Android and iOS connect to remote hosts as well); flowengine-remote-host, which
+# runs plugins with the process plugin host, is built where process plugins are (desktop).
+option(FE_WITH_REMOTE "Build the optional fe_remote module (remote nodes) and, with process plugins, flowengine-remote-host" ON)
 cmake_dependent_option(FE_BUILD_CLI "Build the flowengine CLI (tools/cli, needs FE_WITH_TEXT)"
                        ${FE_IS_TOP_LEVEL} "FE_WITH_TEXT" OFF)
 # fe_service (flowengine-service: HTTP/1.1 + SSE in front of the Control API) is a desktop
@@ -196,9 +200,9 @@ if(FE_WITH_PLUGINS)
 endif()
 
 # fe_net (internal, not installed): TCP sockets (src/platform/socket.h) and the byte-stream
-# transports over them (src/platform/transport.h), shared by fe_service and
-# fe_process_plugins so that one executable can link both.
-if(FE_WITH_PROCESS_PLUGINS OR FE_WITH_SERVICE)
+# transports over them (src/platform/transport.h), shared by fe_service, fe_process_plugins
+# and fe_remote so that one executable can link all of them.
+if(FE_WITH_PROCESS_PLUGINS OR FE_WITH_SERVICE OR FE_WITH_REMOTE)
   add_library(fe_net STATIC src/platform/transport.cpp)
   if(WIN32)
     target_sources(fe_net PRIVATE src/platform/socket_windows.cpp)
@@ -214,16 +218,32 @@ if(FE_WITH_PROCESS_PLUGINS OR FE_WITH_SERVICE)
   endif()
 endif()
 
-# fe_process_plugins: process plugins (PRD §15.3): the engine-side loader and node adapter,
-# the plugin host (tools/plugin_host) and their self-written protocol over a byte-stream
-# transport (a Unix domain socket, a named pipe or TCP). Process, channel and socket code
-# lives in src/platform/.
+# fe_proxy_nodes (internal, not installed): what process plugins and remote nodes share on
+# the engine side: the self-written protocol over a byte-stream transport (a Unix domain
+# socket, a named pipe or TCP), the connection to a host and the node adapter. It needs
+# neither the dynamic plugin loader nor process APIs, so remote nodes build on every platform.
+if(FE_WITH_PROCESS_PLUGINS OR FE_WITH_REMOTE)
+  add_library(fe_proxy_nodes STATIC
+    src/process_plugin/protocol.cpp
+    src/process_plugin/proxy_node.cpp
+    src/process_plugin/session.cpp
+  )
+  target_link_libraries(fe_proxy_nodes PUBLIC fe_core fe_net)
+  target_include_directories(fe_proxy_nodes PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  fe_set_warnings(fe_proxy_nodes)
+  if(FE_NO_EXCEPTIONS)
+    fe_disable_exceptions(fe_proxy_nodes)
+  endif()
+endif()
+
+# fe_process_plugins: process plugins (PRD §15.3): the engine-side loader, the plugin host
+# (tools/plugin_host) and the connection to it. Process, channel and socket code lives in
+# src/platform/.
 if(FE_WITH_PROCESS_PLUGINS)
   add_library(fe_process_plugins
     src/process_plugin/host.cpp
     src/process_plugin/loader.cpp
-    src/process_plugin/protocol.cpp
-    src/process_plugin/session.cpp
+    src/process_plugin/process_connection.cpp
   )
   add_library(flowengine::process_plugins ALIAS fe_process_plugins)
   if(WIN32)
@@ -233,11 +253,28 @@ if(FE_WITH_PROCESS_PLUGINS)
     target_sources(fe_process_plugins PRIVATE src/platform/ipc_posix.cpp
                                               src/platform/process_posix.cpp)
   endif()
-  target_link_libraries(fe_process_plugins PUBLIC fe_plugins PRIVATE fe_net)
+  target_link_libraries(fe_process_plugins PUBLIC fe_plugins PRIVATE fe_proxy_nodes)
   target_include_directories(fe_process_plugins PRIVATE ${PROJECT_SOURCE_DIR}/src)
   fe_set_warnings(fe_process_plugins)
   if(FE_NO_EXCEPTIONS)
     fe_disable_exceptions(fe_process_plugins)
+  endif()
+endif()
+
+# fe_remote: remote nodes (PRD §15.4): the engine side of a session with a remote host over
+# TCP (include/flowengine/remote_node.h). Every platform; the remote host itself
+# (tools/remote_host) needs the process plugin host and is built with fe_process_plugins.
+if(FE_WITH_REMOTE)
+  add_library(fe_remote
+    src/remote/remote_connection.cpp
+    src/remote/remote_loader.cpp
+  )
+  add_library(flowengine::remote ALIAS fe_remote)
+  target_link_libraries(fe_remote PUBLIC fe_core PRIVATE fe_proxy_nodes)
+  target_include_directories(fe_remote PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  fe_set_warnings(fe_remote)
+  if(FE_NO_EXCEPTIONS)
+    fe_disable_exceptions(fe_remote)
   endif()
 endif()
 
@@ -344,6 +381,10 @@ endif()
 
 if(FE_WITH_PROCESS_PLUGINS)
   add_subdirectory(tools/plugin_host)
+endif()
+
+if(FE_WITH_REMOTE AND FE_WITH_PROCESS_PLUGINS)
+  add_subdirectory(tools/remote_host)
 endif()
 
 if(FE_WITH_SERVICE)

@@ -23,6 +23,10 @@ Milestone A (this release) covers:
 - the optional `fe_process_plugins` module and `flowengine-plugin-host`: the same plugins run
   in a separate host process over a copy-based local IPC channel, with crash isolation and
   restart/bypass/fail policies ([docs/plugin-sdk.md](docs/plugin-sdk.md#process-plugins));
+- the optional `fe_remote` module and `flowengine-remote-host`: remote nodes, the same plugins
+  served by a host on another machine over a fixed-peer TCP session with flow control,
+  timeouts, cancellation and disconnect errors; the engine side runs on all five platforms
+  ([docs/remote-nodes.md](docs/remote-nodes.md));
 - the optional `fe_recording` module: recordings ([docs/recording-format.md](docs/recording-format.md))
   and their replay into a graph with playback control, time modes, mid-graph injection,
   side-effect isolation and version comparison ([docs/replay.md](docs/replay.md));
@@ -51,10 +55,11 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 |---|---|
 | `include/flowengine/` | public C++ API (`flowengine.h` is the core umbrella header) |
 | `include/flowengine/text/` | `fe_text` API: `json.h`, `documents.h`, `validation.h`, `diff.h` |
-| `include/flowengine/plugin/` | the plugin C ABI (`abi.h`); `include/flowengine/plugin_loader.h` and `plugin_sdk.h` are the host and plugin-author C++ sides, `include/flowengine/process_plugin.h` runs plugins out of process |
-| `src/` | `fe_core` implementation; `src/text/` is `fe_text`, `src/plugin/` is `fe_plugins`, `src/process_plugin/` is `fe_process_plugins`, `src/reference/` the reference nodes |
+| `include/flowengine/plugin/` | the plugin C ABI (`abi.h`); `include/flowengine/plugin_loader.h` and `plugin_sdk.h` are the host and plugin-author C++ sides, `include/flowengine/process_plugin.h` runs plugins out of process, `include/flowengine/remote_node.h` uses node types of remote hosts |
+| `src/` | `fe_core` implementation; `src/text/` is `fe_text`, `src/plugin/` is `fe_plugins`, `src/process_plugin/` is `fe_process_plugins` (with `fe_proxy_nodes`, the engine side it shares with remote nodes), `src/remote/` is `fe_remote` and the remote host, `src/reference/` the reference nodes |
 | `tools/cli/` | the `flowengine` command-line tool |
 | `tools/plugin_host/` | `flowengine-plugin-host`, the process that runs a process plugin |
+| `tools/remote_host/` | `flowengine-remote-host`, the TCP host that serves remote nodes |
 | `include/flowengine/control/`, `src/control/` | `fe_control`: the in-process Control API and its JSON commands |
 | `include/flowengine/service/`, `src/service/`, `tools/service/` | `fe_service` and `flowengine-service`: HTTP/1.1 + SSE transport of the Control API |
 | `examples/basic_graph/` | per-platform minimal example (C++) and its JSON documents |
@@ -72,6 +77,7 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 | `FE_BUILD_CLI` | ON when top level and `FE_WITH_TEXT` | the `flowengine` CLI (needs `fe_text`, links the reference nodes) |
 | `FE_WITH_PLUGINS` | ON on Windows, macOS, Linux; OFF on Android, iOS | optional `fe_plugins` module (dynamic library plugins); `fe_core` never depends on it |
 | `FE_WITH_PROCESS_PLUGINS` | as `FE_WITH_PLUGINS` (needs it) | optional `fe_process_plugins` module and `flowengine-plugin-host` (process plugins); `fe_core` never depends on it |
+| `FE_WITH_REMOTE` | ON | optional `fe_remote` module (remote nodes, every platform) and, with `FE_WITH_PROCESS_PLUGINS`, `flowengine-remote-host` ([docs/remote-nodes.md](docs/remote-nodes.md)); `fe_core` never depends on it |
 | `FE_WITH_RECORDING` | ON | optional `fe_recording` module (recorder, reader, replay) and the CLI's `run --record`, `recording` and `replay`; `fe_core` never depends on it |
 | `FE_WITH_SERVICE` | ON on Windows, macOS, Linux (needs `FE_WITH_TEXT`); OFF on Android, iOS | optional `fe_service` module and `flowengine-service` ([docs/control-api.md](docs/control-api.md)); `fe_control` is built with it or the CLI; `fe_core` depends on neither |
 | `FE_BUILD_TOOLS` | ON when top level on Windows, macOS, Linux; OFF on Android, iOS | `flowengine-soak` and `flowengine-bench` (long-run stability and reference throughput, [docs/benchmarking.md](docs/benchmarking.md)); need only `fe_core` |
@@ -80,9 +86,9 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 | `FE_NO_EXCEPTIONS` | OFF | build the libraries with exceptions disabled |
 
 `fe_core` needs only a C++17 toolchain, CMake 3.20+ and threads; it has no third-party
-dependencies. With every optional module off (`-DFE_WITH_TEXT=OFF -DFE_WITH_PLUGINS=OFF`, which
-also turns `FE_WITH_PROCESS_PLUGINS` off) the core, the reference nodes and the basic example
-still build and run (FR-DEP-001).
+dependencies. With every optional module off (`-DFE_WITH_TEXT=OFF -DFE_WITH_PLUGINS=OFF
+-DFE_WITH_REMOTE=OFF`; the plugins switch also turns `FE_WITH_PROCESS_PLUGINS` off) the core,
+the reference nodes and the basic example still build and run (FR-DEP-001).
 
 ## Building and testing
 

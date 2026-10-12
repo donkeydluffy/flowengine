@@ -43,6 +43,9 @@
 #include "flowengine/process_plugin.h"
 #endif
 #endif
+#ifdef FE_CLI_WITH_REMOTE
+#include "flowengine/remote_node.h"
+#endif
 #ifdef FE_CLI_RECORDING
 #include "flowengine/recording/reader.h"
 #include "flowengine/recording/recording.h"
@@ -84,7 +87,9 @@ commands:
   help, version
 
 options:
-  --profile <deployment.json>     deployment profile (parameters, execution domains)
+  --profile <deployment.json>     deployment profile (parameters, execution domains); its
+                                  remote peers are connected first and serve node types
+                                  (FE_WITH_REMOTE)
   --run-config <runconfig.json>   run config (parameters, input packets)
   --secrets <name,name,...>       secrets the target resolves (validate, report)
   --queue-budget <bytes>          bound on the edge queue bytes of one graph (validate)
@@ -1604,6 +1609,48 @@ const char* support(bool supported) {
   return supported ? "supported" : "unsupported";
 }
 
+// The remote peers of the --profile document (none when it does not load: the command
+// reports that).
+std::vector<text::RemotePeerSpec> profile_peers(const Args& args) {
+  if (args.option("--profile").empty()) {
+    return {};
+  }
+  const fe::Result<std::string> content = read_file(args.option("--profile"));
+  if (!content.ok()) {
+    return {};
+  }
+  fe::Result<text::DeploymentDocument> profile = text::load_deployment(*content);
+  return profile.ok() ? std::move(profile->remote_peers) : std::vector<text::RemotePeerSpec>{};
+}
+
+#ifdef FE_CLI_WITH_REMOTE
+// Connects the remote peers of --profile; kOk or the exit code.
+int connect_peers(const Args& args, fe::RemoteNodeLoader* loader) {
+  for (const text::RemotePeerSpec& peer : profile_peers(args)) {
+    fe::RemoteNodeOptions options;
+    options.trusted_network = peer.trusted_network;
+    options.call_timeout_ns = peer.call_timeout_ns;
+    if (peer.max_inflight_bytes != 0) {
+      options.max_inflight_bytes = static_cast<std::size_t>(peer.max_inflight_bytes);
+    }
+    const fe::Result<fe::RemotePeerInfo> connected = loader->connect(peer.endpoint, options);
+    if (!connected.ok()) {
+      return input_error(args.option("--profile") + ": " + connected.status().to_string());
+    }
+  }
+  return kOk;
+}
+#else
+int connect_peers(const Args& args) {
+  if (!profile_peers(args).empty()) {
+    return usage_error(
+        args.option("--profile") +
+        ": remote peers: this build has no remote node support (FE_WITH_REMOTE=OFF)");
+  }
+  return kOk;
+}
+#endif
+
 int cmd_capabilities(const Args& args) {
   const fe::EngineCapabilities caps = fe::engine_capabilities();
   const fe::CpuTopology topology = fe::cpu_topology();
@@ -1619,6 +1666,7 @@ int cmd_capabilities(const Args& args) {
     out.set("threadQos", text::JsonValue::boolean(caps.thread_qos));
     out.set("dynamicPlugins", text::JsonValue::boolean(caps.dynamic_plugins));
     out.set("processPlugins", text::JsonValue::boolean(caps.process_plugins));
+    out.set("remoteNodes", text::JsonValue::boolean(caps.remote_nodes));
     text::JsonValue cpus = text::JsonValue::object();
     cpus.set("source", text::JsonValue::string(topology.source));
     cpus.set("logical", text::JsonValue::unsigned_integer(topology.cpus.size()));
@@ -1641,6 +1689,7 @@ int cmd_capabilities(const Args& args) {
               << "thread qos: " << support(caps.thread_qos) << "\n"
               << "dynamic plugins: " << support(caps.dynamic_plugins) << "\n"
               << "process plugins: " << support(caps.process_plugins) << "\n"
+              << "remote nodes: " << support(caps.remote_nodes) << "\n"
               << "cpu topology (" << topology.source << "): " << topology.cpus.size()
               << " logical CPUs, " << topology.physical_cores() << " cores, allowed "
               << fe::format_cpu_list(topology.allowed()) << "\n";
@@ -1712,6 +1761,17 @@ int run(int argc, char** argv) {
         "(FE_WITH_PROCESS_PLUGINS=OFF)");
   }
 #endif
+  // The remote peers of --profile serve node types the documents use: connected before any
+  // document is loaded. Declared after the registry, like the plugin loaders.
+#ifdef FE_CLI_WITH_REMOTE
+  fe::RemoteNodeLoader remote_loader(registry);
+  const int peers = connect_peers(*args, &remote_loader);
+#else
+  const int peers = connect_peers(*args);
+#endif
+  if (peers != kOk) {
+    return peers;
+  }
   if (command == "validate") {
     return cmd_validate(*args, registry);
   }

@@ -121,6 +121,18 @@ if(TARGET fe_process_plugins)
   target_link_libraries(process_transport_test PRIVATE fe_net)
 endif()
 
+# Remote node tests (optional module fe_remote): the test plugin served by
+# flowengine-remote-host on the loopback interface (FE_REMOTE_HOST_PATH, desktop builds).
+if(TARGET fe_remote_host)
+  fe_add_test(remote_node_test fe_remote fe_process_plugins)
+  add_dependencies(remote_node_test fe_test_plugin fe_remote_host)
+  target_include_directories(remote_node_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_compile_definitions(remote_node_test PRIVATE
+    FE_TEST_PLUGIN_PATH="$<TARGET_FILE:fe_test_plugin>"
+    FE_REMOTE_HOST_PATH="$<TARGET_FILE:fe_remote_host>")
+  set_tests_properties(remote_node_test PROPERTIES TIMEOUT 300)
+endif()
+
 # fe_recording tests (optional module).
 if(TARGET fe_recording)
   fe_add_test(recording_test fe_recording)
@@ -299,6 +311,20 @@ if(TARGET fe_cli)
   elseif(NOT TARGET fe_process_plugins)
     fe_add_cli_test(capabilities_process_plugins 0 "capabilities"
                     EXPECT "process plugins: unsupported")
+  endif()
+
+  # Remote peers of a profile are connected before anything else; one outside the loopback
+  # interface needs trustedNetwork.
+  if(TARGET fe_remote)
+    fe_add_cli_test(capabilities_remote 0 "capabilities" EXPECT "remote nodes: supported")
+    fe_add_cli_test(remote_untrusted 2
+                    "validate|${fe_examples}/basic_graph.json|--profile|remote_untrusted_profile.json"
+                    EXPECT "remote_untrusted_profile\\.json: PermissionDenied: remote endpoint '192\\.0\\.2\\.1:7000' is not a loopback address")
+  else()
+    fe_add_cli_test(capabilities_remote 0 "capabilities" EXPECT "remote nodes: unsupported")
+    fe_add_cli_test(remote_unsupported 2
+                    "validate|${fe_examples}/basic_graph.json|--profile|remote_untrusted_profile.json"
+                    EXPECT "this build has no remote node support")
   endif()
 
   if(TARGET fe_recording)

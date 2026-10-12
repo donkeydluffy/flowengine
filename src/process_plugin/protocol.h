@@ -57,17 +57,32 @@
 namespace fe::process_plugin {
 
 // Protocol version of this build and the oldest one it still speaks (FR-PLUGIN-002).
-// Version 2 appends the transport fields to Hello and HelloReply (C1); a version 1 peer
-// neither sends nor reads them.
-inline constexpr std::uint32_t kProtocolVersion = 2;
+// Version 2 appends the transport fields to Hello and HelloReply (C1), version 3 the session
+// fields (C2: the channel role and the session token that bind a remote node's control and
+// data connections); an older peer neither sends nor reads them.
+inline constexpr std::uint32_t kProtocolVersion = 3;
 inline constexpr std::uint32_t kOldestProtocolVersion = 1;
 // The first version whose Hello and HelloReply carry the transport fields.
 inline constexpr std::uint32_t kTransportFieldsVersion = 2;
+// The first version whose Hello and HelloReply carry the session fields.
+inline constexpr std::uint32_t kSessionFieldsVersion = 3;
 
 // Transport capability bits of Hello and HelloReply (version 2). A capability is used only
 // when both ends set it; unknown bits are ignored.
 // The end can share payload memory with its peer instead of copying (C13; not set yet).
 inline constexpr std::uint32_t kTransportSharedMemory = 1U << 0U;
+
+// The role of a connection in a session (Hello, version 3). A process plugin has one Control
+// connection that carries everything. A remote node session has two (C2, FR-REMOTE-001): the
+// Control connection carries the handshake, lifecycle and configuration calls, Operations,
+// heartbeats, cancellation and errors; the Data connection carries the activations (Process
+// and Flush requests with their packets, the Emits, acknowledgements and replies of those
+// calls). Every frame of a call travels on the connection its Request used, so a call's
+// frames never overtake each other.
+enum class ChannelRole : std::uint8_t {
+  Control = 0,
+  Data = 1,
+};
 
 inline constexpr std::uint32_t kFrameMagic = 0x48504546U;  // "FEPH"
 inline constexpr std::size_t kFrameHeaderSize = 32;
@@ -286,6 +301,12 @@ struct Hello {
   // capability bits (kTransport*). Unknown and 0 from a version 1 engine.
   platform::TransportKind transport = platform::TransportKind::Unknown;
   std::uint32_t transport_capabilities = 0;
+  // Version 3 (sent when max_version >= 3): the role of this connection and, for a Data
+  // connection, the session token the host's HelloReply on the Control connection gave. A
+  // Data connection's Hello carries nothing else the host reads. Control and 0 from an older
+  // engine.
+  ChannelRole channel = ChannelRole::Control;
+  std::uint64_t session = 0;
 };
 
 void put_hello(detail::ByteWriter& out, const Hello& hello);
@@ -322,6 +343,10 @@ struct HelloReply {
   platform::TransportKind transport = platform::TransportKind::Unknown;
   std::uint32_t transport_capabilities = 0;
   std::uint64_t max_message_bytes = 0;
+  // Version 3 (sent when version >= 3): the session token a remote host gives a Control
+  // connection (its Data connection presents it), echoed on the Data connection; 0 from a
+  // plugin host, which has no second connection, and from an older host.
+  std::uint64_t session = 0;
 };
 
 void put_hello_reply(detail::ByteWriter& out, const HelloReply& reply);

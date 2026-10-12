@@ -1,0 +1,389 @@
+// The remote host's listener: accepts connections, reads each one's Hello and starts a
+// session (control connection), hands a data connection to the session whose token it
+// presents, and refuses everything else with a HelloReply that says why. Sessions run on their
+// own thread with the plugin host's code (process_plugin::RemoteSession).
+#include "remote/remote_host.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "flowengine/buffer.h"
+#include "flowengine/hooks.h"
+#include "flowengine/status.h"
+
+#include "internal/clock.h"
+#include "internal/engine_access.h"
+#include "platform/socket.h"
+#include "platform/transport.h"
+#include "process_plugin/host.h"
+#include "process_plugin/protocol.h"
+
+namespace fe::remote {
+namespace {
+
+namespace pp = process_plugin;
+
+constexpr std::int64_t kAcceptSliceNs = 100'000'000;
+// A connection must send its Hello this long after it was accepted.
+constexpr std::int64_t kHelloTimeoutNs = 10'000'000'000;
+// A session's data connection must follow its HelloReply within this.
+constexpr std::int64_t kAttachTimeoutNs = 10'000'000'000;
+// Plugin code must return this long after its session ended.
+constexpr std::int64_t kStuckTimeoutNs = 10'000'000'000;
+constexpr std::size_t kHandshakeChunk = std::size_t{1} << 16U;
+// Connections whose Hello is awaited at once; more are closed at once.
+constexpr std::size_t kMaxPendingHellos = 16;
+
+struct Arguments {
+  std::string listen;
+  std::string plugin;
+  bool trusted_network = false;
+  // 0 = serve until killed.
+  std::uint64_t max_sessions = 0;
+};
+
+int usage(const std::string& problem) {
+  pp::say(problem);
+  std::fputs(
+      "usage: flowengine-remote-host --listen <host>:<port> --plugin <library>\n"
+      "                              [--trusted-network] [--max-sessions <n>]\n"
+      "Serves the node types of a plugin library to FlowEngine engines that connect to it\n"
+      "(remote nodes). Port 0 picks a free port. A non-loopback address needs\n"
+      "--trusted-network: connections are not encrypted (use a gateway such as WireGuard or\n"
+      "stunnel across untrusted networks).\n",
+      stderr);
+  return pp::kExitProtocol;
+}
+
+bool parse(int argc, char** argv, Arguments& out, std::string& problem) {
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view word = argv[i];  // NOLINT(*-pointer-arithmetic)
+    const bool has_value = i + 1 < argc;
+    if (word == "--trusted-network") {
+      out.trusted_network = true;
+    } else if ((word == "--listen" || word == "--plugin" || word == "--max-sessions") &&
+               has_value) {
+      const std::string value = argv[++i];  // NOLINT(*-pointer-arithmetic)
+      if (word == "--listen") {
+        out.listen = value;
+      } else if (word == "--plugin") {
+        out.plugin = value;
+      } else if (value.empty() || value.size() > 9 ||
+                 value.find_first_not_of("0123456789") != std::string::npos) {
+        problem = "--max-sessions must be a number";
+        return false;
+      } else {
+        out.max_sessions = std::stoull(value);
+      }
+    } else {
+      problem = "unknown or incomplete option '" + std::string(word) + "'";
+      return false;
+    }
+  }
+  if (out.listen.empty() || out.plugin.empty()) {
+    problem = "--listen and --plugin are required";
+    return false;
+  }
+  return true;
+}
+
+// Why a session ended, for the log.
+const char* ending(int code) noexcept {
+  switch (code) {
+    case pp::kExitShutdown:
+      return "the engine shut it down";
+    case pp::kExitHeartbeat:
+      return "the engine missed its heartbeats";
+    case pp::kExitHandshake:
+      return "the handshake failed";
+    case pp::kExitProtocol:
+      return "the engine broke the protocol";
+    default:
+      return "the connection was lost";
+  }
+}
+
+// A non-zero random session token. It binds a data connection to its control connection; it
+// is not a credential (the network is trusted, docs/remote-nodes.md).
+std::uint64_t new_token() {
+  std::random_device device;
+  std::uint64_t token = 0;
+  while (token == 0) {
+    token = (static_cast<std::uint64_t>(device()) << 32U) ^ device();
+  }
+  return token;
+}
+
+class Server {
+ public:
+  explicit Server(Arguments arguments) : arguments_(std::move(arguments)) {}
+  Server(const Server&) = delete;
+  Server& operator=(const Server&) = delete;
+  Server(Server&&) = delete;
+  Server& operator=(Server&&) = delete;
+  ~Server() {
+    {
+      const std::scoped_lock lock(stop_mutex_);
+      stopping_ = true;
+    }
+    stop_cv_.notify_all();
+    join_hellos(true);
+    const std::scoped_lock lock(mutex_);
+    reap(true);
+  }
+
+  int run();
+
+ private:
+  // A connection whose Hello is read on its own thread, so a silent one never delays others
+  // (a session's data connection above all).
+  struct PendingHello {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+  };
+
+  // Reads the Hello of an accepted connection (on its thread) and acts on it.
+  void handle(platform::TcpStream stream);
+  // With mutex_ held: starts a session (taking `channel`), sets `target` to the session a
+  // data connection belongs to, or says why the connection is refused.
+  Status dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& hello,
+                  const std::string& peer, std::shared_ptr<pp::RemoteSession>& target);
+  // Joins the Hello threads that finished (or, with `all`, every one).
+  void join_hellos(bool all) noexcept;
+  // With mutex_ held: joins a session that ended (or, with `all`, ends and joins the current
+  // one).
+  void reap(bool all) noexcept;
+  bool busy() const noexcept { return session_ != nullptr && !session_done_.load(); }
+  static void refuse(pp::Channel& channel, const Status& why);
+
+  const Arguments arguments_;
+  BufferPool pool_;
+  // Only the accept thread touches it.
+  std::vector<PendingHello> hellos_;
+  // Wakes the Hello timers when the host stops.
+  std::mutex stop_mutex_;
+  std::condition_variable stop_cv_;
+  bool stopping_ = false;
+  // Guards the session fields below.
+  std::mutex mutex_;
+  // Shared with a data connection being attached outside of the lock.
+  std::shared_ptr<pp::RemoteSession> session_;
+  std::uint64_t session_token_ = 0;
+  std::string session_peer_;
+  std::thread session_thread_;
+  std::atomic<bool> session_done_{false};
+  std::uint64_t sessions_ended_ = 0;
+};
+
+int Server::run() {
+  std::string host;
+  std::uint16_t port = 0;
+  Status valid = platform::split_endpoint(arguments_.listen, true, host, port);
+  if (valid.ok() && !arguments_.trusted_network && !platform::is_loopback_host(host)) {
+    valid = Status(StatusCode::PermissionDenied,
+                   "'" + arguments_.listen +
+                       "' is not a loopback address: connections are not encrypted, so "
+                       "listening on it needs --trusted-network (a trusted network or a gateway)");
+  }
+  if (!valid.ok()) {
+    pp::say(valid.to_string());
+    return pp::kExitProtocol;
+  }
+  Status started = platform::init_sockets();
+  Result<BufferPool> pool = detail::restore_pool("remote_host_hello", RuntimeHooks{});
+  if (started.ok() && !pool.ok()) {
+    started = pool.status();
+  }
+  Result<platform::TcpListener> listener = started.ok()
+                                               ? platform::TcpListener::listen(host, port, 8)
+                                               : Result<platform::TcpListener>(started);
+  if (!listener.ok()) {
+    pp::say("cannot listen on '" + arguments_.listen + "': " + listener.status().to_string());
+    return pp::kExitProtocol;
+  }
+  pool_ = std::move(pool).value();
+  const std::string bound = (host.find(':') != std::string::npos ? "[" + host + "]" : host) + ":" +
+                            std::to_string(listener->port());
+  std::fputs((std::string(pp::g_host_program) + ": listening on " + bound + "\n").c_str(), stdout);
+  std::fflush(stdout);
+  for (;;) {
+    join_hellos(false);
+    {
+      const std::scoped_lock lock(mutex_);
+      reap(false);
+      if (arguments_.max_sessions != 0 && sessions_ended_ >= arguments_.max_sessions) {
+        return pp::kExitShutdown;
+      }
+    }
+    Result<platform::TcpStream> accepted = listener->accept(kAcceptSliceNs);
+    if (accepted.ok()) {
+      if (hellos_.size() >= kMaxPendingHellos) {
+        pp::say("closed a connection from " + accepted->peer() + ": too many pending handshakes");
+        continue;
+      }
+      auto done = std::make_shared<std::atomic<bool>>(false);
+      // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates.
+      std::thread thread([this, done, stream = std::move(accepted).value()]() mutable {
+        handle(std::move(stream));
+        done->store(true);
+      });
+      hellos_.push_back(PendingHello{std::move(thread), std::move(done)});
+    } else if (accepted.status().code() != StatusCode::DeadlineExceeded) {
+      pp::say("accept failed: " + accepted.status().to_string());
+    }
+  }
+}
+
+void Server::refuse(pp::Channel& channel, const Status& why) {
+  pp::HelloReply reply;
+  reply.status = why;
+  pp::Outgoing message;
+  message.type = pp::MessageType::HelloReply;
+  pp::put_hello_reply(message.head, reply);
+  static_cast<void>(channel.send(message));
+}
+
+void Server::handle(platform::TcpStream stream) {
+  const std::string peer = stream.peer();
+  auto channel = std::make_unique<pp::Channel>(
+      std::make_unique<platform::TcpTransport>(std::move(stream)), kHandshakeChunk, nullptr);
+  // The Hello must arrive in time, and the host may be stopping: a connection that sends
+  // nothing holds only this thread, and not for long.
+  bool done = false;
+  std::thread timer([&] {
+    std::unique_lock lock(stop_mutex_);
+    static_cast<void>(stop_cv_.wait_for(lock, std::chrono::nanoseconds(kHelloTimeoutNs),
+                                        [&] { return done || stopping_; }));
+    if (!done) {
+      channel->shutdown();
+    }
+  });
+  pp::FrameLimits limits;
+  limits.max_head = pp::kHandshakeMaxHead;
+  Result<pp::Incoming> message = channel->receive(limits, pool_);
+  {
+    const std::scoped_lock lock(stop_mutex_);
+    done = true;
+  }
+  stop_cv_.notify_all();
+  timer.join();
+  pp::Hello hello;
+  if (!message.ok()) {
+    pp::say("no Hello from " + peer + ": " + message.status().to_string());
+    return;
+  }
+  detail::ByteReader in = message->reader();
+  if (message->type != pp::MessageType::Hello || !pp::get_hello(in, hello)) {
+    pp::say("malformed Hello from " + peer);
+    refuse(*channel, Status(StatusCode::DataLoss, "expected a Hello message"));
+    return;
+  }
+  if (hello.max_version < pp::kSessionFieldsVersion) {
+    refuse(*channel, failed_precondition_error("a remote host needs protocol version " +
+                                               std::to_string(pp::kSessionFieldsVersion) +
+                                               " or later; the engine speaks up to " +
+                                               std::to_string(hello.max_version)));
+    return;
+  }
+  // Socket writes happen without the lock: a peer that does not read holds only its thread.
+  std::shared_ptr<pp::RemoteSession> target;
+  Status refusal;
+  {
+    const std::scoped_lock lock(mutex_);
+    refusal = dispatch(channel, hello, peer, target);
+  }
+  if (target != nullptr) {
+    refusal = target->attach(channel, hello);
+  }
+  if (!refusal.ok()) {
+    pp::say("refused a " +
+            std::string(hello.channel == pp::ChannelRole::Data ? "data" : "control") +
+            " connection from " + peer + ": " + refusal.message());
+    refuse(*channel, refusal);
+  }
+}
+
+Status Server::dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& hello,
+                        const std::string& peer, std::shared_ptr<pp::RemoteSession>& target) {
+  if (hello.channel == pp::ChannelRole::Data) {
+    if (!busy() || hello.session != session_token_) {
+      return failed_precondition_error("no session with that token");
+    }
+    target = session_;
+    return {};
+  }
+  reap(false);
+  if (busy()) {
+    return {StatusCode::Unavailable, "the remote host serves another engine (" + session_peer_ +
+                                         "); it serves one session at a time"};
+  }
+  pp::RemoteSessionSetup setup;
+  setup.library = arguments_.plugin;
+  setup.session = new_token();
+  setup.attach_timeout_ns = kAttachTimeoutNs;
+  setup.stuck_timeout_ns = kStuckTimeoutNs;
+  session_token_ = setup.session;
+  session_peer_ = peer;
+  session_done_.store(false);
+  session_ = std::make_shared<pp::RemoteSession>(std::move(setup));
+  pp::say("session from " + peer + " started");
+  // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
+  auto serve = [this, session = session_, peer, hello, control = std::move(channel)]() mutable {
+    const int code = session->run(std::move(control), hello);
+    pp::say("session from " + peer + " ended: " + ending(code));
+    session_done_.store(true);
+  };
+  session_thread_ = std::thread(std::move(serve));
+  return {};
+}
+
+void Server::join_hellos(bool all) noexcept {
+  for (auto it = hellos_.begin(); it != hellos_.end();) {
+    if (all || it->done->load()) {
+      it->thread.join();
+      it = hellos_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void Server::reap(bool all) noexcept {
+  if (session_ == nullptr || (!all && !session_done_.load())) {
+    return;
+  }
+  session_->end();
+  if (session_thread_.joinable()) {
+    session_thread_.join();
+  }
+  session_.reset();
+  session_token_ = 0;
+  ++sessions_ended_;
+}
+
+}  // namespace
+
+int run_remote_host(int argc, char** argv) {
+  pp::g_host_program = "flowengine-remote-host";
+  Arguments arguments;
+  std::string problem;
+  if (!parse(argc, argv, arguments, problem)) {
+    return usage(problem);
+  }
+  Server server(std::move(arguments));
+  return server.run();
+}
+
+}  // namespace fe::remote
