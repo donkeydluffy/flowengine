@@ -899,9 +899,10 @@ bool expected_outcome(const text::JsonValue* expect, const std::string& outcome)
     return outcome == "Ok";
   }
   if (expect->is_array()) {
-    return std::any_of(
-        expect->items().begin(), expect->items().end(),
-        [&](const text::JsonValue& code) { return code.is_string() && code.as_string() == outcome; });
+    return std::any_of(expect->items().begin(), expect->items().end(),
+                       [&](const text::JsonValue& code) {
+                         return code.is_string() && code.as_string() == outcome;
+                       });
   }
   return expect->is_string() && expect->as_string() == outcome;
 }
