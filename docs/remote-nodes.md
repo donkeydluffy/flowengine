@@ -29,14 +29,21 @@ flowengine-remote-host --listen 127.0.0.1:7000 --plugin ./libacme_vision.so
 | `--plugin <library>` | the plugin whose node types it serves; the host's operator chooses it, not the engine |
 | `--trusted-network` | allows a non-loopback address (see [Security](#security)) |
 | `--max-sessions <n>` | exits with code 0 after `n` sessions (tests, supervised restarts) |
+| `--max-concurrent-sessions <n>` | engine sessions served at once (default 1); see [Limits](#limits) |
+| `--resume-window-ms <ms>` | how long a session whose connections were lost waits to be resumed (default 30000; 0 = never) |
+| `--max-bandwidth <bytes/s>` | payload bytes per second per session, each direction |
+| `--max-call-ms <ms>` | an activation running longer is cancelled and fails with `DeadlineExceeded` |
+| `--idle-timeout-ms <ms>` | a session without calls this long ends |
+| `--max-memory <bytes>`, `--max-cpu-seconds <s>` | process limits of the whole host (as for plugin hosts) |
 
 The host prints `flowengine-remote-host: listening on <host>:<port>` once it accepts engines.
-It serves one engine session at a time (FR-REMOTE-002: one fixed peer). While a session runs,
-other engines are refused with `Unavailable`. Each session loads the plugin, and unloads it
-when the session ends. If plugin code has not returned 10 seconds after its session ended,
-the host exits with code 5, so that a supervisor can restart it. This is the only way to stop
-code that ignores cancellation. Other exit codes: 2 for bad arguments or an endpoint it may
-not or cannot listen on.
+Each engine session is one fixed peer (FR-REMOTE-002); the host serves up to
+`--max-concurrent-sessions` of them at once and refuses more with `Unavailable`. The host
+loads the plugin once at start (a library serves one loader at a time) and every session
+creates its own node instances. If plugin code has not returned 10 seconds after its session
+ended, the host exits with code 5, so that a supervisor can restart it. This is the only way
+to stop code that ignores cancellation. Other exit codes: 2 for bad arguments, a plugin that
+does not load, or an endpoint it may not or cannot listen on.
 
 ## Connecting an engine
 
@@ -58,9 +65,12 @@ deployment profile can list the peers that serve the node types of its graphs:
 ```
 
 `flowengine --profile <deployment.json>` and `flowengine-service --profile <deployment.json>`
-connect these peers before they load any document. Profiles published through the Control API
-do not connect peers. Their node types must already be registered by the program that runs
-the Control API. Graphs name node types only, as they name execution domains and never CPUs.
+connect these peers before they load any document. A profile published through the Control
+API, deployed or used for a Run connects its peers too (peers connected already stay), with
+the call's permission check and audit record ([control-api.md](control-api.md)).
+`maxBandwidthBytesPerS` sets `RemoteNodeOptions::max_bandwidth_bytes_per_s`, and the compile
+report uses it as the expected rate across the boundary. Graphs name node types only, as they
+name execution domains and never CPUs.
 The deployment says where a type runs (FR-REMOTE-006: the graph model has no transport
 concepts). `remotePeers` is optional. It was added without a `schemaVersion` change: documents
 without it read and save as before. An older release refuses a document that has it, because
@@ -110,19 +120,78 @@ session whose frame write has not finished within `heartbeat_timeout_ns`. Over a
 choose `max_message_bytes` and `heartbeat_timeout_ns` so that the largest message crosses the
 link within the timeout. The defaults (64 MiB, 5 s) need about 13 MB/s.
 
-When a session ends, the activation in flight and every later call of its nodes fail with the
-reason. This is the `FailRun` policy of process plugins. The reason is `Unavailable` for a
-lost connection or a killed host ("remote peer '…' disconnected: …"), `DeadlineExceeded` for
-missed heartbeats or an overdue call, and `DataLoss` for a protocol violation. The engine does
-not reconnect: call `disconnect()` and then `connect()` for a new session. Reconnection and
-retransmission come in C3, and they will not claim exactly-once delivery (FR-REMOTE-004).
-Session starts, ends and failures are published as `EventKind::PluginProcess` events, with log
-component `remote:<plugin>`.
+When a session ends, the activation in flight and every later call of its nodes fail with
+the reason, unless the session comes back (below). The reason is `Unavailable` for a lost
+connection or a killed host ("remote peer '…' disconnected: …"), `DeadlineExceeded` for
+missed heartbeats or an overdue call, and `DataLoss` for a protocol violation. Session
+starts, ends, reconnections and failures are published as `EventKind::PluginProcess` events,
+with log component `remote:<plugin>`.
+
+## Reconnection and sessions (FR-REMOTE-003)
+
+After a loss, the next call reconnects per `RemoteNodeOptions::reconnect`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `max_attempts` | 5 | attempts per loss; 0 = never reconnect (C2 behaviour: `disconnect()`, then `connect()`) |
+| `backoff_ns`, `max_backoff_ns` | 200 ms, 2 s | wait before the second attempt, doubled up to the maximum |
+| `deadline_ns` | 10 s | no attempt starts later than this after the first |
+
+The engine presents the session token of the lost session. The host decides:
+
+- **Resumed:** the host still holds the session (it lost the connections too and keeps the
+  session for `--resume-window-ms`, or the engine noticed the loss first). It answers with the
+  same token once plugin code started for the lost connections has returned. Node instances
+  and their state are kept; calls of the lost connections were stopped and their replies
+  dropped.
+- **New session:** the host restarted, or the window passed. It answers with a new token. A
+  `Stateless` node instance is created again and goes on; any other node fails the run in
+  progress ("its state is gone"); a new run re-creates every instance.
+
+`RemotePeerInfo` reports `reconnects`, `sessions_resumed`, `sessions_new`,
+`reconnects_failed` and `last_reconnect` (`resumed`, `new` or `failed`), and each outcome is
+an event ("reconnected and resumed its session", "reconnected with a new session", "gave up
+reconnecting"). When the attempts run out, calls fail with `Unavailable` ("did not come back:
+N reconnection attempt(s) … failed"), and the node's failure policy applies; the next run
+starts a new round of attempts.
+
+## Resend semantics (FR-REMOTE-004)
+
+Nothing is exactly-once. For an activation in flight when the session is lost:
+
+| Node type declares | Activation in flight | Delivery |
+|---|---|---|
+| `RecoveryCapability::TransactionalIdempotent` (a remote Source also a recoverable `source_recovery`) | resent after the reconnection, if the instance goes on (resumed session, or a new one for a `Stateless` node) and the run was not cancelled; at most `max_attempts` times | at-least-once: packets it emitted before the loss were delivered and are not taken back, so some may be delivered again |
+| anything else (the default `None` included) | lost: not resent | at-most-once |
+
+The engine still holds the inputs of the activation, so a resend needs nothing from upstream
+sources. A lost activation is counted in `RemotePeerInfo::activations_lost` and
+`packets_lost` (`activations_resent` counts resends), and `RemoteNodeOptions::on_failure`
+decides: `FailRun` (default) fails the run with the loss ("… not resent: node type '…' does
+not declare TransactionalIdempotent recovery; the activation of node '…' in flight was lost
+with N input packet(s)"), `Continue` logs it and the run goes on without that activation's
+outputs. Other calls in flight (lifecycle, Snapshot, Operations) fail with the loss.
+
+## Limits
+
+The remote host reports every limit it applies in `RemotePeerInfo::limits_applied`, each
+marked per host or per session (FR-SEC-009):
+
+| Limit | Scope | Option | Enforcement |
+|---|---|---|---|
+| sessions at once | per host | `--max-concurrent-sessions` | a further engine is refused with `Unavailable` ("serves at most N engine session(s) at once") |
+| memory, CPU time | per host (all sessions share the process) | `--max-memory`, `--max-cpu-seconds` | the OS limits of plugin hosts (`setrlimit`); what the platform cannot apply is in `limits_unsupported` |
+| bandwidth | per session, each direction | `--max-bandwidth` | the inputs an activation takes and the outputs it sends are paced; with the credit window this bounds what crosses the link |
+| call time | per session, per activation | `--max-call-ms` | the activation is cancelled and fails with `DeadlineExceeded` |
+| idle time | per session | `--idle-timeout-ms` | the session ends; the engine's next call gets a new session |
+| resume window | per session | `--resume-window-ms` | a lost session ends after it |
+
+The engine side has its own: `credit_window_bytes`, `max_inflight_bytes`, `call_timeout_ns`
+and the heartbeats above, and `max_bandwidth_bytes_per_s` (paced by the engine, each way).
+Engine process limits (`ProcessPluginOptions::max_memory_bytes`) do not apply to a remote
+host: its operator sets them.
 
 The remote host places its worker threads per `host_domain` against its own CPUs (FR-CPU-009).
-It does not apply the engine's process limits. It reports them in
-`RemotePeerInfo::limits_unsupported`. Session limits for bandwidth, concurrency and time
-(FR-SEC-009) come in C3.
 
 ## Security
 
@@ -153,8 +222,7 @@ the traffic:
 
 ## Not in this version
 
-- Reconnection, session resumption and retransmission (C3).
-- Session limits for bandwidth, concurrency and time, and remote boundaries in validation, the
-  compile report and the graph editor (C3).
-- More than one engine session at a time per remote host.
+- Exactly-once delivery: resends are at-least-once and only for idempotent node types.
+- Disk limits per session (a remote host has no per-session disk; its plugins' files are the
+  operator's).
 - Zero-copy transfer (`ExternalAsync` node types are not available, as for plugins).

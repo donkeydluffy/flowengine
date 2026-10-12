@@ -129,7 +129,8 @@ prints this list from the binary.
 | `documents.list` | read | — | `[{kind, name, hasDraft, current, revisions}]` |
 | `documents.get` | read | `kind`, `name`, `revision` | `{kind, name, document}` |
 | `documents.put` | publish | `kind`, `name`, `document` (object or text) | `{}` |
-| `documents.validate` | read | `kind`, `name` | the draft's diagnostics (`ok`, `errors`, `diagnostics`) |
+| `documents.validate` | read | `kind`, `name`, `profile` (optional, a deployment profile to check against) | the draft's diagnostics (`ok`, `errors`, `diagnostics`) |
+| `documents.report` | read | `kind`, `name`, `revision` (default the draft), `profile` (optional) | the compile report: per graph `boundaries` (process, network, serialization and trust boundaries of plugin, plugin host and remote nodes, with crossing edges and expected bandwidth), `remoteBandwidth`, `copies`, `placements`, budgets, bottlenecks, `validation` |
 | `documents.publish` | publish | `kind`, `name` | `{revision}` |
 | `documents.rollback` | publish | `kind`, `name`, `revision` | `{}` |
 | `documents.diff` | read | `kind`, `name`, `from`, `to` | semantic diff entries |
@@ -168,8 +169,15 @@ Notes:
 - A deployment instantiates a published graph (Configure → Prepare → InitializeState →
   Warmup) with the deployment profile's and run config's parameter layers; its runs get the
   run config's `Main` input packets. Graph outputs are counted (`outputs`), not collected.
-  A deployment document's `executionDomains` and `remotePeers` are not applied there: the
-  engine's domains and remote peers are fixed when the service starts (`--profile`).
+  A deployment document's `executionDomains` are not applied there: the engine's domains are
+  fixed when the service starts (`--profile`). Its `remotePeers` are: publishing the profile,
+  deploying it (`deployments.create`) or running a Run Plan with it (`runs.start`) connects
+  every peer not connected yet before any graph is loaded, as `--profile` does
+  (`ControlOptions::connect_remote_peers`, set by `flowengine` and `flowengine-service`). A
+  peer that cannot be connected fails that call; the endpoints are in the call's audit
+  record. When the service starts with a repository, the current profiles connect their
+  peers again (an unreachable peer is logged). A build without remote nodes refuses such a
+  profile with `412 FailedPrecondition`.
 - A recording covers the deployments and Runs created after `recording.start`.
 - Config transactions use optimistic concurrency: read `progress.configEpoch` from
   `deployments.get`, then commit with `expectedEpoch`; a stale epoch is `409 EpochConflict`.

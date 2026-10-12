@@ -25,6 +25,11 @@
 // sent at once on the control connection; a call still running heartbeat_timeout_ns later
 // ends the session, so a remote host cannot hold a run.
 //
+// Limits (FR-SEC-009): the remote host applies its operator's limits, per host (sessions at
+// once, memory, CPU time) and per session (bandwidth, call time, idle time, resume window), and
+// reports them in RemotePeerInfo::limits_applied; max_bandwidth_bytes_per_s paces the engine's
+// side.
+//
 // Reconnection (FR-REMOTE-003): when the session is lost (the peer disconnects or is killed,
 // misses its heartbeats, or a cancelled call does not return), the next call reconnects per
 // RemoteReconnectPolicy and presents the session token. The host resumes the same session
@@ -206,12 +211,12 @@ class RemoteNodeLoader {
   // Opens a session with the remote host at `endpoint` ("host:port", "[v6 address]:port")
   // and registers its node types. Fails with InvalidArgument for a malformed endpoint or bad
   // options, PermissionDenied for a non-loopback endpoint without trusted_network,
-  // Unavailable when the host cannot be reached or refuses the session (it serves another
-  // engine), DeadlineExceeded when connecting or the handshake takes too long,
-  // FailedPrecondition for a protocol version mismatch, DataLoss for a host that breaks the
-  // protocol, the host's status when its plugin does not load, AlreadyExists for an endpoint
-  // already connected or a node type ID already registered. Nothing stays registered or
-  // connected when it fails.
+  // Unavailable when the host cannot be reached or refuses the session (it serves as many
+  // engines as its limit allows), DeadlineExceeded when connecting or the handshake takes too
+  // long, FailedPrecondition for a protocol version mismatch, DataLoss for a host that breaks
+  // the protocol, AlreadyExists for an endpoint already connected or a node type ID already
+  // registered. Nothing stays registered or connected when it fails. The node types are
+  // registered with NodeOrigin RemoteHost and the endpoint.
   Result<RemotePeerInfo> connect(const std::string& endpoint,
                                  const RemoteNodeOptions& options = {});
   // Unregisters the peer's node types and ends its session. NotFound for an unknown
