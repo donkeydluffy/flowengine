@@ -519,6 +519,10 @@ TEST_CASE("Web Studio is served from the embedded files only, with security head
   }
   CHECK(body_of(get(port, "/")) == body_of(get(port, "/index.html")));
   CHECK(body_of(get(port, "/")).find("studio.js") != std::string::npos);
+  // The boundary legend sets `display: flex`; without this rule its `hidden` attribute is
+  // ignored and the legend shows on graphs without boundaries.
+  CHECK(body_of(get(port, "/studio.css")).find(".legend[hidden] { display: none; }") !=
+        std::string::npos);
 
   // Only the embedded names: nothing is decoded, normalized or read from disk.
   for (const char* target :
