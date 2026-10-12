@@ -175,6 +175,8 @@ class Host {
 
   // Answers the engine's Hello (`reply` is sent whatever this returns).
   Status handshake(const Hello& hello, HelloReply& reply);
+  // Remote: the session's limits (reply.limits_applied) and its bandwidth pacing.
+  void apply_session_limits(const Hello& hello, HelloReply& reply);
   Status start_workers(const Hello& hello, HelloReply& reply);
   void worker(std::uint32_t index, const detail::PlacementPlan& plan);
   // Reader loop of one channel (`data`: a remote session's data channel); returns the exit
@@ -573,6 +575,36 @@ Status Host::answer(Channel& channel, const HelloReply& reply) {
   return channel.send(message);
 }
 
+void Host::apply_session_limits(const Hello& hello, HelloReply& reply) {
+  reply.limits_applied = setup_.host_limits;
+  reply.limits_unsupported = setup_.host_limits_unsupported;
+  if (setup_.bandwidth_bytes_per_s != 0) {
+    reply.limits_applied.push_back("bandwidth: " + std::to_string(setup_.bandwidth_bytes_per_s) +
+                                   " bytes/s each way (per session)");
+    inbound_ = std::make_unique<RateLimiter>(setup_.bandwidth_bytes_per_s);
+    outbound_ = std::make_unique<RateLimiter>(setup_.bandwidth_bytes_per_s);
+  }
+  if (setup_.max_call_ns != 0) {
+    reply.limits_applied.push_back("call time: " + std::to_string(setup_.max_call_ns / 1'000'000) +
+                                   " ms per activation (per session)");
+  }
+  if (setup_.idle_timeout_ns != 0) {
+    reply.limits_applied.push_back("idle: " + std::to_string(setup_.idle_timeout_ns / 1'000'000) +
+                                   " ms without calls ends the session (per session)");
+  }
+  reply.limits_applied.push_back(
+      "resume window: " + std::to_string(setup_.resume_window_ns / 1'000'000) +
+      " ms (per session)");
+  if (hello.max_memory_bytes != 0) {
+    reply.limits_unsupported.emplace_back(
+        "memory: a remote host applies its operator's limit, not an engine's");
+  }
+  if (hello.max_cpu_time_ns != 0) {
+    reply.limits_unsupported.emplace_back(
+        "cpu time: a remote host applies its operator's limit, not an engine's");
+  }
+}
+
 Status Host::handshake(const Hello& hello, HelloReply& reply) {
   reply.pid = platform::current_process_id();
   if (hello.max_version < kOldestProtocolVersion || hello.min_version > kProtocolVersion ||
@@ -610,34 +642,7 @@ Status Host::handshake(const Hello& hello, HelloReply& reply) {
   if (remote_) {
     // The host's operator sets a remote host's limits and chooses its plugin; the engine
     // cannot (its process limits are for the plugin hosts it starts).
-    reply.limits_applied = setup_.host_limits;
-    reply.limits_unsupported = setup_.host_limits_unsupported;
-    if (setup_.bandwidth_bytes_per_s != 0) {
-      reply.limits_applied.push_back("bandwidth: " + std::to_string(setup_.bandwidth_bytes_per_s) +
-                                     " bytes/s each way (per session)");
-      inbound_ = std::make_unique<RateLimiter>(setup_.bandwidth_bytes_per_s);
-      outbound_ = std::make_unique<RateLimiter>(setup_.bandwidth_bytes_per_s);
-    }
-    if (setup_.max_call_ns != 0) {
-      reply.limits_applied.push_back(
-          "call time: " + std::to_string(setup_.max_call_ns / 1'000'000) +
-          " ms per activation (per session)");
-    }
-    if (setup_.idle_timeout_ns != 0) {
-      reply.limits_applied.push_back("idle: " + std::to_string(setup_.idle_timeout_ns / 1'000'000) +
-                                     " ms without calls ends the session (per session)");
-    }
-    reply.limits_applied.push_back(
-        "resume window: " + std::to_string(setup_.resume_window_ns / 1'000'000) +
-        " ms (per session)");
-    if (hello.max_memory_bytes != 0) {
-      reply.limits_unsupported.emplace_back(
-          "memory: a remote host applies its operator's limit, not an engine's");
-    }
-    if (hello.max_cpu_time_ns != 0) {
-      reply.limits_unsupported.emplace_back(
-          "cpu time: a remote host applies its operator's limit, not an engine's");
-    }
+    apply_session_limits(hello, reply);
   } else {
     // Resource limits first: the plugin's code runs under them (FR-SEC-009).
     platform::ProcessLimits limits;

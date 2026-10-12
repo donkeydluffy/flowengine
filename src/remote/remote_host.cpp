@@ -7,6 +7,7 @@
 #include "remote/remote_host.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -92,7 +93,7 @@ struct NumberOption {
   std::uint64_t min;
 };
 
-constexpr NumberOption kNumbers[] = {
+constexpr std::array<NumberOption, 8> kNumbers = {{
     {"--max-sessions", &Arguments::max_sessions, 0},
     {"--max-concurrent-sessions", &Arguments::max_concurrent, 1},
     {"--max-memory", &Arguments::max_memory_bytes, 0},
@@ -101,7 +102,7 @@ constexpr NumberOption kNumbers[] = {
     {"--max-bandwidth", &Arguments::bandwidth, 0},
     {"--max-call-ms", &Arguments::max_call_ms, 0},
     {"--idle-timeout-ms", &Arguments::idle_timeout_ms, 0},
-};
+}};
 
 bool parse(int argc, char** argv, Arguments& out, std::string& problem) {
   for (int i = 1; i < argc; ++i) {
@@ -210,11 +211,11 @@ class Server {
   // Reads the Hello of an accepted connection (on its thread) and acts on it.
   void handle(platform::TcpStream stream);
   // With mutex_ held: starts a session (taking `channel`), sets `target` to the session a
-  // data connection belongs to or `resumed` to the session a control connection resumes, or
-  // says why the connection is refused.
+  // data connection belongs to or a control connection resumes (`resume`), or says why the
+  // connection is refused.
   Status dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& hello,
                   const std::string& peer, std::shared_ptr<pp::RemoteSession>& target,
-                  std::shared_ptr<pp::RemoteSession>& resumed);
+                  bool& resume);
   // With mutex_ held: the live session with `token`, or null.
   Slot* find(std::uint64_t token);
   // Joins the Hello threads that finished (or, with `all`, every one).
@@ -387,16 +388,16 @@ void Server::handle(platform::TcpStream stream) {
   }
   // Socket writes happen without the lock: a peer that does not read holds only its thread.
   std::shared_ptr<pp::RemoteSession> target;
-  std::shared_ptr<pp::RemoteSession> resumed;
+  bool resume = false;
   Status refusal;
   {
     const std::scoped_lock lock(mutex_);
-    refusal = dispatch(channel, hello, peer, target, resumed);
+    refusal = dispatch(channel, hello, peer, target, resume);
   }
-  if (target != nullptr) {
+  if (target != nullptr && !resume) {
     refusal = target->attach(channel, hello);
-  } else if (resumed != nullptr) {
-    refusal = resumed->resume(channel, hello);
+  } else if (target != nullptr) {
+    refusal = target->resume(channel, hello);
     if (refusal.ok()) {
       pp::say("session from " + peer + " is resuming");
     }
@@ -420,9 +421,9 @@ Server::Slot* Server::find(std::uint64_t token) {
 
 Status Server::dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& hello,
                         const std::string& peer, std::shared_ptr<pp::RemoteSession>& target,
-                        std::shared_ptr<pp::RemoteSession>& resumed) {
+                        bool& resume) {
   if (hello.channel == pp::ChannelRole::Data) {
-    Slot* slot = hello.session != 0 ? find(hello.session) : nullptr;
+    const Slot* slot = hello.session != 0 ? find(hello.session) : nullptr;
     if (slot == nullptr) {
       return failed_precondition_error("no session with that token");
     }
@@ -433,8 +434,9 @@ Status Server::dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& 
   if (hello.session != 0) {
     // The engine reconnects: the session resumes if it is still here. Otherwise (the host
     // restarted, or the resume window passed) it gets a new session, with a new token.
-    if (Slot* slot = find(hello.session)) {
-      resumed = slot->session;
+    if (const Slot* slot = find(hello.session)) {
+      target = slot->session;
+      resume = true;
       return {};
     }
   }
@@ -461,9 +463,10 @@ Status Server::dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& 
   pp::RemoteSessionSetup setup;
   setup.registry = &registry_;
   setup.plugin = plugin_;
-  do {
+  setup.session = new_token();
+  while (find(setup.session) != nullptr) {
     setup.session = new_token();
-  } while (find(setup.session) != nullptr);
+  }
   setup.attach_timeout_ns = kAttachTimeoutNs;
   setup.stuck_timeout_ns = kStuckTimeoutNs;
   setup.resume_window_ns = static_cast<std::int64_t>(arguments_.resume_window_ms) * 1'000'000;

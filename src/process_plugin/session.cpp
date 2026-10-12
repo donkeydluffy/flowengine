@@ -839,10 +839,10 @@ void Plugin::on_death(const Connection& connection, const Status& reason) noexce
     last_failure_ = reason.message();
   }
   // A remote peer's policies are RemoteFailurePolicy's (Restart stands for Continue).
-  const std::string policy = !remote_.remote
-                                 ? std::string(plugin_failure_policy_name(options_.on_failure))
-                             : options_.on_failure == PluginFailurePolicy::Restart ? "Continue"
-                                                                                   : "FailRun";
+  std::string policy(plugin_failure_policy_name(options_.on_failure));
+  if (remote_.remote) {
+    policy = options_.on_failure == PluginFailurePolicy::Restart ? "Continue" : "FailRun";
+  }
   report(LogLevel::Error, connection.describe() + " is down; policy " + policy, reason);
 }
 

@@ -19,6 +19,6 @@ Status split_endpoint(const std::string& endpoint, bool any_port, std::string& h
 
 // Whether `host` names the loopback interface: "localhost", a dotted IPv4 address in
 // 127.0.0.0/8, or "::1". Any other address and any other host name is not loopback.
-bool is_loopback_host(std::string_view host) noexcept;
+bool is_loopback_host(std::string_view host);
 
 }  // namespace fe::detail

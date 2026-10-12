@@ -462,11 +462,12 @@ Result<std::unique_ptr<ControlPlane>> ControlPlane::create(ControlOptions option
     const Status connected =
         profile.ok() ? core->connect_peers(*profile, detail) : profile.status();
     if (!connected.ok()) {
+      const std::string message = "deployment profile '" + document.name +
+                                  "': remote peers not connected at start: " + connected.message();
       LogRecord record;
       record.level = LogLevel::Warn;
       record.component = "control";
-      record.message = "deployment profile '" + document.name +
-                       "': remote peers not connected at start: " + connected.message();
+      record.message = message;
       record.code = connected.code();
       core->logs_.write(record);
     }
@@ -523,10 +524,12 @@ Status ControlPlane::put_draft(const Principal& caller, text::DocumentKind kind,
   return fail(core_->repository_.put_draft(kind, name, json));
 }
 
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): name, then profile.
 Result<text::ValidationReport> ControlPlane::validate_draft(const Principal& caller,
                                                             text::DocumentKind kind,
                                                             const std::string& name,
                                                             const std::string& profile) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "documents.validate"));
   FE_ASSIGN_OR_RETURN(const std::string draft, core_->repository_.get(kind, name, kDraft));
   FE_ASSIGN_OR_RETURN(const text::DeploymentDocument deployment, core_->load_profile(profile));

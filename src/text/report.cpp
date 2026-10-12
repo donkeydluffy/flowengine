@@ -373,13 +373,8 @@ std::string phases_text(const std::vector<PhaseKind>& phases) {
   return out;
 }
 
-// Names and messages come from documents: printable() keeps them on one line.
-void format_graph(const GraphReport& g, std::string& out) {
-  out += "graph '" + printable(g.graph) + "'";
-  if (!g.phases.empty()) {
-    out += " (phases: " + phases_text(g.phases) + ")";
-  }
-  out += ": " + std::to_string(g.nodes) + " nodes, " + std::to_string(g.edges) + " edges\n";
+// The execution boundaries of a graph report.
+void format_boundaries(const GraphReport& g, std::string& out) {
   out += "  execution boundaries:" +
          std::string(g.boundaries.empty() ? " none (every node runs in-process)\n" : "\n");
   for (const ReportBoundary& b : g.boundaries) {
@@ -399,6 +394,31 @@ void format_graph(const GraphReport& g, std::string& out) {
     }
     out += "\n";
   }
+}
+
+// The expected bandwidth across each remote boundary.
+void format_remote_bandwidth(const GraphReport& g, std::string& out) {
+  bool remote = false;
+  for (const ReportBoundary& b : g.boundaries) {
+    if (b.hosting == NodeHosting::RemoteHost) {
+      out += std::string(remote ? "" : "  remote bandwidth:\n") + "    " + printable(b.node) +
+             " at " + printable(b.location) + ": " + printable(b.bandwidth) + "\n";
+      remote = true;
+    }
+  }
+  if (!remote) {
+    out += "  remote bandwidth: none (no remote nodes)\n";
+  }
+}
+
+// Names and messages come from documents: printable() keeps them on one line.
+void format_graph(const GraphReport& g, std::string& out) {
+  out += "graph '" + printable(g.graph) + "'";
+  if (!g.phases.empty()) {
+    out += " (phases: " + phases_text(g.phases) + ")";
+  }
+  out += ": " + std::to_string(g.nodes) + " nodes, " + std::to_string(g.edges) + " edges\n";
+  format_boundaries(g, out);
   out += "  placement:\n";
   for (const ReportPlacement& p : g.placements) {
     out += "    " + printable(p.node) + " (" + printable(p.type) + ") on " + printable(p.domain) +
@@ -435,17 +455,7 @@ void format_graph(const GraphReport& g, std::string& out) {
   for (const std::string& c : g.domain_conflicts) {
     out += "    " + printable(c) + "\n";
   }
-  bool remote = false;
-  for (const ReportBoundary& b : g.boundaries) {
-    if (b.hosting == NodeHosting::RemoteHost) {
-      out += std::string(remote ? "" : "  remote bandwidth:\n") + "    " + printable(b.node) +
-             " at " + printable(b.location) + ": " + printable(b.bandwidth) + "\n";
-      remote = true;
-    }
-  }
-  if (!remote) {
-    out += "  remote bandwidth: none (no remote nodes)\n";
-  }
+  format_remote_bandwidth(g, out);
   out +=
       "  non-hot-updatable parameters:" + std::string(g.non_hot_params.empty() ? " none\n" : "\n");
   for (const ReportParam& p : g.non_hot_params) {

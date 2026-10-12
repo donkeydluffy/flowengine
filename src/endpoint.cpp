@@ -13,7 +13,7 @@ namespace {
 
 // A dotted IPv4 address as inet_pton() reads it: four decimal parts of 0..255 without
 // leading zeros. `first` receives the first part.
-bool dotted_ipv4(std::string_view text, std::uint32_t& first) noexcept {
+bool dotted_ipv4(std::string_view text, std::uint32_t& first) {
   std::size_t parts = 0;
   for (std::size_t at = 0; at <= text.size(); ++parts) {
     std::size_t end = text.find('.', at);
@@ -80,7 +80,7 @@ Status split_endpoint(const std::string& endpoint, bool any_port, std::string& h
   return {};
 }
 
-bool is_loopback_host(std::string_view host) noexcept {
+bool is_loopback_host(std::string_view host) {
   if (host == "localhost" || host == "::1") {
     return true;
   }
