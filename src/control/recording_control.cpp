@@ -1274,10 +1274,10 @@ Status ControlPlane::start_recording(const Principal& caller, const RecordingReq
   const std::scoped_lock lock(core_->recording_mutex_);
   if (core_->recording_active_) {
     if (core_->recorder_->stats().state == recording::RecorderState::Recording) {
-      return core_->audit(caller, AuditClass::Debug, kAction, target,
-                          failed_precondition_error("a recording is active (" +
-                                                    core_->recording_name_ + ")"),
-                          detail);
+      return core_->audit(
+          caller, AuditClass::Debug, kAction, target,
+          failed_precondition_error("a recording is active (" + core_->recording_name_ + ")"),
+          detail);
     }
     // The held recording stopped by itself: it becomes the last recording.
     (void)finish_recording(*core_);

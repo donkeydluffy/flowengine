@@ -849,9 +849,9 @@ TEST_CASE("Redaction keeps options that only mention tokens, masks credential ke
     REQUIRE(redacted.find(key) != nullptr);
     CHECK(redacted.find(key)->is_number());
   }
-  for (const char* key : {"access_token", "refreshToken", "authtoken", "x-api-key", "APIKey",
-                          "api_key", "client_secret", "secretKey", "secret_name", "db_password",
-                          "PASSWORD", "Token"}) {
+  for (const char* key :
+       {"access_token", "refreshToken", "authtoken", "x-api-key", "APIKey", "api_key",
+        "client_secret", "secretKey", "secret_name", "db_password", "PASSWORD", "Token"}) {
     INFO(key);
     REQUIRE(redacted.find(key) != nullptr);
     CHECK(redacted.find(key)->as_string() == "[REDACTED]");

@@ -449,8 +449,8 @@ TEST_CASE("recorder events name the recording by RecorderOptions::name, not its 
     engine_options.hooks.packet_tap = recorder->tap();
     const auto engine = fe_test::make_engine(std::move(engine_options));
     fe::SubscribeOptions only;
-    only.kinds =
-        fe::event_kind_bit(fe::EventKind::Recording) | fe::event_kind_bit(fe::EventKind::DiskPressure);
+    only.kinds = fe::event_kind_bit(fe::EventKind::Recording) |
+                 fe::event_kind_bit(fe::EventKind::DiskPressure);
     auto subscription = engine->subscribe(only).value();
     REQUIRE(recorder->attach(*engine).ok());
     run_batch(*engine, graph);
