@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1209,6 +1210,45 @@ Result<recording::ComparatorRule> comparator_rule(const ComparatorSpec& spec) {
   return invalid_argument_error("comparator of '" + spec.output + "': unknown kind '" + spec.kind +
                                 "' (exact, float, pointcloud)");
 }
+
+void ControlCore::start_reaper_locked() {
+  if (!reaper_.joinable()) {
+    reaper_ = std::thread([this] { reap_recordings(); });
+  }
+}
+
+void ControlCore::stop_reaper() {
+  {
+    const std::scoped_lock lock(reaper_mutex_);
+    reaper_exit_ = true;
+  }
+  reaper_cv_.notify_all();
+  if (reaper_.joinable()) {
+    reaper_.join();
+  }
+}
+
+void ControlCore::reap_recordings() {
+  std::unique_lock lock(reaper_mutex_);
+  while (true) {
+    reaper_cv_.wait(lock, [this] { return reaper_exit_ || reaper_pending_ != 0; });
+    if (reaper_exit_) {
+      return;
+    }
+    const std::uint64_t generation = std::exchange(reaper_pending_, 0);
+    lock.unlock();
+    {
+      const std::scoped_lock recording(recording_mutex_);
+      // Still the held recorder (not stopped or replaced meanwhile), and stopped.
+      if (recording_active_ && recording_generation_ == generation &&
+          recorder_->stats().state != recording::RecorderState::Recording) {
+        (void)finish_recording(*this);
+        recording_released_ = true;
+      }
+    }
+    lock.lock();
+  }
+}
 #endif
 
 RecordingInfo ControlCore::recording_info() const {
@@ -1242,6 +1282,7 @@ Status ControlPlane::start_recording(const Principal& caller, const RecordingReq
     // The held recording stopped by itself: it becomes the last recording.
     (void)finish_recording(*core_);
   }
+  core_->recording_released_ = false;
   const std::string& root = core_->options_.recording_root;
   if (!root.empty() && !detail::valid_name(request.directory)) {
     return core_->audit(caller, AuditClass::Debug, kAction, target,
@@ -1259,6 +1300,17 @@ Status ControlPlane::start_recording(const Principal& caller, const RecordingReq
   recorder_options.forward_log_sink = &core_->null_sink_;
   // Events name the recording, not its directory under the data directory.
   recorder_options.name = request.directory;
+  // A recording that stops by itself is released at once (ControlCore::reap_recordings()).
+  const std::uint64_t generation = ++core_->recording_generation_;
+  detail::ControlCore* core = core_.get();
+  recorder_options.on_stopped = [core, generation] {
+    {
+      const std::scoped_lock reaper(core->reaper_mutex_);
+      core->reaper_pending_ = generation;
+    }
+    core->reaper_cv_.notify_all();
+  };
+  core_->start_reaper_locked();
   Result<std::unique_ptr<recording::Recorder>> recorder =
       recording::Recorder::create(std::move(policy).value(), recorder_options);
   Status status = recorder.ok() ? (*recorder)->attach(*core_->engine_) : recorder.status();
@@ -1286,11 +1338,16 @@ Result<RecordingInfo> ControlPlane::stop_recording(const Principal& caller) {
   RecordingInfo info;
   {
     const std::scoped_lock lock(core_->recording_mutex_);
-    if (!core_->recording_active_) {
+    if (core_->recording_active_) {
+      info = finish_recording(*core_);
+    } else if (core_->recording_released_) {
+      // It stopped by itself and was released: its final state, as if it were held.
+      core_->recording_released_ = false;
+      info = core_->last_recording_;
+    } else {
       return core_->audit(caller, AuditClass::Debug, kAction, "recording",
                           failed_precondition_error("no recording is active"));
     }
-    info = finish_recording(*core_);
   }
   (void)core_->audit(caller, AuditClass::Debug, kAction, "recording " + info.name, {},
                      std::to_string(info.packets_recorded) + " packets");

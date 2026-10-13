@@ -81,6 +81,15 @@ JsonValue call(fe::control::ControlPlane& plane, const fe::control::Principal& c
   return std::move(result).value();
 }
 
+// The control plane no longer holds recording `name` as the active one (debug.repro, which
+// refuses the active recording, gets past that check).
+bool released(fe::control::ControlPlane& plane, const std::string& name) {
+  const fe::Result<JsonValue> result = fe::control::dispatch(
+      plane, kAdmin, "debug.repro",
+      parse(R"({"recording": ")" + name + R"(", "packetId": 1, "directory": "probe"})"));
+  return result.status().message().find("is active") == std::string::npos;
+}
+
 std::uint64_t id_of(const JsonValue& result) {
   const JsonValue* id = result.find("id");
   REQUIRE(id != nullptr);
@@ -1037,6 +1046,9 @@ TEST_CASE("Recording events mark start, stop and self-stop; a self-stopped recor
   CHECK(event.error.code() == fe::StatusCode::ResourceExhausted);
   CHECK(event.message.find(root) == std::string::npos);
   CHECK(event.error.message().find(root) == std::string::npos);
+  // The control plane releases it without waiting for recording.start or recording.stop:
+  // its files are closed and debug.repro no longer refuses it as the active recording.
+  CHECK(fe_test::eventually([&] { return released(*plane, "full"); }));
   // recording.status, which Studio reads on the event, no longer reports it active.
   JsonValue status = call(*plane, fe_test::as(Role::ReadOnly), "recording.status");
   CHECK_FALSE(status.find("active")->as_bool());
@@ -1056,6 +1068,40 @@ TEST_CASE("Recording events mark start, stop and self-stop; a self-stopped recor
   REQUIRE(stopped.ok());
   CHECK(stopped->name == "after");
   CHECK(stopped->stop_reason.ok());
+}
+
+TEST_CASE("A released self-stopped recording still ends with recording.stop, once") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  TempDir dir("fe-control-recording-released");
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.recording_root = dir.file("recordings");
+  auto plane = fe_test::make_control(std::move(options));
+  fe_test::publish_control_documents(*plane);
+  const fe::Result<JsonValue> started =
+      fe::control::dispatch(*plane, kAdmin, "recording.start", parse(R"({"directory": "full",
+       "policy": {"points": [{"kind": "Run", "level": "Timeline"}],
+                  "limits": {"maxTotalBytes": 1, "diskFull": "StopRecording",
+                             "chunkIntervalNs": 1000000}}})"));
+  if (started.status().code() == fe::StatusCode::Unimplemented) {
+    return;  // Built without fe_recording.
+  }
+  REQUIRE(started.ok());
+  const fe::Result<std::uint64_t> run = plane->start_run(kAdmin, {"batch", 0, {}, {}, {}});
+  REQUIRE(run.ok());
+  REQUIRE(plane->wait_run(kAdmin, *run, 30 * kSecond).ok());
+  REQUIRE(fe_test::eventually([&] { return released(*plane, "full"); }));
+  // As before the release: recording.stop returns the final state of the recording that
+  // stopped by itself, then there is none.
+  const fe::Result<fe::control::RecordingInfo> stopped = plane->stop_recording(kAdmin);
+  REQUIRE(stopped.ok());
+  CHECK(stopped->name == "full");
+  CHECK_FALSE(stopped->active);
+  CHECK(stopped->stop_reason.code() == fe::StatusCode::ResourceExhausted);
+  CHECK(plane->stop_recording(kAdmin).status().code() == fe::StatusCode::FailedPrecondition);
+  const JsonValue status = call(*plane, kAdmin, "recording.status");
+  CHECK_FALSE(status.find("active")->as_bool());
+  CHECK(status.find("name")->as_string() == "full");
 }
 
 TEST_CASE("Applying a recording policy needs the debug permission; refusals are audited") {

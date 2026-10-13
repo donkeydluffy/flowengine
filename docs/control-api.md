@@ -231,8 +231,10 @@ Notes:
   `recording.status` still returns the full `directory`.
 - A recording that stopped by itself (writer queue overflow, disk full or a write error under
   the `StopRecording` policies) is no longer `active` in `recording.status`,
-  `recordings.list` and `snapshot`. `recording.stop` still ends it and returns its final
-  state; `recording.start` ends it and starts the new recording.
+  `recordings.list` and `snapshot`. The control plane releases it as soon as it stops (its
+  files are closed; `recording.timeline` and `debug.repro` treat it as a finished
+  recording). `recording.stop` still returns its final state, once;
+  `recording.start` starts the new recording.
 - Config transactions use optimistic concurrency: read `progress.configEpoch` from
   `deployments.get`, then commit with `expectedEpoch`; a stale epoch is `409 EpochConflict`.
 

@@ -192,6 +192,9 @@ ControlCore::ControlCore(ControlOptions options)
       logs_(options_.engine.hooks.log_sink_or_default(), secrets_, options_.log_history) {}
 
 ControlCore::~ControlCore() {
+#ifdef FE_CONTROL_RECORDING
+  stop_reaper();
+#endif
   {
     const std::scoped_lock lock(recording_mutex_);
     tap_.set(nullptr);

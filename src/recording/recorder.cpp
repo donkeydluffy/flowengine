@@ -382,6 +382,8 @@ class RecorderCore final : public PacketTap, public LogSink {
   std::condition_variable writer_cv_;
   RecorderState state_ = RecorderState::Recording;
   Status stop_reason_;
+  // Stopped by itself; publish() calls RecorderOptions::on_stopped.
+  bool stopped_unreported_ = false;
   bool stop_called_ = false;
   bool stopping_ = false;
   bool attached_ = false;
@@ -918,9 +920,11 @@ void RecorderCore::publish(std::vector<Notice>& notices) {
     }
   }
   std::shared_ptr<fe::detail::EventBus> bus;
+  bool stopped = false;
   {
     const std::scoped_lock lock(mutex_);
     bus = bus_;
+    stopped = std::exchange(stopped_unreported_, false);
   }
   LogSink& log =
       options_.forward_log_sink != nullptr ? *options_.forward_log_sink : default_log_sink();
@@ -944,6 +948,9 @@ void RecorderCore::publish(std::vector<Notice>& notices) {
     }
   }
   notices.clear();
+  if (stopped && options_.on_stopped) {
+    options_.on_stopped();
+  }
 }
 
 void RecorderCore::trigger_locked(std::string reason, std::int64_t now,
@@ -1221,6 +1228,7 @@ void RecorderCore::stop_locked(const Status& reason, EventKind kind, std::vector
   stats_.ring_bytes = 0;
   stats_.ring_packets = 0;
   notices.push_back({kind, LogLevel::Error, "recording stopped: " + reason.to_string(), reason});
+  stopped_unreported_ = true;  // on_stopped(), once the notice is published
   writer_cv_.notify_all();
 }
 
