@@ -127,6 +127,8 @@ struct Notice {
   LogLevel severity = LogLevel::Info;
   std::string message;
   Status error;
+  // The recording stopped by itself: RecorderOptions::on_stopped follows the notice.
+  bool stopped = false;
 };
 
 std::size_t metadata_bytes(const Metadata& metadata) noexcept {
@@ -382,8 +384,6 @@ class RecorderCore final : public PacketTap, public LogSink {
   std::condition_variable writer_cv_;
   RecorderState state_ = RecorderState::Recording;
   Status stop_reason_;
-  // Stopped by itself; publish() calls RecorderOptions::on_stopped.
-  bool stopped_unreported_ = false;
   bool stop_called_ = false;
   bool stopping_ = false;
   bool attached_ = false;
@@ -920,12 +920,11 @@ void RecorderCore::publish(std::vector<Notice>& notices) {
     }
   }
   std::shared_ptr<fe::detail::EventBus> bus;
-  bool stopped = false;
   {
     const std::scoped_lock lock(mutex_);
     bus = bus_;
-    stopped = std::exchange(stopped_unreported_, false);
   }
+  bool stopped = false;
   LogSink& log =
       options_.forward_log_sink != nullptr ? *options_.forward_log_sink : default_log_sink();
   for (const Notice& notice : notices) {
@@ -946,6 +945,7 @@ void RecorderCore::publish(std::vector<Notice>& notices) {
       event.error = notice.error;
       bus->publish(std::move(event));
     }
+    stopped = stopped || notice.stopped;
   }
   notices.clear();
   if (stopped && options_.on_stopped) {
@@ -1227,8 +1227,8 @@ void RecorderCore::stop_locked(const Status& reason, EventKind kind, std::vector
   }
   stats_.ring_bytes = 0;
   stats_.ring_packets = 0;
-  notices.push_back({kind, LogLevel::Error, "recording stopped: " + reason.to_string(), reason});
-  stopped_unreported_ = true;  // on_stopped(), once the notice is published
+  notices.push_back(
+      {kind, LogLevel::Error, "recording stopped: " + reason.to_string(), reason, true});
   writer_cv_.notify_all();
 }
 
