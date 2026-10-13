@@ -256,6 +256,53 @@ TEST_CASE("Membership change: a leaving item's nodes and state are dropped") {
   check_epoch(sink.of('B', "d0"), 9);
 }
 
+TEST_CASE("Membership change: a shared consumer of every item keeps running when one leaves") {
+  fe::NodeRegistry registry;
+  fe_test::register_cutover_types(registry);
+  fe::NodeDescriptor merge = fe_test::describe("m.merge", {"in"}, {"out"});
+  merge.inputs[0].fan_in = fe::FanIn::Merge;
+  fe_test::NodeHooks forward;
+  forward.process = [](fe::ProcessContext& ctx) {
+    const fe::Status status = ctx.emit(0, ctx.input_ref(0));
+    return status.code() == fe::StatusCode::Cancelled ? fe::Status() : status;
+  };
+  fe_test::add_type(registry, merge, forward);
+  // cams[*].out -> merge.in (one port, an edge per item) -> output "all".
+  const auto graph = [&](const std::vector<std::string>& devices) {
+    fe::GraphBuilder builder("devices", registry);
+    builder.add_node("merge", "m.merge").add_output("all", {"merge", "out"});
+    for (const std::string& device : devices) {
+      const std::string src = "cams__" + device + "__src";
+      const std::string count = "cams__" + device + "__count";
+      builder.add_node(src, "c.src")
+          .add_node(count, "c.count")
+          .connect({src, "out"}, {count, "in"})
+          .connect({count, "out"}, {"merge", "in"});
+    }
+    return fe_test::build(builder);
+  };
+  const fe::GraphRevision a = graph({"d0", "d1"});
+  const fe::GraphRevision b = graph({"d0"});
+  const auto engine = fe_test::make_engine();
+  Sink sink;
+  auto old_instance = engine->instantiate(a);
+  REQUIRE(old_instance.ok());
+  REQUIRE((*old_instance)->start(stream(sink, 'A')).ok());
+  REQUIRE(sink.wait_for('A', "all", 20));
+
+  fe::CutoverOptions options;
+  options.instance.membership_change.left = item_nodes("d1");
+  options.run = stream(sink, 'B');
+  fe::CutoverResult result = engine->cutover(**old_instance, b, std::move(options));
+  INFO(result.status.to_string());
+  REQUIRE(result.status.ok());
+  CHECK(result.report.mode == fe::CutoverMode::Warm);
+  CHECK(result.report.compatibility.dropped == item_nodes("d1"));
+  REQUIRE(sink.wait_for('B', "all", 20));
+  stop(*result.instance);
+  check_epoch(sink.of('B', "all"), 2);
+}
+
 TEST_CASE("Membership change: the lists name exactly the changed nodes, the epoch advances") {
   fe::NodeRegistry registry;
   fe_test::register_cutover_types(registry);
