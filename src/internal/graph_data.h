@@ -24,6 +24,11 @@ struct GraphData {
   std::vector<GraphPortBinding> outputs;
   std::vector<std::size_t> topological_order;
   MatcherBudget matcher_budget;
+  // The canonical text document a graph with subgraph instances was loaded from (fe_text,
+  // flowengine/text/documents.h), which saving writes back instead of the flat graph; empty
+  // otherwise. GraphBuilder(revision) does not copy it: a graph derived from a revision is
+  // flat.
+  std::string document;
 };
 
 struct GraphAccess {
@@ -31,6 +36,12 @@ struct GraphAccess {
     return GraphRevision(std::move(data));
   }
   static const GraphData& data(const GraphRevision& revision) noexcept { return *revision.data_; }
+  // The same revision (same revision number) with GraphData::document set.
+  static GraphRevision with_document(const GraphRevision& revision, std::string document) {
+    auto data = std::make_shared<GraphData>(*revision.data_);
+    data->document = std::move(document);
+    return GraphRevision(std::move(data));
+  }
 };
 
 }  // namespace fe::detail

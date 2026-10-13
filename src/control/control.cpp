@@ -411,13 +411,25 @@ text::LoadOptions ControlCore::load_options() const {
     }
     return not_found_error("no published graph for reference '" + std::string(reference) + "'");
   };
+  // Subgraph versions are the published revisions of subgraph documents.
+  options.resolve_subgraph = [this](std::string_view name,
+                                    std::uint64_t version) -> Result<std::string> {
+    // kDraft would select the draft: only published revisions are versions.
+    if (version == 0 || version == kDraft) {
+      return not_found_error("subgraph '" + std::string(name) + "' has no published version " +
+                             std::to_string(version));
+    }
+    return repository_.get(text::DocumentKind::Subgraph, std::string(name), version);
+  };
   return options;
 }
 
 text::ValidationOptions ControlCore::validation_options() const {
   text::ValidationOptions options;
   options.registry = options_.registry;
-  options.read_file = load_options().read_file;
+  const text::LoadOptions load = load_options();
+  options.read_file = load.read_file;
+  options.resolve_subgraph = load.resolve_subgraph;
   options.capabilities = engine_->capabilities();
   return options;
 }
@@ -439,6 +451,16 @@ Result<std::string> ControlCore::canonical(text::DocumentKind kind, const std::s
     case text::DocumentKind::RunConfig: {
       FE_ASSIGN_OR_RETURN(const text::RunConfigDocument document, text::load_run_config(json));
       return text::save_run_config(document);
+    }
+    case text::DocumentKind::Subgraph: {
+      // The revision number is the version: a draft does not choose it.
+      FE_ASSIGN_OR_RETURN(const text::JsonValue document, text::parse_json(json));
+      if (document.find("version") != nullptr) {
+        return invalid_argument_error(
+            "$.version: the repository numbers subgraph versions (each published revision is "
+            "one); remove \"version\" from the draft");
+      }
+      return text::canonical_subgraph(json, load_options());
     }
   }
   return invalid_argument_error("unknown document kind");
@@ -609,7 +631,9 @@ Result<std::vector<text::DiffEntry>> ControlPlane::diff(const Principal& caller,
   FE_ASSIGN_OR_RETURN(const std::string after, core_->repository_.get(kind, name, to));
   text::DiffOptions options;
   options.registry = core_->options_.registry;
-  options.read_file = core_->load_options().read_file;
+  const text::LoadOptions load = core_->load_options();
+  options.read_file = load.read_file;
+  options.resolve_subgraph = load.resolve_subgraph;
   return text::diff_documents(before, after, options);
 }
 

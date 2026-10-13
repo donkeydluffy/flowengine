@@ -26,9 +26,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr std::array<text::DocumentKind, 4> kKinds = {
+constexpr std::array<text::DocumentKind, 5> kKinds = {
     text::DocumentKind::Graph, text::DocumentKind::RunPlan, text::DocumentKind::Deployment,
-    text::DocumentKind::RunConfig};
+    text::DocumentKind::RunConfig, text::DocumentKind::Subgraph};
 
 std::string describe(text::DocumentKind kind, const std::string& name) {
   return std::string(kind_name(kind)) + " '" + name + "'";
@@ -74,6 +74,8 @@ std::string_view kind_name(text::DocumentKind kind) noexcept {
       return "deployment";
     case text::DocumentKind::RunConfig:
       return "runconfig";
+    case text::DocumentKind::Subgraph:
+      return "subgraph";
   }
   return "unknown";
 }
@@ -85,7 +87,7 @@ Result<text::DocumentKind> parse_kind(std::string_view name) {
     }
   }
   return invalid_argument_error("unknown document kind '" + std::string(name) +
-                                "' (graph, runplan, deployment, runconfig)");
+                                "' (graph, runplan, deployment, runconfig, subgraph)");
 }
 
 std::string Repository::document_directory(const Key& key) const {

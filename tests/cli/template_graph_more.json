@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "kind": "flowengine.graph",
+  "name": "devices",
+  "nodes": [],
+  "instances": [
+    {"id": "cams", "subgraph": "counter_chain", "version": 1,
+     "items": [{"key": "dev0"}, {"key": "dev1", "params": {"count": 5}}, {"key": "dev2"}]}
+  ],
+  "outputs": [{"name": "first", "from": "cams[dev0].out"}]
+}

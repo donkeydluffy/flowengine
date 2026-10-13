@@ -23,6 +23,7 @@
 #include "flowengine/status.h"
 #include "flowengine/text/json.h"
 
+#include "internal/graph_data.h"
 #include "text/codec.h"
 #include "text/model.h"
 #include "text/tables.h"
@@ -32,11 +33,12 @@ namespace fe::text {
 namespace detail {
 namespace {
 
-constexpr EnumTable<DocumentKind, 4> kDocumentKinds{{
+constexpr EnumTable<DocumentKind, 5> kDocumentKinds{{
     {DocumentKind::Graph, kGraphKind},
     {DocumentKind::RunPlan, kRunPlanKind},
     {DocumentKind::Deployment, kDeploymentKind},
     {DocumentKind::RunConfig, kRunConfigKind},
+    {DocumentKind::Subgraph, kSubgraphKind},
 }};
 
 template <typename E, std::size_t N>
@@ -483,6 +485,258 @@ std::string phase_name(PhaseKind kind) {
   return std::string(enum_name(kPhaseKinds, kind));
 }
 
+// ---- graph bodies, subgraphs and instances ----
+
+void decode_edge(Decoder& decoder, const JsonValue& item, const std::string& at, GraphBody& out) {
+  EdgeSpec edge;
+  edge.path = at;
+  ObjectReader e(decoder, &item, at);
+  std::tie(edge.from.node, edge.from.port) = decode_port(e, "from");
+  std::tie(edge.to.node, edge.to.port) = decode_port(e, "to");
+  edge.options = decode_optional_edge_options(e);
+  e.finish();
+  out.edges.push_back(std::move(edge));
+}
+
+// Nodes, edges and port bindings of a graph, or of a subgraph (`binding_options` false: its
+// external ports take no edge options).
+void decode_graph_body(ObjectReader& in, const NodeRegistry* registry, bool binding_options,
+                       GraphBody& out) {
+  Decoder& decoder = in.decoder();
+  for_each_item(in, "nodes", [&](const JsonValue& item, const std::string& at) {
+    out.nodes.push_back(decode_node(decoder, item, at, registry));
+  });
+  for_each_item(in, "edges", [&](const JsonValue& item, const std::string& at) {
+    decode_edge(decoder, item, at, out);
+  });
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): member, then the port member.
+  const auto bindings = [&](std::string_view key, std::string_view port_key,
+                            std::vector<PortBindingSpec>& list) {
+    for_each_item(in, key, [&](const JsonValue& item, const std::string& at) {
+      if (!binding_options && item.find("options") != nullptr) {
+        decoder.fail(member_path(at, "options"),
+                     "external ports of a subgraph take no edge options");
+        return;
+      }
+      list.push_back(decode_port_binding(decoder, item, at, port_key));
+    });
+  };
+  bindings("inputs", "to", out.inputs);
+  bindings("outputs", "from", out.outputs);
+}
+
+void encode_graph_body(const GraphBody& graph, bool all, Decoder& errors, JsonValue& out) {
+  JsonValue nodes = JsonValue::array();
+  for (const NodeSpec& node : graph.nodes) {
+    nodes.push_back(encode_node(node, all, errors));
+  }
+  out.set("nodes", std::move(nodes));
+  if (all || !graph.edges.empty()) {
+    JsonValue edges = JsonValue::array();
+    for (const EdgeSpec& edge : graph.edges) {
+      ObjectWriter e(all);
+      e.put("from", JsonValue::string(port_text(edge.from.node, edge.from.port)));
+      e.put("to", JsonValue::string(port_text(edge.to.node, edge.to.port)));
+      if (edge.options.has_value()) {
+        e.put("options",
+              encode_edge_options(*edge.options, all, errors, member_path(edge.path, "options")));
+      }
+      edges.push_back(e.take());
+    }
+    out.set("edges", std::move(edges));
+  }
+  const auto bindings = [&](const std::vector<PortBindingSpec>& list, std::string_view port_key) {
+    JsonValue array = JsonValue::array();
+    for (const PortBindingSpec& binding : list) {
+      array.push_back(encode_port_binding(binding, port_key, all, errors));
+    }
+    return array;
+  };
+  if (all || !graph.inputs.empty()) {
+    out.set("inputs", bindings(graph.inputs, "to"));
+  }
+  if (all || !graph.outputs.empty()) {
+    out.set("outputs", bindings(graph.outputs, "from"));
+  }
+}
+
+// {"<name>": <value>, ...}, kept as written: values are converted to the declared types of
+// their targets when an instance expands.
+ValueMap decode_value_map(Decoder& decoder, const JsonValue* value, const std::string& path) {
+  ValueMap out;
+  if (value == nullptr) {
+    return out;
+  }
+  if (!value->is_object()) {
+    decoder.fail(path, "expected an object of parameter names to values");
+    return out;
+  }
+  for (const JsonValue::Member& member : value->members()) {
+    // Checked here, so that a malformed value fails where it is written.
+    (void)decode_param_value(decoder, member.second, member_path(path, member.first), nullptr);
+    out.emplace(member.first, member.second);
+  }
+  return out;
+}
+
+JsonValue encode_value_map(const ValueMap& values) {
+  JsonValue out = JsonValue::object();
+  for (const auto& [name, value] : values) {
+    out.set(name, value);
+  }
+  return out;
+}
+
+void decode_param_targets(Decoder& decoder, const JsonValue* targets, const std::string& path,
+                          SubgraphParamSpec& param) {
+  if (targets == nullptr) {
+    return;
+  }
+  if (!targets->is_array() || targets->size() == 0) {
+    decoder.fail(path, R"(expected a non-empty array of "<node>.<param>")");
+    return;
+  }
+  for (std::size_t i = 0; i < targets->size(); ++i) {
+    const JsonValue& target = targets->items()[i];
+    const std::string text = target.is_string() ? target.as_string() : std::string();
+    const std::size_t dot = text.find('.');
+    if (dot == std::string::npos || dot == 0 || dot + 1 == text.size()) {
+      decoder.fail(index_path(path, i), R"(expected "<node>.<param>")");
+      return;
+    }
+    param.targets.emplace_back(text.substr(0, dot), text.substr(dot + 1));
+  }
+}
+
+SubgraphParamSpec decode_subgraph_param(Decoder& decoder, const JsonValue& value,
+                                        const std::string& path) {
+  SubgraphParamSpec param;
+  param.path = path;
+  ObjectReader in(decoder, &value, path);
+  param.name = in.required_string("name");
+  decode_param_targets(decoder, in.require("targets"), in.path_of("targets"), param);
+  if (const JsonValue* fallback = in.get("default")) {
+    (void)decode_param_value(decoder, *fallback, in.path_of("default"), nullptr);
+    param.default_value = *fallback;
+  }
+  param.required = in.boolean("required", false);
+  if (decoder.ok() && param.required && param.default_value.has_value()) {
+    decoder.fail(in.path_of("default"), "a required parameter has no default");
+  }
+  in.finish();
+  return param;
+}
+
+JsonValue encode_subgraph_param(const SubgraphParamSpec& param, bool all) {
+  ObjectWriter out(all);
+  out.put("name", JsonValue::string(param.name));
+  JsonValue targets = JsonValue::array();
+  for (const auto& [node, name] : param.targets) {
+    targets.push_back(JsonValue::string(port_text(node, name)));
+  }
+  out.put("targets", std::move(targets));
+  if (param.default_value.has_value()) {
+    out.put("default", *param.default_value);
+  }
+  out.put_if("required", JsonValue::boolean(param.required), param.required);
+  return out.take();
+}
+
+SubgraphOperationSpec decode_subgraph_operation(Decoder& decoder, const JsonValue& value,
+                                                const std::string& path) {
+  SubgraphOperationSpec operation;
+  operation.path = path;
+  ObjectReader in(decoder, &value, path);
+  operation.name = in.required_string("name");
+  operation.node = in.required_string("node");
+  operation.operation = in.required_string("operation");
+  in.finish();
+  return operation;
+}
+
+// "resources": {"domains": [...], "matcherBudget": {...}}.
+void decode_resources(Decoder& decoder, const JsonValue* value, const std::string& path,
+                      SubgraphSpec& out) {
+  ObjectReader in(decoder, value, path);
+  out.graph.matcher_budget =
+      decode_budget(decoder, in.get("matcherBudget"), in.path_of("matcherBudget"));
+  for_each_item(in, "domains", [&](const JsonValue& item, const std::string& at) {
+    SubgraphDomainSpec domain;
+    domain.path = at;
+    ObjectReader d(decoder, &item, at);
+    domain.name = d.required_string("name");
+    domain.min_workers = d.unsigned_value<std::uint32_t>("minWorkers", 1);
+    d.finish();
+    out.domains.push_back(std::move(domain));
+  });
+  in.finish();
+}
+
+JsonValue encode_resources(const SubgraphSpec& subgraph, bool all) {
+  ObjectWriter out(all);
+  if (all || !subgraph.domains.empty()) {
+    JsonValue domains = JsonValue::array();
+    for (const SubgraphDomainSpec& domain : subgraph.domains) {
+      ObjectWriter d(all);
+      d.put("name", JsonValue::string(domain.name));
+      d.put_if("minWorkers", JsonValue::unsigned_integer(domain.min_workers),
+               domain.min_workers != 1);
+      domains.push_back(d.take());
+    }
+    out.put("domains", std::move(domains));
+  }
+  const MatcherBudget& budget = subgraph.graph.matcher_budget;
+  out.put_if("matcherBudget", encode_budget(budget, all),
+             budget.max_packets != 0 || budget.max_bytes != 0);
+  return out.take();
+}
+
+InstanceSpec decode_instance(Decoder& decoder, const JsonValue& value, const std::string& path) {
+  InstanceSpec instance;
+  instance.path = path;
+  ObjectReader in(decoder, &value, path);
+  instance.id = in.required_string("id");
+  instance.subgraph = in.required_string("subgraph");
+  if (in.require("version") != nullptr) {
+    instance.version = in.uint64("version", 0);
+    if (decoder.ok() && instance.version == 0) {
+      decoder.fail(in.path_of("version"), "a subgraph version is at least 1");
+    }
+  }
+  instance.params = decode_value_map(decoder, in.get("params"), in.path_of("params"));
+  instance.templated = in.get("items") != nullptr;
+  for_each_item(in, "items", [&](const JsonValue& item, const std::string& at) {
+    ItemSpec spec;
+    spec.path = at;
+    ObjectReader i(decoder, &item, at);
+    spec.key = i.required_string("key");
+    spec.params = decode_value_map(decoder, i.get("params"), i.path_of("params"));
+    i.finish();
+    instance.items.push_back(std::move(spec));
+  });
+  in.finish();
+  return instance;
+}
+
+JsonValue encode_instance(const InstanceSpec& instance, bool all) {
+  ObjectWriter out(all);
+  out.put("id", JsonValue::string(instance.id));
+  out.put("subgraph", JsonValue::string(instance.subgraph));
+  out.put("version", JsonValue::unsigned_integer(instance.version));
+  out.put_if("params", encode_value_map(instance.params), !instance.params.empty());
+  if (instance.templated) {
+    JsonValue items = JsonValue::array();
+    for (const ItemSpec& item : instance.items) {
+      ObjectWriter i(all);
+      i.put("key", JsonValue::string(item.key));
+      i.put_if("params", encode_value_map(item.params), !item.params.empty());
+      items.push_back(i.take());
+    }
+    out.put("items", std::move(items));
+  }
+  return out.take();
+}
+
 }  // namespace
 
 bool decode_header(Decoder& decoder, ObjectReader& in, DocumentKind& kind) {
@@ -517,25 +771,43 @@ void decode_graph(Decoder& decoder, const JsonValue& document, const std::string
   expect_kind(decoder, in, DocumentKind::Graph);
   out.name = in.required_string("name");
   out.matcher_budget = decode_budget(decoder, in.get("matcherBudget"), in.path_of("matcherBudget"));
-  for_each_item(in, "nodes", [&](const JsonValue& item, const std::string& at) {
-    out.nodes.push_back(decode_node(decoder, item, at, registry));
+  decode_graph_body(in, registry, true, out);
+  for_each_item(in, "subgraphs", [&](const JsonValue& item, const std::string& at) {
+    SubgraphSpec subgraph;
+    decode_subgraph(decoder, item, at, registry, subgraph);
+    if (decoder.ok() && subgraph.version == 0) {
+      decoder.fail(member_path(at, "version"), "a subgraph defined in a graph needs a version");
+    }
+    out.subgraphs.push_back(std::move(subgraph));
   });
-  for_each_item(in, "edges", [&](const JsonValue& item, const std::string& at) {
-    EdgeSpec edge;
-    edge.path = at;
-    ObjectReader e(decoder, &item, at);
-    std::tie(edge.from.node, edge.from.port) = decode_port(e, "from");
-    std::tie(edge.to.node, edge.to.port) = decode_port(e, "to");
-    edge.options = decode_optional_edge_options(e);
-    e.finish();
-    out.edges.push_back(std::move(edge));
+  for_each_item(in, "instances", [&](const JsonValue& item, const std::string& at) {
+    out.instances.push_back(decode_instance(decoder, item, at));
   });
-  for_each_item(in, "inputs", [&](const JsonValue& item, const std::string& at) {
-    out.inputs.push_back(decode_port_binding(decoder, item, at, "to"));
+  in.finish();
+}
+
+void decode_subgraph(Decoder& decoder, const JsonValue& document, const std::string& path,
+                     const NodeRegistry* registry, SubgraphSpec& out) {
+  out.path = path;
+  out.graph.path = path;
+  ObjectReader in(decoder, &document, path);
+  expect_kind(decoder, in, DocumentKind::Subgraph);
+  out.name = in.required_string("name");
+  out.graph.name = out.name;
+  if (in.get("version") != nullptr) {
+    out.version = in.uint64("version", 0);
+    if (decoder.ok() && out.version == 0) {
+      decoder.fail(in.path_of("version"), "a subgraph version is at least 1");
+    }
+  }
+  decode_graph_body(in, registry, false, out.graph);
+  for_each_item(in, "params", [&](const JsonValue& item, const std::string& at) {
+    out.params.push_back(decode_subgraph_param(decoder, item, at));
   });
-  for_each_item(in, "outputs", [&](const JsonValue& item, const std::string& at) {
-    out.outputs.push_back(decode_port_binding(decoder, item, at, "from"));
+  for_each_item(in, "operations", [&](const JsonValue& item, const std::string& at) {
+    out.operations.push_back(decode_subgraph_operation(decoder, item, at));
   });
+  decode_resources(decoder, in.get("resources"), in.path_of("resources"), out);
   in.finish();
 }
 
@@ -545,37 +817,52 @@ JsonValue encode_graph(const GraphSpec& graph, bool all, Decoder& errors) {
   if (all || graph.matcher_budget.max_packets != 0 || graph.matcher_budget.max_bytes != 0) {
     out.set("matcherBudget", encode_budget(graph.matcher_budget, all));
   }
-  JsonValue nodes = JsonValue::array();
-  for (const NodeSpec& node : graph.nodes) {
-    nodes.push_back(encode_node(node, all, errors));
-  }
-  out.set("nodes", std::move(nodes));
-  if (all || !graph.edges.empty()) {
-    JsonValue edges = JsonValue::array();
-    for (const EdgeSpec& edge : graph.edges) {
-      ObjectWriter e(all);
-      e.put("from", JsonValue::string(port_text(edge.from.node, edge.from.port)));
-      e.put("to", JsonValue::string(port_text(edge.to.node, edge.to.port)));
-      if (edge.options.has_value()) {
-        e.put("options",
-              encode_edge_options(*edge.options, all, errors, member_path(edge.path, "options")));
-      }
-      edges.push_back(e.take());
+  encode_graph_body(graph, all, errors, out);
+  if (!graph.subgraphs.empty()) {
+    JsonValue subgraphs = JsonValue::array();
+    for (const SubgraphSpec& subgraph : graph.subgraphs) {
+      subgraphs.push_back(encode_subgraph(subgraph, all, errors));
     }
-    out.set("edges", std::move(edges));
+    out.set("subgraphs", std::move(subgraphs));
   }
-  const auto bindings = [&](const std::vector<PortBindingSpec>& list, std::string_view port_key) {
-    JsonValue array = JsonValue::array();
-    for (const PortBindingSpec& binding : list) {
-      array.push_back(encode_port_binding(binding, port_key, all, errors));
+  if (!graph.instances.empty()) {
+    JsonValue instances = JsonValue::array();
+    for (const InstanceSpec& instance : graph.instances) {
+      instances.push_back(encode_instance(instance, all));
     }
-    return array;
-  };
-  if (all || !graph.inputs.empty()) {
-    out.set("inputs", bindings(graph.inputs, "to"));
+    out.set("instances", std::move(instances));
   }
-  if (all || !graph.outputs.empty()) {
-    out.set("outputs", bindings(graph.outputs, "from"));
+  return out;
+}
+
+JsonValue encode_subgraph(const SubgraphSpec& subgraph, bool all, Decoder& errors) {
+  JsonValue out = header(DocumentKind::Subgraph);
+  out.set("name", JsonValue::string(subgraph.name));
+  if (subgraph.version != 0) {
+    out.set("version", JsonValue::unsigned_integer(subgraph.version));
+  }
+  encode_graph_body(subgraph.graph, all, errors, out);
+  if (all || !subgraph.params.empty()) {
+    JsonValue params = JsonValue::array();
+    for (const SubgraphParamSpec& param : subgraph.params) {
+      params.push_back(encode_subgraph_param(param, all));
+    }
+    out.set("params", std::move(params));
+  }
+  if (all || !subgraph.operations.empty()) {
+    JsonValue operations = JsonValue::array();
+    for (const SubgraphOperationSpec& operation : subgraph.operations) {
+      ObjectWriter o(all);
+      o.put("name", JsonValue::string(operation.name));
+      o.put("node", JsonValue::string(operation.node));
+      o.put("operation", JsonValue::string(operation.operation));
+      operations.push_back(o.take());
+    }
+    out.set("operations", std::move(operations));
+  }
+  JsonValue resources = encode_resources(subgraph, all);
+  if (resources.size() > 0) {
+    out.set("resources", std::move(resources));
   }
   return out;
 }
@@ -804,7 +1091,7 @@ std::string port_text(const std::string& node, const std::string& port) {
   return node + "." + port;
 }
 
-GraphBuilder make_builder(const GraphSpec& graph, const NodeRegistry& registry) {
+GraphBuilder make_builder(const GraphBody& graph, const NodeRegistry& registry) {
   GraphBuilder builder(graph.name, registry);
   for (const NodeSpec& node : graph.nodes) {
     builder.add_node(node.id, node.type, node.options);
@@ -822,7 +1109,7 @@ GraphBuilder make_builder(const GraphSpec& graph, const NodeRegistry& registry) 
   return builder;
 }
 
-std::string issue_path(const GraphSpec& graph, const GraphIssue& issue) {
+std::string issue_path(const GraphBody& graph, const GraphIssue& issue) {
   const auto at = [&](const auto& list, std::string_view member) -> std::string {
     if (issue.index >= list.size()) {
       return graph.path;
@@ -867,7 +1154,7 @@ std::string issue_path(const GraphSpec& graph, const GraphIssue& issue) {
   return graph.path;
 }
 
-Result<GraphRevision> build_graph(const GraphSpec& graph, const NodeRegistry& registry) {
+Result<GraphRevision> build_graph(const GraphBody& graph, const NodeRegistry& registry) {
   const GraphBuilder builder = make_builder(graph, registry);
   Result<GraphRevision> revision = builder.build();
   if (revision.ok()) {
@@ -883,6 +1170,19 @@ Result<GraphRevision> build_graph(const GraphSpec& graph, const NodeRegistry& re
 
 GraphSpec spec_from_revision(const GraphRevision& graph) {
   GraphSpec spec;
+  // A graph with instances: the document it was loaded from.
+  const std::string& source = fe::detail::GraphAccess::data(graph).document;
+  if (!source.empty()) {
+    const Result<JsonValue> document = parse_json(source);
+    Decoder decoder;
+    if (document.ok()) {
+      decode_graph(decoder, *document, "$", nullptr, spec);
+    }
+    if (document.ok() && decoder.ok()) {
+      return spec;
+    }
+    spec = GraphSpec();
+  }
   spec.path = "$";
   spec.name = graph.name();
   spec.matcher_budget = graph.matcher_budget();
@@ -1024,10 +1324,12 @@ std::vector<std::pair<std::string, Status>> plan_issues(
 }
 
 Result<std::map<std::string, GraphRevision, std::less<>>> build_plan_graphs(
-    const PlanSpec& plan, const NodeRegistry& registry) {
+    PlanSpec& plan, const NodeRegistry& registry, const SubgraphResolver& resolve,
+    const JsonParseOptions& json) {
   std::map<std::string, GraphRevision, std::less<>> graphs;
-  for (const GraphEntry& entry : plan.graphs) {
-    FE_ASSIGN_OR_RETURN(GraphRevision graph, build_graph(entry.spec, registry));
+  for (GraphEntry& entry : plan.graphs) {
+    FE_ASSIGN_OR_RETURN(GraphRevision graph,
+                        build_source_graph(entry.spec, registry, resolve, json));
     if (!graphs.emplace(graph.name(), graph).second) {
       return Status(StatusCode::AlreadyExists, member_path(entry.spec.path, "name") +
                                                    ": duplicate graph name '" + graph.name() + "'");
@@ -1036,8 +1338,9 @@ Result<std::map<std::string, GraphRevision, std::less<>>> build_plan_graphs(
   return graphs;
 }
 
-Result<RunPlan> build_plan(const PlanSpec& plan, const NodeRegistry& registry) {
-  FE_ASSIGN_OR_RETURN(auto graphs, build_plan_graphs(plan, registry));
+Result<RunPlan> build_plan(PlanSpec& plan, const NodeRegistry& registry,
+                           const SubgraphResolver& resolve, const JsonParseOptions& json) {
+  FE_ASSIGN_OR_RETURN(auto graphs, build_plan_graphs(plan, registry, resolve, json));
   RunPlanBuilder builder(plan.name);
   for (const PhaseSpec& phase : plan.phases) {
     const auto graph = graphs.find(phase.graph);
@@ -1106,7 +1409,7 @@ Result<GraphRevision> load_graph(const JsonValue& document, const LoadOptions& o
   if (!decoder.ok()) {
     return decoder.status();
   }
-  return detail::build_graph(spec, registry);
+  return detail::build_source_graph(spec, registry, options.resolve_subgraph, options.json);
 }
 
 Result<RunPlan> load_run_plan(std::string_view json, const LoadOptions& options) {
@@ -1122,7 +1425,7 @@ Result<RunPlan> load_run_plan(const JsonValue& document, const LoadOptions& opti
   if (!decoder.ok()) {
     return decoder.status();
   }
-  return detail::build_plan(spec, registry);
+  return detail::build_plan(spec, registry, options.resolve_subgraph, options.json);
 }
 
 Result<DeploymentDocument> load_deployment(std::string_view json, const JsonParseOptions& options) {

@@ -90,6 +90,21 @@ void add_unique(std::vector<T>& items, T item) {
   }
 }
 
+// Every segment repeats the Membership records known when it was opened.
+void add_membership(RecordingInfo& info, RecordedMembership membership) {
+  const bool known = std::any_of(info.memberships.begin(), info.memberships.end(),
+                                 [&](const RecordedMembership& existing) {
+                                   return existing.graph == membership.graph &&
+                                          existing.graph_revision == membership.graph_revision &&
+                                          existing.plan_run_id == membership.plan_run_id &&
+                                          existing.phase == membership.phase &&
+                                          existing.membership_epoch == membership.membership_epoch;
+                                 });
+  if (!known) {
+    info.memberships.push_back(std::move(membership));
+  }
+}
+
 // Counters are cumulative: a later segment's replace an earlier one's.
 void set_statistics(RecordingInfo& info,
                     std::vector<std::pair<std::string, std::uint64_t>> statistics) {
@@ -136,12 +151,13 @@ class SegmentScanner {
  private:
   // What the info held before a summary was read (rolled back if it is damaged).
   struct Mark {
-    std::size_t graphs, plans, channels, clock_syncs, chunks;
+    std::size_t graphs, plans, channels, clock_syncs, chunks, memberships;
     std::vector<std::pair<std::string, std::uint64_t>> statistics;
   };
   Mark mark() const {
     return {info_->graphs.size(),      info_->plans.size(),  info_->channels.size(),
-            info_->clock_syncs.size(), info_->chunks.size(), info_->statistics};
+            info_->clock_syncs.size(), info_->chunks.size(), info_->memberships.size(),
+            info_->statistics};
   }
   void rollback(const Mark& mark) {
     info_->graphs.resize(mark.graphs);
@@ -149,6 +165,7 @@ class SegmentScanner {
     info_->channels.resize(mark.channels);
     info_->clock_syncs.resize(mark.clock_syncs);
     info_->chunks.resize(mark.chunks);
+    info_->memberships.resize(mark.memberships);
     info_->statistics = mark.statistics;
   }
 
@@ -269,6 +286,14 @@ class SegmentScanner {
         if (info_->channel(channel.id) == nullptr) {
           info_->channels.push_back(std::move(channel));
         }
+        return true;
+      }
+      case Op::Membership: {
+        RecordedMembership membership;
+        if (!detail::decode_membership(body, membership)) {
+          return false;
+        }
+        add_membership(*info_, std::move(membership));
         return true;
       }
       case Op::ClockSync: {

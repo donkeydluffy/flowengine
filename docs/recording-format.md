@@ -1,4 +1,4 @@
-# Recording container format 1.2
+# Recording container format 1.3
 
 Recordings written by `fe::recording::Recorder` (`include/flowengine/recording/`) and read by
 `fe::recording::RecordingReader`. The layout borrows MCAP's ideas (chunks of entries, a
@@ -21,12 +21,12 @@ All integers are little-endian. Strings are `u64 length` + bytes (UTF-8, not ter
 File header (16 bytes)   magic 89 46 45 52 45 43 0D 0A ("\x89FEREC\r\n"), u16 major, u16 minor,
                          u32 flags (bit 0 = little-endian, always set)
 Metadata record          first record of every segment
-Graph / Plan / Channel   header records known when the segment was opened
+Graph / Plan / Channel / Membership   header records known when the segment was opened
 ClockSync record
-{ Chunk | Graph | Plan | Channel }*    in write order; header records appear before the
-                                       first chunk that refers to them
+{ Chunk | Graph | Plan | Channel | Membership }*   in write order; header records appear
+                                                   before the first chunk that refers to them
 --- summary (closed segments only) ---
-Graph* Plan* Channel*    every header record of the recording so far
+Graph* Plan* Channel* Membership*   every header record of the recording so far
 ClockSync, Statistics, Index
 Footer                   u64 summary offset, magic
 ```
@@ -54,6 +54,7 @@ Every top-level record is
 | 7 | Index | u32 n, n x (u64 chunk offset in the segment, u64 stored bytes, chunk header) |
 | 8 | Statistics | u32 n, n x (key string, u64 value): recorder counters at segment close |
 | 9 | Footer | u64 summary offset, magic (8 bytes); always the last 32 bytes of a closed segment |
+| 10 | Membership (1.3) | graph, u64 graph revision, u64 plan run id, u8 phase (0xFF none), u64 Membership Epoch, i64 record time when the recorder first saw the instance |
 
 Readers skip records with an unknown op.
 
@@ -76,7 +77,7 @@ unless `RecorderOptions::clock` is set); it does not decrease within a channel.
 | 2 | Timeline | u8 log, event: u64 engine sequence, u8 kind, u8 severity, i64 time, i64 wall time, u64 run id, u64 plan run id, u8 phase, graph, node, domain, u64 config epoch, u8 has packet, u64 packet id, u64 packet sequence, u64 trace id high, low, component, message, u8 error code, error message, u8 run state, u8 run mode, u64 dropped, then u32 n x (key, value) details |
 | 3 | Loss | u32 channel (0 = several / timeline), u64 count, u8 reason (0 queue full, 1 stopped, 2 disk full, 3 event gap) |
 | 4 | Trigger | reason, i64 window from, i64 window to |
-| 5 | Artifact | artifact metadata (id, name, type, schema version, run, phase, attempt, producer, storage, uri, size, checksum, config epoch, optional freeze point) |
+| 5 | Artifact | artifact metadata (id, name, type, schema version, run, phase, attempt, producer, storage, uri, size, checksum, config epoch, optional freeze point: run, barrier id and name, graph, revision, config epoch, snapshot location, participants, then (1.3) u64 Membership Epoch) |
 | 6 | LevelChange | u8 new packet level cap, reason |
 | 7 | Debug (1.1) | u64 engine sequence, i64 event time, i64 wall time, u8 action, u64 run id, u64 plan run id, u8 phase (0xFF none), graph, node, edge, u64 stop, u64 breakpoint, u8 stop point, u8 step (0xFF none), u8 has packet, u64 packet id, u64 packet sequence, message |
 | 8 | Intervention (1.2) | the Debug body, with action 7 Injected, 8 Replaced, 9 Dropped or 10 Duplicated |
@@ -109,7 +110,11 @@ windows, overflow and disk-full policies, capacity, bandwidth, codecs) and
 implementation versions and port schemas; Plan records the Run Plan revisions; ClockSync
 records map record times to wall time (one per segment open, close and at most once a second
 between chunks); the Config Epoch timeline is the `ConfigCommitted` timeline entries, which
-are always recorded. Membership Epochs (not modelled yet) appear in each packet header.
+are always recorded. Membership Epochs (1.3) are Membership records, one per graph instance
+(graph revision, Run and phase) whose edges were offered to the recorder (a graph without edges
+has none), and appear in each packet header the instance's nodes stamped and in the freeze
+point of artifacts a Finalize freeze exported. A 1.3 Artifact body is the 1.2 body plus the
+trailing epoch, which 1.2 readers skip; readers of 1.3 read 0 when it is absent.
 Debug-tainted runs are marked by Debug entries (1.1, above), packet interventions by
 Intervention entries (1.2).
 
@@ -132,6 +137,7 @@ trailing fields, which older readers skip.
 | 1.0 | — |
 | 1.1 | Debug entries (type 7) |
 | 1.2 | Intervention entries (type 8) |
+| 1.3 | Membership records (op 10); Membership Epoch after an Artifact entry's freeze point |
 
 ## Repro bundles
 

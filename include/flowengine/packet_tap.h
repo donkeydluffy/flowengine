@@ -46,6 +46,8 @@ struct TapPoint {
   // Consumer node and input port ID ("output:<name>" / "in" for a graph output).
   std::string_view to_node;
   std::string_view to_port;
+  // The instance's Membership Epoch (InstanceOptions::membership_epoch).
+  std::uint64_t membership_epoch = 0;
 };
 
 // Tap-chosen identifier of a wanted edge; kNoTap declines it.

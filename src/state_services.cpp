@@ -30,7 +30,10 @@ namespace {
 
 constexpr std::uint32_t kManifestMagic = 0x4b434546;  // "FECK"
 constexpr std::uint32_t kGroupsMagic = 0x47524546;    // "FERG"
-constexpr std::uint32_t kFormatVersion = 1;
+// Manifest 2 adds the Membership Epoch after the Config Epoch; manifests 1 still read (with
+// Membership Epoch 0). Input Group records are still at 1.
+constexpr std::uint32_t kManifestVersion = 2;
+constexpr std::uint32_t kGroupsVersion = 1;
 
 Status corrupt(const std::string& what) {
   return {StatusCode::DataLoss, "corrupt checkpoint record: " + what};
@@ -315,7 +318,7 @@ Status SnapshotWriter::write(std::string_view name, const StateBlob& data,
 StateBlob encode_manifest(const Manifest& manifest) {
   ByteWriter out;
   out.put(kManifestMagic);
-  out.put(kFormatVersion);
+  out.put(kManifestVersion);
   const CheckpointInfo& info = manifest.info;
   out.put(info.id);
   out.put_text(info.name);
@@ -324,6 +327,7 @@ StateBlob encode_manifest(const Manifest& manifest) {
   out.put(info.graph_revision);
   out.put(info.run_id);
   out.put(info.config_epoch);
+  out.put(info.membership_epoch);
   out.put(info.barrier_id);
   out.put_text(info.barrier_name);
   out.put(info.completed_ns);
@@ -375,10 +379,10 @@ Result<Manifest> decode_manifest(const StateBlob& data) {
   if (!in.get(magic) || magic != kManifestMagic || !in.get(version)) {
     return corrupt("not a checkpoint manifest");
   }
-  if (version != kFormatVersion) {
+  if (version == 0 || version > kManifestVersion) {
     return failed_precondition_error("checkpoint manifest format " + std::to_string(version) +
-                                     " is not supported (expected " +
-                                     std::to_string(kFormatVersion) + ")");
+                                     " is not supported (expected 1 to " +
+                                     std::to_string(kManifestVersion) + ")");
   }
   Manifest manifest;
   CheckpointInfo& info = manifest.info;
@@ -386,9 +390,9 @@ Result<Manifest> decode_manifest(const StateBlob& data) {
   std::uint64_t count = 0;
   if (!in.get(info.id) || !in.get_text(info.name) || !in.get_text(info.location) ||
       !in.get_text(info.graph) || !in.get(info.graph_revision) || !in.get(info.run_id) ||
-      !in.get(info.config_epoch) || !in.get(info.barrier_id) || !in.get_text(info.barrier_name) ||
-      !in.get(info.completed_ns) || !in.get(info.guarantee) || !in.get(exactly_once) ||
-      !get_count(in, count)) {
+      !in.get(info.config_epoch) || (version >= 2 && !in.get(info.membership_epoch)) ||
+      !in.get(info.barrier_id) || !in.get_text(info.barrier_name) || !in.get(info.completed_ns) ||
+      !in.get(info.guarantee) || !in.get(exactly_once) || !get_count(in, count)) {
     return corrupt("manifest header");
   }
   info.exactly_once = exactly_once != 0;
@@ -429,7 +433,7 @@ Result<Manifest> read_manifest(const StateStore& store, std::string_view locatio
 StateBlob encode_groups(const std::vector<GroupSnapshot>& groups) {
   ByteWriter out;
   out.put(kGroupsMagic);
-  out.put(kFormatVersion);
+  out.put(kGroupsVersion);
   out.put(static_cast<std::uint64_t>(groups.size()));
   for (const GroupSnapshot& group : groups) {
     out.put_text(group.group);
@@ -470,7 +474,7 @@ Result<std::vector<GroupSnapshot>> decode_groups(const StateBlob& data, const Bu
   std::uint32_t magic = 0;
   std::uint32_t version = 0;
   std::uint64_t count = 0;
-  if (!in.get(magic) || magic != kGroupsMagic || !in.get(version) || version != kFormatVersion ||
+  if (!in.get(magic) || magic != kGroupsMagic || !in.get(version) || version != kGroupsVersion ||
       !get_count(in, count)) {
     return corrupt("not an Input Group record");
   }

@@ -415,7 +415,8 @@ inline std::vector<fe::ArtifactInfo> run_artifacts(fe::Engine& engine, std::uint
 inline bool same_point(const fe::FreezePoint& a, const fe::FreezePoint& b) {
   if (a.run_id != b.run_id || a.barrier_id != b.barrier_id || a.graph != b.graph ||
       a.graph_revision != b.graph_revision || a.config_epoch != b.config_epoch ||
-      a.participants != b.participants || a.sources.size() != b.sources.size()) {
+      a.membership_epoch != b.membership_epoch || a.participants != b.participants ||
+      a.sources.size() != b.sources.size()) {
     return false;
   }
   for (std::size_t i = 0; i < a.sources.size(); ++i) {

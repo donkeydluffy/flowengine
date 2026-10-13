@@ -275,12 +275,30 @@ std::uint64_t InstanceCore::emit_epoch_locked(const ActivationState& state) cons
   return state.config->epoch;
 }
 
+void InstanceCore::stamp_owned_locked(const ActivationState& state, Packet& packet) {
+  // Packets entering through a graph input belong to this instance's configuration and
+  // membership.
+  const bool input = nodes_[state.node]->role == NodeRole::GraphInput;
+  if (packet.header().config_epoch == 0 || input) {
+    packet.header().config_epoch = emit_epoch_locked(state);
+  }
+  if (packet.header().membership_epoch == 0 || input) {
+    packet.header().membership_epoch = membership_epoch_;
+  }
+}
+
 PacketRef InstanceCore::stamp_locked(const ActivationState& state, const PacketRef& packet) {
-  if (packet->header().config_epoch != 0 || is_control(*packet)) {
-    return packet;  // forwarded data keeps the epoch it was created with
+  const PacketHeader& header = packet->header();
+  if ((header.config_epoch != 0 && header.membership_epoch != 0) || is_control(*packet)) {
+    return packet;  // forwarded data keeps the epochs it was created with
   }
   auto stamped = std::make_shared<Packet>(*packet);  // header copy; payloads are shared
-  stamped->header().config_epoch = emit_epoch_locked(state);
+  if (header.config_epoch == 0) {
+    stamped->header().config_epoch = emit_epoch_locked(state);
+  }
+  if (header.membership_epoch == 0) {
+    stamped->header().membership_epoch = membership_epoch_;
+  }
   return stamped;
 }
 

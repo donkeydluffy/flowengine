@@ -80,7 +80,8 @@ TEST_CASE("finalize: three stateful nodes freeze on one barrier and Finalize fus
     INFO(result.status.to_string());
     REQUIRE(result.outcome == fe::RunOutcome::Succeeded);
 
-    // One freeze point: same barrier, graph revision, Config Epoch and Source Range.
+    // One freeze point: same barrier, graph revision, Config Epoch, Membership Epoch and
+    // Source Range.
     const fe::PhaseResult* main = result.phase(fe::PhaseKind::Main);
     REQUIRE(main->freeze.has_value());
     const fe::FreezePoint& point = *main->freeze;
@@ -88,6 +89,7 @@ TEST_CASE("finalize: three stateful nodes freeze on one barrier and Finalize fus
     CHECK(point.barrier_id > 0);
     CHECK(point.graph == "scan");
     CHECK(point.graph_revision == plan.phase(fe::PhaseKind::Main)->graph.revision());
+    CHECK(point.membership_epoch == 1);
     CHECK(point.participants == participant_ids());  // "tap" is stateless
     REQUIRE(point.sources.size() == 1);
     CHECK(point.sources[0].node == "frames");
@@ -120,6 +122,7 @@ TEST_CASE("finalize: three stateful nodes freeze on one barrier and Finalize fus
     CHECK(snapshot->barrier_id == point.barrier_id);
     CHECK(snapshot->graph_revision == point.graph_revision);
     CHECK(snapshot->config_epoch == point.config_epoch);
+    CHECK(snapshot->membership_epoch == point.membership_epoch);
     REQUIRE(snapshot->sources.size() == 1);
     CHECK(snapshot->sources[0].position.range_end == f.script->frames);
     for (const fe::NodeCheckpoint& node : snapshot->nodes) {

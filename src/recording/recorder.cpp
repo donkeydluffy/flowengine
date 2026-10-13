@@ -73,7 +73,14 @@ enum class ItemType : std::uint8_t {
   Graph,
   Plan,
   Channel,
+  Membership,
 };
+
+// Header records: written between chunks and repeated in every segment.
+bool is_header(ItemType type) noexcept {
+  return type == ItemType::Graph || type == ItemType::Plan || type == ItemType::Channel ||
+         type == ItemType::Membership;
+}
 
 // A queued (or ring) record. Packet records hold what their level needs: a header copy
 // (HeaderOnly), plus a metadata copy (HeaderMetadata), or the shared packet (FullPayload).
@@ -102,6 +109,7 @@ struct Item {
   std::shared_ptr<const RecordedGraph> graph;
   std::shared_ptr<const RecordedPlan> plan;
   std::shared_ptr<const RecordedChannel> channel_info;
+  std::shared_ptr<const RecordedMembership> membership;
 };
 
 struct ChannelState {
@@ -324,6 +332,8 @@ class RecorderCore final : public PacketTap, public LogSink {
   bool enqueue_locked(Item item, std::vector<Notice>& notices);
   // Queues a record outside the bounds (metadata and markers).
   void enqueue_exempt_locked(Item item);
+  // Records the Membership Epoch of the instance offering `site`, once per instance.
+  void note_membership_locked(const TapPoint& site);
   void note_loss_locked(std::uint32_t channel, std::uint64_t count, LossReason reason,
                         std::int64_t now, std::vector<Notice>& notices);
   void update_cap_locked(std::vector<Notice>& notices);
@@ -380,6 +390,9 @@ class RecorderCore final : public PacketTap, public LogSink {
   std::vector<std::vector<std::uint32_t>> sites_;
   std::map<std::vector<std::uint32_t>, TapToken> site_keys_;
   std::set<std::pair<std::string, std::uint64_t>> graphs_;
+  // Graph instances whose Membership Epoch was recorded: graph, revision, Run, phase (0xFF
+  // none) and epoch.
+  std::set<std::tuple<std::string, std::uint64_t, std::uint64_t, int, std::uint64_t>> memberships_;
   std::deque<Item> queue_;
   std::size_t queue_bytes_ = 0;
   std::size_t queue_packets_ = 0;
@@ -544,6 +557,27 @@ std::uint32_t RecorderCore::channel_for_locked(std::uint32_t point, const TapPoi
   return static_cast<std::uint32_t>(channels_.size());
 }
 
+void RecorderCore::note_membership_locked(const TapPoint& site) {
+  const int phase = site.phase.has_value() ? static_cast<int>(*site.phase) : 0xFF;
+  if (!memberships_
+           .emplace(site.graph->name(), site.graph->revision(), site.plan_run_id, phase,
+                    site.membership_epoch)
+           .second) {
+    return;
+  }
+  auto membership = std::make_shared<RecordedMembership>();
+  membership->graph = site.graph->name();
+  membership->graph_revision = site.graph->revision();
+  membership->plan_run_id = site.plan_run_id;
+  membership->phase = site.phase;
+  membership->membership_epoch = site.membership_epoch;
+  membership->time_ns = options_.clock();
+  Item item;
+  item.type = ItemType::Membership;
+  item.membership = std::move(membership);
+  enqueue_exempt_locked(std::move(item));
+}
+
 TapToken RecorderCore::wants(const TapPoint& point) {
   if (point.graph == nullptr) {
     return kNoTap;
@@ -552,6 +586,7 @@ TapToken RecorderCore::wants(const TapPoint& point) {
   if (state_ != RecorderState::Recording) {
     return kNoTap;
   }
+  note_membership_locked(point);
   std::vector<std::uint32_t> channels;
   for (std::size_t i = 0; i < policy_.points.size(); ++i) {
     if (packet_point_matches(policy_.points[i], point)) {
@@ -1231,7 +1266,8 @@ Status RecorderCore::process(const Item& item, WriteFailure& failure) {
   switch (item.type) {
     case ItemType::Graph:
     case ItemType::Plan:
-    case ItemType::Channel: {
+    case ItemType::Channel:
+    case ItemType::Membership: {
       // Header records go between chunks. They are kept even when the chunk was dropped
       // (Degrade), so later segments and summaries still describe every channel.
       Status flushed = writer_->flush_chunk(failure);
@@ -1243,6 +1279,8 @@ Status RecorderCore::process(const Item& item, WriteFailure& failure) {
         status = writer_->add_graph(*item.graph);
       } else if (item.type == ItemType::Plan) {
         status = writer_->add_plan(*item.plan);
+      } else if (item.type == ItemType::Membership) {
+        status = writer_->add_membership(*item.membership);
       } else {
         status = writer_->add_channel(*item.channel_info);
       }
@@ -1308,8 +1346,7 @@ RecorderCore::Lost RecorderCore::at_risk(const Item* item) const {
   lost.packets = writer_->chunk_packets();
   lost.entries = writer_->chunk_entries();
   lost.first = writer_->chunk_first_sequence();
-  if (item != nullptr && item->type != ItemType::Graph && item->type != ItemType::Plan &&
-      item->type != ItemType::Channel) {
+  if (item != nullptr && !is_header(item->type)) {
     lost.first = lost.entries == 0 ? item->sequence : lost.first;
     lost.packets += item->type == ItemType::Packet ? 1 : 0;
     ++lost.entries;

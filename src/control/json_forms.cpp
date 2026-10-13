@@ -259,6 +259,7 @@ JsonValue progress_json(const RunProgress& progress) {
   out.set("nodes", u64(progress.nodes));
   out.set("fraction", JsonValue::number(progress.fraction));
   out.set("configEpoch", u64(progress.config_epoch));
+  out.set("membershipEpoch", u64(progress.membership_epoch));
   out.set("debugTainted", JsonValue::boolean(progress.debug_tainted));
   out.set("debugStops", u64(progress.debug_stops));
   return out;

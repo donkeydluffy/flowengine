@@ -256,6 +256,7 @@ Status InstanceCore::write_checkpoint(CheckpointBuild& build, const BarrierInfo&
   info.graph_revision = graph_.revision();
   info.run_id = services_ != nullptr ? services_->run_id() : build.run_id;
   info.config_epoch = build.config_epoch;
+  info.membership_epoch = membership_epoch_;
   info.barrier_id = build.barrier;
   info.barrier_name = build.name;
   info.sources = barrier.sources;
@@ -386,6 +387,7 @@ Status InstanceCore::begin_freeze_locked(FreezeBuild& pending) {
   point.graph = graph_.name();
   point.graph_revision = graph_.revision();
   point.config_epoch = config_epoch_;
+  point.membership_epoch = membership_epoch_;
   for (const std::size_t n : order_) {
     const NodeRuntime& node = *nodes_[n];
     if (node.role != NodeRole::User || !snapshots_state(node.descriptor.state)) {

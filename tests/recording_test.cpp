@@ -495,6 +495,15 @@ TEST_CASE("timeline, config epoch timeline, artifact manifests and phase points 
   REQUIRE(main_graph->nodes[0].outputs.size() == 1);
   CHECK(main_graph->nodes[0].outputs[0].data_type == "test.frame");
   CHECK(main_graph->edges.size() == 1);
+  // The Membership Epoch of the Main phase's instance (format 1.3).
+  const auto main_membership =
+      std::find_if(info.memberships.begin(), info.memberships.end(),
+                   [](const rec::RecordedMembership& m) { return m.graph == "main"; });
+  REQUIRE(main_membership != info.memberships.end());
+  CHECK(main_membership->graph_revision == main_graph->revision);
+  CHECK(main_membership->phase == fe::PhaseKind::Main);
+  CHECK(main_membership->plan_run_id != 0);
+  CHECK(main_membership->membership_epoch == 1);
   CHECK(!info.clock_syncs.empty());
   REQUIRE(info.segments.size() == 1);
   CHECK(info.segments[0].complete);

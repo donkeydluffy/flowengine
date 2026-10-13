@@ -605,6 +605,10 @@ std::uint64_t GraphInstance::config_epoch() const {
   return core_->config_epoch();
 }
 
+std::uint64_t GraphInstance::membership_epoch() const {
+  return core_->membership_epoch();
+}
+
 Result<ConfigCommit> GraphInstance::commit_config(const ConfigTransaction& transaction) {
   return core_->commit_config(transaction);
 }

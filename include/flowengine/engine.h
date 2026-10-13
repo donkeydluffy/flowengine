@@ -145,6 +145,13 @@ struct InstanceOptions {
   // instance's first run, and the Config Epoch and runtime config values continue from it.
   // Empty = fresh state.
   std::string restore_from;
+  // Membership Epoch of the instance (PRD §6: the version of the device / partition members a
+  // graph was expanded for, FR-GRAPH-008/009). Assigned when the instance is created and fixed
+  // for its lifetime: a membership change instantiates a new instance. 0 = the restored
+  // checkpoint's (restore_from), else 1. It stamps every packet the instance's nodes emit, and
+  // is written into checkpoints, Finalize FreezePoints and recordings (FR-REC-006,
+  // FR-FINAL-001).
+  std::uint64_t membership_epoch = 0;
 };
 
 // What this platform's engines support (PRD §12.5, §21). Restrict on Android is best effort:
@@ -449,6 +456,8 @@ struct RunProgress {
   // The run is debug-tainted (RunStats::debug_tainted), and the nodes debug stops hold now.
   bool debug_tainted = false;
   std::size_t debug_stops = 0;
+  // The instance's Membership Epoch (InstanceOptions::membership_epoch).
+  std::uint64_t membership_epoch = 0;
 };
 
 // Called with every packet reaching a graph output, from an engine worker (calls for one
@@ -565,6 +574,8 @@ struct CheckpointInfo {
   // FR-STATE-012).
   RecoveryCapability guarantee = RecoveryCapability::None;
   bool exactly_once = false;
+  // The instance's Membership Epoch (0 in checkpoints written before it was recorded).
+  std::uint64_t membership_epoch = 0;
 };
 
 struct CheckpointRequest {
@@ -677,6 +688,9 @@ class GraphInstance {
 
   // The current Config Epoch (last committed transaction).
   std::uint64_t config_epoch() const;
+  // The Membership Epoch assigned when the instance was created (InstanceOptions::
+  // membership_epoch); it never changes.
+  std::uint64_t membership_epoch() const;
   // Validates, prepares and commits a runtime config transaction (see flowengine/config.h).
   // EpochConflict for a stale expected epoch, NotFound for an unknown node or parameter,
   // InvalidArgument / OutOfRange for bad values or boundary options,

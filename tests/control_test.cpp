@@ -438,6 +438,98 @@ TEST_CASE("The repository keeps drafts and revisions across restarts") {
   CHECK(result->outcome == fe::RunOutcome::Succeeded);
 }
 
+TEST_CASE("Subgraphs are versioned in the repository; published graphs inline the ones they use") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  auto plane = fe_test::make_control(fe_test::control_options(registry));
+  const std::string subgraph = R"({"schemaVersion": 1, "kind": "flowengine.subgraph",
+    "name": "camsrc",
+    "nodes": [{"id": "src", "type": "c.source"}, {"id": "sink", "type": "c.sink"}],
+    "edges": [{"from": "src.out", "to": "sink.in"}],
+    "params": [{"name": "gain", "targets": ["src.gain"], "default": 2}],
+    "operations": [{"name": "reset", "node": "src", "operation": "reset"}]})";
+  // The repository numbers versions: a draft that sets one is refused.
+  std::string versioned = subgraph;
+  versioned.replace(versioned.find(R"("name": "camsrc",)"), 17,
+                    R"("name": "camsrc", "version": 1,)");
+  REQUIRE(plane->put_draft(kAdmin, DocumentKind::Subgraph, "camsrc", versioned).ok());
+  CHECK(plane->publish(kAdmin, DocumentKind::Subgraph, "camsrc").status().code() ==
+        fe::StatusCode::InvalidArgument);
+  REQUIRE(plane->put_draft(kAdmin, DocumentKind::Subgraph, "camsrc", subgraph).ok());
+  CHECK(*plane->publish(kAdmin, DocumentKind::Subgraph, "camsrc") == 1);
+  CHECK(call(*plane, kAdmin, "documents.validate", R"({"kind": "subgraph", "name": "camsrc"})")
+            .find("ok")
+            ->as_bool());
+
+  const auto rig = [](const std::string& items, std::uint64_t version) {
+    return R"({"schemaVersion": 1, "kind": "flowengine.graph", "name": "rig", "nodes": [],
+      "instances": [{"id": "cams", "subgraph": "camsrc", "version": )" +
+           std::to_string(version) + R"(, "items": [)" + items + "]}]}";
+  };
+  REQUIRE(plane->put_draft(kAdmin, DocumentKind::Graph, "rig", rig(R"({"key": "dev0"})", 1)).ok());
+  CHECK(*plane->publish(kAdmin, DocumentKind::Graph, "rig") == 1);
+  const fe::Result<std::string> stored = plane->get_document(kAdmin, DocumentKind::Graph, "rig");
+  REQUIRE(stored.ok());
+  CHECK(stored->find(R"("subgraphs")") != std::string::npos);  // pinned: inlined
+  CHECK(stored->find(R"("instances")") != std::string::npos);
+  REQUIRE(plane
+              ->put_draft(kAdmin, DocumentKind::Graph, "rig",
+                          rig(R"({"key": "dev0"}, {"key": "dev1", "params": {"gain": 3}})", 1))
+              .ok());
+  CHECK(*plane->publish(kAdmin, DocumentKind::Graph, "rig") == 2);
+  // The diff of the expansion results: the added device is one instance entry.
+  const JsonValue diff = call(*plane, kAdmin, "documents.diff",
+                              R"({"kind": "graph", "name": "rig", "from": 1, "to": 2})");
+  INFO(fe::text::write_json(diff));
+  REQUIRE(diff.find("entries")->size() == 1);
+  const JsonValue& entry = diff.find("entries")->items()[0];
+  CHECK(entry.find("category")->as_string() == "instance");
+  CHECK(entry.find("path")->as_string() == "instances[cams[dev1]]");
+  // The compile report shows where each flat node came from.
+  const JsonValue report = call(*plane, kAdmin, "documents.report",
+                                R"({"kind": "graph", "name": "rig", "revision": 2})");
+  const JsonValue& instances = *report.find("graphs")->items()[0].find("instances");
+  REQUIRE(instances.size() == 2);
+  CHECK(instances.items()[1].find("operations")->find("reset")->as_string() ==
+        "cams__dev1__src.reset");
+  // A version that would select the subgraph's draft is not a version.
+  REQUIRE(plane
+              ->put_draft(kAdmin, DocumentKind::Graph, "rig",
+                          rig(R"({"key": "dev0"})", fe::control::kDraft))
+              .ok());
+  CHECK(plane->publish(kAdmin, DocumentKind::Graph, "rig").status().code() ==
+        fe::StatusCode::NotFound);
+  // An unknown version fails with the instance's path.
+  REQUIRE(plane->put_draft(kAdmin, DocumentKind::Graph, "rig", rig(R"({"key": "dev0"})", 9)).ok());
+  const fe::Result<std::uint64_t> unknown = plane->publish(kAdmin, DocumentKind::Graph, "rig");
+  CHECK(unknown.status().code() == fe::StatusCode::NotFound);
+  CHECK(unknown.status().message().rfind("$.instances[0].subgraph", 0) == 0);
+
+  // A new subgraph version does not change published graphs: revision 1 deploys the version
+  // it was published with, flat, at Membership Epoch 1.
+  std::string changed = subgraph;
+  changed.replace(changed.find(R"("default": 2)"), 12, R"("default": 5)");
+  REQUIRE(plane->put_draft(kAdmin, DocumentKind::Subgraph, "camsrc", changed).ok());
+  CHECK(*plane->publish(kAdmin, DocumentKind::Subgraph, "camsrc") == 2);
+  const std::uint64_t id =
+      id_of(call(*plane, kAdmin, "deployments.create", R"({"graph": "rig", "revision": 2})"));
+  const std::string target = R"({"id": )" + std::to_string(id);
+  const JsonValue info = call(*plane, kAdmin, "deployments.get", target + "}");
+  CHECK(info.find("progress")->find("membershipEpoch")->as_uint() == 1);
+  const JsonValue provenance =
+      call(*plane, kAdmin, "deployments.provenance", target + R"(, "node": "cams__dev1__src"})");
+  // The item's value, in the Graph layer of the flat node.
+  const JsonValue& gain = provenance.items()[0];
+  CHECK(gain.find("param")->as_string() == "gain");
+  CHECK(gain.find("graphValue")->as_double() == 3.0);
+  call(*plane, kAdmin, "deployments.delete", target + "}");
+  const auto listed = plane->list_documents(kAdmin);
+  REQUIRE(listed.ok());
+  CHECK(std::any_of(listed->begin(), listed->end(), [](const fe::control::DocumentInfo& d) {
+    return d.kind == DocumentKind::Subgraph && d.name == "camsrc" && d.current == 2;
+  }));
+}
+
 TEST_CASE("Deployments run, pause, drain and stop; runs report their outcome") {
   fe::NodeRegistry registry;
   fe_test::register_control_types(registry);

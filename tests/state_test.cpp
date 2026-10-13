@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -324,11 +325,12 @@ fe::RunOptions batch() {
 // Runs the graph until about a third of the data reached the sink, takes a checkpoint
 // (after a config transaction, so the epoch is 2), then aborts the run.
 fe::CheckpointInfo interrupted_run(fe::Engine& engine, const fe::GraphRevision& graph,
-                                   const std::shared_ptr<fe::StateStore>& store,
-                                   StateProbe& probe) {
+                                   const std::shared_ptr<fe::StateStore>& store, StateProbe& probe,
+                                   std::uint64_t membership_epoch = 0) {
   fe::InstanceOptions options;
   options.state_store = store;
   options.project = "acme";
+  options.membership_epoch = membership_epoch;
   auto created = engine.instantiate(graph, options);
   REQUIRE(created.ok());
   std::unique_ptr<fe::GraphInstance> instance = std::move(created).value();
@@ -450,6 +452,7 @@ TEST_CASE(
     CHECK(info.graph == "restore");
     CHECK(info.graph_revision == graph.revision());
     CHECK(info.config_epoch == 2);
+    CHECK(info.membership_epoch == 1);
     CHECK(info.barrier_id != 0);
     CHECK(info.barrier_name == "mid-run");
     CHECK(info.run_id != 0);
@@ -476,6 +479,7 @@ TEST_CASE(
     const auto read = fe::read_checkpoint(*store, info.location);
     REQUIRE(read.ok());
     CHECK(read->barrier_id == info.barrier_id);
+    CHECK(read->membership_epoch == 1);
     CHECK(read->sources.size() == 2);
     // Records live in the namespace of their node.
     const auto keys = store->list(info.location.substr(0, info.location.find("/fe.checkpoints")));
@@ -527,6 +531,78 @@ TEST_CASE(
   options.state_store = fe::make_memory_state_store();
   options.restore_from = "acme/nothing/here";
   CHECK(engine->instantiate(graph, options).status().code() == fe::StatusCode::NotFound);
+}
+
+TEST_CASE("The Membership Epoch is assigned at instantiation and kept by checkpoints") {
+  StateProbe probe;
+  fe::NodeRegistry registry;
+  register_state_types(registry, probe);
+  const fe::GraphRevision graph = restore_graph(registry);
+  const std::shared_ptr<fe::StateStore> store = fe::make_memory_state_store();
+  fe::CheckpointInfo info;
+  {
+    auto engine = fe_test::make_engine();
+    info = interrupted_run(*engine, graph, store, probe, 4);
+  }
+  CHECK(info.membership_epoch == 4);
+  const auto read = fe::read_checkpoint(*store, info.location);
+  REQUIRE(read.ok());
+  CHECK(read->membership_epoch == 4);
+
+  auto engine = fe_test::make_engine();
+  // A fresh instance is at 1, or at the epoch it is given.
+  CHECK(fe_test::instantiate(*engine, graph)->membership_epoch() == 1);
+  fe::InstanceOptions options;
+  options.membership_epoch = 7;
+  auto given = engine->instantiate(graph, options);
+  REQUIRE(given.ok());
+  CHECK((*given)->membership_epoch() == 7);
+  CHECK((*given)->progress().membership_epoch == 7);
+  // A restore continues the checkpoint's epoch unless it is given a new one (a membership
+  // change).
+  options.state_store = store;
+  options.project = "acme";
+  options.restore_from = info.location;
+  options.membership_epoch = 0;
+  auto restored = engine->instantiate(graph, options);
+  REQUIRE(restored.ok());
+  CHECK((*restored)->membership_epoch() == 4);
+  restored->reset();
+  options.membership_epoch = 5;
+  auto changed = engine->instantiate(graph, options);
+  REQUIRE(changed.ok());
+  CHECK((*changed)->membership_epoch() == 5);
+  changed->reset();
+
+  // A manifest written before Membership Epochs (format 1: no epoch after the Config Epoch)
+  // still reads, as epoch 0, and restores at epoch 1.
+  fe::StateBlob manifest = store->read(info.location + "/manifest").value();
+  const auto text_bytes = [&manifest](std::size_t at) {
+    std::uint64_t size = 0;
+    std::memcpy(&size, manifest.data() + at, sizeof size);
+    return sizeof size + static_cast<std::size_t>(size);
+  };
+  std::size_t at = 4 + 4 + 8;  // magic, version, id
+  at += text_bytes(at);        // name
+  at += text_bytes(at);        // location
+  at += text_bytes(at);        // graph
+  at += 8 + 8 + 8;             // graph revision, run id, Config Epoch
+  manifest.erase(manifest.begin() + static_cast<std::ptrdiff_t>(at),
+                 manifest.begin() + static_cast<std::ptrdiff_t>(at + 8));
+  const std::uint32_t version = 1;
+  std::memcpy(manifest.data() + 4, &version, sizeof version);
+  REQUIRE(store->write(info.location + "/manifest", manifest).ok());
+  const auto old = fe::read_checkpoint(*store, info.location);
+  INFO(old.status().to_string());
+  REQUIRE(old.ok());
+  CHECK(old->membership_epoch == 0);
+  CHECK(old->config_epoch == 2);
+  CHECK(old->nodes.size() == 5);
+  options.membership_epoch = 0;
+  auto from_old = engine->instantiate(graph, options);
+  INFO(from_old.status().to_string());
+  REQUIRE(from_old.ok());
+  CHECK((*from_old)->membership_epoch() == 1);
 }
 
 TEST_CASE("A failing snapshot fails the checkpoint and leaves no records") {

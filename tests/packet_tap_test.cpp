@@ -40,7 +40,8 @@ class ListTap final : public fe::PacketTap {
     REQUIRE(point.graph != nullptr);
     points_.push_back({std::string(point.edge), std::string(point.from_node),
                        std::string(point.from_port), point.from_port_edge,
-                       std::string(point.to_node), std::string(point.to_port)});
+                       std::string(point.to_node), std::string(point.to_port),
+                       point.membership_epoch});
     if (point.edge == skip_) {
       return fe::kNoTap;
     }
@@ -56,6 +57,7 @@ class ListTap final : public fe::PacketTap {
     std::string edge, from_node, from_port;
     std::size_t from_port_edge;
     std::string to_node, to_port;
+    std::uint64_t membership_epoch;
   };
   std::vector<Point> points() const {
     const std::scoped_lock lock(mutex_);
@@ -160,4 +162,36 @@ TEST_CASE("a packet tap may decline edges") {
     CHECK(seen.edge != "pass.out->a.in");
   }
   CHECK(tap.seen().size() == 6);  // two edges x (2 packets + End-of-Stream)
+}
+
+TEST_CASE("an instance's Membership Epoch reaches its tap points and stamps its packets") {
+  fe::NodeRegistry registry;
+  const fe::GraphRevision graph = fanout_graph(registry);
+  ListTap tap;
+  fe::EngineOptions options;
+  options.hooks.packet_tap = &tap;
+  const auto engine = fe_test::make_engine(std::move(options));
+  fe::InstanceOptions instance_options;
+  instance_options.membership_epoch = 3;
+  auto instance = engine->instantiate(graph, instance_options);
+  REQUIRE(instance.ok());
+  CHECK((*instance)->membership_epoch() == 3);
+  fe::SingleShotRequest request;
+  fe::Packet stale = fe_test::seq_packet(0);
+  stale.header().membership_epoch = 9;  // a graph input belongs to this instance's epoch
+  request.inputs["in"].push_back(std::move(stale));
+  request.inputs["in"].push_back(fe_test::seq_packet(1));
+  const auto result = (*instance)->run_single_shot(std::move(request));
+  REQUIRE(result.ok());
+  for (const ListTap::Point& point : tap.points()) {
+    CHECK(point.membership_epoch == 3);
+  }
+  std::size_t data = 0;
+  for (const Seen& seen : tap.seen()) {
+    if (!fe::is_control(*seen.packet)) {
+      ++data;
+      CHECK(seen.packet->header().membership_epoch == 3);
+    }
+  }
+  CHECK(data == 6);
 }

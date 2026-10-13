@@ -157,7 +157,7 @@ is rejected, never silently downgraded.
 
 ## Documents
 
-Graphs, Run Plans, deployment profiles and run configs are JSON documents with a
+Graphs, subgraphs, Run Plans, deployment profiles and run configs are JSON documents with a
 `schemaVersion` (currently 1) and a `kind`; unknown fields are rejected with their JSON path.
 The format is described in [include/flowengine/text/documents.h](include/flowengine/text/documents.h).
 A graph:
@@ -181,6 +181,12 @@ A graph:
 }
 ```
 
+A versioned subgraph (`flowengine.subgraph`: nodes, edges, external ports, parameters,
+Operations and resource requirements) is used by a graph's `instances`; an instance with
+`items` is a device template, expanded once per item into the flat graph the engine runs, with
+node IDs `<template>__<item>__<node>` (`"cams[dev0].frames"` names one item's port,
+`"cams[*].frames"` every item's). `flowengine expand` prints the flat graph.
+
 ## CLI
 
 ```text
@@ -188,6 +194,8 @@ flowengine validate <document.json> [--profile p.json] [--run-config r.json] [--
                                     [--queue-budget bytes] [--format text|json]
 flowengine report   <graph-or-plan.json> [--profile p.json] [--run-config r.json] [--format ...]
 flowengine diff     <before.json> <after.json> [--format text|json]
+flowengine expand   <graph.json> [--format text|json]
+                    (validate, report, diff, expand and run take --subgraph <subgraph.json>)
 flowengine run      <runplan.json> [--profile p.json] [--run-config r.json] [--format text|json]
 flowengine types | capabilities | help | version
 ```

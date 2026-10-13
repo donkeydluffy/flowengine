@@ -46,6 +46,8 @@ enum class Op : std::uint8_t {
   Index = 7,
   Statistics = 8,
   Footer = 9,
+  // Format 1.3.
+  Membership = 10,
 };
 
 // Entries inside a chunk: type (u8), sequence (u64), time (i64), body length (u64), body.
@@ -77,6 +79,7 @@ std::vector<std::uint8_t> encode_metadata(const StringPairs& metadata);
 std::vector<std::uint8_t> encode_graph(const RecordedGraph& graph);
 std::vector<std::uint8_t> encode_plan(const RecordedPlan& plan);
 std::vector<std::uint8_t> encode_channel(const RecordedChannel& channel);
+std::vector<std::uint8_t> encode_membership(const RecordedMembership& membership);
 std::vector<std::uint8_t> encode_clock(const ClockSync& clock);
 std::vector<std::uint8_t> encode_statistics(
     const std::vector<std::pair<std::string, std::uint64_t>>& statistics);
@@ -87,6 +90,7 @@ bool decode_metadata(ByteReader& in, StringPairs& metadata);
 bool decode_graph(ByteReader& in, RecordedGraph& graph);
 bool decode_plan(ByteReader& in, RecordedPlan& plan);
 bool decode_channel(ByteReader& in, RecordedChannel& channel);
+bool decode_membership(ByteReader& in, RecordedMembership& membership);
 bool decode_clock(ByteReader& in, ClockSync& clock);
 bool decode_statistics(ByteReader& in,
                        std::vector<std::pair<std::string, std::uint64_t>>& statistics);

@@ -2,9 +2,11 @@
 // - readers skip records and entries of later minor versions - and the CRC.
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
+#include "flowengine/artifact.h"
 #include "flowengine/recording/reader.h"
 #include "flowengine/recording/recording.h"
 #include "flowengine/status.h"
@@ -217,4 +219,98 @@ TEST_CASE("Intervention entries (format 1.2) round-trip; a Debug entry never car
   const std::string mismatch = dir.path() + "/mismatch.ferec";
   fe_test::write_file(mismatch, as_string(file_of(as_intervention)));
   CHECK(fe_test::open_recording(mismatch)->read_all().status().code() == fe::StatusCode::DataLoss);
+}
+
+TEST_CASE("Membership records and FreezePoint epochs (format 1.3); 1.2 recordings still read") {
+  rec::RecordedMembership membership;
+  membership.graph = "rig";
+  membership.graph_revision = 12;
+  membership.plan_run_id = 3;
+  membership.phase = fe::PhaseKind::Main;
+  membership.membership_epoch = 4;
+  membership.time_ns = 99;
+  fe::ArtifactInfo artifact;
+  artifact.id = 1;
+  artifact.name = "model";
+  artifact.type = "test.model";
+  artifact.phase = fe::PhaseKind::Main;
+  artifact.producer_node = "map";
+  artifact.config_epoch = 2;
+  fe::FreezePoint freeze;
+  freeze.run_id = 3;
+  freeze.barrier_id = 7;
+  freeze.barrier_name = "fe.finalize";
+  freeze.graph = "rig";
+  freeze.graph_revision = 12;
+  freeze.config_epoch = 2;
+  freeze.membership_epoch = 4;
+  freeze.participants = {"map"};
+  freeze.snapshot_location = "a/b";
+  artifact.freeze = freeze;
+  fmt::ByteWriter entry;
+  fmt::encode_artifact(entry, 1, 100, artifact);
+
+  // `minor`: the file header's minor version. A 1.2 writer wrote no Membership record and no
+  // Membership Epoch after an Artifact entry's freeze point.
+  const auto file_of = [&](std::uint8_t minor, const std::vector<std::uint8_t>& artifact_entry,
+                           bool with_membership) {
+    std::vector<std::uint8_t> file = fmt::file_header();
+    file[10] = minor;
+    fmt::append_record(file, fmt::Op::Metadata, fmt::encode_metadata({{"fe.platform", "test"}}));
+    if (with_membership) {
+      fmt::append_record(file, fmt::Op::Membership, fmt::encode_membership(membership));
+    }
+    rec::ChunkInfo chunk;
+    chunk.first_sequence = 1;
+    chunk.last_sequence = 1;
+    chunk.min_time_ns = 100;
+    chunk.max_time_ns = 100;
+    chunk.entries = 1;
+    chunk.raw_bytes = artifact_entry.size();
+    fmt::ByteWriter body;
+    fmt::encode_chunk_header(body, chunk);
+    body.put_raw(artifact_entry.data(), artifact_entry.size());
+    fmt::append_record(file, fmt::Op::Chunk, body.bytes());
+    return file;
+  };
+
+  fe_test::ScratchDir dir;
+  const std::string current = dir.path() + "/current.ferec";
+  fe_test::write_file(current, as_string(file_of(3, entry.bytes(), true)));
+  const auto reader = fe_test::open_recording(current);
+  CHECK(reader->info().format_minor == 3);
+  REQUIRE(reader->info().memberships.size() == 1);
+  const rec::RecordedMembership& got = reader->info().memberships[0];
+  CHECK(got.graph == "rig");
+  CHECK(got.graph_revision == 12);
+  CHECK(got.plan_run_id == 3);
+  CHECK(got.phase == fe::PhaseKind::Main);
+  CHECK(got.membership_epoch == 4);
+  CHECK(got.time_ns == 99);
+  auto read = fe_test::read_entries(*reader);
+  REQUIRE(read.size() == 1);
+  REQUIRE(read[0].artifact.freeze.has_value());
+  CHECK(read[0].artifact.freeze->membership_epoch == 4);
+  CHECK(read[0].artifact.freeze->participants == std::vector<std::string>{"map"});
+
+  // The 1.3 Artifact body is the 1.2 body plus the trailing epoch, which 1.2 readers skip
+  // (they do not require an entry body to be consumed). A 1.2 recording: no Membership
+  // record, and Artifact entries without the epoch.
+  std::vector<std::uint8_t> old_entry = entry.bytes();
+  old_entry.resize(old_entry.size() - sizeof(std::uint64_t));
+  const std::uint64_t body_length = old_entry.size() - fmt::kInnerHeaderBytes;
+  std::memcpy(old_entry.data() + fmt::kInnerHeaderBytes - sizeof body_length, &body_length,
+              sizeof body_length);
+  const std::string old = dir.path() + "/old.ferec";
+  fe_test::write_file(old, as_string(file_of(2, old_entry, false)));
+  const auto old_reader = fe_test::open_recording(old);
+  CHECK(old_reader->info().format_minor == 2);
+  CHECK(old_reader->info().memberships.empty());
+  read = fe_test::read_entries(*old_reader);
+  REQUIRE(read.size() == 1);
+  REQUIRE(read[0].artifact.freeze.has_value());
+  CHECK(read[0].artifact.freeze->membership_epoch == 0);
+  CHECK(read[0].artifact.freeze->config_epoch == 2);
+  CHECK(read[0].artifact.freeze->snapshot_location == "a/b");
+  CHECK(read[0].artifact.freeze->participants == std::vector<std::string>{"map"});
 }

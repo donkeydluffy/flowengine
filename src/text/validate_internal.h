@@ -5,6 +5,7 @@
 
 #include "flowengine/graph.h"
 #include "flowengine/run_plan.h"
+#include "flowengine/text/documents.h"
 #include "flowengine/text/json.h"
 #include "flowengine/text/validation.h"
 
@@ -14,6 +15,8 @@ struct ValidatedGraph {
   GraphRevision graph;
   // Phases running it (Run Plans).
   std::vector<PhaseKind> phases;
+  // What its instances expanded to.
+  std::vector<InstanceExpansion> instances;
 };
 
 struct Validated {
