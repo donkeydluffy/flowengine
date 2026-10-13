@@ -632,8 +632,11 @@ TEST_CASE("Domain update: the Effective CPU Set follows a new Restrict placement
     const fe::DomainMetrics unchanged = domain_metrics(*engine, "rt");
     CHECK(unchanged.workers == 1);
     CHECK(unchanged.placement == fe::PlacementMode::Automatic);
-    // ... and degraded explicitly otherwise.
+    // ... and degraded explicitly otherwise. Darwin has no CPU binding and no affinity query,
+    // so the Effective CPU Set stays empty; what an update does change there is the QoS class
+    // the workers run with (pthread_set_qos_class_self_np's answer, the core-class hint).
     update.on_placement_failure = fe::CpuFailurePolicy::DegradeToPrefer;
+    update.qos = fe::ThreadQos::High;
     const fe::Result<fe::DomainUpdateReport> degraded = engine->update_domain(update);
     REQUIRE(degraded.ok());
     CHECK(degraded->after.workers == 2);
@@ -642,6 +645,10 @@ TEST_CASE("Domain update: the Effective CPU Set follows a new Restrict placement
     CHECK(degraded->after.cpu.resolved == std::vector<std::uint32_t>{allowed.back()});
     CHECK(degraded->after.cpu.degradations > degraded->before.cpu.degradations);
     CHECK(degraded->after.cpu.effective.empty());
+    CHECK(degraded->before.cpu.effective_qos == fe::ThreadQos::Default);
+    if (caps.thread_qos) {
+      CHECK(degraded->after.cpu.effective_qos == fe::ThreadQos::High);
+    }
   }
   CHECK((*instance)->state() == fe::RunState::Running);
   REQUIRE(sink.wait_for('A', sink.count('A') + 5));
