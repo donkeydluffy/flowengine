@@ -415,6 +415,11 @@ TEST_CASE("debug.repro writes a redacted bundle under the recording root, audite
     return deployment.ok() && deployment->progress.state == fe::RunState::Failed;
   }));
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  // The active recording is refused: its last chunk may not be written yet.
+  CHECK(call(fe_test::kAdmin, "debug.repro", R"({"recording": "run", "packetId": 103,
+                                                  "directory": "early"})")
+            .status()
+            .code() == StatusCode::FailedPrecondition);
   REQUIRE(call(fe_test::kAdmin, "recording.stop", "{}").ok());
 
   const fe::control::Principal debugger = fe_test::as(fe::control::Role::Debug);
@@ -423,6 +428,8 @@ TEST_CASE("debug.repro writes a redacted bundle under the recording root, audite
             .status()
             .code() == StatusCode::PermissionDenied);
   CHECK(call(debugger, "debug.repro", request + R"("../escape"})").status().code() ==
+        StatusCode::InvalidArgument);
+  CHECK(call(debugger, "debug.repro", request + R"("b", "history": 1000000000})").status().code() ==
         StatusCode::InvalidArgument);
   const fe::Result<JsonValue> bundle = call(debugger, "debug.repro", request + R"("bundle"})");
   INFO(bundle.status().to_string());
@@ -433,6 +440,9 @@ TEST_CASE("debug.repro writes a redacted bundle under the recording root, audite
   CHECK(bundle->find("expected")->find("code")->as_string() == "InvalidArgument");
   const std::string path = dir.path() + "/recordings/bundle";
   CHECK(run_bundle(path, registry).reproduced);
+  CHECK(call(debugger, "debug.repro", request + R"("bundle"})").status().code() ==
+        StatusCode::AlreadyExists);
+  CHECK(run_bundle(path, registry).reproduced);  // the first bundle is untouched
   CHECK(read_text(path + "/graph.json").find(kSecretToken) == std::string::npos);
 
   bool audited = false;

@@ -471,10 +471,11 @@ POST /v1/debug.repro {"recording": "night-run", "packetId": 4211, "directory": "
                       "expectCode": "Internal", "expectMessage": "process failed: ..."}
 ```
 
-`recording` (default: the active or last recording), `graph` (default: the only graph the
+`recording` (default: the last recording; the active one is refused with
+`412 FailedPrecondition` until it is stopped), `graph` (default: the only graph the
 recording holds; `revision` 0 = the current published one), `node`, `sequence` (instead of
 or besides `packetId`), `history`, `lookahead`, `allowPartialPackets` and the expectation
-are optional. The result names the bundle `directory`, the `node` and its `type`, the
+are optional (`history` ≤ 65536, `lookahead` ≤ 4096). The result names the bundle `directory`, the `node` and its `type`, the
 problem `packet` header, its `port` and `entrySequence`, the packets per input port
 (`inputs`) and the `expected` status. Run it with `flowengine repro run <bundle>`.
 

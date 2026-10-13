@@ -834,6 +834,22 @@ Status add_payloads(const std::vector<std::string>& payloads, Packet& packet) {
   return {};
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the member, then the outputs.
+Status packet_member(const std::string& key, const JsonValue& member, Packet& packet,
+                     std::vector<std::string>& payloads) {
+  if (key == "header") {
+    return header_from_json(member, packet.header());
+  }
+  if (key == "metadata") {
+    return metadata_from_json(member, packet.metadata());
+  }
+  if (key == "payloads") {
+    FE_ASSIGN_OR_RETURN(payloads, payload_bytes_from_json(member));
+    return {};
+  }
+  return invalid_argument_error("packet: unknown member \"" + key + "\"");
+}
+
 }  // namespace
 
 Result<Packet> packet_from_json(const JsonValue& value) {
@@ -843,15 +859,7 @@ Result<Packet> packet_from_json(const JsonValue& value) {
   Packet packet;
   std::vector<std::string> payloads;
   for (const auto& [key, member] : value.members()) {
-    if (key == "header") {
-      FE_RETURN_IF_ERROR(header_from_json(member, packet.header()));
-    } else if (key == "metadata") {
-      FE_RETURN_IF_ERROR(metadata_from_json(member, packet.metadata()));
-    } else if (key == "payloads") {
-      FE_ASSIGN_OR_RETURN(payloads, payload_bytes_from_json(member));
-    } else {
-      return invalid_argument_error("packet: unknown member \"" + key + "\"");
-    }
+    FE_RETURN_IF_ERROR(packet_member(key, member, packet, payloads));
   }
   FE_RETURN_IF_ERROR(add_payloads(payloads, packet));
   return packet;

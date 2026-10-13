@@ -1450,6 +1450,7 @@ namespace {
 
 // The repository graph a repro bundle uses: the one named, else the only graph name the
 // recording knows.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the recording, then the request.
 Result<std::string> repro_graph_name(const std::string& path, const std::string& requested) {
   if (!requested.empty()) {
     return requested;
@@ -1491,6 +1492,15 @@ Result<ReproBundleInfo> ControlPlane::debug_repro(const Principal& caller,
   Result<Target> where = resolve_recording(*core_, request.recording);
   if (!where.ok()) {
     return fail(where.status());
+  }
+  if (where->path == where->active_directory) {
+    return fail(failed_precondition_error("recording '" + where->name +
+                                          "' is active: stop it before making a repro bundle"));
+  }
+  if (request.repro.history > kMaxReproHistory || request.repro.lookahead > kMaxReproLookahead) {
+    return fail(invalid_argument_error(
+        "repro bundle: history is at most " + std::to_string(kMaxReproHistory) +
+        " and lookahead at most " + std::to_string(kMaxReproLookahead) + " packets per port"));
   }
   Result<std::string> graph_name = repro_graph_name(where->path, request.graph);
   if (!graph_name.ok()) {

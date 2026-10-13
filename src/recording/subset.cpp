@@ -112,7 +112,7 @@ Status write_recording_subset(const RecordingReader& source,
                               const std::vector<std::pair<std::string, std::string>>& metadata) {
   std::error_code error;
   if (std::filesystem::exists(directory, error)) {
-    return Status(StatusCode::AlreadyExists, "recording subset: '" + directory + "' exists");
+    return {StatusCode::AlreadyExists, "recording subset: '" + directory + "' exists"};
   }
   for (const RecordingEntry& entry : entries) {
     if (entry.kind == EntryKind::Packet && entry.packet.packet == nullptr) {

@@ -56,12 +56,13 @@ std::string where(const std::string& directory, std::string_view file) {
   return (fs::path(directory) / std::string(file)).string();
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): path, then content.
 Status write_text(const std::string& path, const std::string& content) {
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
   out << content;
   out.close();
   if (!out) {
-    return Status(StatusCode::DataLoss, "repro bundle: cannot write '" + path + "'");
+    return {StatusCode::DataLoss, "repro bundle: cannot write '" + path + "'"};
   }
   return {};
 }
@@ -113,7 +114,12 @@ std::vector<Feed> feeds_of(const GraphRevision& graph, const std::string& node) 
   for (const GraphPortBinding& binding : graph.inputs()) {
     if (binding.node == node) {
       const std::string input = "input:" + binding.name;
-      feeds.push_back({input + "->" + node + "." + binding.port, input, {}, binding.port});
+      std::string edge = input;
+      edge += "->";
+      edge += node;
+      edge += ".";
+      edge += binding.port;
+      feeds.push_back({std::move(edge), input, {}, binding.port});
     }
   }
   return feeds;
@@ -236,8 +242,8 @@ Result<std::string> choose_node(const rec::RecordingReader& reader, const GraphR
       return not_found_error("repro bundle: no recorded " + describe_selector(request));
     }
     const rec::RecordedChannel* channel = reader.info().channel(entry.packet.channel);
-    if (entry.packet.control || channel == nullptr || channel->graph != graph.name() ||
-        !selects(request, entry.packet.packet->header())) {
+    if (entry.kind != rec::EntryKind::Packet || entry.packet.control || channel == nullptr ||
+        channel->graph != graph.name() || !selects(request, entry.packet.packet->header())) {
       continue;
     }
     const std::set<std::string> nodes = consumers(*channel, graph);
@@ -255,15 +261,18 @@ Result<std::string> choose_node(const rec::RecordingReader& reader, const GraphR
 struct Selection {
   std::map<std::string, std::deque<rec::RecordingEntry>, std::less<>> before;
   std::map<std::string, std::vector<rec::RecordingEntry>, std::less<>> after;
-  std::optional<rec::RecordingEntry> problem;
+  // The problem packet, once `found`.
+  bool found = false;
+  rec::RecordingEntry problem;
   std::string problem_port;
 };
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the request, then the entry.
 void take_entry(const ReproRequest& request, const std::string& port, rec::RecordingEntry entry,
                 Selection& selection) {
-  if (!selection.problem.has_value()) {
+  if (!selection.found) {
     if (selects(request, entry.packet.packet->header())) {
+      selection.found = true;
       selection.problem = std::move(entry);
       selection.problem_port = port;
       return;
@@ -298,7 +307,7 @@ Result<Selection> select_entries(const rec::RecordingReader& reader, const Repro
       break;
     }
     const auto port = channels.find(entry.packet.channel);
-    if (port != channels.end() && !entry.packet.control) {
+    if (entry.kind == rec::EntryKind::Packet && port != channels.end() && !entry.packet.control) {
       take_entry(request, port->second, std::move(entry), selection);
     }
   }
@@ -442,13 +451,13 @@ std::vector<rec::RecordingEntry> ordered_entries(Selection& selection,
     entries.insert(entries.end(), std::make_move_iterator(kept.begin()),
                    std::make_move_iterator(kept.end()));
   }
-  entries.push_back(*selection.problem);
+  entries.push_back(selection.problem);
   std::sort(entries.begin(), entries.end(),
             [](const rec::RecordingEntry& a, const rec::RecordingEntry& b) {
               return a.sequence < b.sequence;
             });
   for (std::size_t i = 0; i < entries.size(); ++i) {
-    if (entries[i].sequence == selection.problem->sequence) {
+    if (entries[i].sequence == selection.problem.sequence) {
       problem_index = i + 1;  // subsets number their entries from 1
     }
   }
@@ -459,10 +468,31 @@ Status check_request(const ReproRequest& request, const std::string& directory) 
   if (request.packet_id == 0 && !request.sequence.has_value()) {
     return invalid_argument_error("repro bundle: name the problem packet (packet ID or sequence)");
   }
+  if (directory.empty()) {
+    return invalid_argument_error("repro bundle: name the bundle directory");
+  }
   std::error_code error;
-  if (directory.empty() || fs::exists(directory, error)) {
-    return Status(StatusCode::AlreadyExists,
-                  "repro bundle: directory '" + directory + "' exists (or is empty)");
+  if (fs::exists(directory, error)) {
+    return {StatusCode::AlreadyExists, "repro bundle: '" + directory + "' exists"};
+  }
+  return {};
+}
+
+// Creates the bundle directory (its parents as needed); AlreadyExists when it exists, so two
+// bundles never share one.
+Status claim_directory(const std::string& directory) {
+  std::error_code error;
+  const fs::path path(directory);
+  if (path.has_parent_path()) {
+    fs::create_directories(path.parent_path(), error);
+  }
+  const bool created = !error && fs::create_directory(path, error);
+  if (error) {
+    return {StatusCode::DataLoss,
+            "repro bundle: cannot create '" + directory + "': " + error.message()};
+  }
+  if (!created) {
+    return {StatusCode::AlreadyExists, "repro bundle: '" + directory + "' exists"};
   }
   return {};
 }
@@ -505,7 +535,7 @@ Result<Plan> plan_bundle(const rec::RecordingReader& reader, const GraphRevision
   }
   FE_RETURN_IF_ERROR(check_levels(reader.info(), plan.channels, request));
   FE_ASSIGN_OR_RETURN(plan.selection, select_entries(reader, request, plan.channels));
-  if (!plan.selection.problem.has_value()) {
+  if (!plan.selection.found) {
     return not_found_error("repro bundle: no recorded " + describe_selector(request) +
                            " went into node '" + node_id + "'");
   }
@@ -521,9 +551,9 @@ Result<ReproBundleInfo> write_bundle(const rec::RecordingReader& reader, const s
   info.directory = directory;
   info.node = plan.node->id;
   info.type_id = plan.node->type_id;
-  info.packet = plan.selection.problem->packet.packet->header();
+  info.packet = plan.selection.problem.packet.packet->header();
   info.port = plan.selection.problem_port;
-  info.entry_sequence = plan.selection.problem->sequence;
+  info.entry_sequence = plan.selection.problem.sequence;
   info.expected = plan.expected;
   ScriptInput script;
   script.graph = &graph;
@@ -534,7 +564,7 @@ Result<ReproBundleInfo> write_bundle(const rec::RecordingReader& reader, const s
   script.channels = plan.channels;
   script.problem_port = plan.selection.problem_port;
   script.expected = plan.expected;
-  const rec::RecordingEntry problem = *plan.selection.problem;
+  const rec::RecordingEntry problem = plan.selection.problem;
   script.problem = &problem;
   std::vector<rec::RecordingEntry> entries =
       ordered_entries(plan.selection, script.subset_sequence);
@@ -542,12 +572,6 @@ Result<ReproBundleInfo> write_bundle(const rec::RecordingReader& reader, const s
     ++info.inputs[plan.channels.at(entry.packet.channel)];
   }
   FE_ASSIGN_OR_RETURN(const JsonValue subgraph, subgraph_json(graph, *plan.node));
-  std::error_code error;
-  fs::create_directories(directory, error);
-  if (error) {
-    return Status(StatusCode::DataLoss,
-                  "repro bundle: cannot create '" + directory + "': " + error.message());
-  }
   FE_RETURN_IF_ERROR(rec::write_recording_subset(
       reader, entries, where(directory, kRecordingDir),
       {{"fe.repro.source", script.recording_id}, {"fe.repro.node", plan.node->id}}));
@@ -589,7 +613,7 @@ Status expected_from_json(const JsonValue* value, Status& expected) {
   const JsonValue* code = value != nullptr ? value->find("code") : nullptr;
   const JsonValue* message = value != nullptr ? value->find("message") : nullptr;
   if (code == nullptr || !code->is_string()) {
-    return invalid_argument_error("repro.json: \"expected\" needs a \"code\"");
+    return invalid_argument_error(R"(repro.json: "expected" needs a "code")");
   }
   for (std::uint32_t i = 0; i <= static_cast<std::uint32_t>(StatusCode::RequiresNewGraphRevision);
        ++i) {
@@ -632,7 +656,7 @@ Result<Script> read_script(const std::string& directory) {
   const JsonValue* node = json.find("node");
   const JsonValue* type = json.find("type");
   if (node == nullptr || type == nullptr || !node->is_string() || !type->is_string()) {
-    return invalid_argument_error("repro.json: \"node\" and \"type\" must be strings");
+    return invalid_argument_error(R"(repro.json: "node" and "type" must be strings)");
   }
   script.node = node->as_string();
   script.type = type->as_string();
@@ -658,7 +682,8 @@ Status read_inputs(const std::string& directory, const Script& script, NodeTestC
       return {};
     }
     const auto port = script.channels.find(entry.packet.channel);
-    if (port == script.channels.end() || entry.packet.control) {
+    if (entry.kind != rec::EntryKind::Packet || port == script.channels.end() ||
+        entry.packet.control) {
       continue;
     }
     test.inputs[port->second].push_back(*entry.packet.packet);
@@ -678,11 +703,12 @@ Result<ReproBundleInfo> create_repro_bundle(const std::string& recording,
   FE_ASSIGN_OR_RETURN(const std::unique_ptr<rec::RecordingReader> reader,
                       rec::RecordingReader::open(recording));
   FE_ASSIGN_OR_RETURN(Plan plan, plan_bundle(*reader, graph, request));
+  FE_RETURN_IF_ERROR(claim_directory(directory));
   Result<ReproBundleInfo> info =
       write_bundle(*reader, recording, graph, request, directory, plan, redact);
   if (!info.ok()) {
     std::error_code error;
-    fs::remove_all(directory, error);  // no half-written bundle
+    fs::remove_all(directory, error);  // ours (claimed above): no half-written bundle
   }
   return info;
 #else

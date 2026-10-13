@@ -166,8 +166,9 @@ While a stop holds a node, the session can change what that node receives (FR-DE
   `FailedPrecondition`.
 - Packets an intervention puts into an edge (injected, replacement, duplicate) reach the
   engine's packet tap, so a recording observing that edge records them like pushed packets
-  (a replaced packet therefore appears twice: as pushed and as replaced). They never hit
-  breakpoints.
+  (a replaced packet therefore appears twice: as pushed and as replaced, with the same
+  header; a dropped one stays recorded as pushed). A repro bundle taken from such a recording
+  selects the first recorded packet with the ID, the original. They never hit breakpoints.
 - The stop already marked the run debug-tainted. Each intervention publishes a `Debug` event
   (severity Warn) with action `Injected`, `Replaced`, `Dropped` or `Duplicated`, the stop, the
   edge and the packet (the injected one, or the held one), which an active recording writes

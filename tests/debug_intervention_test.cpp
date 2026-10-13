@@ -169,7 +169,8 @@ TEST_CASE("replace, duplicate and inject change what the held node receives") {
   auto session = c.session();
   c.start(4);
   const fe::DebugStop stop = c.hold_sink(*session, 1);
-  CHECK(session->tainted());  // the stop tainted the run already
+  // The stop tainted the run (marked just after wait_stop() can see the stop).
+  CHECK(fe_test::eventually([&] { return session->tainted(); }));
 
   fe::Packet replacement = c.packet(999, "replaced", 16);
   replacement.header().packet_id = 5;  // the header stays the held packet's

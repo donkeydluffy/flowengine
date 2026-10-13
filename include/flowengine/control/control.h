@@ -407,8 +407,6 @@ enum class InterventionKind : std::uint8_t {
   Duplicate = 3,
 };
 
-inline constexpr std::size_t kInterventionKindCount = 4;
-
 // "Inject", "Replace", "Drop", "Duplicate".
 std::string_view intervention_kind_name(InterventionKind kind) noexcept;
 
@@ -425,6 +423,11 @@ struct InterventionRequest {
 // Payload bytes of a packet written through the Control API (debug.inject, debug.replace).
 inline constexpr std::size_t kMaxDebugPacketBytes = std::size_t{1} << 20U;
 
+// Bounds of ReproRequest::history and ::lookahead through the Control API (packets per port
+// held in memory while a bundle is made).
+inline constexpr std::size_t kMaxReproHistory = 65536;
+inline constexpr std::size_t kMaxReproLookahead = 4096;
+
 // A minimal repro bundle (debug_repro(); flowengine/control/repro.h).
 struct ReproBundleRequest {
   // A recording name under ControlOptions::recording_root (a path when the root is empty);
@@ -433,8 +436,8 @@ struct ReproBundleRequest {
   // The bundle directory: a name under ControlOptions::recording_root (a path when the root
   // is empty) that does not exist yet.
   std::string directory;
-  // The graph the recording was made with: a repository graph (empty = the graph of the
-  // channel the problem packet was recorded on) and its published revision (0 = current).
+  // The graph the recording was made with: a repository graph (empty = the only graph the
+  // recording holds) and its published revision (0 = current).
   std::string graph;
   std::uint64_t revision = 0;
   ReproRequest repro;
@@ -692,8 +695,10 @@ class ControlPlane {
                          const InterventionRequest& request);
   // Writes a minimal repro bundle of a problem packet (create_repro_bundle()) with strings
   // redacted (redact()); data leaves the engine, so it is audited as Export. InvalidArgument
-  // for a directory that is not a name under the recording root; NotFound for an unknown
-  // recording or graph; Unimplemented without fe_recording.
+  // for a directory that is not a name under the recording root or history / lookahead beyond
+  // kMaxReproHistory / kMaxReproLookahead; FailedPrecondition for the active recording (stop
+  // it first); NotFound for an unknown recording or graph; Unimplemented without
+  // fe_recording.
   Result<ReproBundleInfo> debug_repro(const Principal& caller, const ReproBundleRequest& request);
 
   // ---- Events and state (read) ----

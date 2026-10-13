@@ -1205,7 +1205,7 @@ Status DebugCore::intervene(Intervention kind, std::uint64_t stop, std::string_v
   Result<PacketRef> held =
       instance->debug_intervene(this, entry.stop, entry.capture.packet, kind, edge, packet);
   if (!held.ok()) {
-    return Status(held.status().code(), at + ": " + held.status().message());
+    return {held.status().code(), at + ": " + held.status().message()};
   }
   if (kind == Intervention::Replace || kind == Intervention::Drop) {
     const std::scoped_lock lock(mutex_);
