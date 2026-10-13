@@ -81,6 +81,7 @@ class Source final : public Node {
     pool_options.name = std::string(ctx.instance_id()) + ".frames";
     pool_options.size_classes.push_back(SizeClassOptions{
         options_.payload_bytes, std::max<std::uint32_t>(options_.pool_blocks, 1), 0});
+    pool_options.memory_domain = options_.memory_domain;
     pool_options.hooks = ctx.hooks();
     FE_ASSIGN_OR_RETURN(pool_, BufferPool::create(std::move(pool_options)));
     stats_->pool.set(pool_);

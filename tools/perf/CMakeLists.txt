@@ -54,3 +54,29 @@ set_target_properties(fe_bench PROPERTIES OUTPUT_NAME flowengine-bench)
 target_link_libraries(fe_bench PRIVATE fe_perf)
 target_include_directories(fe_bench PRIVATE ${PROJECT_SOURCE_DIR}/src)
 fe_set_warnings(fe_bench)
+
+# flowengine-ipc-bench: large frames to process plugin nodes, copied (B8) and through shared
+# memory (C13, FE_WITH_SHM_IPC), for the PRD §24.3 admission (docs/shm-ipc-admission.md).
+# Needs process plugins; the example plugin and the plugin host built here are its defaults.
+if(TARGET fe_process_plugins)
+  add_executable(fe_ipc_bench ipc_bench.cpp)
+  set_target_properties(fe_ipc_bench PROPERTIES OUTPUT_NAME flowengine-ipc-bench)
+  target_link_libraries(fe_ipc_bench PRIVATE fe_perf fe_process_plugins)
+  target_include_directories(fe_ipc_bench PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  if(FE_BUILD_EXAMPLES)
+    add_dependencies(fe_ipc_bench fe_example_plugin fe_plugin_host)
+    set(fe_ipc_bench_plugin "$<TARGET_FILE:fe_example_plugin>")
+  else()
+    add_dependencies(fe_ipc_bench fe_plugin_host)
+    set(fe_ipc_bench_plugin "")
+  endif()
+  target_compile_definitions(fe_ipc_bench PRIVATE
+    FE_IPC_BENCH_PLUGIN="${fe_ipc_bench_plugin}"
+    FE_IPC_BENCH_PLUGIN_HOST="$<TARGET_FILE:fe_plugin_host>")
+  if(FE_WITH_SHM_IPC)
+    # The shared payload counters (src/process_plugin/shm_link.h).
+    target_link_libraries(fe_ipc_bench PRIVATE fe_proxy_nodes)
+    target_compile_definitions(fe_ipc_bench PRIVATE FE_WITH_SHM_IPC=1)
+  endif()
+  fe_set_warnings(fe_ipc_bench)
+endif()

@@ -95,7 +95,7 @@ Result<std::string> private_directory() {
   if (mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST) {
     return Status(StatusCode::Unavailable, os_error("mkdir " + directory, errno));
   }
-  struct stat info {};
+  struct stat info{};
   if (lstat(directory.c_str(), &info) != 0) {
     return Status(StatusCode::Unavailable, os_error("lstat " + directory, errno));
   }
@@ -351,10 +351,9 @@ Result<SharedSegment> SharedSegment::create(std::size_t size) {
   if (data == MAP_FAILED) {
     shm_unlink(name.c_str());
     unlink(marker.c_str());
-    return Status(StatusCode::Unavailable,
-                  os_error("map shared memory segment " + name + " of " + std::to_string(size) +
-                               " bytes",
-                           error));
+    return Status(StatusCode::Unavailable, os_error("map shared memory segment " + name + " of " +
+                                                        std::to_string(size) + " bytes",
+                                                    error));
   }
   SharedSegment segment;
   segment.name_ = std::move(name);
@@ -403,8 +402,9 @@ Result<SharedMapping> SharedMapping::open(const std::string& name, std::size_t s
     return Status(StatusCode::Unavailable, os_error("shm_open " + name, errno));
   }
   set_cloexec(fd);
-  struct stat info {};
-  if (fstat(fd, &info) != 0 || info.st_size < 0 || static_cast<std::uint64_t>(info.st_size) < size) {
+  struct stat info{};
+  if (fstat(fd, &info) != 0 || info.st_size < 0 ||
+      static_cast<std::uint64_t>(info.st_size) < size) {
     close(fd);
     return Status(StatusCode::Unavailable, "shared memory segment " + name + " is smaller than " +
                                                std::to_string(size) + " bytes");
@@ -438,8 +438,8 @@ bool valid_segment_name(std::string_view name) noexcept {
     }
     return i > start;
   };
-  return run(is_digit) && i < name.size() && name[i++] == '_' && run(is_hex) &&
-         i < name.size() && name[i++] == '_' && run(is_hex) && i == name.size();
+  return run(is_digit) && i < name.size() && name[i++] == '_' && run(is_hex) && i < name.size() &&
+         name[i++] == '_' && run(is_hex) && i == name.size();
 }
 
 bool segment_exists(const std::string& name) noexcept {

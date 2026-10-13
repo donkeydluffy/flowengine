@@ -42,6 +42,9 @@ struct SourceOptions {
   // Payload per frame (0 = no payload) and the pool blocks bounding the frames alive at once.
   std::size_t payload_bytes = 0;
   std::uint32_t pool_blocks = 8;
+  // The pool's memory: SharedMemory (FE_WITH_SHM_IPC builds) lets process plugin nodes read
+  // the payloads without a copy (flowengine-ipc-bench).
+  MemoryDomain memory_domain = MemoryDomain::HostHeap;
   Touch touch = Touch::Pages;
   std::uint64_t stream_key = 0;
 };

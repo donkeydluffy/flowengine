@@ -81,7 +81,8 @@ bool locate_shared(const BufferView& view, SharedLocation& location) {
   const Segment& segment = it->second;
   // Buffers of borrowed segments (adopt_external()) are not registered: they miss here.
   if (block >= segment.base + segment.size || first < block ||
-      first - segment.base > segment.size || view.length() > segment.size - (first - segment.base)) {
+      first - segment.base > segment.size ||
+      view.length() > segment.size - (first - segment.base)) {
     return false;
   }
   location.segment = segment.id;

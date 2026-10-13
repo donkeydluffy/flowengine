@@ -19,9 +19,9 @@
 // u8, segment u32, block u64, offset u64) between the payload length table and the message
 // fields; only Inline payloads have bytes in the payload section. Lengths, payload_size,
 // the limits and frame_cost() stay those of the logical payloads, so flow control is the
-// same whichever way a payload travels. See process_plugin/shm_link.h. A sender writes a whole frame under
-// its send lock, so frames never interleave. Every inbound frame is checked before anything
-// is allocated for it: magic, known type, head and payload sizes against the negotiated
+// same whichever way a payload travels. See process_plugin/shm_link.h. A sender writes a whole
+// frame under its send lock, so frames never interleave. Every inbound frame is checked before
+// anything is allocated for it: magic, known type, head and payload sizes against the negotiated
 // limits, payload lengths adding up; every message field is decoded with bounds checks.
 //
 // Conversation. The engine starts the host with the endpoint name, accepts its connection
@@ -254,8 +254,8 @@ class SharedPayloads {
                     std::vector<Outgoing>& before) = 0;
   // A received payload of `length` bytes at `place` (not Inline): its buffer and its bytes.
   // DataLoss when the peer could not have sent it; another error when it cannot be taken.
-  virtual Status resolve(const PayloadLocation& place, std::uint64_t length,
-                         const BufferPool& pool, BufferHandle& buffer, BufferView& window) = 0;
+  virtual Status resolve(const PayloadLocation& place, std::uint64_t length, const BufferPool& pool,
+                         BufferHandle& buffer, BufferView& window) = 0;
   // A ShmAttach, ShmAttached or ShmRelease frame, on the reader thread; may answer on
   // `channel`. DataLoss when it breaks the protocol.
   virtual Status control(Channel& channel, const Incoming& message) = 0;
@@ -307,12 +307,16 @@ class Channel {
   Status write_locked(const Outgoing& message);
   // `places`: the location of each payload, or empty when all are inline.
   Status write_frame(const Outgoing& message, const std::vector<PayloadLocation>& places);
+  // The bytes of an inline payload, in chunks.
+  Status write_payload(const BufferView& view);
   // The next frame, whatever its type.
   Result<Incoming> receive_frame(const FrameLimits& limits, const BufferPool& pool);
   // The payloads of a frame whose head was read, into buffers of `pool` (or resolved
   // through the shared memory link, per `places`).
   Status read_payloads(Incoming& message, const std::vector<std::uint64_t>& lengths,
                        const std::vector<PayloadLocation>& places, const BufferPool& pool);
+  // The bytes of an inline payload, into a buffer of `pool`.
+  Result<BufferHandle> read_payload(std::size_t size, const BufferPool& pool);
 
   std::unique_ptr<platform::Transport> transport_;
   std::mutex send_mutex_;

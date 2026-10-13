@@ -51,11 +51,13 @@ jobs:
           cmake --build build-min
 
   sanitizers:
-    name: sanitize (${{ matrix.sanitizer }})
+    name: sanitize (${{ matrix.sanitizer }}, shm ${{ matrix.shm }})
     strategy:
       fail-fast: false
       matrix:
         sanitizer: [thread, address, undefined]
+        # FE_WITH_SHM_IPC (C13, default OFF): the zero-copy extension under every sanitizer.
+        shm: ['OFF', 'ON']
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -70,6 +72,7 @@ jobs:
         run: >
           cmake -S . -B build-san -G Ninja -DFE_BUILD_TESTS=ON
           -DFE_SANITIZE=${{ matrix.sanitizer }} -DFE_DEBUG_BUFFER_TRACKING=ON
+          -DFE_WITH_SHM_IPC=${{ matrix.shm }}
           -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
       - name: Build
         run: cmake --build build-san
@@ -127,6 +130,14 @@ jobs:
         run: |
           "run-clang-tidy-$LLVM_VERSION" -quiet -p build \
             -clang-tidy-binary "clang-tidy-$LLVM_VERSION" '/(src|tools|examples)/'
+      - name: Configure with FE_WITH_SHM_IPC (C13 code is compiled only with it)
+        run: >
+          cmake -S . -B build-shm -G Ninja -DFE_BUILD_TESTS=ON -DFE_WITH_SHM_IPC=ON
+          -DCMAKE_CXX_COMPILER=clang++-${{ env.LLVM_VERSION }}
+      - name: clang-tidy (FE_WITH_SHM_IPC)
+        run: |
+          "run-clang-tidy-$LLVM_VERSION" -quiet -p build-shm \
+            -clang-tidy-binary "clang-tidy-$LLVM_VERSION" '/(src|tools|examples)/'
 
   gcc-optimized:
     name: gcc-optimized (-O2 -Werror)
@@ -164,7 +175,7 @@ jobs:
           cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=OFF -DFE_BUILD_TOOLS=ON
           -DCMAKE_BUILD_TYPE=Release -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
       - name: Build
-        run: cmake --build build --target fe_soak fe_bench fe_example_plugin
+        run: cmake --build build --target fe_soak fe_bench fe_ipc_bench fe_example_plugin
       - name: Soak (3 minutes)
         run: >
           ./build/tools/perf/flowengine-soak --duration 180
@@ -177,6 +188,11 @@ jobs:
           --latency-duration 3 --jitter-duration 3
           --report bench-report.json
           --label "GitHub-hosted ubuntu-latest (CI smoke, not reference hardware)"
+      - name: IPC bench (copy baseline, scaled down)
+        run: >
+          ./build/tools/perf/flowengine-ipc-bench --payload-kib 1024 --consumers 1,2
+          --frames 50 --rounds 1 --report ipc-bench-report.json
+          --label "GitHub-hosted ubuntu-latest (CI smoke, not reference hardware)"
       - name: Upload reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -186,6 +202,7 @@ jobs:
             soak-report.json
             soak-samples.csv
             bench-report.json
+            ipc-bench-report.json
 
   minimal:
     name: minimal (optional modules off)
@@ -199,7 +216,7 @@ jobs:
           cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON
           -DFE_WITH_TEXT=OFF -DFE_WITH_RECORDING=OFF -DFE_BUILD_CLI=OFF -DFE_WITH_PLUGINS=OFF
           -DFE_WITH_PROCESS_PLUGINS=OFF -DFE_WITH_SERVICE=OFF -DFE_WITH_REMOTE=OFF
-          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          -DFE_WITH_SHM_IPC=OFF -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
       - name: Build
         run: cmake --build build
       - name: Test
@@ -217,6 +234,35 @@ jobs:
           test ! -e build/libfe_net.a
           test ! -e build/libfe_proxy_nodes.a
           test ! -e build/libfe_remote.a
+
+  shm-ipc:
+    # FE_WITH_SHM_IPC (C13, docs/shm-ipc-admission.md): off by default, so the jobs above test
+    # it only under the sanitizers; this builds and tests it on each desktop platform (POSIX
+    # shared memory on Linux and macOS, file mappings on Windows).
+    name: shm-ipc (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Install Ninja (macOS)
+        if: runner.os == 'macOS'
+        run: brew list ninja >/dev/null 2>&1 || brew install ninja
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756  # v1
+        if: runner.os == 'Windows'
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON -DFE_WITH_SHM_IPC=ON
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
 
   windows:
     name: windows (MSVC)

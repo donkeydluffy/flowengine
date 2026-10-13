@@ -50,6 +50,7 @@
 #ifndef _WIN32
 #include <cerrno>
 #include <csignal>
+
 #include <sys/types.h>
 #endif
 
@@ -126,12 +127,24 @@ bool has(const std::vector<std::string>& items, const std::string& item) {
   return std::find(items.begin(), items.end(), item) != items.end();
 }
 
+void set_env(const char* name, const char* value) {
+#ifdef _WIN32
+  _putenv_s(name, value != nullptr ? value : "");
+#else
+  if (value != nullptr) {
+    setenv(name, value, 1);  // NOLINT(concurrency-mt-unsafe): tests are serial.
+  } else {
+    unsetenv(name);  // NOLINT(concurrency-mt-unsafe): tests are serial.
+  }
+#endif
+}
+
+#ifndef _WIN32
 // Registry files (platform/shm.h) whose name starts with `prefix`.
 std::vector<std::string> registry_files(const std::string& prefix) {
   std::vector<std::string> out;
   std::error_code ec;
-  for (const auto& entry :
-       std::filesystem::directory_iterator(platform::segment_directory(), ec)) {
+  for (const auto& entry : std::filesystem::directory_iterator(platform::segment_directory(), ec)) {
     const std::string name = entry.path().filename().string();
     if (name.rfind(prefix, 0) == 0) {
       out.push_back(name);
@@ -143,18 +156,6 @@ std::vector<std::string> registry_files(const std::string& prefix) {
 // "fe<pid>_": the registry prefix of process `pid`'s segments (POSIX).
 std::string owner_prefix(std::int64_t pid) {
   return "fe" + std::to_string(pid) + "_";
-}
-
-void set_env(const char* name, const char* value) {
-#ifdef _WIN32
-  _putenv_s(name, value != nullptr ? value : "");
-#else
-  if (value != nullptr) {
-    setenv(name, value, 1);  // NOLINT(concurrency-mt-unsafe): tests are serial.
-  } else {
-    unsetenv(name);  // NOLINT(concurrency-mt-unsafe): tests are serial.
-  }
-#endif
 }
 
 // Lines the child prints until "ready" (or its end), within 60 s.
@@ -176,8 +177,7 @@ std::vector<std::string> read_until_ready(platform::ChildProcess& child) {
       break;
     }
     pending.append(buffer.data(), *got);
-    for (std::size_t end = pending.find('\n'); end != std::string::npos;
-         end = pending.find('\n')) {
+    for (std::size_t end = pending.find('\n'); end != std::string::npos; end = pending.find('\n')) {
       lines.push_back(pending.substr(0, end));
       pending.erase(0, end + 1);
       if (lines.back() == "ready") {
@@ -197,6 +197,8 @@ std::vector<std::string> segments_in(const std::vector<std::string>& lines) {
   }
   return names;
 }
+
+#endif
 
 // Records released() keys.
 class KeyRecorder final : public fe::detail::ExternalOwner {
@@ -410,30 +412,7 @@ TEST_CASE("A shared buffer stays alive while the plugin holds it") {
   CHECK(counters().released >= before.released + 1);
 }
 
-#ifndef _WIN32
-// ---- Process crash and abnormal exit (§24.3) ----
-
-TEST_CASE("A plugin host killed while it holds shared payloads gives them back") {
-  const fe::BufferPool pool = shared_pool(4);
-  fe_test::ProcessPlugins plugins;
-  auto engine = fe_test::make_engine();
-  auto forward = one_node(*engine, plugins.registry, "fe.test.forward");
-  REQUIRE(run_one(*forward, frame(pool, 0)).ok());  // Attaches the segment.
-  auto slow = one_node(*engine, plugins.registry, "fe.test.slow", with_config("delay_ms", 600000));
-  const pp::SharedPayloadCounters before = counters();
-  fe::Status status;
-  std::thread run([&] { status = run_one(*slow, frame(pool, 1)).status(); });
-  // The host holds the payload (the engine pinned it when it sent it).
-  REQUIRE(fe_test::eventually([&] { return counters().shared_sent > before.shared_sent; }));
-  REQUIRE(kill(static_cast<pid_t>(plugins.loader.info("fe.test")->pid), SIGKILL) == 0);
-  run.join();
-  INFO(status.to_string());
-  CHECK(status.code() == fe::StatusCode::Unavailable);
-  CHECK(status.message().find("SIGKILL") != std::string::npos);
-  // The dead host's leases were dropped with its connection.
-  CHECK(fe_test::eventually([&] { return pool.stats().in_use_blocks == 0; }));
-  CHECK(counters().reclaimed > before.reclaimed);
-}
+// ---- Abnormal exit and process crash (§24.3) ----
 
 TEST_CASE("A plugin host that aborts with a shared payload gives it back") {
   const fe::BufferPool pool = shared_pool(4);
@@ -460,6 +439,29 @@ TEST_CASE("A plugin host that aborts with a shared payload gives it back") {
   CHECK(plugins.loader.info("fe.test")->restarts == 1);
   // The outputs are gone, and so are the aborted host's leases.
   CHECK(fe_test::eventually([&] { return pool.stats().in_use_blocks == 0; }));
+}
+
+#ifndef _WIN32
+TEST_CASE("A plugin host killed while it holds shared payloads gives them back") {
+  const fe::BufferPool pool = shared_pool(4);
+  fe_test::ProcessPlugins plugins;
+  auto engine = fe_test::make_engine();
+  auto forward = one_node(*engine, plugins.registry, "fe.test.forward");
+  REQUIRE(run_one(*forward, frame(pool, 0)).ok());  // Attaches the segment.
+  auto slow = one_node(*engine, plugins.registry, "fe.test.slow", with_config("delay_ms", 600000));
+  const pp::SharedPayloadCounters before = counters();
+  fe::Status status;
+  std::thread run([&] { status = run_one(*slow, frame(pool, 1)).status(); });
+  // The host holds the payload (the engine pinned it when it sent it).
+  REQUIRE(fe_test::eventually([&] { return counters().shared_sent > before.shared_sent; }));
+  REQUIRE(kill(static_cast<pid_t>(plugins.loader.info("fe.test")->pid), SIGKILL) == 0);
+  run.join();
+  INFO(status.to_string());
+  CHECK(status.code() == fe::StatusCode::Unavailable);
+  CHECK(status.message().find("SIGKILL") != std::string::npos);
+  // The dead host's leases were dropped with its connection.
+  CHECK(fe_test::eventually([&] { return pool.stats().in_use_blocks == 0; }));
+  CHECK(counters().reclaimed > before.reclaimed);
 }
 
 // ---- Owner crash and cleanup (§24.3) ----
@@ -533,9 +535,8 @@ TEST_CASE("The plugin host removes the segments of an engine killed while it hel
   child->kill();
   REQUIRE(child->wait(-1).ok());
   // The plugin host sees its engine gone, removes the engine's segments and ends.
-  CHECK(fe_test::eventually([&] {
-    return kill(static_cast<pid_t>(host), 0) != 0 && errno == ESRCH;
-  }));
+  CHECK(fe_test::eventually(
+      [&] { return kill(static_cast<pid_t>(host), 0) != 0 && errno == ESRCH; }));
   for (const std::string& name : names) {
     CHECK_FALSE(platform::segment_exists(name));
   }

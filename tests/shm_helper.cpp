@@ -74,8 +74,7 @@ fe::Packet frame(const fe::BufferPool& pool, std::uint64_t sequence) {
 
 fe::Result<std::unique_ptr<fe::GraphInstance>> one_node(fe::Engine& engine,
                                                         fe::NodeRegistry& registry,
-                                                        const char* type,
-                                                        fe::NodeOptions options) {
+                                                        const char* type, fe::NodeOptions options) {
   fe::GraphBuilder builder("helper", registry);
   builder.add_node("node", type, std::move(options))
       .add_input("in", {"node", "in"})

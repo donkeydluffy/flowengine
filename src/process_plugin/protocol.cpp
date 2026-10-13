@@ -467,6 +467,60 @@ Status check_limits(const Outgoing& message, const FrameLimits& limits) {
   return {};
 }
 
+namespace {
+
+// The frame header, payload length table and (with `places`) location table of `message`.
+ByteWriter frame_header(const Outgoing& message, const std::vector<PayloadLocation>& places) {
+  ByteWriter frame;
+  std::uint64_t payload_size = 0;
+  for (const BufferView& view : message.payloads) {
+    payload_size += view.length();
+  }
+  const bool located = !places.empty();
+  frame.put(kFrameMagic);
+  frame.put(static_cast<std::uint16_t>(message.type));
+  frame.put(located ? kFrameShared : std::uint16_t{0});
+  frame.put(message.call);
+  const std::size_t head_size = (message.payloads.size() * sizeof(std::uint64_t)) +
+                                (located ? message.payloads.size() * kLocationSize : 0) +
+                                message.head.bytes().size();
+  frame.put(static_cast<std::uint32_t>(head_size));
+  frame.put(static_cast<std::uint32_t>(message.payloads.size()));
+  frame.put(payload_size);
+  for (const BufferView& view : message.payloads) {
+    frame.put(static_cast<std::uint64_t>(view.length()));
+  }
+  for (const PayloadLocation& location : places) {
+    put_location(frame, location);
+  }
+  return frame;
+}
+
+// The payload length and location tables at the start of a frame's head, read from `table`:
+// DataLoss unless the lengths add up to `payload_bytes`.
+Status read_tables(ByteReader& table, std::uint64_t payload_bytes,
+                   std::vector<std::uint64_t>& lengths, std::vector<PayloadLocation>& places) {
+  std::uint64_t total = 0;
+  for (std::uint64_t& length : lengths) {
+    table.get(length);
+    if (length > payload_bytes - total) {
+      return corrupt("payload lengths exceed the frame's payload size");
+    }
+    total += length;
+  }
+  if (total != payload_bytes) {
+    return corrupt("payload lengths do not add up to the frame's payload size");
+  }
+  for (PayloadLocation& place : places) {
+    if (!get_location(table, place)) {
+      return corrupt("malformed payload location");
+    }
+  }
+  return {};
+}
+
+}  // namespace
+
 // ---- Channel ----
 
 Channel::Channel(std::unique_ptr<platform::Transport> transport, std::size_t chunk_bytes,
@@ -535,47 +589,29 @@ Status Channel::write_locked(const Outgoing& message) {
 }
 
 Status Channel::write_frame(const Outgoing& message, const std::vector<PayloadLocation>& places) {
-  ByteWriter frame;
-  std::uint64_t payload_size = 0;
-  for (const BufferView& view : message.payloads) {
-    payload_size += view.length();
-  }
-  const bool located = !places.empty();
-  frame.put(kFrameMagic);
-  frame.put(static_cast<std::uint16_t>(message.type));
-  frame.put(located ? kFrameShared : std::uint16_t{0});
-  frame.put(message.call);
-  const std::size_t head_size = (message.payloads.size() * sizeof(std::uint64_t)) +
-                                (located ? message.payloads.size() * kLocationSize : 0) +
-                                message.head.bytes().size();
-  frame.put(static_cast<std::uint32_t>(head_size));
-  frame.put(static_cast<std::uint32_t>(message.payloads.size()));
-  frame.put(payload_size);
-  for (const BufferView& view : message.payloads) {
-    frame.put(static_cast<std::uint64_t>(view.length()));
-  }
-  for (const PayloadLocation& location : places) {
-    put_location(frame, location);
-  }
+  const ByteWriter frame = frame_header(message, places);
   FE_RETURN_IF_ERROR(transport_->write_all(frame.bytes().data(), frame.bytes().size()));
   FE_RETURN_IF_ERROR(
       transport_->write_all(message.head.bytes().data(), message.head.bytes().size()));
   for (std::size_t index = 0; index < message.payloads.size(); ++index) {
-    if (located && places[index].place != PayloadPlace::Inline) {
-      continue;
+    if (places.empty() || places[index].place == PayloadPlace::Inline) {
+      FE_RETURN_IF_ERROR(write_payload(message.payloads[index]));
     }
-    const BufferView& view = message.payloads[index];
-    const std::byte* data = view.data();
-    std::size_t left = view.length();
-    while (left > 0) {
-      const std::size_t n = std::min(left, chunk_bytes_);
-      FE_RETURN_IF_ERROR(transport_->write_all(data, n));
-      data += n;
-      left -= n;
-    }
-    if (stats_ != nullptr && view.length() > 0) {
-      stats_->record(CopyReason::Ipc, view.length());
-    }
+  }
+  return {};
+}
+
+Status Channel::write_payload(const BufferView& view) {
+  const std::byte* data = view.data();
+  std::size_t left = view.length();
+  while (left > 0) {
+    const std::size_t n = std::min(left, chunk_bytes_);
+    FE_RETURN_IF_ERROR(transport_->write_all(data, n));
+    data += n;
+    left -= n;
+  }
+  if (stats_ != nullptr && view.length() > 0) {
+    stats_->record(CopyReason::Ipc, view.length());
   }
   return {};
 }
@@ -642,23 +678,8 @@ Result<Incoming> Channel::receive_frame(const FrameLimits& limits, const BufferP
   FE_RETURN_IF_ERROR(transport_->read_exact(message.head.data(), message.head.size()));
   ByteReader table(message.head.data(), message.head.size());
   std::vector<std::uint64_t> lengths(payload_count);
-  std::uint64_t total = 0;
-  for (std::uint64_t& length : lengths) {
-    table.get(length);
-    if (length > message.payload_bytes - total) {
-      return corrupt("payload lengths exceed the frame's payload size");
-    }
-    total += length;
-  }
-  if (total != message.payload_bytes) {
-    return corrupt("payload lengths do not add up to the frame's payload size");
-  }
   std::vector<PayloadLocation> places(located ? payload_count : 0);
-  for (PayloadLocation& place : places) {
-    if (!get_location(table, place)) {
-      return corrupt("malformed payload location");
-    }
-  }
+  FE_RETURN_IF_ERROR(read_tables(table, message.payload_bytes, lengths, places));
   message.fields = table.offset();
   message.locations = locations;
   if (shared_memory_message(message.type) && payload_count != 0) {
@@ -681,24 +702,28 @@ Status Channel::read_payloads(Incoming& message, const std::vector<std::uint64_t
       message.windows.push_back(std::move(window));
       continue;
     }
-    const auto size = static_cast<std::size_t>(length);
-    FE_ASSIGN_OR_RETURN(WritableLease lease, pool.acquire(size));
-    std::size_t done = 0;
-    while (done < size) {
-      const std::size_t n = std::min(size - done, chunk_bytes_);
-      FE_RETURN_IF_ERROR(transport_->read_exact(lease.data() + done, n));
-      done += n;
-    }
-    if (size > 0) {
-      // Copies into a pool are counted in that pool's CopyStats (flowengine/copy_stats.h).
-      pool.copy_stats().record(CopyReason::Ipc, size);
-    }
-    message.payloads.push_back(std::move(lease).publish());
+    FE_ASSIGN_OR_RETURN(BufferHandle buffer, read_payload(static_cast<std::size_t>(length), pool));
+    message.payloads.push_back(std::move(buffer));
     if (!places.empty()) {
       message.windows.emplace_back(message.payloads.back());
     }
   }
   return {};
+}
+
+Result<BufferHandle> Channel::read_payload(std::size_t size, const BufferPool& pool) {
+  FE_ASSIGN_OR_RETURN(WritableLease lease, pool.acquire(size));
+  std::size_t done = 0;
+  while (done < size) {
+    const std::size_t n = std::min(size - done, chunk_bytes_);
+    FE_RETURN_IF_ERROR(transport_->read_exact(lease.data() + done, n));
+    done += n;
+  }
+  if (size > 0) {
+    // Copies into a pool are counted in that pool's CopyStats (flowengine/copy_stats.h).
+    pool.copy_stats().record(CopyReason::Ipc, size);
+  }
+  return std::move(lease).publish();
 }
 
 void Channel::shutdown() noexcept {
@@ -1155,8 +1180,8 @@ bool get_packet(ByteReader& in, const Incoming& message, PacketRef& packet) {
         index >= message.payloads.size()) {
       return false;
     }
-    BufferView view = message.windows.empty() ? BufferView(message.payloads[index])
-                                              : message.windows[index];
+    BufferView view =
+        message.windows.empty() ? BufferView(message.payloads[index]) : message.windows[index];
     if (view.length() != info.length) {
       return false;
     }

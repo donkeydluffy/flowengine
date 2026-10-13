@@ -113,10 +113,9 @@ Result<SharedSegment> SharedSegment::create(std::size_t size) {
     name = self.prefix + "-" + hex(self.next++);
   }
   const auto bytes = static_cast<std::uint64_t>(size);
-  HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
-                                      static_cast<DWORD>(bytes >> 32U),
-                                      static_cast<DWORD>(bytes & 0xFFFFFFFFULL),
-                                      widen(name).c_str());
+  HANDLE mapping = CreateFileMappingW(
+      INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, static_cast<DWORD>(bytes >> 32U),
+      static_cast<DWORD>(bytes & 0xFFFFFFFFULL), widen(name).c_str());
   if (mapping == nullptr) {
     return Status(StatusCode::Unavailable, os_error("CreateFileMappingW " + name, GetLastError()));
   }
@@ -211,8 +210,8 @@ bool valid_segment_name(std::string_view name) noexcept {
     }
     return i > start;
   };
-  return run(is_digit) && i < name.size() && name[i++] == '-' && run(is_hex) &&
-         i < name.size() && name[i++] == '-' && run(is_hex) && i == name.size();
+  return run(is_digit) && i < name.size() && name[i++] == '-' && run(is_hex) && i < name.size() &&
+         name[i++] == '-' && run(is_hex) && i == name.size();
 }
 
 bool segment_exists(const std::string& name) noexcept {

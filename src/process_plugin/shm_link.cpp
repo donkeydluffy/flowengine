@@ -31,7 +31,6 @@ namespace fe::process_plugin {
 namespace {
 
 using detail::ByteReader;
-using detail::ByteWriter;
 
 // A borrowed buffer's key (its buffer_id()): segment << kKeyShift | block offset.
 constexpr unsigned kKeyShift = 40;

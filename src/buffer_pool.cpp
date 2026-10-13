@@ -377,7 +377,9 @@ BufferBlock* PoolCore::allocate_shared_block(std::uint32_t class_index) noexcept
     data = size_class.shared + (size_class.stride * size_class.next_index++);
     block_size = size_class.block_size;
   }
-  void* memory = allocator_->allocate(sizeof(BufferBlock), alignof(BufferBlock));
+  // Non-const pointee: placement new below constructs into it.
+  void* memory =  // NOLINT(misc-const-correctness)
+      allocator_->allocate(sizeof(BufferBlock), alignof(BufferBlock));
   const std::scoped_lock lock(mutex_);
   if (memory == nullptr) {
     --classes_[class_index].allocated;
@@ -395,7 +397,9 @@ BufferBlock* PoolCore::allocate_shared_block(std::uint32_t class_index) noexcept
 
 Result<BufferBlock*> PoolCore::adopt(const std::byte* data, std::size_t size, ExternalOwner& owner,
                                      std::uint64_t key) {
-  void* memory = allocator_->allocate(sizeof(BufferBlock), alignof(BufferBlock));
+  // Non-const pointee: placement new below constructs into it.
+  void* memory =  // NOLINT(misc-const-correctness)
+      allocator_->allocate(sizeof(BufferBlock), alignof(BufferBlock));
   if (memory == nullptr) {
     return resource_exhausted_error("cannot allocate a buffer header in pool '" + name_ + "'");
   }
