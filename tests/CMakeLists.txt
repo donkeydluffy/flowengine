@@ -125,7 +125,7 @@ if(TARGET fe_process_plugins)
   # The protocol over each transport and against version 1 peers (internal headers).
   fe_add_process_plugin_test(process_transport_test)
   target_include_directories(process_transport_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
-  target_link_libraries(process_transport_test PRIVATE fe_net)
+  target_link_libraries(process_transport_test PRIVATE fe_proxy_nodes fe_net)
 
   # Zero-copy shared memory transfer (C13, FE_WITH_SHM_IPC): pools, leases, crashes of either
   # side, version coexistence and cleanup. fe_shm_helper is the process the tests kill.
