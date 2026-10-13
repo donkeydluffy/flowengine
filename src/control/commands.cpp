@@ -583,7 +583,7 @@ Result<MembershipItem> membership_item(const JsonValue& value) {
     }
   }
   if (item.key.empty()) {
-    return invalid_argument_error("deployments.membership: an \"add\" item has no \"key\"");
+    return invalid_argument_error(R"(deployments.membership: an "add" item has no "key")");
   }
   return item;
 }

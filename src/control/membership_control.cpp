@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -155,10 +154,9 @@ std::vector<std::string> item_nodes(const text::GraphExpansion& expansion,
   return nodes;
 }
 
-// What a membership change cuts over to.
+// What a membership change cuts over to (besides the graph).
 struct MembershipPlan {
   std::string canonical;
-  std::optional<GraphRevision> graph;
   MembershipChange change;
   detail::CutoverDocuments documents;
 };
@@ -170,8 +168,9 @@ namespace detail {
 namespace {
 
 // The edited revision of the deployment's graph (running `revision`, which must be current).
-Status plan_membership(ControlCore& core, const Deployment& deployment, std::uint64_t revision,
-                       const MembershipRequest& request, MembershipPlan& plan) {
+Result<GraphRevision> plan_membership(ControlCore& core, const Deployment& deployment,
+                                      std::uint64_t revision, const MembershipRequest& request,
+                                      MembershipPlan& plan) {
   std::uint64_t current = 0;
   FE_RETURN_IF_ERROR(
       core.repository_.get(text::DocumentKind::Graph, deployment.graph, 0, &current).status());
@@ -193,9 +192,7 @@ Status plan_membership(ControlCore& core, const Deployment& deployment, std::uin
                       text::expand_graph(plan.canonical, options));
   plan.change.left = item_nodes(before, request.instance, request.remove);
   plan.change.joined = item_nodes(after, request.instance, added_keys(request));
-  FE_ASSIGN_OR_RETURN(GraphRevision graph, text::load_graph(plan.canonical, options));
-  plan.graph = std::move(graph);
-  return {};
+  return text::load_graph(plan.canonical, options);
 }
 
 }  // namespace
@@ -227,7 +224,8 @@ Result<MembershipReport> ControlCore::change_membership(const ControlPlane& plan
     return fail(from.status());
   }
   MembershipPlan plan;
-  Status planned = plan_membership(*this, deployment, revision, request, plan);
+  Result<GraphRevision> graph = plan_membership(*this, deployment, revision, request, plan);
+  Status planned = graph.status();
   if (planned.ok()) {
     planned = load_cutover_documents(caller, action, deployment, plan.documents, detail);
   }
@@ -248,7 +246,7 @@ Result<MembershipReport> ControlCore::change_membership(const ControlPlane& plan
   CutoverOptions options = cutover_options(deployment, **from, plan.documents, cutover);
   options.instance.membership_epoch = report.previous_membership_epoch + 1;
   options.instance.membership_change = std::move(plan.change);
-  CutoverResult result = engine_->cutover(**from, *plan.graph, std::move(options));
+  CutoverResult result = engine_->cutover(**from, *graph, std::move(options));
   // Published only once the deployment runs it.
   Status status = result.status;
   if (status.ok()) {
