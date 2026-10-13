@@ -50,6 +50,23 @@ test('Resync applies each sequence once and resets on a restarted service', () =
   assert.strictEqual(s.accept({ sequence: 3 }), true);
 });
 
+test('Recording events, and only they, call for recording.status', () => {
+  assert.strictEqual(C.recordingEvent({ kind: 'Recording', component: 'recording', message: "recording to 'rec'" }), true);
+  assert.strictEqual(C.recordingEvent({ kind: 'Recording', component: 'recording', message: 'recording stopped' }), true);
+  // Disk full stops a recording with a DiskPressure event of its own component.
+  assert.strictEqual(C.recordingEvent({ kind: 'DiskPressure', component: 'recording' }), true);
+  assert.strictEqual(C.recordingEvent({ kind: 'DiskPressure', component: 'spill' }), false);
+  assert.strictEqual(C.recordingEvent({ kind: 'Alert', component: 'recording' }), false);
+  assert.strictEqual(C.recordingEvent(null), false);
+  // The views redraw a recording's row or form when it starts, stops or another one starts.
+  const active = { active: true, name: 'a', packetsRecorded: 1 };
+  assert.strictEqual(C.recordingKey(active), C.recordingKey({ ...active, packetsRecorded: 9 }));
+  assert.notStrictEqual(C.recordingKey(active), C.recordingKey({ ...active, active: false }));
+  assert.notStrictEqual(C.recordingKey(active), C.recordingKey({ ...active, name: 'b' }));
+  assert.strictEqual(C.recordingKey(null), '');
+  assert.notStrictEqual(C.recordingKey({ active: false, name: '' }), '');
+});
+
 function chain(n, groups) {
   const nodes = [], edges = [];
   for (let i = 0; i < n; i++) nodes.push({ id: groups ? `g${Math.floor(i / 10)}-n${i}` : `n${i}`, type: 't' });

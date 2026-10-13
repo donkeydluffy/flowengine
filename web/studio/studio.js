@@ -103,6 +103,12 @@
     } catch (_) { /* gone */ }
     liveChanged();
   }
+  // recording.status after a Recording event: started, stopped or stopped by itself
+  // elsewhere (another client, the CLI, an overflow or a full disk).
+  async function refreshRecording() {
+    try { S.recording = await Api.call('recording.status'); } catch (_) { /* the next resync */ }
+    liveChanged();
+  }
   App.refreshDocs = refreshDocs;
   App.refreshDeployment = refreshDeployment;
 
@@ -146,6 +152,10 @@
     if ((ev.kind === 'RunPlan' || ev.kind === 'Debug') && ev.planRunId && !pending.has('r' + ev.planRunId)) {
       pending.add('r' + ev.planRunId);
       setTimeout(() => { pending.delete('r' + ev.planRunId); refreshRun(ev.planRunId); }, 300);
+    }
+    if (C.recordingEvent(ev) && !pending.has('rec')) {
+      pending.add('rec');
+      setTimeout(() => { pending.delete('rec'); refreshRecording(); }, 300);
     }
     liveChanged();
   }

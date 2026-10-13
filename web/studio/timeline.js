@@ -442,7 +442,9 @@
       h('div', { class: 'sect' }, h('header', null, h('h2', null, '时间线'), h('span', { class: 'muted' }, 'Packet · 错误 · Barrier · Config Epoch · 阶段切换 · Operation')), tlHost)));
     let tl = null;
     const open = name => { if (tl) tl.dispose(); tl = new Timeline(tlHost, { source: name }); };
+    let shown = null;  // C.recordingKey of S.recording when the list was drawn.
     const drawList = async () => {
+      shown = C.recordingKey(S.recording);
       let names = [];
       try { names = await call('recordings.list', {}, '读取录制列表'); } catch (_) { return; }
       const rec = S.recording;
@@ -456,7 +458,11 @@
     };
     await drawList();
     open(S.query.name || '');
-    App.onLive = () => { if (tl) tl.liveTick(); };
+    App.onLive = () => {
+      // A recording started or stopped (recording.status after its event): its row changes.
+      if (C.recordingKey(S.recording) !== shown) drawList();
+      if (tl) tl.liveTick();
+    };
     App.onLeave = () => { if (tl) tl.dispose(); };
   };
 })(window);

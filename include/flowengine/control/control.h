@@ -265,6 +265,7 @@ struct RecordingRequest {
 };
 
 struct RecordingInfo {
+  // The recording is running: false once it is stopped, or stopped by itself (stop_reason).
   bool active = false;
   // The name the recording was started with (RecordingRequest::directory) and the
   // directory it is written to.
@@ -670,9 +671,10 @@ class ControlPlane {
   // ---- Recording (debug; read: recording) ----
 
   // FailedPrecondition while one is active, Unimplemented without fe_recording, the
-  // recorder's error otherwise.
+  // recorder's error otherwise. A recording that stopped by itself is ended first.
   Status start_recording(const Principal& caller, const RecordingRequest& request);
-  // Stops the active recording and returns its final state (FailedPrecondition when none).
+  // Stops the active recording, or one that stopped by itself, and returns its final state
+  // (FailedPrecondition when none).
   Result<RecordingInfo> stop_recording(const Principal& caller);
   Result<RecordingInfo> recording(const Principal& caller);
   // The canonical form of a policy (RecordingRequest::policy; null = the default at

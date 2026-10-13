@@ -53,6 +53,13 @@
     }
   }
 
+  // Events after which recording.status may read differently: a recording started, stopped
+  // (recording.stop, or by itself on overflow or a write error), changed level or dropped
+  // records (Recording), or stopped because its disk filled up (DiskPressure "recording").
+  const recordingEvent = ev => !!ev && (ev.kind === 'Recording' || (ev.kind === 'DiskPressure' && ev.component === 'recording'));
+  // What the views show of a recording.status beyond its counters: active or not, and which.
+  const recordingKey = rec => rec ? `${!!rec.active}:${rec.name || ''}` : '';
+
   /* ---------- graph documents ---------- */
 
   // "node.port" -> ["node", "port"] (node IDs have no '.').
@@ -547,7 +554,7 @@
   }
 
   root.FECore = {
-    SseParser, EventSync, splitRef, edgeKey, groupOf, groups, collapse, layout, cull, Rates, page, fmtNs, fmtRate, fmtBytes, fmtCount,
+    SseParser, EventSync, recordingEvent, recordingKey, splitRef, edgeKey, groupOf, groups, collapse, layout, cull, Rates, page, fmtNs, fmtRate, fmtBytes, fmtCount,
     TL_KINDS, tlClassify, tlFromEvent, tlWanted, tlZoom, tlPan, tlClamp, tlTicks, tlWallMs, tlNearest, tlOffset,
     hexPage, hexWords, parseHex, BREAK_KINDS, breakArgs, debugMarks, debugGate, debugPacket, comparatorRule, compareArgs, fmtMetrics, fmtDelta,
   };

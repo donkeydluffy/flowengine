@@ -957,6 +957,75 @@ TEST_CASE("A recording policy round-trips through the Control API and is audited
   CHECK(code_of(R"({"points": [{"kind": "Run"}], "compression": "none"})") == fe::StatusCode::Ok);
 }
 
+TEST_CASE("Recording events mark start, stop and self-stop; a self-stopped recording is inactive") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  TempDir dir("fe-control-recording-events");
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.recording_root = dir.file("recordings");
+  auto plane = fe_test::make_control(std::move(options));
+  fe_test::publish_control_documents(*plane);
+  // What Web Studio follows (the service streams every kind): Recording, and DiskPressure of
+  // component "recording" when a full disk stops it.
+  fe::SubscribeOptions subscribe;
+  subscribe.kinds = fe::event_kind_bit(fe::EventKind::Recording) |
+                    fe::event_kind_bit(fe::EventKind::DiskPressure);
+  auto events = plane->subscribe(fe_test::as(Role::ReadOnly), subscribe).value();
+  const auto next = [&] {
+    fe::Result<fe::Event> event = events->poll(10 * kSecond);
+    REQUIRE(event.ok());
+    CHECK(event->component == "recording");
+    return std::move(event).value();
+  };
+
+  const fe::Status started = plane->start_recording(kAdmin, {"manual", "metadata", {}});
+  if (started.code() == fe::StatusCode::Unimplemented) {
+    return;  // Built without fe_recording.
+  }
+  REQUIRE(started.ok());
+  fe::Event event = next();
+  CHECK(event.kind == fe::EventKind::Recording);
+  CHECK(event.message.find("recording to '") == 0);
+  REQUIRE(plane->stop_recording(kAdmin).ok());
+  event = next();
+  CHECK(event.kind == fe::EventKind::Recording);
+  CHECK(event.message == "recording stopped");
+  CHECK(event.error.ok());
+
+  // A capacity no chunk fits in: the first write stops the recording by itself.
+  call(*plane, kAdmin, "recording.start", R"({"directory": "full", "level": "metadata",
+       "policy": {"points": [{"kind": "Run", "level": "Timeline"}],
+                  "limits": {"maxTotalBytes": 1, "diskFull": "StopRecording",
+                             "chunkIntervalNs": 1000000}}})");
+  CHECK(next().kind == fe::EventKind::Recording);
+  const fe::Result<std::uint64_t> run = plane->start_run(kAdmin, {"batch", 0, {}, {}, {}});
+  REQUIRE(run.ok());
+  REQUIRE(plane->wait_run(kAdmin, *run, 30 * kSecond).ok());
+  event = next();
+  CHECK(event.kind == fe::EventKind::DiskPressure);
+  CHECK(event.severity == fe::LogLevel::Error);
+  CHECK(event.error.code() == fe::StatusCode::ResourceExhausted);
+  // recording.status, which Studio reads on the event, no longer reports it active.
+  JsonValue status = call(*plane, fe_test::as(Role::ReadOnly), "recording.status");
+  CHECK_FALSE(status.find("active")->as_bool());
+  CHECK(status.find("name")->as_string() == "full");
+  CHECK(status.find("stopReason")->find("code")->as_string() == "ResourceExhausted");
+  const JsonValue list = call(*plane, kAdmin, "recordings.list");
+  bool listed = false;
+  for (const JsonValue& listing : list.items()) {
+    listed = listed || listing.find("name")->as_string() == "full";
+    CHECK_FALSE(listing.find("active")->as_bool());
+  }
+  CHECK(listed);
+  // recording.start replaces it (before, it refused: "a recording is active").
+  REQUIRE(plane->start_recording(kAdmin, {"after", "metadata", {}}).ok());
+  CHECK(call(*plane, kAdmin, "recording.status").find("active")->as_bool());
+  const fe::Result<fe::control::RecordingInfo> stopped = plane->stop_recording(kAdmin);
+  REQUIRE(stopped.ok());
+  CHECK(stopped->name == "after");
+  CHECK(stopped->stop_reason.ok());
+}
+
 TEST_CASE("Applying a recording policy needs the debug permission; refusals are audited") {
   fe::NodeRegistry registry;
   fe_test::register_control_types(registry);

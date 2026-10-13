@@ -67,6 +67,12 @@ assigned from each snapshot (not maxed), so a restarted service is followed. Whi
 disconnected a banner says the engine keeps running and shows the snapshot time; the
 connection chip in the top bar drops the stream on demand.
 
+A `Recording` event, or a `DiskPressure` event of component `recording`, makes Studio read
+`recording.status` once (at most every 300 ms), so a recording started or stopped by another
+client or the CLI, or one that stopped by itself, shows at once in every view: the 时间线
+tab's REC badge, the 录制 view's list (录制中 / 最近一次) and the workspace's 录制 line. Record
+mode's panel still polls for its counters.
+
 Metrics are aggregated, not streamed: only the deployment being viewed is polled
 (`deployments.metrics` and `deployments.get`, once a second), counters become per-second rates
 in the browser, and at most 120 samples per node or edge are kept. The browser keeps the last

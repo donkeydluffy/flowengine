@@ -727,6 +727,33 @@ TEST_CASE("policy validation") {
   CHECK(!rec::validate_policy(policy).ok());
 }
 
+TEST_CASE("starting and stopping a recording publish Recording events (Web Studio follows them)") {
+  fe_test::ScratchDir dir;
+  rec::RecordingPolicy policy;
+  policy.directory = dir.path() + "/rec";
+  policy.points = {fe_test::point(PointKind::Run, RecordLevel::HeaderOnly)};
+  auto recorder = fe_test::make_recorder(policy);
+  const auto engine = fe_test::make_engine();
+  fe::SubscribeOptions only;
+  only.kinds = fe::event_kind_bit(fe::EventKind::Recording);
+  auto subscription = engine->subscribe(only).value();
+  REQUIRE(recorder->attach(*engine).ok());
+  REQUIRE(recorder->stop().ok());
+  std::vector<fe::Event> events;
+  for (fe::Result<fe::Event> event = subscription->poll(0); event.ok();
+       event = subscription->poll(0)) {
+    events.push_back(std::move(event).value());
+  }
+  REQUIRE(events.size() == 2);
+  for (const fe::Event& event : events) {
+    CHECK(event.component == "recording");
+    CHECK(event.severity == fe::LogLevel::Info);
+    CHECK(event.error.ok());
+  }
+  CHECK(events[0].message == "recording to '" + policy.directory + "'");
+  CHECK(events[1].message == "recording stopped");
+}
+
 TEST_CASE("a debug-tainted run is marked in the recording by Debug entries") {
   fe::NodeRegistry registry;
   const fe::GraphRevision graph = fe_test::fan_graph(registry);

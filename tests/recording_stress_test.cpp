@@ -261,7 +261,9 @@ TEST_CASE("the StopRecording overflow policy stops the recording, not the graph"
     bool stopped = false;
     for (const fe::Event& event : drain(*subscription)) {
       stopped = stopped || (event.error.code() == fe::StatusCode::ResourceExhausted &&
-                            event.message.find("stopped") != std::string::npos);
+                            event.message.find("stopped") != std::string::npos &&
+                            event.component == "recording" &&
+                            event.severity == fe::LogLevel::Error);
     }
     CHECK(stopped);
   }
