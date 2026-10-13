@@ -989,12 +989,12 @@
             if (!ok) return;
             try {
               st.updResult = { ok: await call('domains.update', args, null) };
+              st.upd = null;  // The form starts again from the new settings; a refusal keeps the edits.
               toast(`Domain ${d.name} 已调整`);
             } catch (e) {
               st.updResult = { error: `${e.code || ''}: ${e.message}` };
               report(e, '调整 Domain');
             }
-            st.upd = null;
             await App.refreshInfo();
             info = S.info;
             drawDomains(); drawTopo(); drawSide(); drawUpdate();
