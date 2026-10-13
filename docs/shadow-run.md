@@ -47,8 +47,8 @@ Data packets and watermarks are fed; End-of-Stream and barriers are not. The sha
 ends once every injected production port has sent End-of-Stream (the production run ended) and
 the queue is empty, or at `stop()`. A shadow covers at most one production run: the running
 one, or the first run of an instance that never ran. A run that ends without End-of-Stream on
-every fed port (an immediate stop, a cancellation, a failure) ends the shadow too, within
-10 ms of the run's end.
+every fed port (an immediate stop, a cancellation, a failure) ends the shadow too: it notices
+within 10 ms and ends once it has fed what it queued.
 
 ## The shadow graph
 
