@@ -45,7 +45,10 @@ then the queue; from then on packets are **dropped for the shadow** and counted
 
 Data packets and watermarks are fed; End-of-Stream and barriers are not. The shadow source
 ends once every injected production port has sent End-of-Stream (the production run ended) and
-the queue is empty, or at `stop()`. A shadow covers at most one production run.
+the queue is empty, or at `stop()`. A shadow covers at most one production run: the running
+one, or the first run of an instance that never ran. A run that ends without End-of-Stream on
+every fed port (an immediate stop, a cancellation, a failure) ends the shadow too: it notices
+within 10 ms and ends once it has fed what it queued.
 
 ## The shadow graph
 
@@ -130,7 +133,8 @@ failure under a policy that refuses one), exactly as with a recording tap.
 ## Lifetime
 
 - One shadow (one runtime tap) per production instance: a second `start()` fails with
-  `FailedPrecondition`.
+  `FailedPrecondition`. So does a `start()` on an instance whose run already ended
+  (`Completed`, `Cancelled`, `Aborted`, `Failed`); start the next run first.
 - `stop()` detaches the tap, lets the shadow process what it was fed (up to
   `stop_timeout_ns`, then cancels it), compares its last outputs and returns the final report.
   Destroying the `ShadowRun` detaches and cancels at once.

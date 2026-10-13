@@ -461,6 +461,37 @@ TEST_CASE("the production instance may end before its shadow") {
   CHECK(report.differences == 0);
 }
 
+TEST_CASE("a production run that already ended cannot be shadowed") {
+  auto engine = fe_test::make_engine();
+  auto production = engine->instantiate(line()).value();
+  CHECK(run_production(*production) == 50);
+  fe::Result<std::unique_ptr<rec::ShadowRun>> shadow =
+      rec::ShadowRun::start(*production, line(), roomy());
+  REQUIRE_FALSE(shadow.ok());
+  CHECK(shadow.status().code() == fe::StatusCode::FailedPrecondition);
+}
+
+TEST_CASE("a production run that is stopped ends its shadow") {
+  auto engine = fe_test::make_engine();
+  auto production = engine->instantiate(line({-1, 2, false})).value();
+  fe::RunOptions run;
+  run.mode = fe::RunMode::ContinuousStream;
+  run.on_output = [](std::string_view /*name*/, const fe::PacketRef& /*packet*/) {};
+  REQUIRE(production->start(std::move(run)).ok());
+  rec::ShadowOptions options;
+  options.queue_packets = 8;
+  options.max_pending = 256;
+  auto shadow = start_shadow(*production, line({-1, 2, false}), options);
+  REQUIRE(eventually([&shadow] { return shadow->report().pairs > 0; }));
+  // An immediate stop sends no End-of-Stream on the fed edges.
+  REQUIRE(production->stop(fe::StopRequest::immediate()).ok());
+  REQUIRE(production->wait(30 * kSecond).ok());
+  const rec::ShadowReport report = finish(*shadow);
+  CHECK(report.state == rec::ShadowState::Finished);
+  CHECK(report.differences == 0);
+  CHECK(report.held_bytes == 0);
+}
+
 TEST_CASE("shadows attach to and detach from a streaming production instance repeatedly") {
   auto engine = fe_test::make_engine();
   auto production = engine->instantiate(line({-1, 2, false})).value();

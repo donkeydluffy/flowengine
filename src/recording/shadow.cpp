@@ -206,6 +206,14 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
   Status setup(GraphInstance& production, const GraphRevision& graph) {
     const std::shared_ptr<fe::detail::InstanceCore> core =
         fe::detail::EngineAccess::instance(production);
+    // A shadow covers one production run: the active one, or the first one of an instance
+    // that never ran.
+    const RunState state = core->state();
+    if (is_terminal(state)) {
+      return failed_precondition_error("shadow: the run of graph '" + production.revision().name() +
+                                       "' already ended (" + std::string(run_state_name(state)) +
+                                       ")");
+    }
     production_ = core;
     production_graph_ = production.revision().name();
     bus_ = core->environment().events;
@@ -629,6 +637,7 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
   // ---- driver ----
 
   void drive() {
+    std::chrono::steady_clock::time_point next_production_check{};
     std::unique_lock lock(mutex_);
     while (true) {
       // Neither the tap nor the shadow run reaching a terminal state (a node failure at start,
@@ -640,15 +649,34 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
       }
       feed_locked(lock);
       compare_locked(lock);
+      const bool watch = !source_finished_ && !input_closed_;
       lock.unlock();
+      const bool production_ended = watch && check_production_ended(next_production_check);
       const bool ended = is_terminal(instance_->state());
       lock.lock();
+      if (production_ended) {
+        // Its run ended without an End-of-Stream on every fed port (stopped, cancelled,
+        // failed): nothing more comes; the source ends once the queue is empty.
+        input_closed_ = true;
+      }
       if (ended) {
         break;
       }
     }
     lock.unlock();
     finish();
+  }
+
+  // The production run ended (or the instance is gone), checked at most every kEndPoll:
+  // state() takes the production instance's lock. Called without the shadow's lock.
+  bool check_production_ended(std::chrono::steady_clock::time_point& next_check) const {
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next_check) {
+      return false;
+    }
+    next_check = now + kEndPoll;
+    const std::shared_ptr<fe::detail::InstanceCore> core = production_.lock();
+    return core == nullptr || is_terminal(core->state());
   }
 
   // Something to feed (or the source to end), or outputs to pair.
