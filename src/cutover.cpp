@@ -183,13 +183,21 @@ class Cutover {
     if (options_->step_timeout_ns <= 0) {
       return invalid_argument_error("cutover: step_timeout_ns must be positive");
     }
+    const std::uint64_t epoch = options_->instance.membership_epoch;
+    if (!options_->instance.membership_change.empty() && epoch != 0 &&
+        epoch <= from_->membership_epoch()) {
+      return invalid_argument_error(
+          "cutover: a membership change needs a Membership Epoch above the old instance's (" +
+          std::to_string(from_->membership_epoch()) + "), not " + std::to_string(epoch));
+    }
     return old_->cutover_refusal();
   }
 
   Status check() {
     return step(CutoverStep::Check, [this]() -> Status {
       FE_RETURN_IF_ERROR(check_request());
-      report_->compatibility = check_cutover(from_->revision(), *to_);
+      report_->compatibility =
+          check_cutover(from_->revision(), *to_, options_->instance.membership_change);
       if (report_->compatibility.compatible) {
         return {};
       }
@@ -306,7 +314,9 @@ class Cutover {
   void stop_start() {
     InstanceOptions instance = options_->instance;
     if (instance.membership_epoch == 0) {
-      instance.membership_epoch = from_->membership_epoch();
+      // Nothing is restored: the next epoch for a membership change is set here.
+      instance.membership_epoch =
+          from_->membership_epoch() + (instance.membership_change.empty() ? 0 : 1);
     }
     Status status = old_->cutover_hold();
     if (status.ok()) {
@@ -356,6 +366,12 @@ class Cutover {
     return text;
   }
 
+  std::string membership_text() const {
+    const MembershipChange& change = options_->instance.membership_change;
+    return std::to_string(change.joined.size()) + " nodes joined, " +
+           std::to_string(change.left.size()) + " left";
+  }
+
   void publish_outcome() const {
     Event event;
     event.kind = EventKind::Cutover;
@@ -370,6 +386,11 @@ class Cutover {
     if (result_->status.ok()) {
       event.message +=
           ": switch gap " + std::to_string(report_->gap_ns) + " ns; steps " + steps_text();
+      if (report_->membership_epoch != from_->membership_epoch()) {
+        event.message += "; Membership Epoch " + std::to_string(from_->membership_epoch()) +
+                         " -> " + std::to_string(report_->membership_epoch) + " (" +
+                         membership_text() + ")";
+      }
     } else {
       event.message += " failed: " + result_->status.to_string() + "; steps " + steps_text() +
                        "; the old run is " + std::string(run_state_name(report_->old_state));
@@ -463,6 +484,11 @@ void publish_domain_update(const EngineEnvironment& environment, const std::stri
 }  // namespace detail
 
 CutoverCompatibility check_cutover(const GraphRevision& from, const GraphRevision& to) {
+  return check_cutover(from, to, MembershipChange{});
+}
+
+CutoverCompatibility check_cutover(const GraphRevision& from, const GraphRevision& to,
+                                   const MembershipChange& change) {
   std::vector<NodeCheckpoint> saved;
   for (const GraphNode& node : from.nodes()) {
     NodeCheckpoint info;
@@ -473,7 +499,7 @@ CutoverCompatibility check_cutover(const GraphRevision& from, const GraphRevisio
     saved.push_back(std::move(info));
   }
   CutoverCompatibility out;
-  for (detail::RestoreIssue& issue : detail::restore_issues(from.name(), saved, to)) {
+  for (detail::RestoreIssue& issue : detail::restore_issues(from.name(), saved, to, change)) {
     out.issues.push_back({std::move(issue.node), std::move(issue.message)});
   }
   for (const GraphNode& node : from.nodes()) {
@@ -499,6 +525,18 @@ CutoverCompatibility check_cutover(const GraphRevision& from, const GraphRevisio
       if (next->descriptor.state_schema_version != node.descriptor.state_schema_version) {
         out.migrated.push_back(node.id);
       }
+    }
+  }
+  for (const std::string& node : change.left) {
+    if (from.find_node(node) != nullptr && to.find_node(node) == nullptr) {
+      out.dropped.push_back(node);
+    }
+  }
+  for (const std::string& node : change.joined) {
+    const GraphNode* joined = to.find_node(node);
+    if (joined != nullptr && from.find_node(node) == nullptr &&
+        detail::snapshots_state(joined->descriptor.state)) {
+      out.fresh.push_back(node);
     }
   }
   out.compatible = out.issues.empty();

@@ -19,7 +19,9 @@ Milestone A (this release) covers:
 - revision cutover of a running graph instance (state carried over at a checkpoint barrier,
   the old run kept on failure, an explicit stop/start downgrade for incompatible state) and
   Warm updates of an execution domain's workers and CPU placement
-  ([docs/cutover.md](docs/cutover.md));
+  ([docs/cutover.md](docs/cutover.md)); devices joining and leaving a running device
+  template through a cutover to the next Membership Epoch
+  ([docs/membership.md](docs/membership.md));
 - the optional `fe_text` module: JSON documents, static validation, compile report and
   semantic diff, and the `flowengine` CLI;
 - the optional `fe_plugins` module: dynamic library plugins through a versioned pure-C ABI
@@ -189,7 +191,8 @@ A versioned subgraph (`flowengine.subgraph`: nodes, edges, external ports, param
 Operations and resource requirements) is used by a graph's `instances`; an instance with
 `items` is a device template, expanded once per item into the flat graph the engine runs, with
 node IDs `<template>__<item>__<node>` (`"cams[dev0].frames"` names one item's port,
-`"cams[*].frames"` every item's). `flowengine expand` prints the flat graph.
+`"cams[*].frames"` every item's). `flowengine expand` prints the flat graph. Items join and
+leave a running deployment with `deployments.membership` ([docs/membership.md](docs/membership.md)).
 
 ## CLI
 

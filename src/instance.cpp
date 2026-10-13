@@ -144,11 +144,7 @@ Result<std::shared_ptr<InstanceCore>> InstanceCore::create(const GraphRevision& 
   std::unique_ptr<Manifest> manifest;
   FE_RETURN_IF_ERROR(core->read_restore_manifest(manifest));
   // Before the taps are set up: they report it.
-  if (core->options_.membership_epoch != 0) {
-    core->membership_epoch_ = core->options_.membership_epoch;
-  } else if (manifest != nullptr) {
-    core->membership_epoch_ = std::max<std::uint64_t>(1, manifest->info.membership_epoch);
-  }
+  FE_RETURN_IF_ERROR(core->resolve_membership_epoch(manifest.get()));
   FE_RETURN_IF_ERROR(core->reserve_matcher_budget());
   FE_RETURN_IF_ERROR(core->build_nodes(data));
   FE_RETURN_IF_ERROR(core->setup_config(manifest.get()));
@@ -187,6 +183,25 @@ Status InstanceCore::build_nodes(const GraphData& data) {
   order_ = input_nodes_;
   order_.insert(order_.end(), data.topological_order.begin(), data.topological_order.end());
   order_.insert(order_.end(), output_nodes_.begin(), output_nodes_.end());
+  return {};
+}
+
+Status InstanceCore::resolve_membership_epoch(const Manifest* manifest) {
+  const std::uint64_t saved =
+      manifest != nullptr ? std::max<std::uint64_t>(1, manifest->info.membership_epoch) : 1;
+  // A membership change moves to a later epoch than the checkpoint's.
+  const bool changed = manifest != nullptr && !options_.membership_change.empty();
+  if (changed && options_.membership_epoch != 0 && options_.membership_epoch <= saved) {
+    return invalid_argument_error("graph '" + graph_.name() + "': a membership change needs a " +
+                                  "Membership Epoch above the checkpoint's (" +
+                                  std::to_string(saved) + "), not " +
+                                  std::to_string(options_.membership_epoch));
+  }
+  if (options_.membership_epoch != 0) {
+    membership_epoch_ = options_.membership_epoch;
+  } else if (manifest != nullptr) {
+    membership_epoch_ = changed ? saved + 1 : saved;
+  }
   return {};
 }
 

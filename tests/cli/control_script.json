@@ -72,6 +72,8 @@
   {"command": "shadow.stop", "args": {"deployment": "$17.id"}, "expect": ["FailedPrecondition", "Unimplemented"]},
   {"command": "deployments.cutover", "as": "configure", "args": {"id": "$17.id"}, "expect": "PermissionDenied"},
   {"command": "deployments.cutover", "args": {"id": "$17.id", "revision": 2, "timeoutNs": 10000000000}, "expect": ["Ok", "FailedPrecondition"]},
+  {"command": "deployments.membership", "as": "configure", "args": {"id": "$17.id", "instance": "cams", "add": [{"key": "dev9"}]}, "expect": "PermissionDenied"},
+  {"command": "deployments.membership", "args": {"id": "$17.id", "instance": "cams", "add": [{"key": "dev9", "params": {"count": 2}}], "remove": ["dev0"]}, "expect": ["NotFound", "FailedPrecondition"]},
   {"command": "domains.update", "as": "operate", "args": {"domain": {"name": "default", "workers": 2}}, "expect": "PermissionDenied"},
   {"command": "domains.update", "as": "configure", "args": {"domain": {"name": "default", "workers": 2}}},
   {"command": "domains.update", "args": {"domain": {"name": "nowhere", "workers": 1}}, "expect": "NotFound"},

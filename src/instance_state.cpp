@@ -738,15 +738,47 @@ const NodeCheckpoint* find_saved_info(const std::vector<NodeCheckpoint>& saved,
 
 }  // namespace
 
+namespace {
+
+bool listed(const std::vector<std::string>& nodes, const std::string& id) {
+  return std::find(nodes.begin(), nodes.end(), id) != nodes.end();
+}
+
+// The nodes a membership change lists that did not change as listed.
+void membership_issues(const std::vector<NodeCheckpoint>& saved, const GraphRevision& graph,
+                       const MembershipChange& change, std::vector<RestoreIssue>& issues) {
+  for (const std::string& id : change.left) {
+    if (find_saved_info(saved, id) == nullptr) {
+      issues.push_back({id, "node '" + id + "' left with its item but is not in the checkpoint"});
+    } else if (graph.find_node(id) != nullptr) {
+      issues.push_back({id, "node '" + id + "' left with its item but is still in the graph"});
+    }
+  }
+  for (const std::string& id : change.joined) {
+    if (graph.find_node(id) == nullptr) {
+      issues.push_back({id, "node '" + id + "' joined with its item but is not in the graph"});
+    } else if (find_saved_info(saved, id) != nullptr) {
+      issues.push_back({id, "node '" + id + "' joined with its item but is in the checkpoint"});
+    }
+  }
+}
+
+}  // namespace
+
 std::vector<RestoreIssue> restore_issues(std::string_view saved_graph,
                                          const std::vector<NodeCheckpoint>& saved,
-                                         const GraphRevision& graph) {
+                                         const GraphRevision& graph,
+                                         const MembershipChange& change) {
   std::vector<RestoreIssue> issues;
   if (saved_graph != graph.name()) {
     issues.push_back({{}, "the checkpoint belongs to graph '" + std::string(saved_graph) + "'"});
   }
+  membership_issues(saved, graph, change, issues);
   for (const NodeCheckpoint& node : saved) {
     const GraphNode* found = graph.find_node(node.node);
+    if (found == nullptr && listed(change.left, node.node)) {
+      continue;  // its item left: the state is dropped
+    }
     if (found == nullptr || found->type_id != node.type_id) {
       issues.push_back({node.node, "checkpoint node '" + node.node + "' (type '" + node.type_id +
                                        "') is not in the graph" +
@@ -756,7 +788,7 @@ std::vector<RestoreIssue> restore_issues(std::string_view saved_graph,
   for (const GraphNode& node : graph.nodes()) {
     const NodeCheckpoint* found = find_saved_info(saved, node.id);
     if (found == nullptr) {
-      if (snapshots_state(node.descriptor.state)) {
+      if (snapshots_state(node.descriptor.state) && !listed(change.joined, node.id)) {
         issues.push_back({node.id, "stateful node '" + node.id + "' is not in the checkpoint"});
       }
       continue;
@@ -780,7 +812,8 @@ Status InstanceCore::validate_restore(const Manifest& manifest,
   for (const ManifestNode& node : manifest.nodes) {
     saved.push_back(node.info);
   }
-  const std::vector<RestoreIssue> issues = restore_issues(manifest.info.graph, saved, graph_);
+  const std::vector<RestoreIssue> issues =
+      restore_issues(manifest.info.graph, saved, graph_, options_.membership_change);
   if (!issues.empty()) {
     return failed_precondition_error("graph '" + graph_.name() + "': restore of '" +
                                      options_.restore_from + "': " + issues.front().message);
@@ -868,6 +901,9 @@ Status InstanceCore::load_restore(const Manifest& manifest) {
     NodeRuntime& node = *nodes_[n];
     if (node.role != NodeRole::User) {
       continue;
+    }
+    if (listed(options_.membership_change.joined, node.id)) {
+      continue;  // its item joined: fresh state
     }
     node.restore.restoring = true;
     node.restore.checkpoint = manifest.info.id;

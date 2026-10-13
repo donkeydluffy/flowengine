@@ -278,6 +278,28 @@ struct ShadowEntry {
   text::JsonValue last;
 };
 
+// Revision cutovers of deployments (cutover_control.cpp), shared by ControlPlane::cutover()
+// and membership changes (membership_control.cpp).
+// The audit detail of a cutover: revisions, mode, steps and gap.
+std::string cutover_summary(const CutoverReport& report);
+// 1..kMaxCutoverTimeoutNs.
+bool valid_cutover_timeout(std::int64_t timeout_ns);
+// Marks the deployment as being cut over and returns the instance it replaces (`revision` =
+// the repository revision it runs); FailedPrecondition while a debug session is open on it
+// or another cutover runs. release_cutover() undoes it when no cutover ran.
+Result<std::shared_ptr<GraphInstance>> claim_cutover(Deployment& deployment,
+                                                     std::uint64_t& revision);
+void release_cutover(Deployment& deployment);
+// The current profile and run config of a deployment.
+struct CutoverDocuments {
+  text::DeploymentDocument profile;
+  text::RunConfigDocument run_config;
+};
+// The cutover options of a deployment: its profile, run config, inputs (minus those earlier
+// cutovers consumed) and output counting.
+CutoverOptions cutover_options(Deployment& deployment, const GraphInstance& from,
+                               const CutoverDocuments& documents, const CutoverRequest& request);
+
 struct PlanRunEntry {
   explicit PlanRunEntry(RunPlan run_plan) : plan(std::move(run_plan)) {}
 
@@ -350,11 +372,24 @@ class ControlCore {
   mutable std::mutex shadow_mutex_;
   std::map<std::uint64_t, ShadowEntry> shadows_;
   // A revision cutover of a deployment (ControlPlane::cutover(); cutover_control.cpp),
-  // audited as `action`. A membership change (FR-GRAPH-009) passes the new Membership Epoch
-  // (0 = the instance's).
+  // audited as `action`.
   Result<CutoverReport> cutover_deployment(const ControlPlane& plane, const Principal& caller,
-                                           std::string_view action, const CutoverRequest& request,
-                                           std::uint64_t membership_epoch);
+                                           std::string_view action, const CutoverRequest& request);
+  // Loads the deployment's current profile (connecting its remote peers, named in `detail`)
+  // and run config.
+  Status load_cutover_documents(const Principal& caller, std::string_view action,
+                                const Deployment& deployment, CutoverDocuments& documents,
+                                std::string& detail);
+  // Ends a claimed cutover: on success the deployment runs result.instance at repository
+  // revision `revision` and its shadow run (fed by the replaced instance) ends. Returns the
+  // audit detail.
+  std::string finish_cutover(const ControlPlane& plane, Deployment& deployment,
+                             CutoverResult& result, std::uint64_t revision);
+  // A membership change of a deployment (ControlPlane::change_membership();
+  // membership_control.cpp), audited as `action`.
+  Result<MembershipReport> change_membership(const ControlPlane& plane, const Principal& caller,
+                                             std::string_view action,
+                                             const MembershipRequest& request);
 
   // Ends the shadow run of deployment `id`, if any, and forgets it (undeploy).
   void drop_shadow(std::uint64_t id);

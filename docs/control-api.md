@@ -159,6 +159,7 @@ prints this list from the binary.
 | `deployments.operation` | operate | `id`, `node`, `operation`, `args`, `idempotencyKey` | the Operation record |
 | `deployments.watchOperation` | read | `id`, `operation`, `timeoutNs` (≤ 30 s) | the Operation record (`504` while it runs) |
 | `deployments.cutover` | publish | `id`, `revision` (of the deployment's graph; 0 = current), `allowStopStart` (default false), `timeoutNs` (per step, 1 ns..30 s; default 30 s) | the cutover report (see [Revision cutover](#revision-cutover)) |
+| `deployments.membership` | publish | `id`, `instance` (a device template of the deployment's graph), `add` (`[{key, params}]`), `remove` (item keys), `allowStopStart` (default false), `timeoutNs` (per step, 1 ns..30 s; default 30 s) | `{instance, added, removed, fromRevision, revision, previousMembershipEpoch, membershipEpoch, cutover}` (see [Membership changes](#membership-changes)) |
 | `domains.update` | configure | `domain` (an `executionDomains` item of a deployment document: `name`, `workers`, `lowLatency`, `maxInflightPerNode`, `placement`, `cpus`, `onPlacementFailure`, `qos`), `timeoutNs` (1 ns..30 s; default 30 s) | `{before, after, instances, heldNs}` (see [Execution domains](#execution-domains)) |
 | `runs.start` | operate | `plan`, `revision`, `profile`, `runConfig` (a name or a run config document) | `{id}` |
 | `runs.cancel` | operate | `id` | `{}` |
@@ -429,7 +430,7 @@ another cutover of it runs, or when it has no active run or its run is paused or
 The report (also `lastCutover` of `deployments.get`, whether the cutover succeeded or not) has
 `mode`, `graph`, `fromRevision`, `toRevision` (repository revisions), `membershipEpoch`,
 `compatibility` (`compatible`, `issues` of `{node, message}`, `carried` and `migrated` stateful
-nodes), `steps` (`{step, status, startedNs, endedNs}` for each of `Check`, `Checkpoint`,
+nodes, and for a [membership change](#membership-changes) the nodes `dropped` and `fresh`), `steps` (`{step, status, startedNs, endedNs}` for each of `Check`, `Checkpoint`,
 `Instantiate`, `Start`, `StopOld`, `ResumeOld`, `RestartOld` that ran), `checkpoint` (`id`,
 `location`, `barrierId`, `configEpoch`, `exactlyOnce`; null for stop/start), `oldHaltedNs`,
 `newRunningNs`, `gapNs` (the switch gap: the old run's halt to the new run's start, monotonic
@@ -443,6 +444,37 @@ a recording that observes the deployment holds both instances and the `Cutover` 
 `deployments.cutover` needs `publish` and is audited as `Publish` (target `deployment <id>`;
 the detail names the revisions, the mode, the steps and the gap, and whether a shadow run
 ended). Engine events: `Cutover` (Warn when downgraded or failed).
+
+## Membership changes
+
+`deployments.membership` adds and removes items (devices, channels) of a device template of the
+graph revision a deployment runs, and cuts the deployment over to the result with the next
+Membership Epoch ([membership.md](membership.md)):
+
+```json
+{"id": 3, "instance": "cams", "add": [{"key": "dev2", "params": {"exposure": 50}}],
+ "remove": ["dev0"]}
+```
+
+The deployment must run its graph's current revision (`409 FailedPrecondition` otherwise: cut
+it over to the current revision first). The edited document is loaded like a published one;
+the nodes of the removed items are dropped with their state and buffered packets, those of the
+added items start fresh, the other items carry their state over, and every other node follows
+the [cutover](#revision-cutover) rules. Only once the cutover succeeded is the document
+published as the graph's next revision (by the caller), so a refused or failed change leaves
+the deployment, its run and the repository as they were. Errors: `400 InvalidArgument` for an
+empty change, a key named twice, an instance without `items`, or an edited document that does
+not load; `404 NotFound` for an unknown deployment, instance or removed key (or a graph output
+naming a removed item); `409 AlreadyExists` for an added key the template has; `409
+FailedPrecondition` as for `deployments.cutover`; a failing cutover step's error otherwise.
+
+The result names the template, the `added` and `removed` keys, `fromRevision` and `revision`
+(the published one), `previousMembershipEpoch` and `membershipEpoch`, and the `cutover` report,
+whose `compatibility` lists the nodes `dropped` and the stateful nodes started `fresh`; it is
+also the deployment's `lastCutover` (with `toRevision` 0 when the change failed).
+`deployments.membership` needs `publish` and is audited as `Publish` (target `deployment
+<id>`; the detail names the template, the keys, the Membership Epochs and the cutover summary).
+The engine's `Cutover` event names the epochs.
 
 ## Execution domains
 
@@ -619,7 +651,7 @@ skipped):
 
 | Class | Recorded for |
 |---|---|
-| `Publish` | `documents.put`, `documents.publish`, `deployments.create`, `deployments.cutover`, `deployments.delete` |
+| `Publish` | `documents.put`, `documents.publish`, `deployments.create`, `deployments.cutover`, `deployments.membership`, `deployments.delete` |
 | `Rollback` | `documents.rollback` |
 | `RunStart` | `deployments.start`, `deployments.resume`, `runs.start` |
 | `RunStop` | `deployments.pause`, `deployments.drain`, `deployments.stop`, `runs.cancel`, `runs.stopPhase` |
