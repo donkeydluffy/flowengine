@@ -101,6 +101,20 @@ int usage_error(const std::string& message) {
   return kUsage;
 }
 
+// Applies `word` if it is an option without a value.
+bool parse_flag(const std::string& word, Options& options) {
+  if (word == "--allow-remote") {
+    options.allow_remote = true;
+  } else if (word == "--safe-mode") {
+    options.safe_mode = true;
+  } else if (word == "--no-debug") {
+    options.debug = false;
+  } else {
+    return false;
+  }
+  return true;
+}
+
 std::optional<Options> parse(int argc, char** argv, std::string& error) {
   Options options;
   const std::vector<std::string> words(argv + 1, argv + argc);
@@ -110,16 +124,7 @@ std::optional<Options> parse(int argc, char** argv, std::string& error) {
       error.clear();
       return std::nullopt;
     }
-    if (word == "--allow-remote") {
-      options.allow_remote = true;
-      continue;
-    }
-    if (word == "--safe-mode") {
-      options.safe_mode = true;
-      continue;
-    }
-    if (word == "--no-debug") {
-      options.debug = false;
+    if (parse_flag(word, options)) {
       continue;
     }
     if (i + 1 >= words.size()) {
