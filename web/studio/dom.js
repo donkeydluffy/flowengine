@@ -74,6 +74,9 @@
     left: '<path d="M10 3.5L5.5 8l4.5 4.5"/>',
     right: '<path d="M6 3.5L10.5 8 6 12.5"/>',
     out: '<path d="M6 3H3v10h10v-3M9 2.5h4.5V7M13.5 2.5L7.5 8.5"/>',
+    bug: '<rect x="4.5" y="5" width="7" height="8.5" rx="3.5"/><path d="M6 5V4a2 2 0 0 1 4 0v1M2 8.5h2.5M11.5 8.5H14M2.5 12.5l2-1M13.5 12.5l-2-1M2.5 4.5l2 1.5M13.5 4.5l-2 1.5"/>',
+    stepf: '<path d="M4 3.5v9L10 8zM12 3.5v9"/>',
+    cmp: '<rect x="1.5" y="3" width="5.5" height="10" rx="1"/><rect x="9" y="3" width="5.5" height="10" rx="1"/><path d="M3 6h2.5M3 8.5h2.5M10.5 6h2.5M10.5 8.5h1"/>',
     rec: '<circle cx="8" cy="8" r="6.2"/><circle cx="8" cy="8" r="2.4" fill="currentColor" stroke="none"/>',
     tl: '<path d="M2 4h12M2 8h12M2 12h12"/><circle cx="5" cy="4" r="1.3" fill="currentColor"/><circle cx="10" cy="8" r="1.3" fill="currentColor"/><circle cx="7" cy="12" r="1.3" fill="currentColor"/>',
   };
@@ -94,7 +97,7 @@
   const STATE_ZH = {
     Running: '运行中', Starting: '启动中', Succeeded: '已成功', Completed: '已完成', Failed: '失败', Paused: '已暂停',
     Pausing: '暂停中', Draining: '排空中', Stopping: '停止中', Stopped: '已停止', Ready: '就绪', Created: '待启动',
-    Skipped: '已跳过', Drained: '已排空', Canceled: '已取消', Cancelled: '已取消', Preparing: '准备中', Idle: '空闲', Aborted: '已中止',
+    Skipped: '已跳过', Finished: '已结束', Drained: '已排空', Canceled: '已取消', Cancelled: '已取消', Preparing: '准备中', Idle: '空闲', Aborted: '已中止',
   };
   const stCls = st => ({
     Running: 'st-run', Starting: 'st-run', Succeeded: 'st-good', Completed: 'st-good', Failed: 'st-crit', Aborted: 'st-crit',
@@ -119,8 +122,29 @@
         return h('option', { value: v, selected: String(v) === String(value) }, l);
       }));
   }
+  // A modal confirmation (a <dialog>, no inline markup): resolves true when confirmed.
+  // `lines` are paragraphs; `warn` the first, highlighted one.
+  function confirmDialog(o) {
+    return new Promise(resolve => {
+      const ok = h('button', { type: 'button', class: `btn ${o.danger ? 'danger' : 'primary'}` }, o.ok || '确定');
+      const cancel = h('button', { type: 'button', class: 'btn' }, '取消');
+      const dlg = h('dialog', { class: 'dlg', 'aria-label': o.title },
+        h('h2', null, o.title),
+        o.warn ? h('p', { class: 'warnline' }, h('span', { class: 'ico-warn' }, icon('warn')), h('span', null, o.warn)) : null,
+        (o.lines || []).map(l => h('p', { class: 'muted' }, l)),
+        h('div', { class: 'acts' }, cancel, ok));
+      let done = false;
+      const finish = v => { if (done) return; done = true; dlg.close(); dlg.remove(); resolve(v); };
+      ok.addEventListener('click', () => finish(true));
+      cancel.addEventListener('click', () => finish(false));
+      dlg.addEventListener('cancel', e => { e.preventDefault(); finish(false); });
+      document.body.appendChild(dlg);
+      dlg.showModal();
+      cancel.focus();
+    });
+  }
   const field = (label, control, full) => h('label', { class: `field${full ? ' full' : ''}` }, h('span', { class: 'lbl' }, label), control);
   const kv = rows => h('dl', { class: 'kv' }, rows.filter(Boolean).map(([k, v]) => [h('dt', null, k), h('dd', null, v)]));
 
-  root.FEDom = { h, s, clear, replace, icon, pill, stCls, STATE_ZH, toast, select, field, kv };
+  root.FEDom = { h, s, clear, replace, icon, pill, stCls, STATE_ZH, toast, select, confirmDialog, field, kv };
 })(window);

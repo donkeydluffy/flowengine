@@ -5,7 +5,8 @@
    report (documents.report): nodes served by a plugin, a plugin host or a remote host carry a
    tag and an outline, and edges that cross into or out of them are drawn as IPC or network
    edges with a serialization glyph. In record mode (FR-WEB-060) every port and edge carries
-   a recording-point toggle. */
+   a recording-point toggle; in debug mode (FR-WEB-062) every node and edge carries a
+   breakpoint mark, and the nodes and edges a debug stop holds are highlighted. */
 'use strict';
 
 (function (root) {
@@ -86,6 +87,9 @@
       // Record mode: the set of recording-point keys ("edge:<key>", "out:<node>.<port>",
       // "in:<node>.<port>"); null outside record mode.
       this.rec = null;
+      // Debug mode: C.debugMarks() of the session (breakpoints, held nodes and edges); null
+      // outside debug mode.
+      this.dbg = null;
       this.sel = null;
       this.readonly = true;
       this.stats = { nodes: 0, edges: 0, visibleNodes: 0, visibleEdges: 0, ms: 0 };
@@ -156,6 +160,7 @@
       this.render();
     }
     setRecord(rec) { this.rec = rec; this.contentVer++; this.render(); }
+    setDebug(marks) { this.dbg = marks; this.contentVer++; this.render(); }
     setSearch(q) { this.search = q.trim().toLowerCase(); this.contentVer++; this.render(); }
     setSelected(sel) { this.sel = sel; this.contentVer++; this.render(); }
     toggleGroup(g, open) {
@@ -334,7 +339,8 @@
     nodeEl(n) {
       const sh = this.shapes.get(n.id);
       const selected = this.sel && this.sel.kind === 'node' && this.sel.id === n.id;
-      const cls = ['node', selected ? 'sel' : '', this.matches(n) ? '' : 'dimmed', n.group ? 'grp' : ''].join(' ');
+      const held = this.dbg && (n.group ? n.members.some(id => this.dbg.stopNodes.has(id)) : this.dbg.stopNodes.has(n.id));
+      const cls = ['node', selected ? 'sel' : '', this.matches(n) ? '' : 'dimmed', n.group ? 'grp' : '', held ? 'paused' : ''].join(' ');
       const g = s('g', { class: cls, 'data-id': n.id });
       const m = n.group ? null : this.nodeMetrics(n.id);
       const st = this.metrics && this.metrics.state;
@@ -372,6 +378,11 @@
         for (const p of sh.ins) g.append(recMark(`in:${node.id}.${p.id}`, this.rec, -14, p.y, `输入端口 ${node.id}.${p.id}`));
         for (const p of sh.outs) g.append(recMark(`out:${node.id}.${p.id}`, this.rec, NW + 14, p.y, `输出端口 ${node.id}.${p.id}`));
       }
+      if (this.dbg) {
+        const list = this.dbg.nodes.get(node.id) || [];
+        g.append(bpkMark(`node:${node.id}`, list, -14, 22, `节点 ${node.id}`, '节点前断点'));
+        if (held) g.append(s('text', { class: 'held-t', x: NW - 10, y: 34, 'text-anchor': 'end' }, '已停住'));
+      }
       if (m) {
         const txt = `p95 ${C.fmtNs(m.p95Ns)} · ${C.fmtRate(m.activationsRate)}${m.errors ? ` · ${m.errors} 错误` : ''}`;
         g.append(s('text', { class: `metric${m.errors ? ' w' : ''}`, x: NW - 10, y: sh.h - 6, 'text-anchor': 'end' }, txt));
@@ -402,11 +413,16 @@
       const cross = e.edge ? this.crossing.get(e.key) : null;
       const kind = cross ? (cross.hosting === 'remote' ? 'net' : 'ipc') : '';
       const g = s('g', { class: `edge${dim ? ' dimmed' : ''}`, 'data-edge': e.key });
-      g.append(s('path', { class: `e${sel ? ' sel' : ''}${bp ? ' bp' : ''}${e.edge ? '' : ' agg'}${kind ? ' ' + kind : ''}` }));
+      const held = this.dbg && e.edge && this.dbg.stopEdges.has(e.key);
+      g.append(s('path', { class: `e${sel ? ' sel' : ''}${bp ? ' bp' : ''}${e.edge ? '' : ' agg'}${kind ? ' ' + kind : ''}${held ? ' held' : ''}` }));
       if (!this.lod) {
         g.append(s('path', { class: 'ehit', 'data-edge': e.key }));
         if (this.rec && e.edge) {
           const mark = recMark(`edge:${e.key}`, this.rec, 0, 0, `边 ${e.key}`);
+          mark.classList.add('elab');
+          g.append(mark);
+        } else if (this.dbg && e.edge) {
+          const mark = bpkMark(`edge:${e.key}`, this.dbg.edges.get(e.key) || [], 0, 0, `边 ${e.key}`, 'Edge 断点');
           mark.classList.add('elab');
           g.append(mark);
         } else if (cross && !em) {
@@ -438,6 +454,11 @@
         const recEl = this.rec && e.target.closest('[data-rec]');
         if (recEl) {
           if (this.cb.toggleRecord) this.cb.toggleRecord(recEl.dataset.rec);
+          return;
+        }
+        const bpkEl = this.dbg && e.target.closest('[data-bpk]');
+        if (bpkEl) {
+          if (this.cb.breakMark) this.cb.breakMark(bpkEl.dataset.bpk);
           return;
         }
         const port = e.target.closest('[data-port]');
@@ -524,6 +545,17 @@
     return s('g', { class: `rec${on ? ' on' : ''}`, 'data-rec': key, transform: `translate(${x} ${y})`, role: 'switch', 'aria-checked': String(on) },
       s('title', null, `${on ? '取消录制点' : '设为录制点'}：${what}`),
       s('circle', { class: 'o', r: 6.5 }), s('circle', { class: 'i', r: 3.2 }));
+  }
+
+  // A breakpoint mark (FR-WEB-062) at (x, y): filled while breakpoints are set there.
+  // Clicking an empty mark adds a plain breakpoint (`plain`); a filled one selects the node
+  // or edge, whose inspector lists its breakpoints.
+  function bpkMark(key, list, x, y, what, plain) {
+    const on = list.length > 0;
+    const hits = list.reduce((a, b) => a + (Number(b.hits) || 0), 0);
+    return s('g', { class: `bpk${on ? ' on' : ''}`, 'data-bpk': key, transform: `translate(${x} ${y})`, role: 'button' },
+      s('title', null, on ? `${what}：${list.length} 个断点（命中 ${hits} 次），点击查看` : `添加${plain}：${what}`),
+      s('circle', { r: 5.5 }));
   }
 
   // The boundary legend shown on the canvas when the graph has boundaries.

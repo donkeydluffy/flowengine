@@ -1,5 +1,6 @@
 /* FlowEngine Web Studio: publishing (Draft→Validate→Publish→Deploy→Start, FR-WEB-040) and
-   running (run control and status overview, FR-WEB-041/042/050). */
+   running (run control and status overview, FR-WEB-041/042/050; a debug-tainted run is marked,
+   and the debugger opens from here, FR-WEB-062). */
 'use strict';
 
 (function (root) {
@@ -125,9 +126,9 @@
       const runs = [...S.runs.values()].sort((a, b) => b.id - a.id);
       replace(listHost,
         h('div', { class: 'lbl' }, '部署'), deps.length ? deps.map(d => h('a', { class: `runitem${d.id === depId ? ' sel' : ''}`, href: `#/run/${d.id}` },
-          h('span', { class: 'mono' }, `#${d.id} ${d.graph}`), pill(d.progress.state))) : empty('没有部署'),
+          h('span', { class: 'mono' }, `#${d.id} ${d.graph}`), h('span', null, d.progress.debugTainted ? App.taintPill() : null, pill(d.progress.state)))) : empty('没有部署'),
         h('div', { class: 'lbl' }, 'Run Plan 运行'), runs.length ? runs.map(r => h('a', { class: `runitem${r.id === planId ? ' sel' : ''}`, href: `#/run/plan-${r.id}` },
-          h('span', { class: 'mono' }, `#${r.id} ${r.plan}`), pill(r.done ? r.outcome : 'Running'))) : empty('没有运行'));
+          h('span', { class: 'mono' }, `#${r.id} ${r.plan}`), h('span', null, r.debugTainted ? App.taintPill() : null, pill(r.done ? r.outcome : 'Running')))) : empty('没有运行'));
     }
 
     function controls(d) {
@@ -151,6 +152,7 @@
         stopMode, act('停止', 'deployments.stop', 'stop', () => ({ mode: stopMode.value }), 'operate', active),
         h('span', { class: 'grow' }),
         btn('在图上监控', { icon: 'graph', on: () => go('graph', d.graph, { dep: String(d.id) }) }),
+        btn('调试', { icon: 'bug', title: '在图编辑器的调试模式中打开此部署（运行中的版本）', on: () => go('graph', d.graph, { mode: 'debug', dep: String(d.id), rev: String(d.graphRevision) }) }),
         btn('删除部署', {
           cls: 'danger', icon: 'x', perm: 'publish', on: async () => {
             await call('deployments.delete', { id: d.id }, '删除部署');
@@ -186,9 +188,12 @@
       nodeQ.addEventListener('change', () => { runState.nodeQ = nodeQ.value.trim(); runState.nodePage = 0; drawMain(true); });
       const result = d.result ? (d.result.code === 'Ok' ? '成功' : `${d.result.code}: ${d.result.message}`) : '—';
       return h('div', null,
-        h('div', { class: 'phead' }, h('div', null, h('h2', null, `部署 #${d.id} · `, h('span', { class: 'mono' }, `${d.graph} r${d.graphRevision}`), ' ', pill(p.state)),
+        h('div', { class: 'phead' }, h('div', null, h('h2', null, `部署 #${d.id} · `, h('span', { class: 'mono' }, `${d.graph} r${d.graphRevision}`), ' ', pill(p.state), p.debugTainted ? [' ', App.taintPill()] : null),
           h('div', { class: 'meta' }, h('span', null, `Profile ${d.profile || '—'}`), h('span', null, `Run Config ${d.runConfig || '—'}`),
-            h('span', null, `Run ${p.runId || '—'} · ${p.mode}`), h('span', null, `Config Epoch ${p.configEpoch}`)))),
+            h('span', null, `Run ${p.runId || '—'} · ${p.mode}`), h('span', null, `Config Epoch ${p.configEpoch}`),
+            p.debugStops ? h('span', { class: 'ico-warn' }, `${p.debugStops} 个节点被调试器停住`) : null))),
+        p.debugTainted ? h('div', { class: 'banner taint', role: 'status' }, icon('warn'),
+          h('span', null, h('b', null, '运行已进入调试污染状态'), '：断点命中、单步或 Packet 修改改变了实时行为，这次运行的输出不可作为正式结果；下一次运行清除标记。')) : null,
         controls(d),
         h('div', { class: 'sect three' },
           h('div', { class: 'panel pad' }, kv([['运行时间', C.fmtNs(p.elapsedNs)], ['Activations', C.fmtCount(p.activations)],
@@ -217,13 +222,20 @@
       for (const e of S.events) if (e.kind === 'RunPlan' && e.planRunId === r.id && e.runEvent && e.runEvent.phase) phases.set(e.runEvent.phase, e.runEvent);
       const order = ['Prepare', 'Main', 'Finalize', 'Cleanup'];
       return h('div', null,
-        h('div', { class: 'phead' }, h('div', null, h('h2', null, `Run #${r.id} · `, h('span', { class: 'mono' }, `${r.plan} r${r.planRevision}`), ' ', pill(r.done ? r.outcome : 'Running')),
+        h('div', { class: 'phead' }, h('div', null, h('h2', null, `Run #${r.id} · `, h('span', { class: 'mono' }, `${r.plan} r${r.planRevision}`), ' ', pill(r.done ? r.outcome : 'Running'), r.debugTainted ? [' ', App.taintPill()] : null),
           h('div', { class: 'meta' }, h('span', null, `当前阶段 ${r.currentPhase || '—'}`), r.status && r.status.code !== 'Ok' ? h('span', { class: 'ico-crit' }, `${r.status.code}: ${r.status.message}`) : null))),
         h('div', { class: 'runbar' },
           btn('结束当前阶段', { icon: 'drain', perm: 'operate', disabled: r.done, on: async () => { await call('runs.stopPhase', { id: r.id }, '结束阶段'); } }),
           btn('取消 Run', { cls: 'danger', icon: 'x', perm: 'operate', disabled: r.done, on: async () => { await call('runs.cancel', { id: r.id }, '取消 Run'); } }),
           btn('重试阶段', { icon: 'retry', disabled: true, title: 'Control API 没有手动重试；阶段按 Run Plan 的 maxRetries 自动重试' }),
-          h('span', { class: 'grow' }), btn('打开 Run Plan', { icon: 'plan', on: () => go('runplan', r.plan) })),
+          h('span', { class: 'grow' }),
+          btn('调试', { icon: 'bug', disabled: r.done, title: r.done ? 'Run 已结束' : '在图编辑器的调试模式中打开当前阶段的 Graph（Phase 断点与按阶段单步）', on: async () => {
+            const plan = (await call('documents.get', { kind: 'runplan', name: r.plan, revision: r.planRevision }, '读取 Run Plan')).document;
+            const phases = plan.phases || [];
+            const phase = phases.find(x => x.kind === r.currentPhase) || phases.find(x => x.kind === 'Main') || phases[0];
+            go('graph', phase ? phase.graph : '', { mode: 'debug', run: String(r.id) });
+          } }),
+          btn('打开 Run Plan', { icon: 'plan', on: () => go('runplan', r.plan) })),
         h('div', { class: 'sect' }, h('div', { class: 'phstrip' }, order.map(k => {
           const ev = phases.get(k);
           const state = ev ? ev.state : (r.currentPhase === k ? 'Running' : '—');

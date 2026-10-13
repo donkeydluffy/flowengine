@@ -171,5 +171,139 @@ test('Live events are classified like recorded timeline entries', () => {
   assert.ok(C.tlWanted({ kind: 'packet' }, new Set()));
 });
 
+const plain = v => JSON.parse(JSON.stringify(v));
+
+test('Payload previews page over the returned bytes with payload offsets', () => {
+  const hex = Array.from({ length: 600 }, (_, i) => (i & 0xff).toString(16).padStart(2, '0')).join('');
+  const p0 = C.hexPage(hex, 0);
+  assert.strictEqual(p0.count, 600);
+  assert.strictEqual(p0.pages, 3);
+  assert.strictEqual(p0.rows.length, 16);
+  assert.strictEqual(p0.rows[0].offset, 0);
+  assert.strictEqual(p0.rows[0].hex, '00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f');
+  assert.strictEqual(p0.rows[2].ascii, ' !"#$%&\'()*+,-./');
+  assert.strictEqual(p0.rows[0].ascii, '................');
+  const last = C.hexPage(hex, 99);  // Clamped to the last page.
+  assert.strictEqual(last.page, 2);
+  assert.strictEqual(last.rows.length, 6);  // 88 bytes: 5 full rows and 8 bytes.
+  assert.strictEqual(last.rows[5].hex.split(' ').length, 8);
+  assert.strictEqual(last.rows[0].offset, 512);
+  // Sampled previews: offsets are positions in the payload.
+  assert.strictEqual(C.hexPage(hex, 1, { stride: 10, rowsPerPage: 1 }).rows[0].offset, 160);
+  assert.deepStrictEqual(plain(C.hexPage('', 0)), { rows: [], page: 0, pages: 1, count: 0 });
+  assert.strictEqual(C.hexPage('zz', 0).count, 0);  // Not hex: nothing shown.
+});
+
+test('Payload bytes read as little-endian words, typed hex input is normalized', () => {
+  assert.deepStrictEqual(plain(C.hexWords('0000803f000000c0ff', 'f32')), [1, -2]);
+  assert.deepStrictEqual(plain(C.hexWords('0100ffff', 'i16')), [1, -1]);
+  assert.deepStrictEqual(plain(C.hexWords('0102', 'u8', 1)), [1]);
+  assert.deepStrictEqual(plain(C.hexWords('0102', 'nope')), []);
+  assert.strictEqual(C.parseHex('0x0A 0b\n0C:0d'), '0a0b0c0d');
+  assert.strictEqual(C.parseHex(''), '');
+  assert.throws(() => C.parseHex('abc'), /偶数/);
+  assert.throws(() => C.parseHex('zz'), /十六进制/);
+});
+
+test('Breakpoint forms become debug.break arguments of their kind only', () => {
+  assert.deepStrictEqual(plain(C.breakArgs({ kind: 'BeforeActivation', node: ' detector ', edge: 'x', condition: 'frame >= 100' })),
+    { kind: 'BeforeActivation', node: 'detector', condition: 'frame >= 100' });
+  assert.deepStrictEqual(plain(C.breakArgs({ kind: 'Edge', edge: 'a.out->b.in', node: 'b' })), { kind: 'Edge', edge: 'a.out->b.in' });
+  assert.deepStrictEqual(plain(C.breakArgs({ kind: 'PacketId', packetId: '42', node: 'b' })), { kind: 'PacketId', packetId: 42, node: 'b' });
+  assert.deepStrictEqual(plain(C.breakArgs({ kind: 'PacketId', packetId: '42', node: 'b', edge: 'a.out->b.in' })), { kind: 'PacketId', packetId: 42, edge: 'a.out->b.in' });
+  assert.deepStrictEqual(plain(C.breakArgs({ kind: 'Phase', phase: 'Main' })), { kind: 'Phase', phase: 'Main' });
+  assert.deepStrictEqual(plain(C.breakArgs({ kind: 'Phase' })), { kind: 'Phase' });
+  assert.ok(C.breakArgs({ kind: 'AfterActivation' }).error);
+  assert.ok(C.breakArgs({ kind: 'Edge' }).error);
+  assert.ok(C.breakArgs({ kind: 'PacketId', packetId: '0' }).error);
+  assert.ok(C.breakArgs({ kind: 'PacketId', packetId: '1e3' }).error);
+  assert.ok(C.breakArgs({ kind: 'PacketId', packetId: '9007199254740993' }).error);
+  assert.ok(C.breakArgs({ kind: 'Phase', condition: 'frame > 1' }).error);
+  assert.ok(C.breakArgs({ kind: 'Bogus' }).error);
+  assert.ok(C.breakArgs({ kind: 'BeforeActivation', node: 'n', condition: 'x'.repeat(1025) }).error);
+});
+
+test('Debug sessions mark breakpoints and held nodes and edges of this graph', () => {
+  const session = {
+    open: true, intrusive: true, tainted: true,
+    breakpoints: [{ id: 1, kind: 'BeforeActivation', node: 'a', edge: '' }, { id: 2, kind: 'Edge', node: '', edge: 'a.out->b.in' },
+      { id: 3, kind: 'PacketId', node: 'b', edge: '', packetId: 7 }, { id: 4, kind: 'PacketId', node: '', edge: '', packetId: 8 }],
+    stops: [{ id: 5, graph: 'g', node: 'b', edge: 'a.out->b.in', point: 'EdgePush' }, { id: 6, graph: 'other', node: 'z', edge: '', point: 'BeforeActivation' }],
+  };
+  const m = C.debugMarks(session, 'g');
+  assert.deepStrictEqual([...m.nodes.keys()], ['a', 'b']);
+  assert.deepStrictEqual(plain(m.edges.get('a.out->b.in').map(b => b.id)), [2]);
+  assert.deepStrictEqual([...m.stopNodes], ['b']);
+  assert.deepStrictEqual([...m.stopEdges], ['a.out->b.in']);
+  assert.strictEqual(C.debugMarks({ open: false, breakpoints: session.breakpoints }, 'g').nodes.size, 0);
+  assert.strictEqual(C.debugMarks(null).stopNodes.size, 0);
+});
+
+test('Debugger actions are gated by permission, safe mode and the stop point', () => {
+  const open = { open: true, intrusive: true };
+  const edgeStop = { id: 1, point: 'EdgePush', node: 'b' };
+  const nodeStop = { id: 2, point: 'BeforeActivation', node: 'b' };
+  const phaseStop = { id: 3, point: 'Phase', node: '' };
+  let g = C.debugGate({ canDebug: false, session: open, stop: edgeStop });
+  assert.match(g.breakpoint, /调试/);
+  assert.match(g.drop, /调试/);
+  g = C.debugGate({ canDebug: true, session: null });
+  assert.match(g.breakpoint, /打开/);
+  g = C.debugGate({ canDebug: true, session: { open: true, intrusive: false }, stop: null });
+  assert.match(g.breakpoint, /安全模式/);
+  assert.match(g.inject, /安全模式/);
+  g = C.debugGate({ canDebug: true, session: open, stop: null });
+  assert.strictEqual(g.breakpoint, '');
+  assert.match(g.resume, /没有停住/);
+  g = C.debugGate({ canDebug: true, session: open, stop: edgeStop });
+  assert.deepStrictEqual([g.resume, g.inject, g.replace, g.drop, g.duplicate, g.step.Packet, g.step.Activation], ['', '', '', '', '', '', '']);
+  assert.match(g.step.Phase, /Run Plan/);
+  g = C.debugGate({ canDebug: true, session: open, stop: nodeStop });
+  assert.strictEqual(g.inject, '');
+  assert.match(g.replace, /BeforeActivation/);
+  assert.match(g.duplicate, /边里/);
+  g = C.debugGate({ canDebug: true, session: open, stop: phaseStop, run: true });
+  assert.strictEqual(g.step.Phase, '');
+  assert.match(g.step.Bundle, /阶段/);
+  assert.match(g.inject, /Phase/);
+});
+
+test('Debug packets are built from forms and checked like the service checks them', () => {
+  assert.deepStrictEqual(plain(C.debugPacket({ packetId: '9001', frame: '100', streamKey: '', metadata: '{"label":"probe","gain":2.5,"ok":true}', payloads: ['0a 0b 0c', ''] }, true)),
+    { header: { packetId: 9001, frame: 100 }, metadata: { label: 'probe', gain: 2.5, ok: true }, payloads: [{ hex: '0a0b0c' }] });
+  // Replace: the header is the held packet's, so a header in the form is ignored.
+  assert.deepStrictEqual(plain(C.debugPacket({ packetId: '5', metadata: '', payloads: [] }, false)), {});
+  assert.throws(() => C.debugPacket({ frame: '1.5' }, true), /frame/);
+  assert.throws(() => C.debugPacket({ metadata: '[1]' }), /对象/);
+  assert.throws(() => C.debugPacket({ metadata: '{"a":{"b":1}}' }), /a 只能/);
+  assert.throws(() => C.debugPacket({ metadata: '{' }), /JSON/);
+  assert.throws(() => C.debugPacket({ payloads: ['abc'] }), /偶数/);
+});
+
+test('Version comparison forms become replay.compare arguments', () => {
+  const args = C.compareArgs({
+    recording: 'scan-0412', graph: 'scan', baseRevision: '3', candidates: [{ graph: 'scan', revision: '4' }, { graph: 'scan', revision: '' }, { graph: '' }],
+    comparators: [{ output: 'depth', kind: 'float', absTolerance: '1e-4', relTolerance: '' }, { output: '', kind: 'float' },
+      { output: 'cloud', kind: 'pointcloud', maxChamfer: '0.002', maxHausdorff: '0.01', declaredLayout: true }],
+    pairing: 'frame', timeMode: 'deterministic', timeoutS: '10',
+  });
+  assert.deepStrictEqual(plain(args), {
+    base: { graph: 'scan', revision: 3 }, candidates: [{ graph: 'scan', revision: 4 }, { graph: 'scan' }],
+    comparators: [{ output: 'depth', kind: 'float', absTolerance: 1e-4 }, { output: 'cloud', kind: 'pointcloud', maxChamfer: 0.002, maxHausdorff: 0.01, declaredLayout: true }],
+    pairing: 'frame', timeMode: 'deterministic', allowPartialPackets: false, timeoutNs: 10e9, recording: 'scan-0412',
+  });
+  assert.ok(!('recording' in C.compareArgs({ graph: 'g', candidates: [{ graph: 'g' }] })));
+  assert.ok(C.compareArgs({ graph: 'g', candidates: [] }).error);
+  assert.ok(C.compareArgs({ graph: 'g', candidates: Array(9).fill({ graph: 'g' }) }).error);
+  assert.ok(C.compareArgs({ graph: 'g', candidates: [{ graph: 'g' }], timeoutS: '31' }).error);
+  assert.match(C.compareArgs({ graph: 'g', candidates: [{ graph: 'g' }], comparators: [{ output: 'o', kind: 'float', absTolerance: '-1' }] }).error, /非负/);
+  assert.deepStrictEqual(plain(C.comparatorRule({ output: 'o', kind: 'float', element: 'f64' })), { output: 'o', kind: 'float', element: 'f64' });
+  assert.ok(C.comparatorRule({ output: 'o', kind: 'fuzzy' }).error);
+  assert.strictEqual(C.fmtMetrics({ maxAbsError: 0.00123456, pairs: 12, rms: 3.1e-7 }), 'maxAbsError=0.001235 · pairs=12 · rms=3.10e-7');
+  assert.strictEqual(C.fmtDelta(-2048, C.fmtBytes), '−2.0 KiB');
+  assert.strictEqual(C.fmtDelta(3), '+3');
+  assert.strictEqual(C.fmtDelta(0), '0');
+});
+
 if (failures) { console.log(`${failures} failed`); process.exit(1); }
 console.log('all passed');
