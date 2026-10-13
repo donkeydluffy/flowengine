@@ -330,8 +330,225 @@
     return `${sign}${a >= 100 ? a.toFixed(1) : a.toFixed(3)} s`;
   }
 
+  /* ---------- debugger (FR-WEB-062, docs/debugging.md) ---------- */
+
+  // Payload preview pages: the service returns at most 4096 bytes per payload (debug.inspect
+  // maxBytes) as hex, the first bytes or (stride > 1) bytes sampled `stride` apart; the
+  // browser pages over those. Rows of 16 bytes, `rowsPerPage` rows a page; `offset` is the
+  // byte's position in the payload.
+  const HEX_ROW = 16;
+  function hexPage(hex, n, opts) {
+    const o = opts || {};
+    const stride = Math.max(1, Number(o.stride) || 1);
+    const per = HEX_ROW * (o.rowsPerPage || 16);
+    const text = /^[0-9a-fA-F]*$/.test(hex || '') ? String(hex || '') : '';
+    const count = Math.floor(text.length / 2);
+    const pages = Math.max(1, Math.ceil(count / per));
+    const p = Math.min(Math.max(0, n || 0), pages - 1);
+    const rows = [];
+    for (let i = p * per; i < Math.min(count, (p + 1) * per); i += HEX_ROW) {
+      const bytes = [];
+      for (let j = i; j < Math.min(count, i + HEX_ROW); j++) bytes.push(parseInt(text.substr(j * 2, 2), 16));
+      rows.push({
+        offset: i * stride,
+        hex: bytes.map(b => b.toString(16).padStart(2, '0')).join(' '),
+        ascii: bytes.map(b => (b >= 0x20 && b < 0x7f ? String.fromCharCode(b) : '.')).join(''),
+      });
+    }
+    return { rows, page: p, pages, count };
+  }
+  // Contiguous preview bytes read as little-endian numbers (a view the user picks: a packet
+  // does not carry its element type). Trailing bytes that do not fill a word are left out.
+  const WORDS = { u8: [1, 'getUint8'], i16: [2, 'getInt16'], u16: [2, 'getUint16'], i32: [4, 'getInt32'], u32: [4, 'getUint32'], f32: [4, 'getFloat32'], f64: [8, 'getFloat64'] };
+  function hexWords(hex, kind, max) {
+    const w = WORDS[kind];
+    if (!w || !/^[0-9a-fA-F]*$/.test(hex || '')) return [];
+    const count = Math.floor(String(hex).length / 2);
+    const view = new DataView(new ArrayBuffer(count));
+    for (let i = 0; i < count; i++) view.setUint8(i, parseInt(hex.substr(i * 2, 2), 16));
+    const out = [];
+    for (let i = 0; i + w[0] <= count && out.length < (max || Infinity); i += w[0]) out.push(view[w[1]](i, true));
+    return out;
+  }
+  // User-typed payload bytes ("0a 0b", "0x0a0b", with spaces or line breaks) as plain hex;
+  // throws a message naming the problem.
+  function parseHex(text) {
+    const clean = String(text || '').replace(/0x/gi, '').replace(/[\s,:]+/g, '');
+    if (!/^[0-9a-fA-F]*$/.test(clean)) throw new Error('只能包含十六进制数字');
+    if (clean.length % 2) throw new Error('十六进制位数必须为偶数（每字节两位）');
+    if (clean.length / 2 > 1 << 20) throw new Error('Payload 超过 1 MiB（kMaxDebugPacketBytes）');
+    return clean.toLowerCase();
+  }
+
+  const BREAK_KINDS = ['BeforeActivation', 'AfterActivation', 'Edge', 'PacketId', 'Phase'];
+  // debug.break arguments (without the target) of a breakpoint form, or {error}. A field
+  // the kind does not take is left out, so the server never sees a stale one.
+  function breakArgs(f) {
+    const kind = f.kind;
+    if (!BREAK_KINDS.includes(kind)) return { error: `未知断点类型 ${kind}` };
+    const out = { kind };
+    const node = String(f.node || '').trim(), edge = String(f.edge || '').trim(), cond = String(f.condition || '').trim();
+    if (kind === 'BeforeActivation' || kind === 'AfterActivation') {
+      if (!node) return { error: '节点断点需要节点' };
+      out.node = node;
+    } else if (kind === 'Edge') {
+      if (!edge) return { error: 'Edge 断点需要边' };
+      out.edge = edge;
+    } else if (kind === 'PacketId') {
+      const id = String(f.packetId || '').trim();
+      if (!/^[1-9][0-9]*$/.test(id) || !Number.isSafeInteger(Number(id))) return { error: 'Packet ID 必须是正整数（≤ 2^53）' };
+      out.packetId = Number(id);
+      if (edge) out.edge = edge; else if (node) out.node = node;
+    } else if (f.phase) out.phase = f.phase;
+    if (cond) {
+      if (kind === 'Phase') return { error: 'Phase 断点不带条件' };
+      if (cond.length > 1024) return { error: '条件最多 1024 个字符' };
+      out.condition = cond;
+    }
+    return out;
+  }
+  // What the canvas marks for a session (debug.status): breakpoints per node and per edge
+  // (a PacketId breakpoint where it is scoped), and the held nodes and edges of the stops
+  // of `graph` (stops of another graph of a Run are not on this canvas).
+  function debugMarks(session, graph) {
+    const nodes = new Map(), edges = new Map(), stopNodes = new Set(), stopEdges = new Set();
+    const add = (m, k, b) => { if (!m.has(k)) m.set(k, []); m.get(k).push(b); };
+    if (!session || !session.open) return { nodes, edges, stopNodes, stopEdges };
+    for (const b of session.breakpoints || []) {
+      if (b.edge) add(edges, b.edge, b);
+      else if (b.node) add(nodes, b.node, b);
+    }
+    for (const st of session.stops || []) {
+      if (graph && st.graph && st.graph !== graph) continue;
+      if (st.node) stopNodes.add(st.node);
+      if (st.edge) stopEdges.add(st.edge);
+    }
+    return { nodes, edges, stopNodes, stopEdges };
+  }
+  // Why each debugger action is unavailable ('' = available), from what the server said: the
+  // caller's permissions, the session (intrusive is false in safe mode) and the stop's point.
+  // `run`: the target is a Run Plan run (Phase breakpoints and steps).
+  function debugGate(o) {
+    const s = o.session;
+    let base = '';
+    if (!o.canDebug) base = '需要「调试」权限';
+    else if (!s || !s.open) base = '先打开调试会话';
+    else if (!s.intrusive) base = '服务处于生产安全模式（--safe-mode）：断点、单步与 Packet 修改被禁用，只能只读检查节点';
+    const st = o.stop;
+    const noStop = base || (st ? '' : '没有停住的节点');
+    const phaseStop = st && st.point === 'Phase';
+    const edgePush = !noStop && st.point !== 'EdgePush' ? `只能作用于停在边里的 Packet（Edge / Packet ID 断点）；当前停止点 ${st.point}` : '';
+    return {
+      breakpoint: base,
+      resume: noStop,
+      step: { Packet: noStop || (phaseStop ? 'Phase 停止点只能按阶段单步' : ''), Bundle: noStop || (phaseStop ? 'Phase 停止点只能按阶段单步' : ''),
+        Activation: noStop || (phaseStop ? 'Phase 停止点只能按阶段单步' : ''), Phase: noStop || (o.run ? '' : '按阶段单步只适用于 Run Plan 运行') },
+      inject: noStop || (phaseStop ? 'Phase 停止点不持有节点' : ''),
+      replace: noStop || edgePush, drop: noStop || edgePush, duplicate: noStop || edgePush,
+    };
+  }
+  // A debug packet (debug.inject / debug.replace) from a form: header numbers, metadata as a
+  // JSON object of bool / number / string, payloads as hex. Throws a message naming the field.
+  const PACKET_HEADER = ['packetId', 'streamKey', 'frame', 'eventTimeNs', 'ingestTimeNs', 'schemaId', 'schemaVersion', 'configEpoch'];
+  function debugPacket(f, withHeader) {
+    const out = {};
+    if (withHeader) {
+      const header = {};
+      for (const k of PACKET_HEADER) {
+        const v = String(f[k] == null ? '' : f[k]).trim();
+        if (!v) continue;
+        if (!/^-?[0-9]+$/.test(v) || !Number.isSafeInteger(Number(v))) throw new Error(`${k} 必须是整数（≤ 2^53）`);
+        header[k] = Number(v);
+      }
+      if (Object.keys(header).length) out.header = header;
+    }
+    const metaText = String(f.metadata || '').trim();
+    if (metaText) {
+      let meta;
+      try { meta = JSON.parse(metaText); } catch (e) { throw new Error(`Metadata 不是 JSON：${e.message}`); }
+      if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw new Error('Metadata 必须是 JSON 对象');
+      for (const [k, v] of Object.entries(meta)) {
+        if (!['boolean', 'number', 'string'].includes(typeof v)) throw new Error(`Metadata ${k} 只能是布尔、数字或字符串`);
+      }
+      out.metadata = meta;
+    }
+    const payloads = (f.payloads || []).map(p => parseHex(p)).filter(p => p !== '');  // An empty row is no payload.
+    let total = 0;
+    for (const p of payloads) total += p.length / 2;
+    if (total > 1 << 20) throw new Error('Payload 合计超过 1 MiB（kMaxDebugPacketBytes）');
+    if (payloads.length) out.payloads = payloads.map(hex => ({ hex }));
+    return out;
+  }
+
+  /* ---------- version comparison (replay.compare, shadow.start) ---------- */
+
+  // A comparator rule from a form row, or {error}. Numbers left empty are not sent (the
+  // service's defaults apply).
+  function comparatorRule(r) {
+    const output = String(r.output || '').trim();
+    if (!output) return { error: '比较器需要输出名' };
+    const out = { output, kind: r.kind || 'exact' };
+    const num = (key, label) => {
+      const v = String(r[key] == null ? '' : r[key]).trim();
+      if (!v) return '';
+      if (!Number.isFinite(Number(v)) || Number(v) < 0) return `${output}：${label}必须是非负数`;
+      out[key] = Number(v);
+      return '';
+    };
+    let error = '';
+    if (out.kind === 'float') {
+      error = num('absTolerance', '绝对容差') || num('relTolerance', '相对容差');
+      if (r.element) out.element = r.element;
+    } else if (out.kind === 'pointcloud') {
+      error = num('maxChamfer', 'Chamfer 上限') || num('maxHausdorff', 'Hausdorff 上限');
+      if (r.declaredLayout) out.declaredLayout = true;
+    } else if (out.kind !== 'exact') error = `未知比较器 ${out.kind}`;
+    return error ? { error } : out;
+  }
+  // replay.compare arguments from the form, or {error}.
+  function compareArgs(f) {
+    const rev = r => (r === '' || r == null ? undefined : Number(r));
+    if (!f.graph) return { error: '选择 Graph' };
+    const cands = (f.candidates || []).filter(c => c.graph);
+    if (!cands.length) return { error: '至少一个候选版本' };
+    if (cands.length > 8) return { error: '最多 8 个候选版本' };
+    const comparators = [];
+    for (const row of f.comparators || []) {
+      if (!String(row.output || '').trim()) continue;
+      const c = comparatorRule(row);
+      if (c.error) return c;
+      comparators.push(c);
+    }
+    if (comparators.length > 64) return { error: '最多 64 个比较器' };
+    const seconds = Number(f.timeoutS || 0);
+    if (!(seconds >= 0 && seconds <= 30)) return { error: '超时须在 0–30 秒之间（0 = 30 s）' };
+    const out = {
+      base: { graph: f.graph, revision: rev(f.baseRevision) },
+      candidates: cands.map(c => ({ graph: c.graph, revision: rev(c.revision) })),
+      comparators, pairing: f.pairing || 'order', timeMode: f.timeMode || 'deterministic',
+      allowPartialPackets: !!f.allowPartialPackets, timeoutNs: Math.round(seconds * 1e9),
+    };
+    if (f.recording) out.recording = f.recording;
+    return JSON.parse(JSON.stringify(out));  // Drops the undefined revisions (= current).
+  }
+  // Comparator metrics ({name: number}) as short text: "maxAbs=0.0012 · rms=3.1e-5".
+  function fmtMetrics(m) {
+    return Object.entries(m || {}).map(([k, v]) => {
+      const x = Number(v);
+      const t = typeof v !== 'number' ? String(v) : Number.isInteger(x) ? String(x) : Math.abs(x) >= 1e-3 && Math.abs(x) < 1e6 ? x.toPrecision(4) : x.toExponential(2);
+      return `${k}=${t}`;
+    }).join(' · ');
+  }
+  // A cost delta with its sign: "+1.2 KiB", "−3", "0".
+  function fmtDelta(v, fmt) {
+    const x = Number(v) || 0;
+    const f = fmt || String;
+    return x > 0 ? `+${f(x)}` : x < 0 ? `−${f(-x)}` : '0';
+  }
+
   root.FECore = {
     SseParser, EventSync, splitRef, edgeKey, groupOf, groups, collapse, layout, cull, Rates, page, fmtNs, fmtRate, fmtBytes, fmtCount,
     TL_KINDS, tlClassify, tlFromEvent, tlWanted, tlZoom, tlPan, tlClamp, tlTicks, tlWallMs, tlNearest, tlOffset,
+    hexPage, hexWords, parseHex, BREAK_KINDS, breakArgs, debugMarks, debugGate, debugPacket, comparatorRule, compareArgs, fmtMetrics, fmtDelta,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -123,7 +123,8 @@
     S.conn.seq = ev.sequence;
     S.events.push(ev);
     if (S.events.length > EVENT_CAP) S.events.splice(0, S.events.length - EVENT_CAP);
-    if (ev.kind === 'RunStateChanged' || ev.kind === 'ConfigCommitted') {
+    // A Debug event can change a run's debug-tainted mark and held stops (progress).
+    if (ev.kind === 'RunStateChanged' || ev.kind === 'ConfigCommitted' || ev.kind === 'Debug') {
       // A run of a deployment this client has not seen (created by another client).
       if (![...S.deployments.values()].some(d => d.progress && d.progress.runId === ev.runId) && !pending.has('list')) {
         pending.add('list');
@@ -142,7 +143,7 @@
         }
       }
     }
-    if (ev.kind === 'RunPlan' && ev.planRunId && !pending.has('r' + ev.planRunId)) {
+    if ((ev.kind === 'RunPlan' || ev.kind === 'Debug') && ev.planRunId && !pending.has('r' + ev.planRunId)) {
       pending.add('r' + ev.planRunId);
       setTimeout(() => { pending.delete('r' + ev.planRunId); refreshRun(ev.planRunId); }, 300);
     }
@@ -218,7 +219,8 @@
 
   const NAV = [
     ['workspace', '工作空间', 'ws'], ['runplan', 'Run Plan', 'plan'], ['graph', '图编辑', 'graph'],
-    ['deploy', '部署与 CPU', 'cpu'], ['publish', '发布', 'pub'], ['run', '运行', 'run'], ['recordings', '录制', 'rec'], ['access', '权限与审计', 'shield'],
+    ['deploy', '部署与 CPU', 'cpu'], ['publish', '发布', 'pub'], ['run', '运行', 'run'], ['recordings', '录制', 'rec'], ['compare', '版本对比', 'cmp'],
+    ['access', '权限与审计', 'shield'],
   ];
   let topEl, navEl, mainEl, bannerEl, viewEl;
   function mountShell() {
@@ -355,13 +357,13 @@
           deps.length ? h('table', { class: 't' }, h('thead', null, h('tr', null, h('th', null, 'ID'), h('th', null, 'Graph'), h('th', null, 'Profile / Run Config'), h('th', null, '状态'), h('th', { class: 'r' }, 'Epoch'))),
             h('tbody', null, deps.map(d => h('tr', { class: 'click', onclick: () => go('run', String(d.id)) },
               h('td', { class: 'mono' }, `#${d.id}`), h('td', { class: 'mono' }, `${d.graph} r${d.graphRevision}`),
-              h('td', { class: 'mono muted' }, `${d.profile || '—'} / ${d.runConfig || '—'}`), h('td', null, pill(d.progress.state)),
+              h('td', { class: 'mono muted' }, `${d.profile || '—'} / ${d.runConfig || '—'}`), h('td', null, pill(d.progress.state), d.progress.debugTainted ? [' ', App.taintPill()] : null),
               h('td', { class: 'r mono' }, String(d.progress.configEpoch)))))) : empty('没有部署。在“发布”中部署已发布的 Graph。')),
         h('div', { class: 'sect' }, h('header', null, h('h2', null, 'Run Plan 运行')),
           runs.length ? h('table', { class: 't' }, h('thead', null, h('tr', null, h('th', null, 'ID'), h('th', null, 'Run Plan'), h('th', null, '阶段'), h('th', null, '结果'))),
             h('tbody', null, runs.map(r => h('tr', { class: 'click', onclick: () => go('run', 'plan-' + r.id) },
               h('td', { class: 'mono' }, `#${r.id}`), h('td', { class: 'mono' }, `${r.plan} r${r.planRevision}`),
-              h('td', null, r.currentPhase || '—'), h('td', null, pill(r.done ? r.outcome : 'Running')))))) : empty('没有 Run Plan 运行。')),
+              h('td', null, r.currentPhase || '—'), h('td', null, pill(r.done ? r.outcome : 'Running'), r.debugTainted ? [' ', App.taintPill()] : null))))) : empty('没有 Run Plan 运行。')),
         h('div', { class: 'sect two' },
           h('div', { class: 'panel pad' }, h('h3', null, '引擎端点（FR-WEB-002）'),
             kv([['地址', h('span', { class: 'mono' }, location.origin)], ['API', h('span', { class: 'mono' }, S.info.apiVersion)],
@@ -371,7 +373,7 @@
           h('div', { class: 'panel pad' }, h('h3', null, `节点类型与插件（${S.types.size}）`),
             h('div', { class: 'typelist' }, [...S.types.values()].map(t => h('div', null, h('span', { class: 'mono' }, t.type), h('span', { class: 'muted mono' }, ` ${t.version}`),
               h('span', { class: 'muted' }, `  入 ${t.inputs.length} · 出 ${t.outputs.length} · 参数 ${t.params.length}`)))),
-            h('p', { class: 'muted' }, '动态库插件由服务以 --plugin 加载。录制策略在图编辑器的“录制”模式中配置，时间线见“录制”；回放与调试界面属于后续切片。'),
+            h('p', { class: 'muted' }, '动态库插件由服务以 --plugin 加载。录制策略在图编辑器的“录制”模式中配置，时间线见“录制”；断点与单步在图编辑器的“调试”模式中，版本对比与影子运行见“版本对比”。'),
             S.recording ? kv([['录制', S.recording.active ? `进行中 · ${S.recording.name}` : S.recording.name ? `已停止 · ${S.recording.name}` : '未进行'], ['已录 Packet', C.fmtCount(S.recording.packetsRecorded)],
               ['时间线', S.recording.name ? h('a', { href: `#/recordings?name=${encodeURIComponent(S.recording.name)}` }, '打开') : '—']]) : null)));
     };

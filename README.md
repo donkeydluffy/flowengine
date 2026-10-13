@@ -41,7 +41,8 @@ Milestone A (this release) covers:
   default ([docs/control-api.md](docs/control-api.md));
 - Web Studio (`web/studio/`), served by `flowengine-service` at `/`: workspace, Run Plan and
   graph editors, Deployment Profile and CPU views, publish-to-start flow, run control and
-  on-graph monitoring ([docs/web-studio.md](docs/web-studio.md));
+  on-graph monitoring, recording timeline, debugger and version comparison
+  ([docs/web-studio.md](docs/web-studio.md));
 - debug sessions (`debug.h`) on graph instances and Run Plan Runs: breakpoints (before/after
   a node's activation, on an edge, conditional, by packet ID, before a phase), stepping by
   packet, bundle, activation and phase, data inspection, packet injection, replacement,

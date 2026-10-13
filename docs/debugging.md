@@ -4,7 +4,7 @@ Breakpoints, single-stepping, data inspection, packet intervention, minimal repr
 the debug-tainted mark of a run (PRD §16.3, FR-DEBUG-002..007; FR-SEC-007 audit; FR-SEC-010
 safe mode). API: `include/flowengine/debug.h`, `include/flowengine/control/repro.h`; Control
 API commands `debug.*` ([control-api.md](control-api.md#debugging)); CLI `flowengine repro`.
-The Web debugger comes with C9.
+The Web Studio debugger is the graph editor's 调试 mode ([web-studio.md](web-studio.md#debugger-and-version-comparison-fr-web-062)).
 
 ## Sessions and switches
 

@@ -1,7 +1,8 @@
 /* FlowEngine Web Studio: editors. Graph editor with Input Groups, monitoring, process,
    network, serialization and trust boundaries from the compile report (FR-WEB-020..023, 050,
    051, FR-PLUGIN-003), and a record mode with the recording policy (recording.js) and the
-   recording timeline (timeline.js) in the drawer (FR-WEB-060/061), Run Plan editor (FR-WEB-010..012), Deployment Profile and CPU views
+   recording timeline (timeline.js) in the drawer (FR-WEB-060/061), a debug mode with the
+   debugger (debugger.js) and its Payload Viewer in the drawer (FR-WEB-062), Run Plan editor (FR-WEB-010..012), Deployment Profile and CPU views
    (FR-WEB-030..032, 052). Edits change a working copy; "保存草稿" stores it with
    documents.put, "校验" validates the stored draft. */
 'use strict';
@@ -124,8 +125,11 @@
     }
     const info = docInfo('graph', name);
     const loaded = await loadDoc('graph', name, S.query.rev ? Number(S.query.rev) : 0);
-    const ed = { name, doc: loaded.doc, rev: loaded.rev, dirty: false, diag: null, sel: null, mode: S.query.mode === 'record' ? 'record' : S.query.dep ? 'monitor' : 'edit', dep: S.query.dep ? Number(S.query.dep) : null,
-      report: null, profile: '' };
+    const qmode = ['record', 'debug'].includes(S.query.mode) ? S.query.mode : S.query.dep ? 'monitor' : 'edit';
+    const ed = { name, doc: loaded.doc, rev: loaded.rev, dirty: false, diag: null, sel: null, mode: qmode, dep: S.query.dep ? Number(S.query.dep) : null,
+      report: null, profile: '',
+      // Debug mode: the debugged deployment or Run Plan run.
+      dbgT: S.query.run ? { run: Number(S.query.run) } : S.query.dep && qmode === 'debug' ? { deployment: Number(S.query.dep) } : null };
     ed.doc.nodes = ed.doc.nodes || [];
     ed.doc.edges = ed.doc.edges || [];
     const readonly = () => !!loaded.readonly || !can('publish') || ed.mode !== 'edit';
@@ -150,6 +154,7 @@
       },
       dropType: type => addNode(type, true),
       toggleRecord: key => { App.Recording.toggle(name, key); recordChanged(); },
+      breakMark: key => dbg.breakMark(key),
       moved: () => {},
       drawn: st => replace(vstat, h('span', { class: 'mono' }, String(st.nodes)), ' 节点 · 视口内 ', h('span', { class: 'mono' }, String(st.visibleNodes)),
         ' · ', h('span', { class: 'mono' }, `${st.ms.toFixed(1)} ms`), canvas.lod ? ' · 简化' : ''),
@@ -173,6 +178,20 @@
     search.addEventListener('keydown', e => { if (e.key === 'Enter' && !canvas.focusSearch()) toast('没有匹配的节点', 'warn'); });
 
     const monitor = new Monitor(m => { canvas.setMetrics(m); if (ed.sel && ed.mode === 'monitor') drawInspector(true); });
+    // Debug mode (FR-WEB-062): the session of ed.dbgT; deployments are monitored meanwhile.
+    const dbg = new App.Debugger.Debugger({
+      name, canvas, doc: () => ed.doc, sel: () => ed.sel, select: sel => canvas.cb.select(sel),
+      redraw: poll => { if (ed.mode === 'debug') { drawInspector(poll); drawBar(); } },
+      drawer: tab => drawDrawer(tab),
+      // The revision the canvas shows (0: a draft that differs from every revision).
+      revision: () => (loaded.readonly ? Number(loaded.rev) : info && !info.hasDraft && info.current ? info.current : 0),
+      deployedRevision: () => { const d = ed.dbgT && ed.dbgT.deployment ? S.deployments.get(ed.dbgT.deployment) : null; return d ? d.graphRevision : 0; },
+    });
+    function debugTarget(t) {
+      ed.dbgT = t;
+      monitor.watch(t && t.deployment ? t.deployment : null);
+      dbg.setTarget(t);
+    }
     // Record mode: the recording's counters, polled while it is active (FR-WEB-060).
     let recTimer = 0;
     let left = false;
@@ -198,7 +217,7 @@
       drawInspector();
     }
     App.onLeave = () => {
-      left = true; monitor.stop(); clearTimeout(recTimer); document.removeEventListener('keydown', onKey); App.canvas = null;
+      left = true; monitor.stop(); dbg.dispose(); clearTimeout(recTimer); document.removeEventListener('keydown', onKey); App.canvas = null;
       if (timeline) timeline.dispose();
     };
 
@@ -273,24 +292,38 @@
       const depSel = select([['', deps.length ? '选择部署…' : '没有此 Graph 的部署'], ...deps.map(d => [String(d.id), `#${d.id} r${d.graphRevision} · ${root.FEDom.STATE_ZH[d.progress.state] || d.progress.state}`])], ed.dep == null ? '' : String(ed.dep), { 'aria-label': '监控的部署' });
       depSel.addEventListener('change', () => { ed.dep = depSel.value ? Number(depSel.value) : null; monitor.watch(ed.dep); drawInspector(); });
       const modeSeg = h('div', { class: 'seg modes', role: 'group', 'aria-label': '画布模式' },
-        [['edit', '编辑', 'graph'], ['monitor', '监控', 'run'], ['record', '录制', 'rec']].map(([m, label, ic]) => h('button', {
+        [['edit', '编辑', 'graph'], ['monitor', '监控', 'run'], ['record', '录制', 'rec'], ['debug', '调试', 'bug']].map(([m, label, ic]) => h('button', {
           type: 'button', 'aria-pressed': String(ed.mode === m), onclick: () => {
             ed.mode = m;
             if (m === 'monitor') monitor.watch(ed.dep); else monitor.watch(null);
             canvas.readonly = readonly();
             canvas.setRecord(m === 'record' ? App.Recording.keys(name) : null);
+            if (m === 'debug') { canvas.setDebug(C.debugMarks(null)); debugTarget(ed.dbgT); } else { dbg.setTarget(null); canvas.setDebug(null); }
             pollRecording();
             drawBar(); drawInspector(); drawLib();
             if (m === 'record') drawDrawer('timeline');
+            else if (drawerTab === 'payload') drawDrawer('diag');
           },
         }, icon(ic), h('span', null, label))));
       const graphOpts = docsOf('graph').map(d => [d.name, d.name]);
       const graphSel = select(graphOpts, name, { 'aria-label': 'Graph', class: 'inp bare-sel' });
       graphSel.addEventListener('change', () => go('graph', graphSel.value));
+      // Debug targets: deployments of this graph and Run Plan runs still in progress.
+      const tkey = t => (t ? (t.deployment ? `dep:${t.deployment}` : `run:${t.run}`) : '');
+      const runs = [...S.runs.values()].filter(r => !r.done || (ed.dbgT && ed.dbgT.run === r.id));
+      const dbgSel = select([['', deps.length || runs.length ? '选择调试目标…' : '没有此 Graph 的部署'],
+        ...deps.map(d => [`dep:${d.id}`, `部署 #${d.id} r${d.graphRevision} · ${root.FEDom.STATE_ZH[d.progress.state] || d.progress.state}`]),
+        ...runs.map(r => [`run:${r.id}`, `Run #${r.id} ${r.plan} · ${r.currentPhase || '—'}`])], tkey(ed.dbgT), { 'aria-label': '调试目标' });
+      dbgSel.addEventListener('change', () => {
+        const [k, id] = dbgSel.value.split(':');
+        debugTarget(!k ? null : k === 'dep' ? { deployment: Number(id) } : { run: Number(id) });
+      });
       replace(gbar, graphSel, revSel,
         loaded.readonly ? h('span', { class: 'chip' }, icon('lock'), '只读版本') : ed.dirty ? h('span', { class: 'chip add' }, '未保存') : null,
         h('div', { class: 'grow' }),
         ed.mode === 'monitor' ? depSel : null,
+        ed.mode === 'debug' ? dbgSel : null,
+        ed.mode === 'debug' && App.Debugger.tainted(ed.dbgT, dbg.session) ? App.Debugger.taintPill() : null,
         modeSeg,
         btn('保存草稿', { perm: 'publish', disabled: loaded.readonly || ed.mode !== 'edit', on: async () => {
           await App.saveDraft('graph', name, () => ed.doc);
@@ -354,9 +387,9 @@
     const provCache = new Map();
     function drawInspector(metricsOnly) {
       if (metricsOnly && insp.contains(document.activeElement)) return;  // Do not steal focus.
-      if (ed.mode === 'record') {
+      if (ed.mode === 'record' || ed.mode === 'debug') {
         const top = insp.scrollTop;
-        replace(insp, App.Recording.panel(name, recordCtx));
+        replace(insp, ed.mode === 'record' ? App.Recording.panel(name, recordCtx) : dbg.panel());
         insp.scrollTop = top;
         return;
       }
@@ -616,10 +649,13 @@
         h('button', { type: 'button', class: 'tab', role: 'tab', 'aria-selected': String(drawerTab === 'events'), onclick: () => drawDrawer('events') }, '事件', h('span', { class: 'cnt' }, String(evs.length))),
         h('button', { type: 'button', class: 'tab', role: 'tab', 'aria-selected': String(drawerTab === 'timeline'), onclick: () => drawDrawer('timeline') }, icon('tl'), '时间线',
           S.recording && S.recording.active ? h('span', { class: 'cnt crit' }, 'REC') : null),
+        ed.mode === 'debug' ? h('button', { type: 'button', class: 'tab', role: 'tab', 'aria-selected': String(drawerTab === 'payload'), onclick: () => drawDrawer('payload') }, 'Payload Viewer') : null,
         h('span', { class: 'grow' }));
       const body = h('div', { class: 'dbody' });
-      drawer.classList.toggle('tall', drawerTab === 'timeline');
-      if (drawerTab === 'timeline') {
+      drawer.classList.toggle('tall', drawerTab === 'timeline' || drawerTab === 'payload');
+      if (drawerTab === 'payload') {
+        body.append(dbg.viewer());
+      } else if (drawerTab === 'timeline') {
         if (!timeline) timeline = new App.Timeline.Timeline(tlHost, { source: recording || '' });
         else if (recording !== undefined) timeline.load(recording);
         body.append(tlHost);
@@ -637,6 +673,7 @@
 
     App.onLive = () => {
       if (ed.mode === 'monitor') { drawBar(); if (!ed.sel) drawInspector(true); }
+      if (ed.mode === 'debug') { if (!insp.contains(document.activeElement)) drawBar(); dbg.liveTick(); }
       if (drawerTab === 'events') drawDrawer();
       if (drawerTab === 'timeline' && timeline) timeline.liveTick();
     };
@@ -649,6 +686,7 @@
     loadReport();
     if (ed.mode === 'monitor') monitor.watch(ed.dep);
     if (ed.mode === 'record') { canvas.setRecord(App.Recording.keys(name)); pollRecording(); }
+    if (ed.mode === 'debug') { canvas.setDebug(C.debugMarks(null)); debugTarget(ed.dbgT); }
   };
 
   /* ---------- Run Plan editor ---------- */

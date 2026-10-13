@@ -226,4 +226,4 @@ The Control API offers the same as `replay.compare` (`docs/control-api.md`).
 - Version comparison replays the revisions one after the other, not concurrently; the
   allocator peak covers buffer pools created with the engine's hooks only (not heap memory
   nodes allocate otherwise, nor the reader's restore pool). Float and point cloud payloads
-  are read in host byte order. The Web comparison view is milestone C9.
+  are read in host byte order. The Web Studio runs comparisons in its 版本对比 view ([web-studio.md](web-studio.md#debugger-and-version-comparison-fr-web-062)).

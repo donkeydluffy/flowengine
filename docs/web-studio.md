@@ -1,9 +1,9 @@
 # Web Studio
 
-The browser UI of PRD §18.1–18.6, §18.8 and the recording part of §18.7 (FR-WEB-060/061),
-served by `flowengine-service` from the same origin as the Control API
-([control-api.md](control-api.md)). Replay, the debugger and version comparison (FR-WEB-062)
-are not part of it yet.
+The browser UI of PRD §18.1–18.8 (FR-WEB-001..072), served by `flowengine-service` from the
+same origin as the Control API ([control-api.md](control-api.md)): recording (FR-WEB-060/061),
+the debugger and version comparison (FR-WEB-062). Interactive replay control is not part of
+it: the Control API replays only through `replay.compare`.
 
 ```bash
 flowengine-service --data-dir ./flowengine-data      # then open http://127.0.0.1:8410/
@@ -19,6 +19,7 @@ TOKEN=$(awk '$1 == "admin" {print $3}' flowengine-data/tokens)
 | `dom.js`, `api.js`, `graph.js` | DOM helpers, Control API client and event stream, graph canvas |
 | `studio.js`, `editors.js`, `operations.js` | shell, workspace and access; graph, Run Plan and profile editors; publishing and running |
 | `recording.js`, `timeline.js` | recording policy panel of the graph editor's record mode; recording timeline and the 录制 view |
+| `debugger.js`, `compare.js` | the graph editor's debug mode and its Payload Viewer; the 版本对比 view (replay comparison and shadow runs) |
 
 No build step, no packages and no third-party code: the files are plain scripts. They are
 **embedded in `fe_service` at build time** (`cmake/EmbedStudio.cmake` writes them into a
@@ -82,6 +83,7 @@ in the browser, and at most 120 samples per node or edge are kept. The browser k
 | 发布 | Draft (semantic diff) → Validate → Publish → Deploy → Start for graphs, and Publish → Start for Run Plans; rollback (FR-WEB-040) |
 | 运行 | start, pause, resume, drain, stop, delete; Run Plan stop-phase and cancel; progress, node and edge status, alerts, events (FR-WEB-041/042) |
 | 录制 | recordings under the service's recording root (`recordings.list`) and the timeline of the chosen one (FR-WEB-061) |
+| 版本对比 | `replay.compare` of a recording into a base and up to 8 candidate revisions; shadow runs of a deployment (FR-WEB-062) |
 | 权限与审计 | role matrix; for admins, tokens (create, shown once; revoke) and the audit log |
 
 **Large graphs.** The layout is layered (longest path, barycenter ordering). Node IDs that
@@ -148,3 +150,66 @@ list (Packets are listed one by one only when their chip is on). Selecting an en
 or in the list shows its header and metadata, the channel it was recorded on and, through
 the recording's clock sync, its wall time; payloads are not shown. The source can also be the
 live event stream (the last 1000 events the browser holds), for a run that is not recorded.
+
+## Debugger and version comparison (FR-WEB-062)
+
+**Debug mode.** The graph editor's 调试 mode (also 运行 → 调试, which opens the deployment's
+running revision) debugs one target chosen in the top bar: a deployment of the graph or a Run
+Plan run in progress (`debug.*` with `deployment` or `run`, [debugging.md](debugging.md)).
+打开调试会话 calls `debug.open`; the panel then follows the session with `debug.status`
+(permission `read`, not audited) after every `Debug` event and every 2 s while it is open.
+Leaving the view does not close the session: 关闭会话 (`debug.close`) removes its breakpoints
+and resumes every stop.
+
+- **Breakpoints.** Every node carries a mark left of its header and every edge one at its
+  middle; an empty mark adds a node-before (`BeforeActivation`) or `Edge` breakpoint, a filled
+  one selects the node or edge, whose breakpoints the panel lists with their hits and a remove
+  button. The panel's form adds every kind: node before / after, Edge, Packet ID (optionally
+  scoped to an edge or node), Phase (Run targets), each with an optional condition
+  (`frame >= 100 && meta.label == "left"`). The canvas is the graph document shown; when the
+  deployment runs another revision the panel says so and links to it.
+- **Stops and steps.** Stops are listed (point, node, packet, the breakpoint or step that made
+  them); the held node is outlined and labelled 已停住 and the held edge drawn dashed. 继续
+  resumes the selected stop (`debug.resume` with its `stop`), 全部继续 every stop; 单 Packet,
+  单 MatchBundle, 单次激活 and 单阶段 are `debug.step` `Packet`, `Bundle`, `Activation` and
+  `Phase` (Phase only for Run targets and Phase stops).
+- **Inspection.** A new stop is inspected once (`debug.inspect`, audited; never polled): the
+  held or emitted packet, the MatchBundle, an activation's outputs, matcher candidates and the
+  input edges with their first packets, each packet with header and metadata. 只读检查 inspects
+  the selected node without a stop (`node`; also in safe mode). The preview size per payload
+  (64 B to 4096 B, the service's maximum) and sampling are chosen in the panel.
+- **Payload Viewer.** 查看字节 opens a payload in the drawer's Payload Viewer: offset, hex
+  and ASCII, 256 bytes a page, and on contiguous previews a little-endian reading as u8, i16,
+  u16, i32, u32, f32 or f64 chosen by the user (a packet carries no element type). It states
+  how many of the payload's bytes the service returned, and for a sampled preview the stride
+  (offsets are positions in the payload). Payloads in device memory are listed as unreadable.
+- **Packet intervention and repro bundles.** 丢弃, 复制 and 替换 act on the packet an Edge or
+  Packet ID breakpoint holds in its edge; 注入 appends a packet (header numbers, metadata JSON,
+  payload hex) to an input edge of the held node. Unavailable actions are disabled with the
+  reason. 生成最小复现包 calls `debug.repro` with the held packet's ID and node prefilled and
+  shows the bundle and the command that runs it.
+
+**Intrusive operations.** Before the first breakpoint or step on a target a confirmation says
+the run will be marked debug-tainted and how a stop backpressures upstream (once per target
+while the page lives); every intervention asks again, naming the edge and what changes. A
+tainted run carries a persistent 调试污染 mark in the debug panel and top bar, the run view
+(header banner and list), and the workspace's deployment and run tables
+(`progress.debugTainted`, `runs.get` `debugTainted`). What is allowed comes from the server:
+without the `debug` permission every control is disabled and names it; a service started with
+`--safe-mode` opens read-only sessions (`intrusive: false`), and the panel disables breakpoints,
+steps and interventions saying so (node inspection stays); with `--no-debug` the
+`debug.open` error is shown.
+
+**版本对比.** The comparison form takes a recording (default: the active or last one), a graph
+with a base revision and up to 8 candidates (graph and revision; empty = current), comparator
+rows (`exact`, `float` with absolute / relative tolerance and element type, `pointcloud` with
+Chamfer / Hausdorff bounds), pairing, time mode, partial packets and a timeout (≤ 30 s), and
+calls `replay.compare` (permission `debug`). The result shows the verdict, per revision the
+packets, run state and cost (latency sums, payload copies, copied bytes, allocator and queue
+peaks) with the candidates' deltas, and per candidate and output the comparator, verdict, both
+digests, pairs, unpaired packets, the comparator's metrics and why it failed. The shadow
+section shows `shadow.status` of a chosen deployment (counters, per-output pairs and
+differences, the last differences), polled every 2 s while it is active; it starts a shadow of
+a published revision with comparators, pairing and resource bounds, and stops it, each after a
+confirmation stating the cost (about twice the shadowed segment's CPU and memory) and that
+production is neither modified nor tainted.
