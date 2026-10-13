@@ -39,6 +39,10 @@ class EngineCore {
   // Tracks a Run for shutdown; FailedPrecondition once the engine is shutting down.
   Status register_run(const std::shared_ptr<RunCore>& run);
   bool shutting_down() const;
+  // The graph instances alive now (Engine::update_domain()).
+  std::vector<std::shared_ptr<InstanceCore>> instances() const;
+  // Serializes Domain updates (Engine::update_domain()).
+  std::mutex& domain_update_mutex() noexcept { return domain_update_mutex_; }
 
   // Cancels the Runs and the active runs of the graph instances, waits for the Runs to end
   // and the activations to drain, then stops the workers.
@@ -52,6 +56,7 @@ class EngineCore {
   std::vector<std::weak_ptr<InstanceCore>> instances_;
   std::vector<std::weak_ptr<RunCore>> runs_;
   bool shut_down_ = false;
+  std::mutex domain_update_mutex_;
 };
 
 }  // namespace fe::detail

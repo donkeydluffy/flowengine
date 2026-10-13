@@ -1,5 +1,6 @@
 // Execution domain: persistent workers with their own ready queue (FR-EXEC-001..003), placed
-// on CPUs and given a QoS class once, when they start (FR-EXEC-002, flowengine/cpu.h).
+// on CPUs and given a QoS class when they start (FR-EXEC-002, flowengine/cpu.h); rebind()
+// replaces them with workers of another count and placement (Engine::update_domain()).
 #pragma once
 
 #include <condition_variable>
@@ -60,15 +61,23 @@ class Domain {
   Status start();
   // Lets the workers drain the ready queue, then joins them. Further enqueue() calls fail.
   void stop() noexcept;
+  // Joins the workers once each finished its current activation (queued activations stay
+  // queued and enqueue() keeps accepting), then starts `options.workers` workers that apply
+  // `plan` (start()'s status). The name and low_latency must not change. Never called from a
+  // worker of this domain.
+  Status rebind(ExecutionDomainOptions options, PlacementPlan plan);
 
   // False once the domain is stopping; the caller keeps ownership of the activation.
   bool enqueue(ReadyItem& item);
   // Removes and returns the queued activations of `owner`.
   std::vector<ReadyItem> purge(const void* owner);
 
-  const ExecutionDomainOptions& options() const noexcept { return options_; }
+  // The options and placement plan in effect (rebind() replaces them).
+  ExecutionDomainOptions options() const;
+  PlacementPlan plan() const;
+  const std::string& name() const noexcept { return name_; }
   // Per-node cap for Reentrant/KeySerial nodes.
-  std::uint32_t max_inflight_per_node() const noexcept;
+  std::uint32_t max_inflight_per_node() const;
   DomainMetrics metrics() const;
 
  private:
@@ -88,6 +97,9 @@ class Domain {
   void add_reason_locked(std::string reason);
   void warn(const std::string& message) const noexcept;
 
+  const std::string name_;
+  // Changed only by rebind(), under mutex_ while no worker exists: workers read them (and
+  // plan_) without the lock.
   ExecutionDomainOptions options_;
   bool dedicated_;
   std::int64_t created_ns_;
@@ -102,6 +114,8 @@ class Domain {
   std::list<NodeQueue> queues_;
   std::size_t queued_ = 0;
   bool stopping_ = false;
+  // rebind(): the workers return at their next wait, leaving the queue as it is.
+  bool restarting_ = false;
   std::vector<std::thread> workers_;
   // Startup: workers that applied their placement, and the first fatal binding failure.
   std::condition_variable started_cv_;

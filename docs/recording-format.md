@@ -1,4 +1,4 @@
-# Recording container format 1.3
+# Recording container format 1.4
 
 Recordings written by `fe::recording::Recorder` (`include/flowengine/recording/`) and read by
 `fe::recording::RecordingReader`. The layout borrows MCAP's ideas (chunks of entries, a
@@ -114,7 +114,10 @@ are always recorded. Membership Epochs (1.3) are Membership records, one per gra
 (graph revision, Run and phase) whose edges were offered to the recorder (a graph without edges
 has none), and appear in each packet header the instance's nodes stamped and in the freeze
 point of artifacts a Finalize freeze exported. A 1.3 Artifact body is the 1.2 body plus the
-trailing epoch, which 1.2 readers skip; readers of 1.3 read 0 when it is absent.
+trailing epoch, which 1.2 readers skip; readers of 1.3 read 0 when it is absent. A revision
+cutover (`Engine::cutover()`, 1.4) of an instance the recording observes shows as the new
+instance's Graph and Membership records, its packets on channels of their own, and a
+`Cutover` timeline entry naming the revisions and the switch gap.
 Debug-tainted runs are marked by Debug entries (1.1, above), packet interventions by
 Intervention entries (1.2).
 
@@ -138,6 +141,7 @@ trailing fields, which older readers skip.
 | 1.1 | Debug entries (type 7) |
 | 1.2 | Intervention entries (type 8) |
 | 1.3 | Membership records (op 10); Membership Epoch after an Artifact entry's freeze point |
+| 1.4 | Timeline entries of event kinds 13 `Cutover` and 14 `DomainUpdated` (revision cutovers and execution domain updates; the layout is unchanged, readers of 1.3 and older decode them as an unknown kind) |
 
 ## Repro bundles
 

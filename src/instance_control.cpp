@@ -368,6 +368,9 @@ void InstanceCore::barrier_reached_locked(std::uint64_t id, std::size_t n) {
     record.info.state = BarrierState::Completed;
     record.info.completed_ns = monotonic_ns();
     record.packet.reset();
+    if (id == cutover_barrier_) {
+      halt_for_cutover_locked();  // nothing past the barrier is formed from now on
+    }
     state_cv_.notify_all();
   }
 }

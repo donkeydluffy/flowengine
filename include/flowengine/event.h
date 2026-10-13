@@ -4,7 +4,8 @@
 // follow: graph run state changes, the Run Plan audit trail (phase states, retries,
 // Prepare commit, rollback, Finalize freeze), alerts, config transaction commits and
 // rejections (Epoch Conflict included), Operations, CPU placement degradations,
-// checkpoints, disk pressure, recording state and plugin host processes. Each occurrence
+// checkpoints, disk pressure, recording state, plugin host processes, debug sessions,
+// revision cutovers and execution domain updates. Each occurrence
 // is published once, as its typed kind when it has one; Warn/Error log records without one
 // are published as Alerts. Every event is still written to the log sink as before.
 //
@@ -82,9 +83,17 @@ enum class EventKind : std::uint8_t {
   // added or removed, a stop opened (a breakpoint hit or a step completed) or resumed, or a
   // graph run / Run became debug-tainted (severity Warn).
   Debug = 12,
+  // A revision cutover (Engine::cutover()) was downgraded to StopStart (severity Warn),
+  // succeeded, or failed and left the old run going (severity Warn, Event::error). Event::graph
+  // is the graph; Event::message names the revisions, the steps and the switch gap.
+  Cutover = 13,
+  // An execution domain's workers, CPU placement or QoS were updated (Engine::update_domain()),
+  // or the update failed (severity Warn, Event::error). Event::domain names it; Event::message
+  // has the Effective CPU Set.
+  DomainUpdated = 14,
 };
 
-inline constexpr std::size_t kEventKindCount = 13;
+inline constexpr std::size_t kEventKindCount = 15;
 
 std::string_view event_kind_name(EventKind kind) noexcept;
 

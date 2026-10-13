@@ -141,4 +141,17 @@ Result<std::vector<const StateMigrator*>> migration_path(const NodeDescriptor& d
 // Whether checkpoints call Node::snapshot() for this state kind.
 bool snapshots_state(StateKind kind) noexcept;
 
+// Why a checkpoint of graph `saved_graph` holding the nodes `saved` cannot be restored into
+// `graph` (InstanceOptions::restore_from, check_cutover()), in the order a restore reports
+// them: another graph; a saved node missing from `graph` or of another type; then, in
+// `graph`'s node order, a stateful node that was not saved or a state schema version
+// without a migration path. Empty when the restore can proceed.
+struct RestoreIssue {
+  std::string node;
+  std::string message;
+};
+std::vector<RestoreIssue> restore_issues(std::string_view saved_graph,
+                                         const std::vector<NodeCheckpoint>& saved,
+                                         const GraphRevision& graph);
+
 }  // namespace fe::detail

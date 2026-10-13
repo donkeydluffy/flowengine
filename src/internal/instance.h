@@ -413,6 +413,32 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   std::vector<OperationRecord> operation_audit() const;
   // Checkpoints (instance_state.cpp).
   Result<CheckpointInfo> checkpoint(const CheckpointRequest& request);
+  const std::shared_ptr<StateStore>& state_store() const noexcept { return store_; }
+
+  // Revision cutover (instance_state.cpp; Engine::cutover()). cutover_refusal(): why the run
+  // cannot be cut over (OK when it can). cutover_checkpoint() holds the run like a Warm update
+  // (reconfiguring_; Hot transactions are refused too), drains it at a checkpoint barrier so
+  // that every source emits nothing after the barrier, pauses it once the barrier reached every
+  // sink (`halted_ns` = then) and writes the checkpoint; on failure the hold is released and
+  // the run continues as it was. cutover_release() ends the hold: the run resumes as it was
+  // (`resume`, the cutover failed), or stays as the cutover left it (it was stopped).
+  Status cutover_refusal() const;
+  // A stop/start cutover: holds the run as cutover_checkpoint() does, without draining it.
+  Status cutover_hold();
+  Result<CheckpointInfo> cutover_checkpoint(const std::string& name, std::int64_t timeout_ns,
+                                            std::int64_t& halted_ns);
+  void cutover_release(bool resume);
+
+  // Domain updates (instance_config.cpp; Engine::update_domain()). hold_for_domain() holds and
+  // quiesces the run as a Warm transaction does (FailedPrecondition / DeadlineExceeded as
+  // commit_warm(); nothing held on failure); release_domain() recomputes the concurrency slots
+  // of the nodes on `domain` and resumes the run as it was.
+  enum class WarmResume : std::uint8_t { Running, Paused, Drained };
+  Status hold_for_domain(std::int64_t deadline, WarmResume& resume);
+  void release_domain(const Domain& domain, WarmResume resume);
+  // The concurrency slots of the nodes on `domain` (an instance created during the update).
+  void refresh_domain(const Domain& domain);
+  bool uses_domain(const Domain* domain) const;
 
   // Debugging (instance_debug.cpp; flowengine/debug.h). attach_debug(): FailedPrecondition
   // when another open session is attached. detach_debug() resumes the session's stops.
@@ -531,8 +557,9 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // nodes, resume.
   bool quiesce_locked(std::unique_lock<std::mutex>& lock, std::int64_t deadline);
   Status apply_warm(const ConfigPlan& plan);
-  enum class WarmResume : std::uint8_t { Running, Paused, Drained };
   void resume_after_warm_locked(WarmResume resume);
+  // The concurrency slots of the user nodes on `domain` after its worker count changed.
+  void refresh_slot_limits_locked(const Domain& domain);
   Result<ConfigCommit> commit_hot(const ConfigTransaction& transaction, ConfigPlan& plan);
   Result<ConfigCommit> commit_warm(const ConfigTransaction& transaction, ConfigPlan& plan);
   void abort_prepared(const ConfigPlan& plan, std::size_t prepared);
@@ -551,7 +578,16 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   void capture_finished_locked(std::size_t node);
   // checkpoint() steps: register the build and inject its barrier; wait until the barrier
   // and the snapshot activations settled; write the Input Group records and the manifest.
-  Result<std::shared_ptr<CheckpointBuild>> begin_checkpoint_locked(const std::string& name);
+  // `cutover`: the run pauses once the barrier completed (cutover_checkpoint()).
+  Result<std::shared_ptr<CheckpointBuild>> begin_checkpoint_locked(const std::string& name,
+                                                                   bool cutover = false);
+  // After await_checkpoint(): removes the records of a failed checkpoint, or writes the
+  // committed one; publishes the event.
+  Result<CheckpointInfo> commit_checkpoint(CheckpointBuild& build, const BarrierInfo& barrier,
+                                           const Status& settled, std::uint64_t run_id);
+  // A cutover's checkpoint barrier completed: dispatch stops (as pause()).
+  void halt_for_cutover_locked();
+  Status cutover_refusal_locked() const;
   Status await_checkpoint(std::unique_lock<std::mutex>& lock, CheckpointBuild& build,
                           std::int64_t timeout_ns, BarrierInfo& barrier);
   Status write_checkpoint(CheckpointBuild& build, const BarrierInfo& barrier, CheckpointInfo& info,
@@ -892,6 +928,9 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   std::uint64_t activation_timeouts_ = 0;
   std::uint64_t source_packets_ = 0;
   std::uint64_t sink_packets_ = 0;
+  // Graph output activations dispatched first and last in the run (RunProgress).
+  std::int64_t first_output_ns_ = 0;
+  std::int64_t last_output_ns_ = 0;
 
   // Run control state (instance lock).
   RunMode mode_ = RunMode::SingleShot;
@@ -937,6 +976,11 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // that ends waits before stopping its nodes.
   bool reconfiguring_ = false;
   bool warm_applying_ = false;
+  // A revision cutover holds the run (with reconfiguring_): config transactions are refused;
+  // the run it had before (cutover_release()); the barrier that halts it (0 = none).
+  bool cutover_active_ = false;
+  WarmResume cutover_resume_ = WarmResume::Running;
+  std::uint64_t cutover_barrier_ = 0;
 
   // Checkpoints in progress by barrier id, and the last checkpoint id.
   std::map<std::uint64_t, std::shared_ptr<CheckpointBuild>> checkpoints_;

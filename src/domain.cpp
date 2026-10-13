@@ -45,7 +45,8 @@ std::vector<std::uint32_t> union_of(const std::vector<std::vector<std::uint32_t>
 
 Domain::Domain(ExecutionDomainOptions options, bool dedicated, PlacementPlan plan, LogSink* log,
                std::shared_ptr<EventBus> events)
-    : options_(std::move(options)),
+    : name_(options.name),
+      options_(std::move(options)),
       dedicated_(dedicated),
       created_ns_(monotonic_ns()),
       plan_(std::move(plan)),
@@ -87,7 +88,7 @@ void Domain::warn(const std::string& message) const noexcept {
   record.message = message;
   Event event;
   event.kind = EventKind::CpuDegraded;
-  event.domain = options_.name;
+  event.domain = name_;
   report(log_ != nullptr ? *log_ : default_log_sink(), events_.get(), record, LogContext{}, &event);
 }
 
@@ -97,7 +98,7 @@ void Domain::handle_revocation(std::uint32_t index, std::int32_t cpu) {
   const std::vector<std::uint32_t> effective = platform::current_thread_affinity();
   const bool restored = rebound.ok() && !effective.empty() && subset_of(effective, plan_.resolved);
   const std::string reason =
-      "execution domain '" + options_.name + "': worker " + std::to_string(index) + " ran on CPU " +
+      "execution domain '" + name_ + "': worker " + std::to_string(index) + " ran on CPU " +
       std::to_string(cpu) + ", outside its Restrict set " + format_cpu_list(plan_.resolved) +
       " (affinity " + format_cpu_list(revoked) + "): the binding was revoked at run time; " +
       (restored ? std::string("rebound")
@@ -136,7 +137,49 @@ void Domain::stop() noexcept {
   }
 }
 
-std::uint32_t Domain::max_inflight_per_node() const noexcept {
+Status Domain::rebind(ExecutionDomainOptions options, PlacementPlan plan) {
+  std::vector<std::thread> workers;
+  {
+    const std::scoped_lock lock(mutex_);
+    if (stopping_) {
+      return failed_precondition_error("execution domain '" + name_ + "' is stopping");
+    }
+    restarting_ = true;
+    workers.swap(workers_);
+  }
+  ready_.notify_all();
+  for (std::thread& worker : workers) {
+    if (worker.joinable()) {
+      worker.join();
+    }
+  }
+  {
+    const std::scoped_lock lock(mutex_);
+    restarting_ = false;
+    options_ = std::move(options);
+    plan_ = std::move(plan);
+    effective_qos_ = plan_.qos;
+    reasons_ = plan_.reasons;
+    degradations_ += plan_.degradations;
+    current_cpu_ = -1;
+    started_ = 0;
+    start_status_ = {};
+  }
+  return start();
+}
+
+ExecutionDomainOptions Domain::options() const {
+  const std::scoped_lock lock(mutex_);
+  return options_;
+}
+
+PlacementPlan Domain::plan() const {
+  const std::scoped_lock lock(mutex_);
+  return plan_;
+}
+
+std::uint32_t Domain::max_inflight_per_node() const {
+  const std::scoped_lock lock(mutex_);
   return options_.max_inflight_per_node != 0 ? options_.max_inflight_per_node : options_.workers;
 }
 
@@ -204,7 +247,7 @@ bool Domain::pop_locked(ReadyItem& out) {
 void Domain::run_worker(std::uint32_t index) {
   WorkerPlacement setup = apply_worker_placement(plan_, options_, index);
   for (const std::string& reason : setup.reasons) {
-    warn("execution domain '" + options_.name + "': " + reason);
+    warn("execution domain '" + name_ + "': " + reason);
   }
   {
     const std::scoped_lock lock(mutex_);
@@ -234,9 +277,9 @@ void Domain::run_worker(std::uint32_t index) {
     std::int32_t cpu = -1;
     {
       std::unique_lock lock(mutex_);
-      ready_.wait(lock, [this] { return stopping_ || queued_ > 0; });
-      if (!pop_locked(item)) {
-        return;  // stopping and drained
+      ready_.wait(lock, [this] { return stopping_ || restarting_ || queued_ > 0; });
+      if (restarting_ || !pop_locked(item)) {
+        return;  // rebinding, or stopping and drained
       }
       if (support_.current_cpu) {
         cpu = platform::current_cpu();
@@ -277,14 +320,14 @@ void Domain::run_worker(std::uint32_t index) {
 
 DomainMetrics Domain::metrics() const {
   DomainMetrics m;
-  m.name = options_.name;
+  m.name = name_;
+  m.dedicated = dedicated_;
+  const std::int64_t now = monotonic_ns();
+  const std::scoped_lock lock(mutex_);
   m.placement = options_.placement;
   m.qos = options_.qos;
   m.workers = options_.workers;
   m.low_latency = options_.low_latency;
-  m.dedicated = dedicated_;
-  const std::int64_t now = monotonic_ns();
-  const std::scoped_lock lock(mutex_);
   m.activations = activations_;
   m.queued = queued_;
   m.running = running_;

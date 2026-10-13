@@ -222,12 +222,13 @@ class RecordingTap final : public PacketTap {
 struct Deployment {
   std::uint64_t id = 0;
   std::string graph;
-  std::uint64_t graph_revision = 0;
   std::string profile;
   std::string run_config;
   std::map<std::string, std::vector<Packet>> inputs;
 
   std::mutex mutex;
+  // The revision `instance` runs (a cutover replaces both).
+  std::uint64_t graph_revision = 0;
   std::map<std::string, std::uint64_t> outputs;
   bool has_result = false;
   Status result;
@@ -235,9 +236,26 @@ struct Deployment {
   std::uint64_t result_run = 0;
   // The open debug session (debug_control.cpp), if any.
   std::shared_ptr<DebugSession> debug;
-  // Last: destroyed first, so its output callback never sees the members above gone.
-  std::unique_ptr<GraphInstance> instance;
+  // A cutover is running (no other, and no debug session or shadow run may start), and the
+  // last cutover's report.
+  bool cutting_over = false;
+  std::optional<CutoverReport> last_cutover;
+  // Packets of `inputs` per graph input that runs before the current one consumed (Warm
+  // cutovers); a new run (start) starts over.
+  std::map<std::string, std::uint64_t> consumed_inputs;
+  // Last: destroyed first, so its output callback never sees the members above gone. Calls
+  // use it through current(), with the Deployment held: an instance never outlives it.
+  std::shared_ptr<GraphInstance> instance;
+
+  std::shared_ptr<GraphInstance> current() {
+    const std::scoped_lock lock(mutex);
+    return instance;
+  }
 };
+
+// Counts the packets a run of the deployment hands to each graph output (RunOptions::on_output;
+// the Deployment outlives its instances).
+OutputCallback output_counter(Deployment& deployment);
 
 #ifdef FE_CONTROL_RECORDING
 // The comparator rule of a ComparatorSpec (version comparison, shadow runs).
@@ -248,6 +266,8 @@ Result<recording::ComparatorRule> comparator_rule(const ComparatorSpec& spec);
 struct ShadowEntry {
   std::string graph;
   std::uint64_t revision = 0;
+  // The deployment instance it is fed by (identity only).
+  const GraphInstance* production = nullptr;
 #ifdef FE_CONTROL_RECORDING
   // Null once stopped.
   std::shared_ptr<recording::ShadowRun> run;
@@ -329,8 +349,19 @@ class ControlCore {
   // shadow_mutex_ -> mutex_ (shadow_start checks the deployment still exists).
   mutable std::mutex shadow_mutex_;
   std::map<std::uint64_t, ShadowEntry> shadows_;
+  // A revision cutover of a deployment (ControlPlane::cutover(); cutover_control.cpp),
+  // audited as `action`. A membership change (FR-GRAPH-009) passes the new Membership Epoch
+  // (0 = the instance's).
+  Result<CutoverReport> cutover_deployment(const ControlPlane& plane, const Principal& caller,
+                                           std::string_view action, const CutoverRequest& request,
+                                           std::uint64_t membership_epoch);
+
   // Ends the shadow run of deployment `id`, if any, and forgets it (undeploy).
   void drop_shadow(std::uint64_t id);
+  // Ends the active shadow run of deployment `id` fed by `production` (a cutover replaced
+  // it), keeping its final report with `reason` (shadow_status()). Returns whether one ended.
+  bool end_shadow(const ControlPlane& plane, std::uint64_t id, const GraphInstance* production,
+                  const std::string& reason);
 
   // The active (or last) recording.
   mutable std::mutex recording_mutex_;

@@ -1,0 +1,374 @@
+// Revision cutover and execution domain updates through the Control API: permissions, audit,
+// the deployment's report, refusal while a debug session is open, the explicit stop/start
+// downgrade, the shadow run ended by a cutover and a recording that spans it.
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "flowengine/control/commands.h"
+#include "flowengine/control/control.h"
+#include "flowengine/engine.h"
+#include "flowengine/event.h"
+#include "flowengine/node_registry.h"
+#include "flowengine/status.h"
+#include "flowengine/text/documents.h"
+#include "flowengine/text/json.h"
+
+#ifdef FE_TEST_RECORDING
+#include "flowengine/recording/reader.h"
+#endif
+
+#include "control_support.h"
+#include "cutover_support.h"
+#include "doctest/doctest.h"
+
+namespace {
+
+namespace fs = std::filesystem;
+using fe::control::AuditClass;
+using fe::control::Role;
+using fe::text::DocumentKind;
+using fe::text::JsonValue;
+using fe_test::kAdmin;
+
+JsonValue parse(const std::string& json) {
+  fe::Result<JsonValue> value = fe::text::parse_json(json);
+  REQUIRE(value.ok());
+  return std::move(value).value();
+}
+
+class TempDir {
+ public:
+  explicit TempDir(const std::string& name) {
+    path_ =
+        fs::temp_directory_path() /
+        (name + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(path_);
+  }
+  TempDir(const TempDir&) = delete;
+  TempDir& operator=(const TempDir&) = delete;
+  TempDir(TempDir&&) = delete;
+  TempDir& operator=(TempDir&&) = delete;
+  ~TempDir() {
+    std::error_code ignored;
+    fs::remove_all(path_, ignored);
+  }
+  std::string file(const std::string& name) const { return (path_ / name).string(); }
+
+ private:
+  fs::path path_;
+};
+
+// src -> pass -> count -> output "out", plus `extra` nodes (JSON) fed by src.
+std::string graph_document(const std::string& count_type = "c.count",
+                           const std::string& extra = {}) {
+  std::string nodes = R"({"id": "src", "type": "c.src"}, {"id": "pass", "type": "c.pass"},
+                         {"id": "count", "type": ")" +
+                      count_type + R"("})";
+  std::string edges =
+      R"({"from": "src.out", "to": "pass.in"}, {"from": "pass.out", "to": "count.in"})";
+  if (!extra.empty()) {
+    nodes += R"(, {"id": ")" + extra + R"(", "type": "c.drop"})";
+    edges += R"(, {"from": "src.out", "to": ")" + extra + R"(.in"})";
+  }
+  return R"({"schemaVersion": 1, "kind": "flowengine.graph", "name": "counting",
+             "nodes": [)" +
+         nodes + R"(], "edges": [)" + edges + R"(],
+             "outputs": [{"name": "out", "from": "count.out"}]})";
+}
+
+std::uint64_t publish(fe::control::ControlPlane& plane, const std::string& json) {
+  REQUIRE(plane.put_draft(kAdmin, DocumentKind::Graph, "counting", json).ok());
+  const fe::Result<std::uint64_t> revision = plane.publish(kAdmin, DocumentKind::Graph, "counting");
+  INFO(revision.status().to_string());
+  REQUIRE(revision.ok());
+  return *revision;
+}
+
+std::uint64_t outputs(fe::control::ControlPlane& plane, std::uint64_t deployment) {
+  const fe::Result<fe::control::DeploymentInfo> info = plane.deployment(kAdmin, deployment);
+  REQUIRE(info.ok());
+  const auto it = info->outputs.find("out");
+  return it != info->outputs.end() ? it->second : 0;
+}
+
+// Polls until `done` (the deployment's counters have no notification).
+void wait_until(const std::function<bool()>& done) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  while (!done()) {
+    REQUIRE(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+struct Fixture {
+  fe::NodeRegistry registry;
+  std::unique_ptr<fe::control::ControlPlane> plane;
+  std::uint64_t first = 0;
+  std::uint64_t deployment = 0;
+
+  explicit Fixture(fe::control::ControlOptions options = {}, bool deploy_now = true) {
+    fe_test::register_cutover_types(registry);
+    options.registry = &registry;
+    plane = fe_test::make_control(std::move(options));
+    first = publish(*plane, graph_document());
+    if (deploy_now) {
+      deploy();
+    }
+  }
+  void deploy() {
+    fe::control::DeployRequest request;
+    request.graph = "counting";
+    request.revision = first;
+    const fe::Result<std::uint64_t> id = plane->deploy(kAdmin, request);
+    REQUIRE(id.ok());
+    deployment = *id;
+  }
+  void start_and_wait(std::uint64_t count) {
+    REQUIRE(plane->start(kAdmin, deployment, fe::RunMode::ContinuousStream).ok());
+    wait_until([&] { return outputs(*plane, deployment) >= count; });
+  }
+  std::vector<fe::control::AuditRecord> audit(const std::string& action) const {
+    std::vector<fe::control::AuditRecord> out;
+    const auto records = plane->audit(kAdmin, 0, 10'000);
+    REQUIRE(records.ok());
+    std::copy_if(records->begin(), records->end(), std::back_inserter(out),
+                 [&](const auto& record) { return record.action == action; });
+    return out;
+  }
+};
+
+}  // namespace
+
+TEST_CASE("Control API cutover: the deployment switches revision, audited, outputs continue") {
+  Fixture f;
+  const std::uint64_t second = publish(*f.plane, graph_document("c.count", "tap"));
+  f.start_and_wait(10);
+
+  fe::control::CutoverRequest request;
+  request.deployment = f.deployment;
+  CHECK(f.plane->cutover(fe_test::as(Role::Configure), request).status().code() ==
+        fe::StatusCode::PermissionDenied);
+  const fe::Result<fe::CutoverReport> report = f.plane->cutover(kAdmin, request);
+  INFO(report.status().to_string());
+  REQUIRE(report.ok());
+  CHECK(report->mode == fe::CutoverMode::Warm);
+  CHECK(report->compatibility.compatible);
+
+  const fe::Result<fe::control::DeploymentInfo> info = f.plane->deployment(kAdmin, f.deployment);
+  REQUIRE(info.ok());
+  CHECK(info->graph_revision == second);
+  CHECK(info->progress.state == fe::RunState::Running);
+  REQUIRE(info->last_cutover.has_value());
+  CHECK(info->last_cutover->to_revision == report->to_revision);
+  const std::uint64_t before = outputs(*f.plane, f.deployment);
+  wait_until([&] { return outputs(*f.plane, f.deployment) >= before + 10; });
+
+  const auto audits = f.audit("deployments.cutover");
+  REQUIRE(audits.size() == 2);
+  CHECK(audits[0].outcome == fe::StatusCode::PermissionDenied);
+  CHECK(audits[0].audit_class == AuditClass::Access);
+  CHECK(audits[1].audit_class == AuditClass::Publish);
+  CHECK(audits[1].outcome == fe::StatusCode::Ok);
+  CHECK(audits[1].target == "deployment " + std::to_string(f.deployment));
+  CHECK(audits[1].detail.find("Warm") != std::string::npos);
+  CHECK(audits[1].detail.find("revision " + std::to_string(f.first)) != std::string::npos);
+
+  // The JSON command and the deployment's JSON form.
+  const fe::Result<JsonValue> got =
+      fe::control::dispatch(*f.plane, kAdmin, "deployments.get",
+                            parse(R"({"id": )" + std::to_string(f.deployment) + "}"));
+  REQUIRE(got.ok());
+  const JsonValue* last = got->find("lastCutover");
+  REQUIRE(last != nullptr);
+  CHECK(last->find("mode")->as_string() == "Warm");
+  CHECK(last->find("steps")->size() == 5);
+  CHECK(last->find("checkpoint")->is_object());
+  CHECK(got->find("progress")->find("firstOutputNs")->as_int() > 0);
+  CHECK(report->from_revision == f.first);
+  CHECK(report->to_revision == second);
+  // Back to the first revision would drop node "tap" (its checkpoint entry has nowhere to
+  // go); the same revision again carries the state over.
+  const std::string back = R"({"id": )" + std::to_string(f.deployment) + R"(, "revision": )";
+  fe::Result<JsonValue> again = fe::control::dispatch(*f.plane, kAdmin, "deployments.cutover",
+                                                      parse(back + std::to_string(f.first) + "}"));
+  CHECK(again.status().code() == fe::StatusCode::FailedPrecondition);
+  again = fe::control::dispatch(*f.plane, kAdmin, "deployments.cutover",
+                                parse(back + std::to_string(second) + "}"));
+  INFO(again.status().to_string());
+  REQUIRE(again.ok());
+  CHECK(again->find("fromRevision")->as_uint() == second);
+  CHECK(again->find("toRevision")->as_uint() == second);
+  REQUIRE(f.plane->stop(kAdmin, f.deployment, fe::StopRequest::immediate()).ok());
+}
+
+TEST_CASE("Control API cutover: refused while a debug session is open; incompatible state") {
+  Fixture f;
+  const std::uint64_t incompatible = publish(*f.plane, graph_document("c.pass"));
+  f.start_and_wait(5);
+  fe::control::CutoverRequest request;
+  request.deployment = f.deployment;
+  request.revision = f.first;
+
+  const fe::control::DebugTarget target{f.deployment, 0};
+  REQUIRE(f.plane->debug_open(kAdmin, target).ok());
+  fe::Result<fe::CutoverReport> refused = f.plane->cutover(kAdmin, request);
+  CHECK(refused.status().code() == fe::StatusCode::FailedPrecondition);
+  CHECK(refused.status().message().find("debug session") != std::string::npos);
+  REQUIRE(f.plane->debug_close(kAdmin, target).ok());
+
+  request.revision = incompatible;
+  refused = f.plane->cutover(kAdmin, request);
+  CHECK(refused.status().code() == fe::StatusCode::FailedPrecondition);
+  CHECK(refused.status().message().find("cannot restore the state") != std::string::npos);
+  fe::Result<fe::control::DeploymentInfo> info = f.plane->deployment(kAdmin, f.deployment);
+  REQUIRE(info.ok());
+  CHECK(info->graph_revision == f.first);
+  CHECK(info->progress.state == fe::RunState::Running);
+  REQUIRE(info->last_cutover.has_value());
+  CHECK_FALSE(info->last_cutover->compatibility.compatible);
+
+  request.allow_stop_start = true;
+  const fe::Result<fe::CutoverReport> downgraded = f.plane->cutover(kAdmin, request);
+  INFO(downgraded.status().to_string());
+  REQUIRE(downgraded.ok());
+  CHECK(downgraded->mode == fe::CutoverMode::StopStart);
+  info = f.plane->deployment(kAdmin, f.deployment);
+  REQUIRE(info.ok());
+  CHECK(info->graph_revision == incompatible);
+  const auto audits = f.audit("deployments.cutover");
+  REQUIRE(audits.size() == 3);
+  CHECK(audits[0].outcome == fe::StatusCode::FailedPrecondition);
+  CHECK(audits[1].outcome == fe::StatusCode::FailedPrecondition);
+  CHECK(audits[2].outcome == fe::StatusCode::Ok);
+  CHECK(audits[2].detail.find("StopStart") != std::string::npos);
+  CHECK(audits[2].detail.find("stop/start allowed") == std::string::npos);  // the summary
+  request.timeout_ns = 0;
+  CHECK(f.plane->cutover(kAdmin, request).status().code() == fe::StatusCode::InvalidArgument);
+  REQUIRE(f.plane->stop(kAdmin, f.deployment, fe::StopRequest::immediate()).ok());
+}
+
+TEST_CASE("Control API domain update: workers change, audited as Config") {
+  fe::control::ControlOptions options;
+  options.engine.domains = {fe_test::domain("work", 1)};
+  Fixture f(std::move(options));
+  f.start_and_wait(3);
+  fe::ExecutionDomainOptions update = fe_test::domain("work", 2);
+  CHECK(f.plane->update_domain(fe_test::as(Role::Operate), update).status().code() ==
+        fe::StatusCode::PermissionDenied);
+  const fe::Result<fe::DomainUpdateReport> report =
+      f.plane->update_domain(fe_test::as(Role::Configure), update);
+  INFO(report.status().to_string());
+  REQUIRE(report.ok());
+  CHECK(report->before.workers == 1);
+  CHECK(report->after.workers == 2);
+  const fe::Result<fe::control::EngineInfo> engine = f.plane->engine_info(kAdmin);
+  REQUIRE(engine.ok());
+  const auto work = std::find_if(engine->domains.begin(), engine->domains.end(),
+                                 [](const fe::DomainMetrics& d) { return d.name == "work"; });
+  REQUIRE(work != engine->domains.end());
+  CHECK(work->workers == 2);
+  CHECK(f.plane->update_domain(kAdmin, update, 0).status().code() ==
+        fe::StatusCode::InvalidArgument);
+
+  // The JSON command takes the domain in its deployment document form.
+  const fe::Result<JsonValue> updated = fe::control::dispatch(
+      *f.plane, kAdmin, "domains.update", parse(R"({"domain": {"name": "work", "workers": 3}})"));
+  INFO(updated.status().to_string());
+  REQUIRE(updated.ok());
+  CHECK(updated->find("after")->find("workers")->as_uint() == 3);
+  const fe::Result<JsonValue> bad = fe::control::dispatch(
+      *f.plane, kAdmin, "domains.update", parse(R"({"domain": {"name": "work", "workerz": 3}})"));
+  CHECK(bad.status().code() == fe::StatusCode::InvalidArgument);
+  CHECK(bad.status().message().find("domain") != std::string::npos);
+
+  const auto audits = f.audit("domains.update");
+  REQUIRE(audits.size() == 4);
+  CHECK(audits[0].audit_class == AuditClass::Access);
+  CHECK(audits[1].audit_class == AuditClass::Config);
+  CHECK(audits[1].target == "domain work");
+  CHECK(audits[1].detail.find("workers 2") != std::string::npos);
+  CHECK(audits[2].outcome == fe::StatusCode::InvalidArgument);
+  CHECK(audits[3].outcome == fe::StatusCode::Ok);
+  CHECK(outputs(*f.plane, f.deployment) > 0);
+  REQUIRE(f.plane->stop(kAdmin, f.deployment, fe::StopRequest::immediate()).ok());
+}
+
+#ifdef FE_TEST_RECORDING
+
+TEST_CASE("Control API cutover ends the deployment's shadow run") {
+  Fixture f;
+  f.start_and_wait(5);
+  fe::control::ShadowRequest shadow;
+  shadow.deployment = f.deployment;
+  shadow.graph.graph = "counting";
+  const fe::Result<JsonValue> started = f.plane->shadow_start(kAdmin, shadow);
+  INFO(started.status().to_string());
+  REQUIRE(started.ok());
+  fe::control::CutoverRequest request;
+  request.deployment = f.deployment;
+  const fe::Result<fe::CutoverReport> report = f.plane->cutover(kAdmin, request);
+  INFO(report.status().to_string());
+  REQUIRE(report.ok());
+  const fe::Result<JsonValue> status = f.plane->shadow_status(kAdmin, f.deployment);
+  REQUIRE(status.ok());
+  CHECK_FALSE(status->find("active")->as_bool());
+  REQUIRE(status->find("endReason") != nullptr);
+  CHECK(status->find("endReason")->as_string().find("cut over") != std::string::npos);
+  CHECK(f.plane->shadow_stop(kAdmin, f.deployment).status().code() ==
+        fe::StatusCode::FailedPrecondition);
+  const auto audits = f.audit("deployments.cutover");
+  REQUIRE(audits.size() == 1);
+  CHECK(audits[0].detail.find("shadow run ended") != std::string::npos);
+  // A new shadow run can be attached to the new instance.
+  REQUIRE(f.plane->shadow_start(kAdmin, shadow).ok());
+  REQUIRE(f.plane->shadow_stop(kAdmin, f.deployment).ok());
+  REQUIRE(f.plane->stop(kAdmin, f.deployment, fe::StopRequest::immediate()).ok());
+}
+
+TEST_CASE("A recording spanning a cutover holds both instances and the switch") {
+  TempDir dir("fe-cutover-recording");
+  Fixture f({}, /*deploy_now=*/false);
+  const std::uint64_t second = publish(*f.plane, graph_document("c.count", "tap"));
+  // Instances are tapped when they are created: the recording starts before the deployment.
+  REQUIRE(f.plane->start_recording(kAdmin, {dir.file("rec"), "metadata", {}}).ok());
+  f.deploy();
+  f.start_and_wait(5);
+  fe::control::CutoverRequest request;
+  request.deployment = f.deployment;
+  request.revision = second;
+  const fe::Result<fe::CutoverReport> report = f.plane->cutover(kAdmin, request);
+  INFO(report.status().to_string());
+  REQUIRE(report.ok());
+  const std::uint64_t before = outputs(*f.plane, f.deployment);
+  wait_until([&] { return outputs(*f.plane, f.deployment) >= before + 5; });
+  REQUIRE(f.plane->stop(kAdmin, f.deployment, fe::StopRequest::immediate()).ok());
+  REQUIRE(f.plane->stop_recording(kAdmin).ok());
+
+  const auto reader = fe::recording::RecordingReader::open(dir.file("rec"));
+  INFO(reader.status().to_string());
+  REQUIRE(reader.ok());
+  std::set<std::uint64_t> revisions;
+  for (const fe::recording::RecordedMembership& membership : (*reader)->info().memberships) {
+    CHECK(membership.graph == "counting");
+    revisions.insert(membership.graph_revision);
+  }
+  CHECK(revisions.size() == 2);  // the old and the new instance (engine revision numbers)
+  const auto entries = (*reader)->read_all({});
+  REQUIRE(entries.ok());
+  bool switched = false;
+  for (const fe::recording::RecordingEntry& entry : *entries) {
+    switched = switched || (entry.kind == fe::recording::EntryKind::Timeline &&
+                            entry.timeline.event.kind == fe::EventKind::Cutover);
+  }
+  CHECK(switched);
+}
+
+#endif

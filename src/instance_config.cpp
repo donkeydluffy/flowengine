@@ -581,6 +581,51 @@ void InstanceCore::resume_after_warm_locked(WarmResume resume) {
   state_cv_.notify_all();
 }
 
+Status InstanceCore::hold_for_domain(std::int64_t deadline, WarmResume& resume) {
+  std::unique_lock lock(mutex_);
+  const bool active = busy_ && run_active_ && !cancelled();
+  const std::string what = "graph '" + graph_.name() + "': a Domain update ";
+  if (reconfiguring_) {
+    return failed_precondition_error(what + "waits for a Warm update or a cutover holding the run");
+  }
+  if (active && mode_ == RunMode::SingleShot) {
+    return failed_precondition_error(what + "cannot pause a SingleShot run");
+  }
+  if (active && stopping_) {
+    return failed_precondition_error(what + "cannot drain a stopping run");
+  }
+  reconfiguring_ = true;  // no new run may start meanwhile
+  resume = WarmResume::Running;
+  if (paused_) {
+    resume = WarmResume::Paused;
+  } else if (draining_) {
+    resume = WarmResume::Drained;
+  }
+  if (!quiesce_locked(lock, deadline)) {
+    resume_after_warm_locked(resume);
+    return {StatusCode::DeadlineExceeded, what + "could not drain the run in time"};
+  }
+  return {};
+}
+
+void InstanceCore::release_domain(const Domain& domain, WarmResume resume) {
+  const std::scoped_lock lock(mutex_);
+  refresh_slot_limits_locked(domain);
+  resume_after_warm_locked(resume);
+}
+
+void InstanceCore::refresh_domain(const Domain& domain) {
+  const std::scoped_lock lock(mutex_);
+  refresh_slot_limits_locked(domain);
+  drain_locked();
+}
+
+bool InstanceCore::uses_domain(const Domain* domain) const {
+  return std::find_if(domains_used_.begin(), domains_used_.end(), [domain](const auto& used) {
+           return used.get() == domain;
+         }) != domains_used_.end();
+}
+
 Status InstanceCore::apply_warm(const ConfigPlan& plan) {
   Status failure;
   for (const ConfigPlanEntry& entry : plan.entries) {
@@ -701,6 +746,14 @@ Result<ConfigCommit> InstanceCore::commit_config(const ConfigTransaction& transa
 
 Result<ConfigCommit> InstanceCore::commit_transaction(const ConfigTransaction& transaction) {
   const std::scoped_lock txn_lock(txn_mutex_);
+  {
+    // A cutover's checkpoint has the configuration the new revision continues from.
+    const std::scoped_lock lock(mutex_);
+    if (cutover_active_) {
+      return failed_precondition_error("graph '" + graph_.name() +
+                                       "': a revision cutover holds the run");
+    }
+  }
   FE_ASSIGN_OR_RETURN(ConfigPlan plan, plan_config(transaction));
   // Prepare: every patched node may still refuse; one refusal aborts the transaction.
   for (std::size_t i = 0; i < plan.entries.size(); ++i) {

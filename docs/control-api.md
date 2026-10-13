@@ -149,7 +149,7 @@ prints this list from the binary.
 | `deployments.create` | publish | `graph`, `revision`, `profile`, `runConfig` | `{id}` |
 | `deployments.delete` | publish | `id` | `{}` |
 | `deployments.list` | read | — | deployments |
-| `deployments.get` | read | `id` | `{id, graph, graphRevision, profile, runConfig, progress, result, outputs}`; `progress.membershipEpoch` is the instance's Membership Epoch |
+| `deployments.get` | read | `id` | `{id, graph, graphRevision, profile, runConfig, progress, result, outputs, lastCutover}`; `progress.membershipEpoch` is the instance's Membership Epoch, `progress.firstOutputNs` / `lastOutputNs` when the run first and last handed a packet to a graph output (monotonic, 0 = none); `lastCutover` the last [cutover](#revision-cutover)'s report (null = none) |
 | `deployments.metrics` | read | `id` | `{nodes, edges}` |
 | `deployments.start` | operate | `id`, `mode` (`ContinuousStream`, `FiniteBatch`) | `{}` |
 | `deployments.pause` / `resume` / `drain` | operate | `id` | `{}` |
@@ -158,6 +158,8 @@ prints this list from the binary.
 | `deployments.provenance` | read | `id`, `node` | parameter values and their layers |
 | `deployments.operation` | operate | `id`, `node`, `operation`, `args`, `idempotencyKey` | the Operation record |
 | `deployments.watchOperation` | read | `id`, `operation`, `timeoutNs` (≤ 30 s) | the Operation record (`504` while it runs) |
+| `deployments.cutover` | publish | `id`, `revision` (of the deployment's graph; 0 = current), `allowStopStart` (default false), `timeoutNs` (per step, 1 ns..30 s; default 30 s) | the cutover report (see [Revision cutover](#revision-cutover)) |
+| `domains.update` | configure | `domain` (an `executionDomains` item of a deployment document: `name`, `workers`, `lowLatency`, `maxInflightPerNode`, `placement`, `cpus`, `onPlacementFailure`, `qos`), `timeoutNs` (1 ns..30 s; default 30 s) | `{before, after, instances, heldNs}` (see [Execution domains](#execution-domains)) |
 | `runs.start` | operate | `plan`, `revision`, `profile`, `runConfig` (a name or a run config document) | `{id}` |
 | `runs.cancel` | operate | `id` | `{}` |
 | `runs.stopPhase` | operate | `id`, `timeoutNs` | `{}` |
@@ -380,8 +382,10 @@ their execution domains (it never runs on the deployment's CPUs), with `workers`
 own in-memory state store and artifact directory; its logs go to the log history. One shadow
 per deployment (`409 FailedPrecondition` for a second) and at most 4 at once
 (`429 ResourceExhausted`). A deployment that has not run yet may be shadowed (its first run
-feeds the shadow); one whose run ended is refused (`409 FailedPrecondition`). The shadow ends
-with the deployment's run, at `shadow.stop`, or when the deployment is deleted.
+feeds the shadow); one whose run ended is refused (`409 FailedPrecondition`), and so is one
+being cut over. The shadow ends with the deployment's run, at `shadow.stop`, when the
+deployment is deleted, or when a [cutover](#revision-cutover) replaces the deployment's
+instance: its last report (`shadow.status`) then has `endReason` naming the new revision.
 
 The report (`shadow.start`, `shadow.status`, `shadow.stop`) has `deployment`, `active`,
 `graph`, `revision`, `state` (`Running`, `Stopping`, `Finished`, `Failed`), `status` (null
@@ -398,6 +402,69 @@ component `shadow` (at most one per output and second).
 `shadow.start` and `shadow.stop` need `debug` and are audited as `Debug` (target `deployment
 <id>`; the detail names the revision, injections, comparators and pairing, or the final pairs,
 differences and drops); `shadow.status` needs `read`.
+
+## Revision cutover
+
+`deployments.cutover` switches a deployment's active run to another published revision of its
+graph with `Engine::cutover()` ([cutover.md](cutover.md)): the run drains at a checkpoint
+barrier and pauses, the new revision is instantiated with the deployment's profile and run
+config (their current revisions, as `deployments.create` does; the profile's remote peers are
+connected first) and restored from the checkpoint, its run starts (same mode, the same input
+packets minus those already consumed, outputs counted on), and the old run stops. If a step
+fails, the old run continues where it paused and nothing else changes.
+
+```json
+{"id": 3, "revision": 5}
+```
+
+The revisions must restore each other's state: same node IDs and types, the stateful nodes
+of the new revision present in the old one, a state migration path for each changed state
+schema version, the same Input Group IDs. Otherwise the call fails with `409
+FailedPrecondition` listing the issues, unless `allowStopStart` is true: the cutover is then
+downgraded to stop/start (`mode` `StopStart`; the old run stops gracefully within 5 s, the new
+instance starts with fresh state and sources start over). Also `409` while a debug session is
+open on the deployment (`debug.close` first; `debug.open` is refused during a cutover), while
+another cutover of it runs, or when it has no active run or its run is paused or stopping.
+
+The report (also `lastCutover` of `deployments.get`, whether the cutover succeeded or not) has
+`mode`, `graph`, `fromRevision`, `toRevision` (repository revisions), `membershipEpoch`,
+`compatibility` (`compatible`, `issues` of `{node, message}`, `carried` and `migrated` stateful
+nodes), `steps` (`{step, status, startedNs, endedNs}` for each of `Check`, `Checkpoint`,
+`Instantiate`, `Start`, `StopOld`, `ResumeOld`, `RestartOld` that ran), `checkpoint` (`id`,
+`location`, `barrierId`, `configEpoch`, `exactlyOnce`; null for stop/start), `oldHaltedNs`,
+`newRunningNs`, `gapNs` (the switch gap: the old run's halt to the new run's start, monotonic
+nanoseconds), `oldLastOutputNs` (the old run's last graph output; with the new run's
+`progress.firstOutputNs` it gives the output gap), `skippedInputs` (per graph input, the
+packets the old run had consumed; later cutovers of the deployment continue after them until
+`deployments.start` starts over) and `oldState`.
+
+A shadow run of the deployment ends with a successful cutover (see [Shadow runs](#shadow-runs));
+a recording that observes the deployment holds both instances and the `Cutover` event.
+`deployments.cutover` needs `publish` and is audited as `Publish` (target `deployment <id>`;
+the detail names the revisions, the mode, the steps and the gap, and whether a shadow run
+ended). Engine events: `Cutover` (Warn when downgraded or failed).
+
+## Execution domains
+
+`domains.update` changes one execution domain's worker count, CPU placement, failure policy
+and QoS with `Engine::update_domain()` ([cutover.md](cutover.md#domain-updates)), on the Warm
+config path: every graph instance with nodes on the domain is drained and paused, the workers
+are restarted with the new placement, the Effective CPU Set is queried, and the runs resume.
+
+```json
+{"domain": {"name": "capture", "workers": 2, "placement": "Restrict",
+            "cpus": {"logicalCpus": [6]}, "onPlacementFailure": "Fail"}}
+```
+
+The result has `before` and `after` (the domain's metrics as in `engine.info`: `workers`,
+`placement`, `cpu.requested`, `cpu.resolved`, `cpu.effective`, `cpu.reasons`, ...),
+`instances` (graph instances held) and `heldNs`. `lowLatency` cannot change (`400`); the
+`default` domain takes worker count and QoS only; a placement the platform cannot honour fails
+under `onPlacementFailure: "Fail"` with nothing changed (macOS and iOS cannot bind:
+`Unimplemented`); runs that do not drain within `timeoutNs` fail it with `DeadlineExceeded`.
+Moving a node to another domain is a graph change: publish a revision and cut over to it. The
+command needs `configure` and is audited as `Config` (target `domain <name>`); the engine
+publishes a `DomainUpdated` event.
 
 ## Events
 
@@ -419,7 +486,7 @@ data: {"sequence":0,"kind":"Gap","dropped":12,...}
 - `id` is the event sequence: engine-wide, increasing. `event` is the event kind
   (`RunStateChanged`, `RunPlan`, `Alert`, `ConfigCommitted`, `ConfigRejected`,
   `Operation`, `CpuDegraded`, `Checkpoint`, `DiskPressure`, `Recording`, `PluginProcess`,
-  `Debug`). A `Debug` event carries `debug`: `{action, stop, breakpoint, point, step, edge}`
+  `Debug`, `Cutover`, `DomainUpdated`). A `Debug` event carries `debug`: `{action, stop, breakpoint, point, step, edge}`
   (actions `SessionOpened`, `SessionClosed`, `BreakpointAdded`, `BreakpointRemoved`,
   `Stopped`, `Resumed`, `Tainted`).
 - A `Recording` event (`component` `"recording"`) marks a recording started
@@ -552,11 +619,11 @@ skipped):
 
 | Class | Recorded for |
 |---|---|
-| `Publish` | `documents.put`, `documents.publish`, `deployments.create`, `deployments.delete` |
+| `Publish` | `documents.put`, `documents.publish`, `deployments.create`, `deployments.cutover`, `deployments.delete` |
 | `Rollback` | `documents.rollback` |
 | `RunStart` | `deployments.start`, `deployments.resume`, `runs.start` |
 | `RunStop` | `deployments.pause`, `deployments.drain`, `deployments.stop`, `runs.cancel`, `runs.stopPhase` |
-| `Config` | `deployments.config` |
+| `Config` | `deployments.config`, `domains.update` |
 | `Operation` | `deployments.operation` |
 | `Debug` | `recording.start` (with a summary of the policy), `recording.stop`, `replay.compare`, `shadow.start`, `shadow.stop`, `debug.open`, `debug.close`, `debug.break`, `debug.unbreak`, `debug.resume`, `debug.step`, `debug.inspect`, `debug.inject`, `debug.replace`, `debug.drop`, `debug.duplicate` (safe-mode refusals included) |
 | `Export` | `diagnostics.export`, `debug.repro` |

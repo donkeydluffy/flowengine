@@ -137,6 +137,17 @@ bool EngineCore::shutting_down() const {
   return shut_down_;
 }
 
+std::vector<std::shared_ptr<InstanceCore>> EngineCore::instances() const {
+  std::vector<std::shared_ptr<InstanceCore>> out;
+  const std::scoped_lock lock(mutex_);
+  for (const auto& weak : instances_) {
+    if (std::shared_ptr<InstanceCore> instance = weak.lock()) {
+      out.push_back(std::move(instance));
+    }
+  }
+  return out;
+}
+
 void EngineCore::shutdown() noexcept {
   std::vector<std::weak_ptr<InstanceCore>> instances;
   std::vector<std::weak_ptr<RunCore>> runs;

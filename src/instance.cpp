@@ -562,7 +562,7 @@ std::vector<NodeMetrics> InstanceCore::node_metrics() const {
     NodeMetrics m;
     m.id = node->id;
     m.type_id = node->descriptor.type_id;
-    m.domain = node->dedicated ? std::string() : node->domain->options().name;
+    m.domain = node->dedicated ? std::string() : node->domain->name();
     m.activations = node->activations;
     m.errors = node->errors;
     m.inputs = node->inputs;
@@ -592,6 +592,15 @@ void InstanceCore::mark_dirty_locked(std::size_t node) {
     nodes_[node]->dirty = true;
     worklist_.push_back(node);
   }
+}
+
+void InstanceCore::refresh_slot_limits_locked(const Domain& domain) {
+  for (const auto& node : nodes_) {
+    if (node->role == NodeRole::User && !node->dedicated && node->domain.get() == &domain) {
+      node->slot_limit = slot_limit_for(node->descriptor.concurrency, domain);
+    }
+  }
+  mark_all_dirty_locked();
 }
 
 void InstanceCore::mark_all_dirty_locked() {
@@ -880,6 +889,10 @@ bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int6
     if (node.is_sink) {
       sink_packets_ += node.parked->consumed;
     }
+    if (node.role == NodeRole::GraphOutput) {
+      first_output_ns_ = first_output_ns_ == 0 ? now : first_output_ns_;
+      last_output_ns_ = now;
+    }
     node.parked.reset();
     // A bundle of a newer epoch switches the node to it (effect boundaries).
     std::uint64_t epoch = 0;
@@ -903,8 +916,8 @@ bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int6
   if (!node.domain->enqueue(item)) {
     state->finished = true;
     release_slot_locked(*state);
-    fail_locked(failed_precondition_error("execution domain '" + node.domain->options().name +
-                                          "' is stopped"));
+    fail_locked(
+        failed_precondition_error("execution domain '" + node.domain->name() + "' is stopped"));
     return false;
   }
   return true;

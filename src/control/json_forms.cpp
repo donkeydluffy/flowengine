@@ -262,6 +262,71 @@ JsonValue progress_json(const RunProgress& progress) {
   out.set("membershipEpoch", u64(progress.membership_epoch));
   out.set("debugTainted", JsonValue::boolean(progress.debug_tainted));
   out.set("debugStops", u64(progress.debug_stops));
+  out.set("firstOutputNs", i64(progress.first_output_ns));
+  out.set("lastOutputNs", i64(progress.last_output_ns));
+  return out;
+}
+
+JsonValue cutover_report_json(const CutoverReport& report) {
+  JsonValue out = JsonValue::object();
+  out.set("mode", string_json(cutover_mode_name(report.mode)));
+  out.set("graph", JsonValue::string(report.graph));
+  out.set("fromRevision", u64(report.from_revision));
+  out.set("toRevision", u64(report.to_revision));
+  out.set("membershipEpoch", u64(report.membership_epoch));
+  JsonValue compatibility = JsonValue::object();
+  compatibility.set("compatible", JsonValue::boolean(report.compatibility.compatible));
+  JsonValue issues = JsonValue::array();
+  for (const CutoverIssue& issue : report.compatibility.issues) {
+    JsonValue item = JsonValue::object();
+    item.set("node", JsonValue::string(issue.node));
+    item.set("message", JsonValue::string(issue.message));
+    issues.push_back(std::move(item));
+  }
+  compatibility.set("issues", std::move(issues));
+  compatibility.set("carried", strings(report.compatibility.carried));
+  compatibility.set("migrated", strings(report.compatibility.migrated));
+  out.set("compatibility", std::move(compatibility));
+  JsonValue steps = JsonValue::array();
+  for (const CutoverStepRecord& step : report.steps) {
+    JsonValue item = JsonValue::object();
+    item.set("step", string_json(cutover_step_name(step.step)));
+    item.set("status", status_to_json(step.status));
+    item.set("startedNs", i64(step.started_ns));
+    item.set("endedNs", i64(step.ended_ns));
+    steps.push_back(std::move(item));
+  }
+  out.set("steps", std::move(steps));
+  if (report.checkpoint.has_value()) {
+    JsonValue checkpoint = JsonValue::object();
+    checkpoint.set("id", u64(report.checkpoint->id));
+    checkpoint.set("location", JsonValue::string(report.checkpoint->location));
+    checkpoint.set("barrierId", u64(report.checkpoint->barrier_id));
+    checkpoint.set("configEpoch", u64(report.checkpoint->config_epoch));
+    checkpoint.set("exactlyOnce", JsonValue::boolean(report.checkpoint->exactly_once));
+    out.set("checkpoint", std::move(checkpoint));
+  } else {
+    out.set("checkpoint", JsonValue::null());
+  }
+  out.set("oldHaltedNs", i64(report.old_halted_ns));
+  out.set("newRunningNs", i64(report.new_running_ns));
+  out.set("gapNs", i64(report.gap_ns));
+  out.set("oldLastOutputNs", i64(report.old_last_output_ns));
+  JsonValue skipped = JsonValue::object();
+  for (const auto& [input, count] : report.skipped_inputs) {
+    skipped.set(input, u64(count));
+  }
+  out.set("skippedInputs", std::move(skipped));
+  out.set("oldState", string_json(run_state_name(report.old_state)));
+  return out;
+}
+
+JsonValue domain_update_json(const DomainUpdateReport& report) {
+  JsonValue out = JsonValue::object();
+  out.set("before", domain_metrics_json(report.before));
+  out.set("after", domain_metrics_json(report.after));
+  out.set("instances", u64(report.instances));
+  out.set("heldNs", i64(report.held_ns));
   return out;
 }
 
@@ -279,6 +344,8 @@ JsonValue deployment_json(const DeploymentInfo& info) {
     outputs.set(name, u64(count));
   }
   out.set("outputs", std::move(outputs));
+  out.set("lastCutover", info.last_cutover.has_value() ? cutover_report_json(*info.last_cutover)
+                                                       : JsonValue::null());
   return out;
 }
 

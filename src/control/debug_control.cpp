@@ -188,7 +188,10 @@ Result<DebugSessionInfo> ControlPlane::debug_open(const Principal& caller,
   std::shared_ptr<DebugSession> session;
   if (slot.ok()) {
     const std::scoped_lock lock(*slot->mutex);
-    if (*slot->session == nullptr) {
+    if (slot->deployment != nullptr && slot->deployment->cutting_over) {
+      status = failed_precondition_error("deployment " + std::to_string(target.deployment) +
+                                         " is being cut over");
+    } else if (*slot->session == nullptr) {
       Result<std::unique_ptr<DebugSession>> opened =
           slot->deployment != nullptr ? slot->deployment->instance->open_debug_session()
                                       : slot->run->run->open_debug_session();

@@ -266,6 +266,51 @@ void ControlCore::drop_shadow(std::uint64_t id) {
 #endif
 }
 
+bool ControlCore::end_shadow(const ControlPlane& plane, std::uint64_t id,
+                             const GraphInstance* production, const std::string& reason) {
+#ifdef FE_CONTROL_RECORDING
+  std::shared_ptr<recording::ShadowRun> run;
+  ShadowEntry entry;
+  {
+    const std::scoped_lock lock(shadow_mutex_);
+    const auto it = shadows_.find(id);
+    if (it == shadows_.end() || it->second.run == nullptr || it->second.stopping ||
+        it->second.production != production) {
+      return false;
+    }
+    it->second.stopping = true;
+    run = it->second.run;
+    entry = it->second;
+  }
+  Result<recording::ShadowReport> report = run->stop();
+  JsonValue out = JsonValue::object();
+  if (report.ok()) {
+    out = report_json(plane, id, entry, *run, *report, false);
+  } else {
+    out.set("deployment", u64(id));
+    out.set("active", JsonValue::boolean(false));
+    out.set("status", redact_json(plane, status_json(report.status())));
+  }
+  out.set("endReason", JsonValue::string(plane.redact(reason)));
+  {
+    const std::scoped_lock lock(shadow_mutex_);
+    const auto it = shadows_.find(id);
+    if (it != shadows_.end() && it->second.run == run) {
+      it->second.run.reset();
+      it->second.stopping = false;
+      it->second.last = std::move(out);
+    }
+  }
+  return true;
+#else
+  (void)plane;
+  (void)id;
+  (void)production;
+  (void)reason;
+  return false;
+#endif
+}
+
 }  // namespace detail
 
 #ifdef FE_CONTROL_RECORDING
@@ -335,12 +380,21 @@ Result<JsonValue> ControlPlane::shadow_start(const Principal& caller,
   if (!graph.ok()) {
     return fail(graph.status());
   }
+  std::shared_ptr<GraphInstance> production;
+  {
+    const std::scoped_lock lock((*deployment)->mutex);
+    if ((*deployment)->cutting_over) {
+      return fail(failed_precondition_error("deployment " + std::to_string(request.deployment) +
+                                            " is being cut over"));
+    }
+    production = (*deployment)->instance;
+  }
   const Status reserved = reserve(*core_, request.deployment);
   if (!reserved.ok()) {
     return fail(reserved);
   }
   Result<std::unique_ptr<recording::ShadowRun>> run =
-      recording::ShadowRun::start(*(*deployment)->instance, *graph, std::move(options).value());
+      recording::ShadowRun::start(*production, *graph, std::move(options).value());
   Status status = run.status();
   std::shared_ptr<recording::ShadowRun> started;
   ShadowEntry entry;
@@ -362,6 +416,7 @@ Result<JsonValue> ControlPlane::shadow_start(const Principal& caller,
       started = std::move(run).value();
       slot->second.graph = request.graph.graph;
       slot->second.revision = revision;
+      slot->second.production = production.get();
       slot->second.run = started;
       slot->second.stopping = false;
       entry = slot->second;
@@ -369,6 +424,13 @@ Result<JsonValue> ControlPlane::shadow_start(const Principal& caller,
   }
   if (started == nullptr) {
     return fail(status);
+  }
+  if ((*deployment)->current() != production) {
+    // A cutover replaced the instance meanwhile: the shadow ends here, or the cutover ended it.
+    (void)core_->end_shadow(*this, request.deployment, production.get(),
+                            "the deployment was cut over");
+    return fail(failed_precondition_error("deployment " + std::to_string(request.deployment) +
+                                          " was cut over meanwhile"));
   }
   detail += "; revision " + std::to_string(revision);
   (void)core_->audit(caller, AuditClass::Debug, kAction, target, {}, detail);

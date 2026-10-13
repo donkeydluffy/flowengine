@@ -63,6 +63,7 @@ fe_add_test(config_test)
 fe_add_test(config_stress_test)
 fe_add_test(operation_test)
 fe_add_internal_test(state_test)
+fe_add_test(cutover_test)
 fe_add_test(finalize_test)
 fe_add_test(finalize_stress_test)
 fe_add_internal_test(cpu_topology_test)
@@ -179,6 +180,15 @@ endif()
 # fe_control tests (Control API: permissions, audit, diagnostics, repository, run control).
 if(TARGET fe_control)
   fe_add_test(control_test fe_control)
+  # Revision cutover and Domain updates through the Control API (shadow runs and recordings
+  # need fe_recording).
+  if(TARGET fe_recording)
+    fe_add_test(cutover_control_test fe_control fe_recording)
+    target_compile_definitions(cutover_control_test PRIVATE FE_TEST_RECORDING=1)
+  else()
+    fe_add_test(cutover_control_test fe_control)
+  endif()
+  set_tests_properties(cutover_control_test PROPERTIES TIMEOUT 300)
   if(TARGET fe_recording)
     # Repro bundles (needs fe_recording besides the Control API).
     fe_add_test(repro_test fe_control fe_recording)
@@ -406,7 +416,7 @@ if(TARGET fe_cli)
     set_tests_properties(cli_run_record PROPERTIES FIXTURES_SETUP cli_recording
                                                    FIXTURES_REQUIRED cli_recording_clean)
     fe_add_cli_test(recording_info 0 "recording|info|${fe_cli_recording}"
-                    EXPECT "format: 1\\.3|membership: basic_graph@[0-9]+ Main epoch 1|segments: 1 \\(1 complete\\)|fe\\.engine\\.version = |basic_graph@[0-9]+: 5 nodes|fe\\.ref\\.counter_source 1\\.0\\.0|plan: basic_plan@|Run FullPayload basic_graph@[0-9]+ Main edge source\\.out->fanout\\.in|index: [0-9]+ chunks|packets_recorded = 30")
+                    EXPECT "format: 1\\.4|membership: basic_graph@[0-9]+ Main epoch 1|segments: 1 \\(1 complete\\)|fe\\.engine\\.version = |basic_graph@[0-9]+: 5 nodes|fe\\.ref\\.counter_source 1\\.0\\.0|plan: basic_plan@|Run FullPayload basic_graph@[0-9]+ Main edge source\\.out->fanout\\.in|index: [0-9]+ chunks|packets_recorded = 30")
     fe_add_cli_test(recording_info_json 0 "recording|info|${fe_cli_recording}|--format|json"
                     EXPECT "\"truncated\": false|\"packets\": 30|\"kind\": \"Run\"")
     set_tests_properties(cli_recording_info cli_recording_info_json

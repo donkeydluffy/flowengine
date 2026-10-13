@@ -464,6 +464,10 @@ std::string_view event_kind_name(EventKind kind) noexcept {
       return "PluginProcess";
     case EventKind::Debug:
       return "Debug";
+    case EventKind::Cutover:
+      return "Cutover";
+    case EventKind::DomainUpdated:
+      return "DomainUpdated";
   }
   return "Unknown";
 }
