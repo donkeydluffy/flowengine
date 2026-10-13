@@ -266,9 +266,9 @@ Result<MembershipReport> ControlCore::change_membership(const ControlPlane& plan
   }
   result.report.from_revision = revision;
   result.report.to_revision = report.revision;
-  detail += "; Membership Epoch " + std::to_string(report.previous_membership_epoch) + " -> " +
-            std::to_string(result.status.ok() ? result.report.membership_epoch
-                                              : report.previous_membership_epoch) +
+  detail += "; Membership Epoch " + std::to_string(report.previous_membership_epoch) +
+            (result.status.ok() ? " -> " + std::to_string(result.report.membership_epoch)
+                                : std::string(" (unchanged)")) +
             "; " + finish_cutover(plane, deployment, result, report.revision);
   from->reset();
   (void)audit(caller, AuditClass::Publish, action, target, status, detail);

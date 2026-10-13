@@ -378,3 +378,43 @@ TEST_CASE("Restoring a checkpoint after a membership change") {
   REQUIRE(restored.ok());
   CHECK((*restored)->membership_epoch() == 4);
 }
+
+TEST_CASE("Membership change downgraded to stop/start still moves to the next epoch") {
+  fe::NodeRegistry registry;
+  fe_test::register_cutover_types(registry);
+  const fe::GraphRevision a = devices_graph(registry, {"d0"});
+  // d1 joins, and d0's counter is retyped (not part of the membership change: incompatible).
+  fe::GraphBuilder builder("devices", registry);
+  builder.add_node("cams__d0__src", "c.src")
+      .add_node("cams__d0__count", "c.pass")
+      .connect({"cams__d0__src", "out"}, {"cams__d0__count", "in"})
+      .add_output("d0", {"cams__d0__count", "out"})
+      .add_node("cams__d1__src", "c.src")
+      .add_node("cams__d1__count", "c.count")
+      .connect({"cams__d1__src", "out"}, {"cams__d1__count", "in"})
+      .add_output("d1", {"cams__d1__count", "out"});
+  const fe::GraphRevision b = fe_test::build(builder);
+  const auto engine = fe_test::make_engine();
+  Sink sink;
+  auto old_instance = engine->instantiate(a);
+  REQUIRE(old_instance.ok());
+  REQUIRE((*old_instance)->start(stream(sink, 'A')).ok());
+  REQUIRE(sink.wait_for('A', "d0", 5));
+
+  fe::CutoverOptions options;
+  options.instance.membership_change.joined = item_nodes("d1");
+  options.run = stream(sink, 'B');
+  const fe::CutoverResult refused = engine->cutover(**old_instance, b, options);
+  CHECK(refused.status.code() == fe::StatusCode::FailedPrecondition);
+  CHECK(has_issue(refused.report.compatibility, "cams__d0__count"));
+  CHECK_FALSE(has_issue(refused.report.compatibility, "cams__d1__count"));
+  options.allow_stop_start = true;
+  fe::CutoverResult result = engine->cutover(**old_instance, b, std::move(options));
+  INFO(result.status.to_string());
+  REQUIRE(result.status.ok());
+  CHECK(result.report.mode == fe::CutoverMode::StopStart);
+  CHECK(result.instance->membership_epoch() == 2);
+  REQUIRE(sink.wait_for('B', "d1", 5));
+  stop(*result.instance);
+  check_epoch(sink.of('B', "d1"), 2);
+}

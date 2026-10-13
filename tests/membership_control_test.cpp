@@ -359,6 +359,7 @@ TEST_CASE("Control API membership: refusals and failures publish nothing") {
   }
   CHECK(audits[7].detail.find("Unavailable") == std::string::npos);  // the summary, not codes
   CHECK(audits[7].detail.find("ResumeOld") != std::string::npos);
+  CHECK(audits[7].detail.find("Membership Epoch 1 (unchanged)") != std::string::npos);
   REQUIRE(f.plane->stop(kAdmin, f.deployment, fe::StopRequest::immediate()).ok());
 }
 
