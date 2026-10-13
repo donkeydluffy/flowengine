@@ -19,6 +19,32 @@
 
 namespace fe_test {
 
+// Holds the nodes that pass it (a test's node type calls pass(), e.g. in start()) until the
+// test opens it, so that the test can act while a cutover is in progress.
+class Hold {
+ public:
+  Hold() = default;
+  Hold(const Hold&) = delete;
+  Hold& operator=(const Hold&) = delete;
+  Hold(Hold&&) = delete;
+  Hold& operator=(Hold&&) = delete;
+  ~Hold() { open(); }
+
+  void pass() {
+    entered_.open();
+    released_.wait();
+  }
+  // Whether a node is held (false after a generous deadline).
+  bool wait_entered() const {
+    return eventually([this] { return entered_.is_open(); });
+  }
+  void open() { released_.open(); }
+
+ private:
+  Gate entered_;
+  Gate released_;
+};
+
 inline fe::StateBlob u64_blob(std::uint64_t value) {
   fe::StateBlob out(sizeof(value));
   std::memcpy(out.data(), &value, sizeof(value));

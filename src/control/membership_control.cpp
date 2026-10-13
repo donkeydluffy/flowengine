@@ -247,13 +247,21 @@ Result<MembershipReport> ControlCore::change_membership(const ControlPlane& plan
   options.instance.membership_epoch = report.previous_membership_epoch + 1;
   options.instance.membership_change = std::move(plan.change);
   CutoverResult result = engine_->cutover(**from, *graph, std::move(options));
-  // Published only once the deployment runs it.
+  // Published only once the deployment runs it; current unless another revision was made
+  // current meanwhile (that one stays current).
   Status status = result.status;
+  std::string unchanged_current;
   if (status.ok()) {
+    std::uint64_t current = 0;
     Result<std::uint64_t> published = repository_.add_revision(
-        text::DocumentKind::Graph, deployment.graph, plan.canonical, caller.name);
+        text::DocumentKind::Graph, deployment.graph, plan.canonical, caller.name, revision, current);
     if (published.ok()) {
       report.revision = *published;
+      if (current != *published) {
+        unchanged_current = "; revision " + std::to_string(*published) +
+                            " not made current: revision " + std::to_string(current) +
+                            " was made current during the change";
+      }
     } else {
       status = Status(published.status().code(),
                       "the deployment was cut over, but its new revision could not be "
@@ -267,7 +275,7 @@ Result<MembershipReport> ControlCore::change_membership(const ControlPlane& plan
   detail += "; Membership Epoch " + std::to_string(report.previous_membership_epoch) +
             (result.status.ok() ? " -> " + std::to_string(result.report.membership_epoch)
                                 : std::string(" (unchanged)")) +
-            "; " + finish_cutover(plane, deployment, result, report.revision);
+            "; " + finish_cutover(plane, deployment, result, report.revision) + unchanged_current;
   from->reset();
   (void)audit(caller, AuditClass::Publish, action, target, status, detail);
   if (!status.ok()) {

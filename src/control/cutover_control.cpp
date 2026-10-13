@@ -67,6 +67,9 @@ Result<std::shared_ptr<GraphInstance>> claim_cutover(Deployment& deployment,
                                                      std::uint64_t& revision) {
   const std::scoped_lock lock(deployment.mutex);
   revision = deployment.graph_revision;
+  if (deployment.removed) {
+    return not_found_error("no deployment " + std::to_string(deployment.id));
+  }
   if (deployment.debug != nullptr) {
     return failed_precondition_error("a debug session is open on deployment " +
                                      std::to_string(deployment.id) + " (close it first)");
