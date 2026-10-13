@@ -166,7 +166,7 @@ prints this list from the binary.
 | `runs.wait` | read | `id`, `timeoutNs` (≤ 30 s) | `{runId, outcome, status, debugTainted, phases}` (`504` while it runs) |
 | `recording.start` | debug | `directory` (service: a name under `<data-dir>/recordings`), `level` (`header`, `metadata`, `payload`), `policy` (optional, see [Recording policy](#recording-policy)) | `{}` |
 | `recording.stop` | debug | — | the recording's final state |
-| `recording.status` | read | — | `{active, name, directory, policy, packetsRecorded, ...}` (the policy in its canonical form) |
+| `recording.status` | read | — | `{active, name, directory, policy, packetsRecorded, ..., stopReason}` (the policy in its canonical form); `active` is false once the recording stopped by itself, `stopReason` says why |
 | `recording.validate` | read | `policy`, `level` | the policy's canonical form, or the error `recording.start` would return; creates nothing |
 | `recordings.list` | read | — | `[{name, active, segments, bytes}]`: the recordings under the recording root |
 | `recording.timeline` | read | `recording` (a name; absent = the active or last one), `kinds`, `after`, `limit` (1..1000, default 200), `fromTimeNs`, `toTimeNs`, `buckets` (≤ 2000) | `{recording, entries, next, complete, scanned, overview}` (see [Recording timeline](#recording-timeline)) |
@@ -222,6 +222,10 @@ Notes:
   and `recording.status` and `recordings.list` work as usual.
 - A recording covers the deployments and Runs created after `recording.start`: start the
   recording, then deploy (or start a Run Plan).
+- A recording that stopped by itself (writer queue overflow, disk full or a write error under
+  the `StopRecording` policies) is no longer `active` in `recording.status`,
+  `recordings.list` and `snapshot`. `recording.stop` still ends it and returns its final
+  state; `recording.start` ends it and starts the new recording.
 - Config transactions use optimistic concurrency: read `progress.configEpoch` from
   `deployments.get`, then commit with `expectedEpoch`; a stale epoch is `409 EpochConflict`.
 
@@ -418,6 +422,12 @@ data: {"sequence":0,"kind":"Gap","dropped":12,...}
   `Debug`). A `Debug` event carries `debug`: `{action, stop, breakpoint, point, step, edge}`
   (actions `SessionOpened`, `SessionClosed`, `BreakpointAdded`, `BreakpointRemoved`,
   `Stopped`, `Resumed`, `Tainted`).
+- A `Recording` event (`component` `"recording"`) marks a recording started
+  (`recording.start`), stopped (`recording.stop`), stopped by itself (severity `ERROR`, the
+  reason in `error`: the writer queue overflowed under `overflow: StopRecording`, or a write
+  failed), a level change, or records dropped. A full disk under `diskFull: StopRecording`
+  stops it with a `DiskPressure` event of component `"recording"` instead. The events carry
+  no recording name or counters: read `recording.status` after one.
 - `?kinds=RunStateChanged,Operation` filters by kind.
 - `?after=<sequence>` or the `Last-Event-ID` header first replays the retained events after
   that sequence (the engine keeps the last 256 events other than Alerts), then continues

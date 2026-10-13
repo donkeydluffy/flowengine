@@ -508,10 +508,12 @@ std::string policy_summary(const recording::RecordingPolicy& policy) {
   return out;
 }
 
+// The recording held by the control plane. `active` is false once the recorder stopped by
+// itself (overflow, disk full, write error); stop_reason then says why.
 RecordingInfo active_info(const detail::ControlCore& core) {
   const recording::RecorderStats stats = core.recorder_->stats();
   RecordingInfo info;
-  info.active = true;
+  info.active = stats.state == recording::RecorderState::Recording;
   info.name = core.recording_name_;
   info.directory = core.recorder_->directory();
   info.policy = core.recording_policy_;
@@ -520,6 +522,20 @@ RecordingInfo active_info(const detail::ControlCore& core) {
   info.timeline_recorded = stats.timeline_recorded;
   info.bytes_written = stats.bytes_written;
   info.stop_reason = stats.stop_reason;
+  return info;
+}
+
+// Stops the held recorder and keeps its final state as the last recording (recording_mutex_
+// held, a recording held).
+RecordingInfo finish_recording(detail::ControlCore& core) {
+  core.tap_.set(nullptr);
+  core.logs_.set_recording_sink(nullptr);
+  const Status stopped = core.recorder_->stop();
+  RecordingInfo info = active_info(core);
+  info.active = false;
+  info.stop_reason = stopped;
+  core.recording_active_ = false;
+  core.last_recording_ = info;
   return info;
 }
 
@@ -1217,10 +1233,14 @@ Status ControlPlane::start_recording(const Principal& caller, const RecordingReq
       policy.ok() ? policy_summary(*policy) : "level " + request.level + "; invalid policy";
   const std::scoped_lock lock(core_->recording_mutex_);
   if (core_->recording_active_) {
-    return core_->audit(
-        caller, AuditClass::Debug, kAction, target,
-        failed_precondition_error("a recording is active (" + core_->recorder_->directory() + ")"),
-        detail);
+    if (core_->recorder_->stats().state == recording::RecorderState::Recording) {
+      return core_->audit(caller, AuditClass::Debug, kAction, target,
+                          failed_precondition_error("a recording is active (" +
+                                                    core_->recorder_->directory() + ")"),
+                          detail);
+    }
+    // The held recording stopped by itself: it becomes the last recording.
+    (void)finish_recording(*core_);
   }
   const std::string& root = core_->options_.recording_root;
   if (!root.empty() && !detail::valid_name(request.directory)) {
@@ -1268,14 +1288,7 @@ Result<RecordingInfo> ControlPlane::stop_recording(const Principal& caller) {
       return core_->audit(caller, AuditClass::Debug, kAction, "recording",
                           failed_precondition_error("no recording is active"));
     }
-    core_->tap_.set(nullptr);
-    core_->logs_.set_recording_sink(nullptr);
-    const Status stopped = core_->recorder_->stop();
-    info = active_info(*core_);
-    info.active = false;
-    info.stop_reason = stopped;
-    core_->recording_active_ = false;
-    core_->last_recording_ = info;
+    info = finish_recording(*core_);
   }
   (void)core_->audit(caller, AuditClass::Debug, kAction, "recording " + info.name, {},
                      std::to_string(info.packets_recorded) + " packets");
@@ -1314,13 +1327,8 @@ Result<std::vector<RecordingListing>> ControlPlane::recordings(const Principal& 
   if (root.empty()) {
     return out;
   }
-  std::string active;
-  {
-    const std::scoped_lock lock(core_->recording_mutex_);
-    if (core_->recording_active_) {
-      active = core_->recording_name_;
-    }
-  }
+  const RecordingInfo current = core_->recording_info();
+  const std::string active = current.active ? current.name : std::string();
   namespace fs = std::filesystem;
   std::error_code error;
   for (fs::directory_iterator it(root, error), end; !error && it != end; it.increment(error)) {

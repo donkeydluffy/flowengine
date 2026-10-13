@@ -442,10 +442,14 @@
       h('div', { class: 'sect' }, h('header', null, h('h2', null, '时间线'), h('span', { class: 'muted' }, 'Packet · 错误 · Barrier · Config Epoch · 阶段切换 · Operation')), tlHost)));
     let tl = null;
     const open = name => { if (tl) tl.dispose(); tl = new Timeline(tlHost, { source: name }); };
+    let shown = null;  // C.recordingKey of S.recording when the list was drawn.
     const drawList = async () => {
+      shown = C.recordingKey(S.recording);
       let names = [];
       try { names = await call('recordings.list', {}, '读取录制列表'); } catch (_) { return; }
       const rec = S.recording;
+      // Just started: its writer may not have created the directory yet.
+      if (rec && rec.active && rec.name && !names.some(n => n.name === rec.name)) names = [{ name: rec.name, active: true, segments: 0, bytes: 0 }, ...names];
       replace(listHost, names.length ? h('table', { class: 't' },
         h('thead', null, h('tr', null, h('th', null, '名称'), h('th', null, '状态'), h('th', { class: 'r' }, '段'), h('th', { class: 'r' }, '大小'), h('th', { class: 'r' }, ''))),
         h('tbody', null, names.map(n => h('tr', null, h('td', { class: 'mono' }, n.name),
@@ -456,7 +460,11 @@
     };
     await drawList();
     open(S.query.name || '');
-    App.onLive = () => { if (tl) tl.liveTick(); };
+    App.onLive = () => {
+      // A recording started or stopped (recording.status after its event): its row changes.
+      if (C.recordingKey(S.recording) !== shown) drawList();
+      if (tl) tl.liveTick();
+    };
     App.onLeave = () => { if (tl) tl.dispose(); };
   };
 })(window);
