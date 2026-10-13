@@ -14,6 +14,33 @@
 #include "internal/pool_core.h"
 
 namespace fe {
+namespace {
+
+MemoryDomain domain_of(const detail::BufferBlock* block) noexcept {
+  if (block == nullptr) {
+    return MemoryDomain::HostHeap;
+  }
+#ifdef FE_WITH_SHM_IPC
+  // Bytes of a peer's segment adopted into a local pool.
+  if (block->external != nullptr) {
+    return MemoryDomain::SharedMemory;
+  }
+#endif
+  return block->pool->memory_domain();
+}
+
+// Whether the only reference may take the block over for writing: not for bytes another
+// process shares (FE_WITH_SHM_IPC).
+bool exclusive_capable(const detail::BufferBlock* block) noexcept {
+#ifdef FE_WITH_SHM_IPC
+  return block->external == nullptr;
+#else
+  static_cast<void>(block);
+  return true;
+#endif
+}
+
+}  // namespace
 
 std::string_view memory_domain_name(MemoryDomain domain) noexcept {
   switch (domain) {
@@ -83,7 +110,7 @@ std::size_t BufferHandle::capacity() const noexcept {
 }
 
 MemoryDomain BufferHandle::memory_domain() const noexcept {
-  return block_ != nullptr ? block_->pool->memory_domain() : MemoryDomain::HostHeap;
+  return domain_of(block_);
 }
 
 std::uint64_t BufferHandle::buffer_id() const noexcept {
@@ -121,7 +148,7 @@ Result<WritableLease> WritableLease::acquire(BufferHandle& handle, WritePolicy p
   // The caller's handle is one of the references, so nobody else can add a reference once
   // the count is 1: the check cannot race with new sharers. The acquire load pairs with the
   // acq_rel decrement of the last other holder so its reads happen-before our writes.
-  if (source->refs.load(std::memory_order_acquire) == 1) {
+  if (source->refs.load(std::memory_order_acquire) == 1 && exclusive_capable(source)) {
     handle.block_ = nullptr;
     return WritableLease(source);
   }
@@ -157,7 +184,7 @@ std::size_t WritableLease::capacity() const noexcept {
 }
 
 MemoryDomain WritableLease::memory_domain() const noexcept {
-  return block_ != nullptr ? block_->pool->memory_domain() : MemoryDomain::HostHeap;
+  return domain_of(block_);
 }
 
 std::uint64_t WritableLease::buffer_id() const noexcept {

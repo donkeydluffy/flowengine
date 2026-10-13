@@ -39,6 +39,13 @@ cmake_dependent_option(FE_WITH_PROCESS_PLUGINS
 # platform (Android and iOS connect to remote hosts as well); flowengine-remote-host, which
 # runs plugins with the process plugin host, is built where process plugins are (desktop).
 option(FE_WITH_REMOTE "Build the optional fe_remote module (remote nodes) and, with process plugins, flowengine-remote-host" ON)
+# Zero-copy payloads between the engine and its plugin hosts through shared memory (C13,
+# FR-IPC-004; docs/shm-ipc-admission.md): an optional extension, off everywhere until it has
+# passed the PRD §24.3 admission on reference hardware. Desktop only, like process plugins.
+# Off, the public API and ABI are those of a build without it.
+cmake_dependent_option(FE_WITH_SHM_IPC
+                       "Build zero-copy shared memory transfer for process plugins (needs FE_WITH_PROCESS_PLUGINS)"
+                       OFF "FE_WITH_PROCESS_PLUGINS" OFF)
 cmake_dependent_option(FE_BUILD_CLI "Build the flowengine CLI (tools/cli, needs FE_WITH_TEXT)"
                        ${FE_IS_TOP_LEVEL} "FE_WITH_TEXT" OFF)
 # fe_service (flowengine-service: HTTP/1.1 + SSE in front of the Control API) is a desktop
@@ -143,6 +150,23 @@ if(FE_NO_EXCEPTIONS)
   fe_disable_exceptions(fe_core)
 endif()
 
+if(FE_WITH_SHM_IPC)
+  # SharedMemory buffer pools and adopted peer payloads (src/internal/shared_memory.h). The
+  # definition is private, like buffer tracking: the public headers do not change.
+  target_sources(fe_core PRIVATE src/shared_memory.cpp)
+  if(WIN32)
+    target_sources(fe_core PRIVATE src/platform/shm_windows.cpp)
+  else()
+    target_sources(fe_core PRIVATE src/platform/shm_posix.cpp)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      # shm_open lives in librt before glibc 2.34 (an empty stub after).
+      target_link_libraries(fe_core PRIVATE rt)
+    endif()
+  endif()
+  target_compile_definitions(fe_core PRIVATE FE_WITH_SHM_IPC=1)
+  message(STATUS "FlowEngine: zero-copy shared memory IPC enabled (FE_WITH_SHM_IPC)")
+endif()
+
 # Optional modules. Each depends on fe_core; fe_core never depends on them.
 
 # fe_text: self-written JSON reader/writer, versioned documents, static validation, compile
@@ -235,6 +259,11 @@ if(FE_WITH_PROCESS_PLUGINS OR FE_WITH_REMOTE)
   )
   target_link_libraries(fe_proxy_nodes PUBLIC fe_core fe_net)
   target_include_directories(fe_proxy_nodes PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  if(FE_WITH_SHM_IPC)
+    # The shared memory link of the protocol (src/process_plugin/shm_link.h).
+    target_sources(fe_proxy_nodes PRIVATE src/process_plugin/shm_link.cpp)
+    target_compile_definitions(fe_proxy_nodes PRIVATE FE_WITH_SHM_IPC=1)
+  endif()
   fe_set_warnings(fe_proxy_nodes)
   if(FE_NO_EXCEPTIONS)
     fe_disable_exceptions(fe_proxy_nodes)
@@ -260,6 +289,9 @@ if(FE_WITH_PROCESS_PLUGINS)
   endif()
   target_link_libraries(fe_process_plugins PUBLIC fe_plugins PRIVATE fe_proxy_nodes)
   target_include_directories(fe_process_plugins PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  if(FE_WITH_SHM_IPC)
+    target_compile_definitions(fe_process_plugins PRIVATE FE_WITH_SHM_IPC=1)
+  endif()
   fe_set_warnings(fe_process_plugins)
   if(FE_NO_EXCEPTIONS)
     fe_disable_exceptions(fe_process_plugins)

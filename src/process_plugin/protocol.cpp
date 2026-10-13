@@ -341,13 +341,31 @@ Status corrupt(const std::string& what) {
   return {StatusCode::DataLoss, "plugin host protocol violation: " + what};
 }
 
+// The shared memory messages (C13), which the channel serves itself.
+bool shared_memory_message(MessageType type) noexcept {
+  return type == MessageType::ShmAttach || type == MessageType::ShmAttached ||
+         type == MessageType::ShmRelease;
+}
+
+void put_location(ByteWriter& out, const PayloadLocation& location) {
+  put_enum(out, location.place);
+  out.put(location.segment);
+  out.put(location.block);
+  out.put(location.offset);
+}
+
+bool get_location(ByteReader& in, PayloadLocation& location) {
+  return get_enum(in, location.place, kMaxPayloadPlace) && in.get(location.segment) &&
+         in.get(location.block) && in.get(location.offset);
+}
+
 }  // namespace
 
 bool known_message_type(std::uint16_t type) noexcept {
   return (type >= static_cast<std::uint16_t>(MessageType::Hello) &&
-          type <= static_cast<std::uint16_t>(MessageType::Shutdown)) ||
+          type <= static_cast<std::uint16_t>(MessageType::ShmAttach)) ||
          (type >= static_cast<std::uint16_t>(MessageType::HelloReply) &&
-          type <= static_cast<std::uint16_t>(MessageType::Pong));
+          type <= static_cast<std::uint16_t>(MessageType::ShmAttached));
 }
 
 const char* message_type_name(MessageType type) noexcept {
@@ -364,6 +382,8 @@ const char* message_type_name(MessageType type) noexcept {
       return "Ping";
     case MessageType::Shutdown:
       return "Shutdown";
+    case MessageType::ShmAttach:
+      return "ShmAttach";
     case MessageType::HelloReply:
       return "HelloReply";
     case MessageType::Reply:
@@ -378,6 +398,10 @@ const char* message_type_name(MessageType type) noexcept {
       return "Position";
     case MessageType::Pong:
       return "Pong";
+    case MessageType::ShmRelease:
+      return "ShmRelease";
+    case MessageType::ShmAttached:
+      return "ShmAttached";
   }
   return "unknown";
 }
@@ -451,6 +475,25 @@ Channel::Channel(std::unique_ptr<platform::Transport> transport, std::size_t chu
       chunk_bytes_(std::max<std::size_t>(chunk_bytes, 4096)),
       stats_(stats) {}
 
+Channel::~Channel() {
+  if (shared_ != nullptr) {
+    shared_->close();
+  }
+}
+
+void Channel::share(std::shared_ptr<SharedPayloads> link) {
+  shared_ = std::move(link);
+  if (shared_ != nullptr) {
+    shared_->start(*this);
+  }
+}
+
+void Channel::peer_lost(std::int64_t timeout_ns) noexcept {
+  if (shared_ != nullptr) {
+    shared_->peer_lost(timeout_ns);
+  }
+}
+
 void Channel::set_chunk_bytes(std::size_t bytes) noexcept {
   const std::scoped_lock lock(send_mutex_);
   chunk_bytes_ = std::max<std::size_t>(bytes, 4096);
@@ -472,33 +515,56 @@ bool Channel::try_send(const Outgoing& message, Status& status) {
 
 Status Channel::write_locked(const Outgoing& message) {
   writing_since_.store(detail::monotonic_ns());
-  const Status written = write_frame(message);
+  std::vector<PayloadLocation> places;
+  Status written;
+  if (shared_ != nullptr && !message.payloads.empty()) {
+    std::vector<Outgoing> before;
+    shared_->plan(message, places, before);
+    for (const Outgoing& first : before) {
+      written = write_frame(first, {});
+      if (!written.ok()) {
+        break;
+      }
+    }
+  }
+  if (written.ok()) {
+    written = write_frame(message, places);
+  }
   writing_since_.store(0);
   return written;
 }
 
-Status Channel::write_frame(const Outgoing& message) {
+Status Channel::write_frame(const Outgoing& message, const std::vector<PayloadLocation>& places) {
   ByteWriter frame;
   std::uint64_t payload_size = 0;
   for (const BufferView& view : message.payloads) {
     payload_size += view.length();
   }
+  const bool located = !places.empty();
   frame.put(kFrameMagic);
   frame.put(static_cast<std::uint16_t>(message.type));
-  frame.put(std::uint16_t{0});
+  frame.put(located ? kFrameShared : std::uint16_t{0});
   frame.put(message.call);
-  const std::size_t head_size =
-      (message.payloads.size() * sizeof(std::uint64_t)) + message.head.bytes().size();
+  const std::size_t head_size = (message.payloads.size() * sizeof(std::uint64_t)) +
+                                (located ? message.payloads.size() * kLocationSize : 0) +
+                                message.head.bytes().size();
   frame.put(static_cast<std::uint32_t>(head_size));
   frame.put(static_cast<std::uint32_t>(message.payloads.size()));
   frame.put(payload_size);
   for (const BufferView& view : message.payloads) {
     frame.put(static_cast<std::uint64_t>(view.length()));
   }
+  for (const PayloadLocation& location : places) {
+    put_location(frame, location);
+  }
   FE_RETURN_IF_ERROR(transport_->write_all(frame.bytes().data(), frame.bytes().size()));
   FE_RETURN_IF_ERROR(
       transport_->write_all(message.head.bytes().data(), message.head.bytes().size()));
-  for (const BufferView& view : message.payloads) {
+  for (std::size_t index = 0; index < message.payloads.size(); ++index) {
+    if (located && places[index].place != PayloadPlace::Inline) {
+      continue;
+    }
+    const BufferView& view = message.payloads[index];
     const std::byte* data = view.data();
     std::size_t left = view.length();
     while (left > 0) {
@@ -515,6 +581,20 @@ Status Channel::write_frame(const Outgoing& message) {
 }
 
 Result<Incoming> Channel::receive(const FrameLimits& limits, const BufferPool& pool) {
+  for (;;) {
+    FE_ASSIGN_OR_RETURN(Incoming message, receive_frame(limits, pool));
+    if (!shared_memory_message(message.type)) {
+      return message;
+    }
+    if (shared_ == nullptr) {
+      return corrupt(std::string(message_type_name(message.type)) +
+                     " without negotiated shared memory");
+    }
+    FE_RETURN_IF_ERROR(shared_->control(*this, message));
+  }
+}
+
+Result<Incoming> Channel::receive_frame(const FrameLimits& limits, const BufferPool& pool) {
   std::array<std::uint8_t, kFrameHeaderSize> raw{};
   FE_RETURN_IF_ERROR(transport_->read_exact(raw.data(), raw.size()));
   ByteReader header(raw.data(), raw.size());
@@ -540,12 +620,18 @@ Result<Incoming> Channel::receive(const FrameLimits& limits, const BufferPool& p
   }
   message.type = static_cast<MessageType>(type);
   const std::string name = message_type_name(message.type);
-  if (head_size > limits.max_head) {
+  const bool located = (reserved & kFrameShared) != 0;
+  if (located && shared_ == nullptr) {
+    return corrupt(name + " with shared payloads without negotiated shared memory");
+  }
+  // The location table comes on top of the head the limit is about.
+  const std::size_t locations = located ? std::size_t{payload_count} * kLocationSize : 0;
+  if (head_size > limits.max_head + locations) {
     return corrupt(name + " head of " + std::to_string(head_size) + " bytes exceeds the limit of " +
                    std::to_string(limits.max_head));
   }
   if (payload_count > kMaxPayloadsPerFrame ||
-      static_cast<std::uint64_t>(payload_count) * sizeof(std::uint64_t) > head_size) {
+      (static_cast<std::uint64_t>(payload_count) * sizeof(std::uint64_t)) + locations > head_size) {
     return corrupt("bad payload count " + std::to_string(payload_count));
   }
   if (message.payload_bytes > limits.max_payload) {
@@ -567,15 +653,34 @@ Result<Incoming> Channel::receive(const FrameLimits& limits, const BufferPool& p
   if (total != message.payload_bytes) {
     return corrupt("payload lengths do not add up to the frame's payload size");
   }
+  std::vector<PayloadLocation> places(located ? payload_count : 0);
+  for (PayloadLocation& place : places) {
+    if (!get_location(table, place)) {
+      return corrupt("malformed payload location");
+    }
+  }
   message.fields = table.offset();
-  FE_RETURN_IF_ERROR(read_payloads(message, lengths, pool));
+  message.locations = locations;
+  if (shared_memory_message(message.type) && payload_count != 0) {
+    return corrupt(name + " with payloads");
+  }
+  FE_RETURN_IF_ERROR(read_payloads(message, lengths, places, pool));
   return message;
 }
 
 Status Channel::read_payloads(Incoming& message, const std::vector<std::uint64_t>& lengths,
-                              const BufferPool& pool) {
+                              const std::vector<PayloadLocation>& places, const BufferPool& pool) {
   message.payloads.reserve(lengths.size());
-  for (const std::uint64_t length : lengths) {
+  for (std::size_t index = 0; index < lengths.size(); ++index) {
+    const std::uint64_t length = lengths[index];
+    if (!places.empty() && places[index].place != PayloadPlace::Inline) {
+      BufferHandle buffer;
+      BufferView window;
+      FE_RETURN_IF_ERROR(shared_->resolve(places[index], length, pool, buffer, window));
+      message.payloads.push_back(std::move(buffer));
+      message.windows.push_back(std::move(window));
+      continue;
+    }
     const auto size = static_cast<std::size_t>(length);
     FE_ASSIGN_OR_RETURN(WritableLease lease, pool.acquire(size));
     std::size_t done = 0;
@@ -589,12 +694,18 @@ Status Channel::read_payloads(Incoming& message, const std::vector<std::uint64_t
       pool.copy_stats().record(CopyReason::Ipc, size);
     }
     message.payloads.push_back(std::move(lease).publish());
+    if (!places.empty()) {
+      message.windows.emplace_back(message.payloads.back());
+    }
   }
   return {};
 }
 
 void Channel::shutdown() noexcept {
   transport_->shutdown();
+  if (shared_ != nullptr) {
+    shared_->close();
+  }
 }
 
 // ---- Fields ----
@@ -1041,10 +1152,14 @@ bool get_packet(ByteReader& in, const Incoming& message, PacketRef& packet) {
     detail::PayloadInfo info;
     std::uint32_t index = 0;
     if (!detail::read_payload_info(in, info) || !in.get(index) ||
-        index >= message.payloads.size() || message.payloads[index].size() != info.length) {
+        index >= message.payloads.size()) {
       return false;
     }
-    BufferView view(message.payloads[index]);
+    BufferView view = message.windows.empty() ? BufferView(message.payloads[index])
+                                              : message.windows[index];
+    if (view.length() != info.length) {
+      return false;
+    }
     if (info.layout.rank > 0) {
       Result<BufferView> shaped = view.with_layout(info.layout);
       if (!shaped.ok()) {

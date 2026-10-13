@@ -407,8 +407,14 @@ TEST_CASE("The plugin host answers each engine protocol version it speaks") {
       CHECK(reply.transport == kind);
       CHECK(reply.max_message_bytes == hello.max_message_bytes);
     }
-    // No transport capability is offered yet.
+#ifdef FE_WITH_SHM_IPC
+    // Shared memory (C13) from version 2 over a local transport; a version 1 reply has no
+    // transport fields.
+    CHECK(reply.transport_capabilities == (version == 1 ? 0 : pp::kTransportSharedMemory));
+#else
+    // No transport capability is offered without shared memory (C13).
     CHECK(reply.transport_capabilities == 0);
+#endif
 
     pp::Outgoing shutdown;
     shutdown.type = pp::MessageType::Shutdown;

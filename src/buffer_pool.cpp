@@ -16,6 +16,10 @@
 
 #include "internal/fixed_text.h"
 #include "internal/pool_core.h"
+#ifdef FE_WITH_SHM_IPC
+#include "internal/shared_memory.h"
+#include "platform/shm.h"
+#endif
 
 namespace fe {
 namespace detail {
@@ -35,12 +39,46 @@ constexpr std::size_t round_up(std::size_t value, std::size_t alignment) noexcep
   return (value + alignment - 1) & ~(alignment - 1);
 }
 
+#ifdef FE_WITH_SHM_IPC
+// The largest payload alignment of a SharedMemory pool: segments start on a page boundary.
+constexpr std::size_t kMaxSharedAlignment = 4096;
+
+// An adoption in progress on this thread (adopt_external()): BufferPool::acquire() then
+// wraps these bytes instead of taking a pooled block.
+struct Adoption {
+  const std::byte* data = nullptr;
+  std::size_t size = 0;
+  ExternalOwner* owner = nullptr;
+  std::uint64_t key = 0;
+};
+thread_local const Adoption* t_adoption = nullptr;  // NOLINT(*-avoid-non-const-global-variables)
+
+bool supported(MemoryDomain domain) noexcept {
+  return domain == MemoryDomain::HostHeap || domain == MemoryDomain::SharedMemory;
+}
+#else
+bool supported(MemoryDomain domain) noexcept {
+  return domain == MemoryDomain::HostHeap;
+}
+#endif
+
 Status validate(BufferPoolOptions& options) {
-  if (options.memory_domain != MemoryDomain::HostHeap) {
+  if (!supported(options.memory_domain)) {
     return {StatusCode::Unimplemented, "buffer pool memory domain '" +
                                            std::string(memory_domain_name(options.memory_domain)) +
-                                           "' is not supported; only HostHeap"};
+                                           "' is not supported; only HostHeap"
+#ifdef FE_WITH_SHM_IPC
+                                           " and SharedMemory"
+#endif
+    };
   }
+#ifdef FE_WITH_SHM_IPC
+  if (options.memory_domain == MemoryDomain::SharedMemory &&
+      options.alignment > kMaxSharedAlignment) {
+    return invalid_argument_error("a SharedMemory pool's alignment must be at most " +
+                                  std::to_string(kMaxSharedAlignment));
+  }
+#endif
   if (!is_power_of_two(options.alignment) || options.alignment < sizeof(void*)) {
     return invalid_argument_error("buffer pool alignment must be a power of two >= " +
                                   std::to_string(sizeof(void*)));
@@ -96,6 +134,12 @@ PoolCore::~PoolCore() {
       free_block(block);
     }
   }
+#ifdef FE_WITH_SHM_IPC
+  // Unregistered before the segments are unmapped and removed (member destruction).
+  for (const std::uint32_t id : segment_ids_) {
+    unregister_segment(id);
+  }
+#endif
 }
 
 Result<PoolCore*> PoolCore::create(BufferPoolOptions options) {
@@ -120,6 +164,15 @@ Result<PoolCore*> PoolCore::create(BufferPoolOptions options) {
     preallocate.push_back(size_class.preallocate);
   }
   auto* core = new (memory) PoolCore(std::move(options), alignment, header_size);
+#ifdef FE_WITH_SHM_IPC
+  if (core->shared()) {
+    const Status segments = core->create_segments();
+    if (!segments.ok()) {
+      core->release_facade();
+      return segments;
+    }
+  }
+#endif
 
   for (std::uint32_t index = 0; index < preallocate.size(); ++index) {
     for (std::uint32_t n = 0; n < preallocate[index]; ++n) {
@@ -139,6 +192,11 @@ Result<PoolCore*> PoolCore::create(BufferPoolOptions options) {
 }
 
 BufferBlock* PoolCore::allocate_block(std::uint32_t class_index) noexcept {
+#ifdef FE_WITH_SHM_IPC
+  if (shared()) {
+    return allocate_shared_block(class_index);
+  }
+#endif
   std::size_t block_size = 0;
   {
     const std::scoped_lock lock(mutex_);
@@ -167,12 +225,26 @@ BufferBlock* PoolCore::allocate_block(std::uint32_t class_index) noexcept {
 }
 
 void PoolCore::free_block(BufferBlock* block) noexcept {
+#ifdef FE_WITH_SHM_IPC
+  if (shared()) {
+    // The payload bytes belong to the class's segment; only the header was allocated.
+    block->~BufferBlock();
+    allocator_->deallocate(block, sizeof(BufferBlock), alignof(BufferBlock));
+    return;
+  }
+#endif
   const std::size_t bytes = allocation_size(block->capacity);
   block->~BufferBlock();
   allocator_->deallocate(block, bytes, alignment_);
 }
 
 Result<BufferBlock*> PoolCore::acquire(std::size_t size) {
+#ifdef FE_WITH_SHM_IPC
+  if (t_adoption != nullptr) {
+    const Adoption& adoption = *t_adoption;
+    return adopt(adoption.data, adoption.size, *adoption.owner, adoption.key);
+  }
+#endif
   std::uint32_t class_index = 0;
   while (class_index < classes_.size() && classes_[class_index].block_size < size) {
     ++class_index;
@@ -243,6 +315,12 @@ void PoolCore::release(BufferBlock* block) noexcept {
 }
 
 void PoolCore::recycle(BufferBlock* block) noexcept {
+#ifdef FE_WITH_SHM_IPC
+  if (block->external != nullptr) {
+    release_external(block);
+    return;
+  }
+#endif
   {
     const std::scoped_lock lock(mutex_);
     SizeClass& size_class = classes_[block->size_class];
@@ -265,6 +343,116 @@ void PoolCore::recycle(BufferBlock* block) noexcept {
   }
   release_ref();
 }
+
+#ifdef FE_WITH_SHM_IPC
+Status PoolCore::create_segments() {
+  segments_.reserve(classes_.size());
+  segment_ids_.reserve(classes_.size());
+  for (SizeClass& size_class : classes_) {
+    size_class.stride = round_up(size_class.block_size, alignment_);
+    if (size_class.stride > SIZE_MAX / size_class.max_blocks) {
+      return invalid_argument_error("SharedMemory pool '" + name_ + "' is too large");
+    }
+    FE_ASSIGN_OR_RETURN(platform::SharedSegment segment,
+                        platform::SharedSegment::create(size_class.stride * size_class.max_blocks));
+    size_class.shared = segment.data();
+    segment_ids_.push_back(register_segment(segment.data(), segment.size(), segment.name()));
+    segments_.push_back(std::move(segment));
+  }
+  return {};
+}
+
+BufferBlock* PoolCore::allocate_shared_block(std::uint32_t class_index) noexcept {
+  std::byte* data = nullptr;
+  std::size_t block_size = 0;
+  {
+    const std::scoped_lock lock(mutex_);
+    SizeClass& size_class = classes_[class_index];
+    // Slots are never given back (blocks live until the pool ends), so next_index only grows.
+    if (size_class.allocated >= size_class.max_blocks ||
+        size_class.next_index >= size_class.max_blocks) {
+      return nullptr;
+    }
+    ++size_class.allocated;
+    data = size_class.shared + (size_class.stride * size_class.next_index++);
+    block_size = size_class.block_size;
+  }
+  void* memory = allocator_->allocate(sizeof(BufferBlock), alignof(BufferBlock));
+  const std::scoped_lock lock(mutex_);
+  if (memory == nullptr) {
+    --classes_[class_index].allocated;
+    return nullptr;
+  }
+  allocated_bytes_ += classes_[class_index].stride;
+  auto* block = new (memory) BufferBlock();
+  block->size_class = class_index;
+  block->capacity = block_size;
+  block->data = data;
+  block->pool = this;
+  block->id = next_block_id_.fetch_add(1, std::memory_order_relaxed);
+  return block;
+}
+
+Result<BufferBlock*> PoolCore::adopt(const std::byte* data, std::size_t size, ExternalOwner& owner,
+                                     std::uint64_t key) {
+  void* memory = allocator_->allocate(sizeof(BufferBlock), alignof(BufferBlock));
+  if (memory == nullptr) {
+    return resource_exhausted_error("cannot allocate a buffer header in pool '" + name_ + "'");
+  }
+  auto* block = new (memory) BufferBlock();
+  block->capacity = size;
+  block->size.store(size, std::memory_order_relaxed);
+  // Never written through: an adopted block is never handed out as an exclusive lease.
+  block->data = const_cast<std::byte*>(data);  // NOLINT(*-const-cast)
+  block->pool = this;
+  block->id = key;
+  block->external = &owner;
+  block->refs.store(1, std::memory_order_relaxed);
+  if constexpr (kBufferTracking) {
+    const std::scoped_lock lock(mutex_);
+    block->acquired_at_ns = now_ns();
+    block->live_next = live_head_;
+    if (live_head_ != nullptr) {
+      live_head_->live_prev = block;
+    }
+    live_head_ = block;
+  }
+  add_ref();  // Every adopted block keeps the pool alive, as an in-use one does.
+  return block;
+}
+
+void PoolCore::release_external(BufferBlock* block) noexcept {
+  if constexpr (kBufferTracking) {
+    const std::scoped_lock lock(mutex_);
+    if (block->live_prev != nullptr) {
+      block->live_prev->live_next = block->live_next;
+    } else {
+      live_head_ = block->live_next;
+    }
+    if (block->live_next != nullptr) {
+      block->live_next->live_prev = block->live_prev;
+    }
+  }
+  ExternalOwner* owner = block->external;
+  const std::uint64_t key = block->id;
+  block->~BufferBlock();
+  allocator_->deallocate(block, sizeof(BufferBlock), alignof(BufferBlock));
+  owner->released(key);
+  release_ref();
+}
+
+Result<BufferHandle> adopt_external(const BufferPool& pool, const std::byte* data, std::size_t size,
+                                    ExternalOwner& owner, std::uint64_t key) {
+  const Adoption adoption{data, size, &owner, key};
+  t_adoption = &adoption;
+  Result<WritableLease> lease = pool.acquire(size);
+  t_adoption = nullptr;
+  if (!lease.ok()) {
+    return lease.status();
+  }
+  return std::move(lease).value().publish();
+}
+#endif
 
 void PoolCore::add_ref() noexcept {
   refs_.fetch_add(1, std::memory_order_relaxed);

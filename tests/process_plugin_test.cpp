@@ -810,7 +810,12 @@ TEST_CASE("Process plugin information, limits, placement and unload") {
   CHECK(info.protocol_version == fe::kProcessPluginProtocolVersion);
   CHECK(info.running);
   CHECK(info.pid > 0);
+#ifdef FE_WITH_SHM_IPC
+  // And "shared-memory" (C13): this engine and host both share memory.
+  CHECK(info.capabilities.size() == 6);
+#else
   CHECK(info.capabilities.size() == 5);
+#endif
   CHECK(any_line(info.limits_applied, "cpu time 3600 s"));
   if (!fe_test::kSanitized) {
 #if defined(__APPLE__)
