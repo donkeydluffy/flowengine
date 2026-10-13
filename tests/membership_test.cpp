@@ -357,7 +357,7 @@ TEST_CASE("Membership change: the lists name exactly the changed nodes, the epoc
   SUBCASE("a joining item that fails to start") {
     const fe::GraphRevision bad = [&] {
       fe::GraphBuilder builder("devices", registry);
-      for (const std::string& device : {"d0", "d1"}) {
+      for (const char* device : {"d0", "d1"}) {
         const std::string src = "cams__" + std::string(device) + "__src";
         const std::string count = "cams__" + std::string(device) + "__count";
         builder.add_node(src, "c.src")
