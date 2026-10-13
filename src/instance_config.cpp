@@ -603,7 +603,7 @@ Status InstanceCore::hold_for_domain(std::int64_t deadline, WarmResume& resume) 
   }
   if (!quiesce_locked(lock, deadline)) {
     resume_after_warm_locked(resume);
-    return Status(StatusCode::DeadlineExceeded, what + "could not drain the run in time");
+    return {StatusCode::DeadlineExceeded, what + "could not drain the run in time"};
   }
   return {};
 }

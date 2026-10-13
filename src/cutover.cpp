@@ -107,7 +107,7 @@ Status wait_running(GraphInstance& instance, std::int64_t timeout_ns) {
 
 // Requests `request` on a run and waits until it ended.
 Status stop_run(GraphInstance& instance, const StopRequest& request, std::int64_t timeout_ns) {
-  const Status stopped = instance.stop(request);
+  Status stopped = instance.stop(request);
   if (!stopped.ok() && !is_terminal(instance.state())) {
     return stopped;
   }
@@ -120,31 +120,31 @@ class Cutover {
   Cutover(Engine& engine, const EngineEnvironment& environment, GraphInstance& from,
           InstanceCore& old_core, const GraphRevision& to, CutoverOptions& options,
           CutoverResult& result)
-      : engine_(engine),
-        environment_(environment),
-        from_(from),
-        old_(old_core),
-        to_(to),
-        options_(options),
-        result_(result),
-        report_(result.report) {}
+      : engine_(&engine),
+        environment_(&environment),
+        from_(&from),
+        old_(&old_core),
+        to_(&to),
+        options_(&options),
+        result_(&result),
+        report_(&result.report) {}
 
   void run() {
-    report_.graph = from_.revision().name();
-    report_.from_revision = from_.revision().revision();
-    report_.to_revision = to_.revision();
-    result_.status = check();
-    if (result_.status.ok()) {
-      if (report_.mode == CutoverMode::Warm) {
+    report_->graph = from_->revision().name();
+    report_->from_revision = from_->revision().revision();
+    report_->to_revision = to_->revision();
+    result_->status = check();
+    if (result_->status.ok()) {
+      if (report_->mode == CutoverMode::Warm) {
         warm();
       } else {
         stop_start();
       }
     }
-    report_.old_state = from_.state();
-    if (result_.status.ok()) {
-      report_.membership_epoch = result_.instance->membership_epoch();
-      report_.gap_ns = std::max<std::int64_t>(0, report_.new_running_ns - report_.old_halted_ns);
+    report_->old_state = from_->state();
+    if (result_->status.ok()) {
+      report_->membership_epoch = result_->instance->membership_epoch();
+      report_->gap_ns = std::max<std::int64_t>(0, report_->new_running_ns - report_->old_halted_ns);
     }
     publish_outcome();
   }
@@ -157,51 +157,51 @@ class Cutover {
     record.started_ns = monotonic_ns();
     record.status = body();
     record.ended_ns = monotonic_ns();
-    report_.steps.push_back(record);
+    report_->steps.push_back(record);
     return record.status;
   }
 
   Status check_request() const {
-    if (old_.environment().events != environment_.events) {
+    if (old_->environment().events != environment_->events) {
       return invalid_argument_error("cutover: the graph instance belongs to another engine");
     }
-    if (!options_.instance.restore_from.empty()) {
+    if (!options_->instance.restore_from.empty()) {
       return invalid_argument_error("cutover: restore_from is set by the cutover itself");
     }
-    if (options_.run.mode == RunMode::SingleShot) {
+    if (options_->run.mode == RunMode::SingleShot) {
       return invalid_argument_error("cutover: the new run must be FiniteBatch or ContinuousStream");
     }
-    if (options_.step_timeout_ns <= 0) {
+    if (options_->step_timeout_ns <= 0) {
       return invalid_argument_error("cutover: step_timeout_ns must be positive");
     }
-    return old_.cutover_refusal();
+    return old_->cutover_refusal();
   }
 
   Status check() {
     return step(CutoverStep::Check, [this]() -> Status {
       FE_RETURN_IF_ERROR(check_request());
-      report_.compatibility = check_cutover(from_.revision(), to_);
-      if (report_.compatibility.compatible) {
+      report_->compatibility = check_cutover(from_->revision(), *to_);
+      if (report_->compatibility.compatible) {
         return {};
       }
-      const std::string issues = issues_text(report_.compatibility.issues);
-      if (!options_.allow_stop_start) {
+      const std::string issues = issues_text(report_->compatibility.issues);
+      if (!options_->allow_stop_start) {
         return failed_precondition_error(
-            "graph '" + report_.graph +
+            "graph '" + report_->graph +
             "': the new revision cannot restore the state of the running one: " + issues +
             " (allow a stop/start cutover to switch anyway)");
       }
-      report_.mode = CutoverMode::StopStart;
+      report_->mode = CutoverMode::StopStart;
       Event event;
       event.kind = EventKind::Cutover;
       event.severity = LogLevel::Warn;
       event.component = "cutover";
-      event.graph = report_.graph;
-      event.message = "graph '" + report_.graph +
+      event.graph = report_->graph;
+      event.message = "graph '" + report_->graph +
                       "': the new revision cannot restore the state "
                       "of the running one (" +
                       issues + "): downgraded to a stop/start cutover, state is not carried over";
-      publish_event(environment_, std::move(event), report_.graph);
+      publish_event(*environment_, std::move(event), report_->graph);
       return {};
     });
   }
@@ -209,116 +209,120 @@ class Cutover {
   Status instantiate(InstanceOptions instance) {
     return step(CutoverStep::Instantiate, [&]() -> Status {
       Result<std::unique_ptr<GraphInstance>> created =
-          engine_.instantiate(to_, std::move(instance));
+          engine_->instantiate(*to_, std::move(instance));
       if (!created.ok()) {
         return created.status();
       }
-      result_.instance = std::move(created).value();
+      result_->instance = std::move(created).value();
       return {};
     });
   }
 
   Status start_new(RunOptions run) {
     return step(CutoverStep::Start, [&]() -> Status {
-      Status status = result_.instance->start(std::move(run));
+      Status status = result_->instance->start(std::move(run));
       if (status.ok()) {
-        status = wait_running(*result_.instance, options_.step_timeout_ns);
+        status = wait_running(*result_->instance, options_->step_timeout_ns);
       }
-      report_.new_running_ns = monotonic_ns();
+      report_->new_running_ns = monotonic_ns();
       return status;
     });
   }
 
   void warm() {
     std::int64_t halted = 0;
-    const std::string name =
-        options_.checkpoint_name.empty() ? std::string(kCutoverBarrier) : options_.checkpoint_name;
+    const std::string name = options_->checkpoint_name.empty() ? std::string(kCutoverBarrier)
+                                                               : options_->checkpoint_name;
+    std::string location;
     Status status = step(CutoverStep::Checkpoint, [&]() -> Status {
-      Result<CheckpointInfo> info = old_.cutover_checkpoint(name, options_.step_timeout_ns, halted);
-      if (info.ok()) {
-        report_.checkpoint = std::move(info).value();
+      Result<CheckpointInfo> info =
+          old_->cutover_checkpoint(name, options_->step_timeout_ns, halted);
+      if (!info.ok()) {
+        return info.status();
       }
-      return info.ok() ? Status() : info.status();
+      location = info->location;
+      report_->checkpoint = std::move(info).value();
+      return {};
     });
     if (!status.ok()) {
       // cutover_checkpoint() already let the old run continue.
       (void)step(CutoverStep::ResumeOld, [] { return Status(); });
-      result_.status = status;
+      result_->status = status;
       return;
     }
-    report_.old_halted_ns = halted;
-    const RunProgress old_run = from_.progress();
-    report_.old_last_output_ns = old_run.last_output_ns;
-    InstanceOptions instance = options_.instance;
-    instance.restore_from = report_.checkpoint->location;
+    report_->old_halted_ns = halted;
+    const RunProgress old_run = from_->progress();
+    report_->old_last_output_ns = old_run.last_output_ns;
+    InstanceOptions instance = options_->instance;
+    instance.restore_from = location;
     if (instance.state_store == nullptr) {
-      instance.state_store = old_.state_store();
+      instance.state_store = old_->state_store();
     }
-    RunOptions run = options_.run;
+    RunOptions run = options_->run;
     skip_consumed_inputs(old_run, run);
     status = instantiate(std::move(instance));
     if (status.ok()) {
       status = start_new(std::move(run));
     }
     if (!status.ok()) {
-      result_.instance.reset();
+      result_->instance.reset();
       (void)step(CutoverStep::ResumeOld, [this] {
-        old_.cutover_release(true);
+        old_->cutover_release(true);
         return Status();
       });
-      result_.status = status;
+      result_->status = status;
       return;
     }
     // The old run stops while still held, so nothing resumes it in between.
     (void)step(CutoverStep::StopOld, [this] {
-      const Status stopped = stop_run(from_, StopRequest::immediate(), options_.step_timeout_ns);
-      old_.cutover_release(false);
+      const Status stopped = stop_run(*from_, StopRequest::immediate(), options_->step_timeout_ns);
+      old_->cutover_release(false);
       return stopped;
     });
   }
 
   void stop_start() {
-    InstanceOptions instance = options_.instance;
+    InstanceOptions instance = options_->instance;
     if (instance.membership_epoch == 0) {
-      instance.membership_epoch = from_.membership_epoch();
+      instance.membership_epoch = from_->membership_epoch();
     }
     Status status = instantiate(std::move(instance));
     if (!status.ok()) {
-      result_.instance.reset();
-      result_.status = status;
+      result_->instance.reset();
+      result_->status = status;
       return;
     }
     status = step(CutoverStep::StopOld, [this] {
-      return stop_run(from_, options_.stop_old, options_.step_timeout_ns);
+      return stop_run(*from_, options_->stop_old, options_->step_timeout_ns);
     });
-    report_.old_halted_ns = monotonic_ns();
-    report_.old_last_output_ns = from_.progress().last_output_ns;
+    report_->old_halted_ns = monotonic_ns();
+    report_->old_last_output_ns = from_->progress().last_output_ns;
     if (!status.ok()) {
-      result_.instance.reset();
-      result_.status = status;
-      if (is_terminal(from_.state())) {
+      result_->instance.reset();
+      result_->status = status;
+      if (is_terminal(from_->state())) {
         restart_old();  // the stop ended the old run, but past its bound
       }
       return;
     }
-    status = start_new(options_.run);
+    status = start_new(options_->run);
     if (!status.ok()) {
-      result_.instance.reset();
+      result_->instance.reset();
       restart_old();
-      result_.status = status;
+      result_->status = status;
     }
   }
 
   void restart_old() {
     (void)step(CutoverStep::RestartOld, [this] {
-      Status status = from_.start(options_.run);
-      return status.ok() ? wait_running(from_, options_.step_timeout_ns) : status;
+      Status status = from_->start(options_->run);
+      return status.ok() ? wait_running(*from_, options_->step_timeout_ns) : status;
     });
   }
 
   std::string steps_text() const {
     std::string text;
-    for (const CutoverStepRecord& record : report_.steps) {
+    for (const CutoverStepRecord& record : report_->steps) {
       text += text.empty() ? "" : ", ";
       text += cutover_step_name(record.step);
       if (!record.status.ok()) {
@@ -332,31 +336,32 @@ class Cutover {
     Event event;
     event.kind = EventKind::Cutover;
     event.component = "cutover";
-    event.graph = report_.graph;
-    event.error = result_.status;
-    event.severity = result_.status.ok() ? LogLevel::Info : LogLevel::Warn;
-    event.message = "graph '" + report_.graph + "' " +
-                    std::string(cutover_mode_name(report_.mode)) + " cutover from revision " +
-                    std::to_string(report_.from_revision) + " to " +
-                    std::to_string(report_.to_revision);
-    if (result_.status.ok()) {
+    event.graph = report_->graph;
+    event.error = result_->status;
+    event.severity = result_->status.ok() ? LogLevel::Info : LogLevel::Warn;
+    event.message = "graph '" + report_->graph + "' " +
+                    std::string(cutover_mode_name(report_->mode)) + " cutover from revision " +
+                    std::to_string(report_->from_revision) + " to " +
+                    std::to_string(report_->to_revision);
+    if (result_->status.ok()) {
       event.message +=
-          ": switch gap " + std::to_string(report_.gap_ns) + " ns; steps " + steps_text();
+          ": switch gap " + std::to_string(report_->gap_ns) + " ns; steps " + steps_text();
     } else {
-      event.message += " failed: " + result_.status.to_string() + "; steps " + steps_text() +
-                       "; the old run is " + std::string(run_state_name(report_.old_state));
+      event.message += " failed: " + result_->status.to_string() + "; steps " + steps_text() +
+                       "; the old run is " + std::string(run_state_name(report_->old_state));
     }
-    publish_event(environment_, std::move(event), report_.graph);
+    publish_event(*environment_, std::move(event), report_->graph);
   }
 
-  Engine& engine_;
-  const EngineEnvironment& environment_;
-  GraphInstance& from_;
-  InstanceCore& old_;
-  const GraphRevision& to_;
-  CutoverOptions& options_;
-  CutoverResult& result_;
-  CutoverReport& report_;
+  // Never null.
+  Engine* engine_;
+  const EngineEnvironment* environment_;
+  GraphInstance* from_;
+  InstanceCore* old_;
+  const GraphRevision* to_;
+  CutoverOptions* options_;
+  CutoverResult* result_;
+  CutoverReport* report_;
 };
 
 // Instances on `domain`, each held by hold_for_domain().
