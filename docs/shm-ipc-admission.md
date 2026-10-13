@@ -10,7 +10,7 @@ below are closed on the target platforms and reference hardware.
 | | |
 |---|---|
 | Recommendation | Keep `FE_WITH_SHM_IPC=OFF` by default. Functionally complete on macOS; Linux and Windows have not been built or run (CI is blocked), and the benchmark has not run on reference hardware. |
-| Measured benefit | Yes, on a developer Mac (not reference hardware): see [Benchmark](#benchmark). |
+| Measured benefit | 3.4–5.8× the frames per second of the copy baseline and no payload copies, on a developer Mac (not reference hardware): see [Benchmark](#benchmark). |
 | Open before a default change | Windows build and tests (`shm-ipc` CI job), Linux build and tests under the sanitizers (`sanitize (*, shm ON)` CI jobs), the benchmark on reference hardware, a packaging/license review sign-off. |
 
 ## What the extension does
@@ -73,7 +73,7 @@ the frame changes in `src/process_plugin/protocol.{h,cpp}`. Tests: `tests/shm_ip
 
 ### Platforms
 
-- macOS 26 (arm64, Apple clang): Debug, ThreadSanitizer and AddressSanitizer builds with the
+- macOS 26.3 (Apple M1, Apple clang): Debug, ThreadSanitizer and AddressSanitizer builds with the
   option ON pass the full test suite (counts in the PR); the new tests also passed 20 repeats
   under TSan and under parallel load.
 - Linux: the POSIX code is shared with macOS (`shm_open` needs `-lrt` before glibc 2.34, which
@@ -149,7 +149,44 @@ version 2+ HelloReply (`process_transport_test`).
 
 ### Benchmark
 
-BENCHMARK_PLACEHOLDER
+**Not reference hardware.** Measured on a developer MacBook (Apple M1, 8 cores, 16 GiB,
+macOS 26.3), Release build, while other work ran on the machine: indicative only. The admission
+needs the same command on the reference hardware the project designates.
+
+Re-run (any desktop machine):
+
+```bash
+cmake -S . -B build-rel -G Ninja -DCMAKE_BUILD_TYPE=Release -DFE_WITH_SHM_IPC=ON
+cmake --build build-rel --target fe_ipc_bench fe_example_plugin fe_plugin_host
+./build-rel/tools/perf/flowengine-ipc-bench --label "<machine>" --report ipc-bench.json
+```
+
+Defaults: 200 frames per run from a pool of 8 blocks, unpaced; frame sizes 1, 4 and 16 MiB;
+1, 2 and 4 `example.checksum` consumers (each reads every byte of the frame and forwards a
+packet sharing it to a sink in the engine); median of 3 rounds. `copy` is the B8 baseline (the
+frame crosses the process boundary by copy to each consumer and back); `shm` is the extension.
+Delivered GiB/s = consumers × frames × frame size ÷ wall time (see
+[benchmarking.md](benchmarking.md#flowengine-ipc-bench)).
+
+| Frame | Consumers | copy frames/s | shm frames/s | shm ÷ copy | copy GiB/s delivered | shm GiB/s delivered | copies per frame (copy / shm) | p99 latency ms (copy / shm) |
+|---|---|---|---|---|---|---|---|---|
+| 1 MiB | 1 | 421.1 | 2422.9 | 5.8× | 0.41 | 2.37 | 2 / 0.01 | 23.1 / 6.8 |
+| 1 MiB | 2 | 237.7 | 1285.8 | 5.4× | 0.46 | 2.51 | 4 / 0.01 | 144.0 / 10.5 |
+| 1 MiB | 4 | 124.2 | 619.8 | 5.0× | 0.49 | 2.42 | 8 / 0.01 | 251.5 / 18.9 |
+| 4 MiB | 1 | 129.9 | 604.8 | 4.7× | 0.51 | 2.36 | 2 / 0.01 | 100.7 / 23.1 |
+| 4 MiB | 2 | 82.3 | 336.0 | 4.1× | 0.64 | 2.62 | 4 / 0.01 | 369.1 / 31.5 |
+| 4 MiB | 4 | 45.5 | 152.8 | 3.4× | 0.71 | 2.39 | 8 / 0.01 | 604.0 / 92.3 |
+| 16 MiB | 1 | 44.0 | 165.8 | 3.8× | 0.69 | 2.59 | 2 / 0.01 | 335.5 / 75.5 |
+| 16 MiB | 2 | 21.7 | 83.4 | 3.8× | 0.68 | 2.61 | 4 / 0.01 | 1342.2 / 151.0 |
+| 16 MiB | 4 | 8.1 | 30.1 | 3.7× | 0.51 | 1.88 | 8 / 0.01 | 4831.8 / 503.3 |
+
+Reading: the copy baseline costs two copies per consumer per frame (to the host and back) and
+tops out at about 0.4–0.7 GiB/s delivered, falling per consumer as consumers are added; with
+shared memory no payload byte is copied (the 0.01 is the first frame of each run, copied while
+the host attaches the pool's segment) and the delivered rate stays about 2.4–2.6 GiB/s, which is
+the consumers' own byte-by-byte checksum on 4 host workers, not the transfer. Latency drops by
+roughly an order of magnitude. The 16 MiB × 4 shm figure is the noisiest of the set (the
+machine was shared).
 
 ### Off switch, API and ABI
 
@@ -202,6 +239,7 @@ BENCHMARK_PLACEHOLDER
 - A SharedMemory pool reserves `block_size × max_blocks` bytes per size class when it is
   created. macOS and Linux give POSIX shared memory physical pages only when they are touched;
   Windows charges a pagefile-backed mapping's full size against the commit limit at once.
-- A host keeps every segment it attached mapped until its connection ends (at most 4096).
+- A host keeps a segment mapped until its pool ends (the engine withdraws it with its next frame
+  on the connection, a heartbeat at the latest) or the connection ends; at most 4096 at once.
 - Segment names carry the owner's process ID (POSIX name length limit); the random part keeps
   them unpredictable to other users, who cannot open them anyway (mode 0600, private directory).

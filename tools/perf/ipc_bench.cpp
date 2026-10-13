@@ -221,7 +221,7 @@ class IpcBench {
               << "deliv. GiB/s" << std::setw(14) << "copies/frame" << std::setw(11) << "p50 ms"
               << std::setw(11) << "p99 ms"
               << "\n";
-    if (!kSharedMemoryBuilt) {
+    if constexpr (!kSharedMemoryBuilt) {
       std::cout << "shm: not built (FE_WITH_SHM_IPC=OFF); only the copy baseline runs\n";
       o_.modes.erase(std::remove(o_.modes.begin(), o_.modes.end(), "shm"), o_.modes.end());
     }

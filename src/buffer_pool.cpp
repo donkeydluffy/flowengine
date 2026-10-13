@@ -363,33 +363,26 @@ Status PoolCore::create_segments() {
 }
 
 BufferBlock* PoolCore::allocate_shared_block(std::uint32_t class_index) noexcept {
-  std::byte* data = nullptr;
-  std::size_t block_size = 0;
-  {
-    const std::scoped_lock lock(mutex_);
-    SizeClass& size_class = classes_[class_index];
-    // Slots are never given back (blocks live until the pool ends), so next_index only grows.
-    if (size_class.allocated >= size_class.max_blocks ||
-        size_class.next_index >= size_class.max_blocks) {
-      return nullptr;
-    }
-    ++size_class.allocated;
-    data = size_class.shared + (size_class.stride * size_class.next_index++);
-    block_size = size_class.block_size;
-  }
+  // The header first: a slot of the segment, once taken, is never given back (blocks live
+  // until the pool ends), so a failed header allocation must not cost one.
   // Non-const pointee: placement new below constructs into it.
   void* memory =  // NOLINT(misc-const-correctness)
       allocator_->allocate(sizeof(BufferBlock), alignof(BufferBlock));
-  const std::scoped_lock lock(mutex_);
   if (memory == nullptr) {
-    --classes_[class_index].allocated;
     return nullptr;
   }
-  allocated_bytes_ += classes_[class_index].stride;
+  const std::scoped_lock lock(mutex_);
+  SizeClass& size_class = classes_[class_index];
+  if (size_class.allocated >= size_class.max_blocks) {
+    allocator_->deallocate(memory, sizeof(BufferBlock), alignof(BufferBlock));
+    return nullptr;
+  }
+  ++size_class.allocated;
+  allocated_bytes_ += size_class.stride;
   auto* block = new (memory) BufferBlock();
   block->size_class = class_index;
-  block->capacity = block_size;
-  block->data = data;
+  block->capacity = size_class.block_size;
+  block->data = size_class.shared + (size_class.stride * size_class.next_index++);
   block->pool = this;
   block->id = next_block_id_.fetch_add(1, std::memory_order_relaxed);
   return block;

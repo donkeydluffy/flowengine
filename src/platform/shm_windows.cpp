@@ -1,6 +1,7 @@
 // Windows shared memory segments (platform/shm.h): pagefile-backed named file mappings in the
 // session's Local\ namespace. A mapping object is destroyed with its last handle or view, so
 // a crashed owner leaves nothing behind once its peers unmapped it: there is nothing to reap.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cwchar>
@@ -37,11 +38,13 @@ std::string os_error(const std::string& what, DWORD code) {
 std::string hex(std::uint64_t value) {
   constexpr std::string_view kDigits = "0123456789abcdef";
   std::string out;
-  do {
+  for (;;) {
     out.insert(out.begin(), kDigits[value & 0xFU]);
     value >>= 4U;
-  } while (value != 0);
-  return out;
+    if (value == 0) {
+      return out;
+    }
+  }
 }
 
 // Names are ASCII (valid_segment_name()), so widening is a plain copy.
@@ -63,6 +66,39 @@ struct Owner {
 Owner& owner() noexcept {
   static detail::Immortal<Owner> instance;
   return instance.get();
+}
+
+bool is_digit(char c) noexcept {
+  return c >= '0' && c <= '9';
+}
+
+bool is_hex(char c) noexcept {
+  return is_digit(c) || (c >= 'a' && c <= 'f');
+}
+
+// Whether `name` is `lead`, decimal digits, then two runs of hex digits, the three runs
+// separated by `separator`.
+bool name_shape(std::string_view name, std::string_view lead, char separator) noexcept {
+  if (name.size() < lead.size() || !std::equal(lead.begin(), lead.end(), name.begin())) {
+    return false;
+  }
+  std::size_t at = lead.size();
+  for (int field = 0; field < 3; ++field) {
+    if (field > 0) {
+      if (at >= name.size() || name[at] != separator) {
+        return false;
+      }
+      at += 1;
+    }
+    const std::size_t start = at;
+    while (at < name.size() && (field == 0 ? is_digit(name[at]) : is_hex(name[at]))) {
+      at += 1;
+    }
+    if (at == start) {
+      return false;
+    }
+  }
+  return at == name.size();
 }
 
 }  // namespace
@@ -201,22 +237,7 @@ Result<SharedMapping> SharedMapping::open(const std::string& name, std::size_t s
 // ---- Names and reaping ----
 
 bool valid_segment_name(std::string_view name) noexcept {
-  // "Local\fe-" <decimal pid> "-" <hex> "-" <hex>.
-  if (name.size() > kMaxNameLength || name.substr(0, kNamePrefix.size()) != kNamePrefix) {
-    return false;
-  }
-  const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
-  const auto is_hex = [&](char c) { return is_digit(c) || (c >= 'a' && c <= 'f'); };
-  std::size_t i = kNamePrefix.size();
-  const auto run = [&](auto accepts) {
-    const std::size_t start = i;
-    while (i < name.size() && accepts(name[i])) {
-      ++i;
-    }
-    return i > start;
-  };
-  return run(is_digit) && i < name.size() && name[i++] == '-' && run(is_hex) && i < name.size() &&
-         name[i++] == '-' && run(is_hex) && i == name.size();
+  return name.size() <= kMaxNameLength && name_shape(name, kNamePrefix, '-');
 }
 
 bool segment_exists(const std::string& name) noexcept {

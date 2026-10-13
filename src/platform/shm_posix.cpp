@@ -1,6 +1,7 @@
 // POSIX shared memory segments (platform/shm.h): shm_open + mmap, with the owner registry
 // (lock and marker files in a private directory) that lets a later process unlink the
 // segments of an owner that crashed.
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <mutex>
 #include <random>
@@ -41,6 +43,8 @@ constexpr std::string_view kLockSuffix = ".lock";
 constexpr std::string_view kNewSuffix = ".new";
 constexpr std::string_view kMarkerSuffix = ".seg";
 constexpr std::uint64_t kMaxSequence = 0xFFFFFFFFULL;
+// A ".new" lock file this old belongs to an owner that crashed while starting.
+constexpr time_t kStaleStartSeconds = 60;
 // How often reap_owner_of() looks at the owner's lock again.
 constexpr std::int64_t kReapPollNs = 5'000'000;
 
@@ -51,15 +55,17 @@ std::string os_error(const std::string& what, int code) {
 std::string hex(std::uint64_t value) {
   constexpr std::string_view kDigits = "0123456789abcdef";
   std::string out;
-  do {
+  for (;;) {
     out.insert(out.begin(), kDigits[value & 0xFU]);
     value >>= 4U;
-  } while (value != 0);
-  return out;
+    if (value == 0) {
+      return out;
+    }
+  }
 }
 
 bool ends_with(std::string_view text, std::string_view suffix) noexcept {
-  return text.size() >= suffix.size() && text.substr(text.size() - suffix.size()) == suffix;
+  return text.size() >= suffix.size() && std::equal(suffix.rbegin(), suffix.rend(), text.rbegin());
 }
 
 void set_cloexec(int fd) noexcept {
@@ -110,14 +116,17 @@ Result<std::string> private_directory() {
 // "<prefix>" of a segment name "/<prefix>_<sequence>" or a marker "<prefix>_<sequence>.seg".
 std::string_view prefix_of(std::string_view base) noexcept {
   const std::size_t cut = base.rfind('_');
-  return cut == std::string_view::npos ? std::string_view() : base.substr(0, cut);
+  if (cut == std::string_view::npos) {
+    return {};
+  }
+  base.remove_suffix(base.size() - cut);
+  return base;
 }
 
 // This process as an owner of segments: its registry entry, created by the first segment.
 struct Owner {
   std::mutex mutex;
   bool ready = false;
-  Status failure;
   std::string directory;
   std::string prefix;
   int lock = -1;
@@ -140,8 +149,9 @@ std::string own_prefix() {
 }
 
 struct Listing {
-  // Lock files (final and new) by prefix, and segment markers (base names without suffix).
-  std::vector<std::pair<std::string, std::string>> locks;
+  // Owner prefixes seen (lock files, final or new, and markers), and segment markers (base
+  // names without suffix).
+  std::set<std::string, std::less<>> prefixes;
   std::vector<std::string> markers;
 };
 
@@ -155,15 +165,78 @@ Listing list_directory(const std::string& directory) {
   for (const dirent* entry = readdir(dir); entry != nullptr; entry = readdir(dir)) {
     const std::string_view name(&entry->d_name[0]);
     if (ends_with(name, kLockSuffix)) {
-      listing.locks.emplace_back(name.substr(0, name.size() - kLockSuffix.size()), name);
+      listing.prefixes.emplace(name.substr(0, name.size() - kLockSuffix.size()));
     } else if (ends_with(name, kNewSuffix)) {
-      listing.locks.emplace_back(name.substr(0, name.size() - kNewSuffix.size()), name);
+      listing.prefixes.emplace(name.substr(0, name.size() - kNewSuffix.size()));
     } else if (ends_with(name, kMarkerSuffix)) {
-      listing.markers.emplace_back(name.substr(0, name.size() - kMarkerSuffix.size()));
+      const std::string_view marker = name.substr(0, name.size() - kMarkerSuffix.size());
+      listing.markers.emplace_back(marker);
+      listing.prefixes.emplace(prefix_of(marker));
     }
   }
   closedir(dir);
   return listing;
+}
+
+// Whether the owner of `prefix` has ended. Decided from its lock file now, not from a
+// directory listing (an owner may have renamed its lock since): ended when the lock can be
+// taken (its fd, still locked, goes to `held`) or when there is neither a lock nor a starting
+// one; alive when the lock is held, when the file cannot be checked, and while the owner is
+// still starting (only its ".new" file exists; one left by a crash during start-up is taken
+// once it is older than kStaleStartSeconds).
+bool owner_ended(const std::string& directory, const std::string& prefix, int& held) {
+  held = -1;
+  const std::string lock = directory + "/" + prefix + std::string(kLockSuffix);
+  int fd = open_file(lock, O_RDWR);
+  if (fd < 0 && errno == ENOENT) {
+    const std::string fresh = directory + "/" + prefix + std::string(kNewSuffix);
+    struct stat info{};
+    if (stat(fresh.c_str(), &info) != 0) {
+      return errno == ENOENT;
+    }
+    if (time(nullptr) - info.st_mtime < kStaleStartSeconds) {
+      return false;
+    }
+    fd = open_file(fresh, O_RDWR);
+  }
+  if (fd < 0) {
+    return false;  // Cannot tell: leave it alone.
+  }
+  // NOLINTNEXTLINE(*-signed-bitwise): the flock flags.
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    close(fd);
+    return false;
+  }
+  held = fd;
+  return true;
+}
+
+// Unlinks the segments of the ended owner `prefix` and its registry files, while its lock is
+// held (`held`, -1 when it has none). Returns how many segments it unlinked.
+std::size_t reap_owner(const std::string& directory, const Listing& listing,
+                       const std::string& prefix, int held) {
+  std::size_t reaped = 0;
+  for (const std::string& marker : listing.markers) {
+    if (prefix_of(marker) != prefix) {
+      continue;
+    }
+    std::string segment = "/";
+    segment += marker;
+    if (shm_unlink(segment.c_str()) == 0) {
+      ++reaped;
+    }
+    std::string path = directory;
+    path += "/";
+    path += marker;
+    path += kMarkerSuffix;
+    unlink(path.c_str());
+  }
+  if (held >= 0) {
+    unlink((directory + "/" + prefix + std::string(kLockSuffix)).c_str());
+    unlink((directory + "/" + prefix + std::string(kNewSuffix)).c_str());
+    close(held);
+  }
+  return reaped;
 }
 
 // Reaps the segments of ended owners in `directory` (only `only`'s when not empty), never
@@ -171,41 +244,15 @@ Listing list_directory(const std::string& directory) {
 std::size_t reap_directory(const std::string& directory, std::string_view only,
                            std::string_view mine) {
   const Listing listing = list_directory(directory);
-  std::set<std::string, std::less<>> alive;
-  std::vector<std::pair<std::string, int>> dead;
-  for (const auto& [prefix, file] : listing.locks) {
-    if ((!only.empty() && prefix != only) || prefix == mine) {
-      alive.insert(prefix);
-      continue;
-    }
-    const std::string path = directory + "/" + file;
-    const int fd = open_file(path, O_RDWR);
-    if (fd < 0) {
-      continue;
-    }
-    // NOLINTNEXTLINE(*-signed-bitwise): the flock flags.
-    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
-      dead.emplace_back(path, fd);  // Held until its segments are gone.
-    } else {
-      alive.insert(prefix);
-      close(fd);
-    }
-  }
   std::size_t reaped = 0;
-  for (const std::string& marker : listing.markers) {
-    const std::string_view prefix = prefix_of(marker);
-    if ((!only.empty() && prefix != only) || prefix == mine || alive.count(prefix) != 0) {
+  for (const std::string& prefix : listing.prefixes) {
+    if ((!only.empty() && prefix != only) || prefix == mine) {
       continue;
     }
-    // A marker without a live owner: its lock is free or gone.
-    if (shm_unlink(("/" + marker).c_str()) == 0) {
-      ++reaped;
+    int held = -1;
+    if (owner_ended(directory, prefix, held)) {
+      reaped += reap_owner(directory, listing, prefix, held);
     }
-    unlink((directory + "/" + marker + std::string(kMarkerSuffix)).c_str());
-  }
-  for (const auto& [path, fd] : dead) {
-    unlink(path.c_str());
-    close(fd);
   }
   return reaped;
 }
@@ -264,6 +311,39 @@ std::string marker_path(const std::string& directory, const std::string& name) {
   return directory + "/" + name.substr(1) + std::string(kMarkerSuffix);
 }
 
+bool is_digit(char c) noexcept {
+  return c >= '0' && c <= '9';
+}
+
+bool is_hex(char c) noexcept {
+  return is_digit(c) || (c >= 'a' && c <= 'f');
+}
+
+// Whether `name` is `lead`, decimal digits, then two runs of hex digits, the three runs
+// separated by `separator`.
+bool name_shape(std::string_view name, std::string_view lead, char separator) noexcept {
+  if (name.size() < lead.size() || !std::equal(lead.begin(), lead.end(), name.begin())) {
+    return false;
+  }
+  std::size_t at = lead.size();
+  for (int field = 0; field < 3; ++field) {
+    if (field > 0) {
+      if (at >= name.size() || name[at] != separator) {
+        return false;
+      }
+      at += 1;
+    }
+    const std::size_t start = at;
+    while (at < name.size() && (field == 0 ? is_digit(name[at]) : is_hex(name[at]))) {
+      at += 1;
+    }
+    if (at == start) {
+      return false;
+    }
+  }
+  return at == name.size();
+}
+
 }  // namespace
 
 // ---- SharedSegment ----
@@ -289,6 +369,7 @@ SharedSegment::~SharedSegment() {
   release();
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
 void SharedSegment::release() noexcept {
   if (data_ == nullptr) {
     return;
@@ -310,10 +391,10 @@ Result<SharedSegment> SharedSegment::create(std::size_t size) {
   {
     const std::scoped_lock lock(self.mutex);
     if (!self.ready) {
-      self.failure = set_up(self);
+      // Not cached when it fails: the next pool tries again (a busy directory, a race).
+      FE_RETURN_IF_ERROR(set_up(self));
       self.ready = true;
     }
-    FE_RETURN_IF_ERROR(self.failure);
     if (self.exiting) {
       return Status(StatusCode::Unavailable, "the process is exiting");
     }
@@ -409,7 +490,7 @@ Result<SharedMapping> SharedMapping::open(const std::string& name, std::size_t s
     return Status(StatusCode::Unavailable, "shared memory segment " + name + " is smaller than " +
                                                std::to_string(size) + " bytes");
   }
-  void* data = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+  const void* data = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
   const int error = errno;
   close(fd);
   if (data == MAP_FAILED) {
@@ -424,22 +505,7 @@ Result<SharedMapping> SharedMapping::open(const std::string& name, std::size_t s
 // ---- Names and reaping ----
 
 bool valid_segment_name(std::string_view name) noexcept {
-  // "/fe" <decimal pid> "_" <hex> "_" <hex>, at most kMaxNameLength bytes.
-  if (name.size() > kMaxNameLength || name.substr(0, 3) != "/fe") {
-    return false;
-  }
-  const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
-  const auto is_hex = [&](char c) { return is_digit(c) || (c >= 'a' && c <= 'f'); };
-  std::size_t i = 3;
-  const auto run = [&](auto accepts) {
-    const std::size_t start = i;
-    while (i < name.size() && accepts(name[i])) {
-      ++i;
-    }
-    return i > start;
-  };
-  return run(is_digit) && i < name.size() && name[i++] == '_' && run(is_hex) && i < name.size() &&
-         name[i++] == '_' && run(is_hex) && i == name.size();
+  return name.size() <= kMaxNameLength && name_shape(name, "/fe", '_');
 }
 
 bool segment_exists(const std::string& name) noexcept {
@@ -472,16 +538,13 @@ bool reap_owner_of(const std::string& name, std::int64_t timeout_ns) noexcept {
     return false;
   }
   const std::string directory = directory_path();
-  const std::string lock_path = directory + "/" + prefix + std::string(kLockSuffix);
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns);
   for (;;) {
-    const int fd = open_file(lock_path, O_RDWR);
-    // NOLINTNEXTLINE(*-signed-bitwise): the flock flags.
-    const bool ended = fd < 0 || flock(fd, LOCK_EX | LOCK_NB) == 0;
-    if (fd >= 0) {
-      close(fd);
-    }
-    if (ended) {
+    int held = -1;
+    if (owner_ended(directory, prefix, held)) {
+      if (held >= 0) {
+        close(held);
+      }
       reap_directory(directory, prefix, mine);
       return true;
     }

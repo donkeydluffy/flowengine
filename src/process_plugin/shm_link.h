@@ -22,9 +22,11 @@
 // the host gives it back with ShmRelease (count u32, then segment u32 and block u64 per
 // reference), which the host sends when the last local reference to the wrapped buffer goes.
 // So the buffer cannot be recycled, or taken over by a WritableLease, while the host may read
-// it. When the connection ends (the host exits, crashes or is killed) the engine drops every
-// pin of it at once. The host never writes the segments: they are mapped read-only, and a
-// wrapped buffer is never handed out as an exclusive lease (copy-on-write copies it).
+// it. When the connection ends (the host exits or crashes, or the engine gives up on it and
+// kills it) the engine drops every pin of it at once: a host being killed may then still read
+// recycled bytes for a moment, but whatever it sends is discarded. The host never writes the
+// segments: they are mapped read-only, and a wrapped buffer is never handed out as an exclusive
+// lease (copy-on-write copies it).
 //
 // A payload the host sends that lies in a segment it attached (a plugin forwarding its input)
 // goes back as a PayloadPlace::ReceiverSegment location: the engine finds the pinned buffer

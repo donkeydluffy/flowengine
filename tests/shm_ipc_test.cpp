@@ -50,8 +50,12 @@
 #ifndef _WIN32
 #include <cerrno>
 #include <csignal>
+#include <cstdio>
 
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/types.h>
+#include <unistd.h>
 #endif
 
 namespace pp = fe::process_plugin;
@@ -244,6 +248,39 @@ TEST_CASE("A SharedMemory pool keeps payloads in segments that end with the pool
 #ifndef _WIN32
   CHECK(registry_files(name.substr(1)).empty());
 #endif
+}
+
+TEST_CASE("Only segment names of the expected shape are opened") {
+#ifdef _WIN32
+  CHECK(platform::valid_segment_name("Local\\fe-123-ab12-1"));
+  CHECK_FALSE(platform::valid_segment_name("Local\\fe-123-ab12"));
+  CHECK_FALSE(platform::valid_segment_name("Global\\fe-123-ab12-1"));
+#else
+  CHECK(platform::valid_segment_name("/fe123_ab12_1"));
+  for (const char* bad : {"/fe123_ab12", "/fe_ab12_1", "/fe123_AB12_1", "/fe123_ab12_1_", "/etc",
+                          "fe123_ab12_1", "/fe12345678901234567890_abcdef01_1"}) {
+    CAPTURE(bad);
+    CHECK_FALSE(platform::valid_segment_name(bad));
+  }
+#endif
+}
+
+TEST_CASE("A failed block header allocation costs a SharedMemory pool no slot") {
+  fe_test::CountingAllocator allocator;
+  fe::BufferPoolOptions options;
+  options.memory_domain = fe::MemoryDomain::SharedMemory;
+  options.size_classes = {{4096, 2, 0}};
+  options.hooks.allocator = &allocator;
+  auto pool = fe::BufferPool::create(options);
+  REQUIRE(pool.ok());
+  allocator.set_fail(true);
+  CHECK(pool->acquire(4096).status().code() == fe::StatusCode::ResourceExhausted);
+  allocator.set_fail(false);
+  // Both slots are still there.
+  auto first = pool->acquire(4096);
+  auto second = pool->acquire(4096);
+  CHECK(first.ok());
+  CHECK(second.ok());
 }
 
 TEST_CASE("A SharedMemory pool's alignment is at most a page") {
@@ -513,6 +550,36 @@ TEST_CASE("The segments of a killed owner are removed by the next one") {
     CHECK_FALSE(platform::segment_exists(name));
   }
   CHECK(registry_files(prefix).empty());
+}
+
+TEST_CASE("An owner still starting is not reaped; one that crashed while starting is") {
+  // An owner between creating its lock file (".new") and locking it: a reaper must not take
+  // the file and unlink its segments.
+  const std::string directory = platform::segment_directory();
+  std::filesystem::create_directories(directory);
+  const std::string prefix = "fe999999999_c13";
+  const std::string name = "/" + prefix + "_1";
+  const std::string fresh = directory + "/" + prefix + ".new";
+  const std::string marker = directory + "/" + prefix + "_1.seg";
+  for (const std::string& path : {fresh, marker}) {
+    std::FILE* file = std::fopen(path.c_str(), "w");  // NOLINT(cppcoreguidelines-owning-memory)
+    REQUIRE(file != nullptr);
+    std::fclose(file);  // NOLINT(cppcoreguidelines-owning-memory)
+  }
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg, *-signed-bitwise): the shm_open API.
+  const int fd = shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+  REQUIRE(fd >= 0);
+  close(fd);
+  platform::reap_stale_segments();
+  CHECK(platform::segment_exists(name));
+  CHECK(std::filesystem::exists(marker));
+  // Its ".new" file is old: the owner crashed before it finished starting.
+  std::filesystem::last_write_time(
+      fresh, std::filesystem::file_time_type::clock::now() - std::chrono::hours(1));
+  platform::reap_stale_segments();
+  CHECK_FALSE(platform::segment_exists(name));
+  CHECK(registry_files(prefix).empty());
+  shm_unlink(name.c_str());
 }
 
 TEST_CASE("An owner that exits without destroying its pool leaves no segment behind") {
