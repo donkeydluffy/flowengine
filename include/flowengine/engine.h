@@ -48,6 +48,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -71,8 +72,9 @@ namespace fe {
 
 inline constexpr std::string_view kDefaultDomain = "default";
 
-// An execution domain of the deployment (FR-EXEC-001..003). CPU placement and QoS
-// (flowengine/cpu.h) are fixed for the engine's lifetime.
+// An execution domain of the deployment (FR-EXEC-001..003). Its worker count, CPU placement
+// and QoS (flowengine/cpu.h) change only through Engine::update_domain(); its name and
+// low_latency are fixed for the engine's lifetime.
 struct ExecutionDomainOptions {
   // Letters, digits, '_' and '-'.
   std::string name;
@@ -458,6 +460,11 @@ struct RunProgress {
   std::size_t debug_stops = 0;
   // The instance's Membership Epoch (InstanceOptions::membership_epoch).
   std::uint64_t membership_epoch = 0;
+  // Monotonic clock when the run first and last handed a packet to a graph output, in
+  // nanoseconds (0 = none yet): with CutoverReport::old_last_output_ns, the output gap of a
+  // revision cutover.
+  std::int64_t first_output_ns = 0;
+  std::int64_t last_output_ns = 0;
 };
 
 // Called with every packet reaching a graph output, from an engine worker (calls for one
@@ -746,6 +753,164 @@ class GraphInstance {
   std::shared_ptr<detail::InstanceCore> core_;
 };
 
+// ---- Revision cutover (FR-GRAPH-013) and Domain updates (FR-CPU-007) ----
+//
+// Engine::cutover() switches the run of a graph instance to another revision of its graph
+// (docs/cutover.md). Warm (the state carries over):
+//   Checkpoint   the old run drains at a checkpoint barrier: each source inserts the barrier
+//                after its last activation and emits nothing more; once the barrier reached
+//                every sink the old run pauses (no dispatch), and the checkpoint is written.
+//   Instantiate  the new revision is instantiated with InstanceOptions::restore_from =
+//                that checkpoint (preloaded: Configure..Warmup run while the old one waits).
+//   Start        the new run starts and is waited for until Running.
+//   StopOld      the old run stops (Immediate: what it still holds is in the checkpoint).
+// Everything before the barrier is processed by the old instance, everything after it by the
+// new one (sources resume from their checkpointed positions; Input Group buffers are
+// restored), so outputs do not repeat or go missing as far as the sources can reposition
+// (SourceRecovery) and the nodes' RecoveryCapability allow. The switch gap is the time from
+// the barrier's completion to the new run being Running. If any step fails, the new
+// instance is destroyed and the old run resumes as it was (ResumeOld): it continues after
+// the barrier, so nothing is lost.
+//
+// Before the checkpoint, check_cutover() compares the revisions as InstanceOptions::
+// restore_from would. An incompatible state is refused (FailedPrecondition listing the
+// issues) unless CutoverOptions::allow_stop_start downgrades to StopStart: the new revision
+// is instantiated fresh, the old run stops (CutoverOptions::stop_old), the new run starts;
+// state is not carried over and sources start over. If the new run fails to start, the old
+// instance restarts with CutoverOptions::run (RestartOld).
+//
+// A cutover holds the old run like a Warm config update: pause, resume, drain, Warm config
+// transactions and new runs are refused on it meanwhile, and so are Hot transactions
+// (they would not reach the checkpoint). A debug session open on it refuses the cutover.
+
+// Why a checkpoint of one revision cannot be restored into another.
+struct CutoverIssue {
+  // The node concerned (flat ID; empty = the graph).
+  std::string node;
+  std::string message;
+};
+
+// Whether a Warm cutover can carry a graph instance's state to another revision.
+struct CutoverCompatibility {
+  // No issue.
+  bool compatible = true;
+  std::vector<CutoverIssue> issues;
+  // Stateful nodes whose state is carried over, and those of them migrated to another state
+  // schema version on the way (StateMigrator).
+  std::vector<std::string> carried;
+  std::vector<std::string> migrated;
+};
+
+// Checks what a checkpoint of `from` needs from `to` (the rules of InstanceOptions::
+// restore_from): the same graph name; every node of `from` in `to` with the same type and
+// Input Groups of the same IDs; every stateful node of `to` in `from`; a state migration
+// path from each node's state schema version in `from` to its version in `to`. Node IDs
+// are the flat IDs of the expanded graphs ("<instance>__<node>" for subgraph nodes).
+CutoverCompatibility check_cutover(const GraphRevision& from, const GraphRevision& to);
+
+enum class CutoverMode : std::uint8_t {
+  // The state carries over through a checkpoint.
+  Warm = 0,
+  // The old run stops, the new instance starts with fresh state.
+  StopStart = 1,
+};
+
+std::string_view cutover_mode_name(CutoverMode mode) noexcept;
+
+enum class CutoverStep : std::uint8_t {
+  // check_cutover().
+  Check = 0,
+  // Warm: drain the old run at a checkpoint barrier, pause it, write the checkpoint.
+  Checkpoint = 1,
+  // The new revision (Warm: restored from the checkpoint).
+  Instantiate = 2,
+  // The new run, until Running.
+  Start = 3,
+  // The old run's stop (StopStart: before Start; Warm: after it).
+  StopOld = 4,
+  // After a failure: the old run continues (Warm).
+  ResumeOld = 5,
+  // After a failure once StopStart stopped the old run: it starts again with
+  // CutoverOptions::run.
+  RestartOld = 6,
+};
+
+std::string_view cutover_step_name(CutoverStep step) noexcept;
+
+struct CutoverStepRecord {
+  CutoverStep step = CutoverStep::Check;
+  Status status;
+  // Monotonic clock, nanoseconds.
+  std::int64_t started_ns = 0;
+  std::int64_t ended_ns = 0;
+};
+
+// Default bound on each step of a cutover and on a Domain update's drain.
+inline constexpr std::int64_t kDefaultCutoverTimeoutNs = 30'000'000'000;
+
+struct CutoverOptions {
+  // Options of the new instance. restore_from must be empty (a Warm cutover sets it);
+  // state_store null = the old instance's store; membership_epoch 0 = the old instance's
+  // (a membership change passes the new epoch, FR-GRAPH-009).
+  InstanceOptions instance;
+  // The new run: FiniteBatch or ContinuousStream. In a Warm cutover the packets of
+  // `run.inputs` that the old run's graph inputs emitted before the barrier are skipped, so
+  // the inputs the old run was started with can be passed again.
+  RunOptions run;
+  // Downgrade to StopStart when the state is incompatible (otherwise FailedPrecondition).
+  bool allow_stop_start = false;
+  // StopStart: how the old run ends.
+  StopRequest stop_old = StopRequest::graceful(5'000'000'000, StopMode::Immediate);
+  // Bound on each step that waits (checkpoint, start, stop), nanoseconds (> 0).
+  std::int64_t step_timeout_ns = kDefaultCutoverTimeoutNs;
+  // Name of the checkpoint barrier (empty = "fe.cutover").
+  std::string checkpoint_name;
+};
+
+struct CutoverReport {
+  CutoverMode mode = CutoverMode::Warm;
+  CutoverCompatibility compatibility;
+  // The steps that ran, in order.
+  std::vector<CutoverStepRecord> steps;
+  // Warm: the checkpoint the new instance was restored from.
+  std::optional<CheckpointInfo> checkpoint;
+  std::string graph;
+  std::uint64_t from_revision = 0;
+  std::uint64_t to_revision = 0;
+  // The new instance's Membership Epoch.
+  std::uint64_t membership_epoch = 0;
+  // Monotonic clock, nanoseconds: when the old run stopped producing (Warm: its checkpoint
+  // barrier completed; StopStart: its run ended), when the new run was Running, and the
+  // difference: the switch gap (0 when the cutover failed).
+  std::int64_t old_halted_ns = 0;
+  std::int64_t new_running_ns = 0;
+  std::int64_t gap_ns = 0;
+  // The old run's last graph output (0 = none): the new run's RunProgress::first_output_ns
+  // minus it is the output gap.
+  std::int64_t old_last_output_ns = 0;
+  // The old run's state when the cutover returned (Cancelled after a success).
+  RunState old_state = RunState::Idle;
+};
+
+struct CutoverResult {
+  // OK, or why the cutover failed; then `instance` is null and the old run continues
+  // (Warm) or was restarted (StopStart; see the RestartOld step).
+  Status status;
+  std::unique_ptr<GraphInstance> instance;
+  CutoverReport report;
+};
+
+struct DomainUpdateReport {
+  // The domain before and after the update (DomainMetrics::cpu holds the Requested,
+  // Resolved and Effective CPU Sets).
+  DomainMetrics before;
+  DomainMetrics after;
+  // Graph instances whose runs were held for the update, and how long dispatch was held
+  // (monotonic nanoseconds).
+  std::size_t instances = 0;
+  std::int64_t held_ns = 0;
+};
+
 // Owns execution domains and their persistent workers, and the Artifact Catalog.
 // Destroying the engine cancels its active Runs (their Cleanup phases are skipped) and the
 // active runs of its graph instances, waits until the Runs ended and the activations have
@@ -801,6 +966,31 @@ class Engine {
   // shutting down.
   Result<std::unique_ptr<EventSubscription>> subscribe();
   Result<std::unique_ptr<EventSubscription>> subscribe(SubscribeOptions options);
+
+  // Switches the active FiniteBatch or ContinuousStream run of `from` (an instance of this
+  // engine) to revision `to` of its graph (see "Revision cutover" above). Refused, with the
+  // old run untouched: InvalidArgument for an instance of another engine, a restore_from
+  // option, a SingleShot run mode or a bad timeout; FailedPrecondition when no such run is
+  // active, it is paused, stopping, held by a Warm update or another cutover, a debug
+  // session is open on `from`, or the state is incompatible and StopStart is not allowed.
+  // Must not be called from a node, output or progress callback.
+  CutoverResult cutover(GraphInstance& from, const GraphRevision& to, CutoverOptions options);
+
+  // Changes the worker count, CPU placement, failure policy and QoS of execution domain
+  // `options.name` (FR-CPU-007, PRD §23.3), on the Warm config update path: every graph
+  // instance with nodes on the domain is drained and paused (as for a Warm transaction),
+  // the domain's workers are stopped and started again with the new placement, the
+  // Effective CPU Set is queried, and the runs resume as they were. The default domain
+  // takes a worker count and QoS only (it cannot be Restricted). InvalidArgument for bad
+  // options (validate_execution_domain()) or a change of low_latency; NotFound for an
+  // unknown domain; the placement's error under CpuFailurePolicy::Fail (nothing changed);
+  // FailedPrecondition when an instance on the domain runs SingleShot, is stopping or is
+  // held by a Warm update or a cutover; DeadlineExceeded when the runs do not drain within
+  // `timeout_ns` (nothing changed). When the new workers fail to bind (Fail policy) the
+  // previous placement is restored and FailedPrecondition says so. Must not be called from
+  // an engine thread (a node, output or progress callback).
+  Result<DomainUpdateReport> update_domain(const ExecutionDomainOptions& options,
+                                           std::int64_t timeout_ns = kDefaultCutoverTimeoutNs);
 
   std::vector<DomainMetrics> domain_metrics() const;
   EngineCapabilities capabilities() const noexcept;

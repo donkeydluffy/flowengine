@@ -549,6 +549,50 @@ Result<JsonValue> deployments_stop(ControlPlane& plane, const Principal& caller,
   return done(plane.stop(caller, id, request));
 }
 
+Result<JsonValue> deployments_cutover(ControlPlane& plane, const Principal& caller, Args& args) {
+  CutoverRequest request;
+  request.deployment = args.u64("id", true);
+  request.revision = args.u64("revision", false, 0);
+  request.allow_stop_start = args.boolean("allowStopStart", false);
+  request.timeout_ns = args.i64("timeoutNs", kMaxCutoverTimeoutNs);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const CutoverReport report, plane.cutover(caller, request));
+  return detail::cutover_report_json(report);
+}
+
+// An execution domain in its deployment document form ("executionDomains" items).
+Result<ExecutionDomainOptions> domain_options(const JsonValue* domain) {
+  if (domain == nullptr || !domain->is_object()) {
+    return invalid_argument_error("domains.update: \"domain\" must be an object");
+  }
+  JsonValue document = JsonValue::object();
+  document.set("schemaVersion", JsonValue::integer(1));
+  document.set("kind", JsonValue::string("flowengine.deployment"));
+  JsonValue domains = JsonValue::array();
+  domains.push_back(*domain);
+  document.set("executionDomains", std::move(domains));
+  Result<text::DeploymentDocument> loaded = text::load_deployment(document);
+  if (!loaded.ok()) {
+    std::string message = loaded.status().message();
+    const std::string path = "$.executionDomains[0]";
+    for (std::size_t at = message.find(path); at != std::string::npos; at = message.find(path)) {
+      message.replace(at, path.size(), "domain");
+    }
+    return Status(loaded.status().code(), "domains.update: " + message);
+  }
+  return std::move(loaded->domains.front());
+}
+
+Result<JsonValue> domains_update(ControlPlane& plane, const Principal& caller, Args& args) {
+  Result<ExecutionDomainOptions> options = domain_options(args.member("domain"));
+  const std::int64_t timeout_ns = args.i64("timeoutNs", kMaxCutoverTimeoutNs);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_RETURN_IF_ERROR(options.status());
+  FE_ASSIGN_OR_RETURN(const DomainUpdateReport report,
+                      plane.update_domain(caller, *options, timeout_ns));
+  return detail::domain_update_json(report);
+}
+
 Result<ConfigTransaction> transaction(Args& args) {
   ConfigTransaction transaction;
   transaction.expected_epoch = args.u64("expectedEpoch", true);
@@ -1114,6 +1158,11 @@ const std::vector<Command>& command_table() {
       {{"deployments.operation", P::Operate, "invokes an Operation"}, deployments_operation},
       {{"deployments.watchOperation", P::Read, "waits for an Operation's result"},
        deployments_watch},
+      {{"deployments.cutover", P::Publish,
+        "switches the run to another revision of its graph (state carried over)"},
+       deployments_cutover},
+      {{"domains.update", P::Configure, "changes a domain's workers, CPU placement and QoS"},
+       domains_update},
       {{"runs.start", P::Operate, "starts a Run of a published Run Plan"}, runs_start},
       {{"runs.cancel", P::Operate, "cancels a Run"}, runs_cancel},
       {{"runs.stopPhase", P::Operate, "ends the current phase gracefully"}, runs_stop_phase},

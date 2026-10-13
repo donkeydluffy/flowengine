@@ -637,6 +637,8 @@ Status InstanceCore::begin_run_locked(RunMode mode,
   activation_timeouts_ = 0;
   source_packets_ = 0;
   sink_packets_ = 0;
+  first_output_ns_ = 0;
+  last_output_ns_ = 0;
   next_barrier_ = 0;
   barriers_.clear();
   exempt_edges_.clear();
@@ -1147,6 +1149,8 @@ RunProgress InstanceCore::progress_locked(std::int64_t now) const {
   progress.activations = activations_;
   progress.source_packets = source_packets_;
   progress.sink_packets = sink_packets_;
+  progress.first_output_ns = first_output_ns_;
+  progress.last_output_ns = last_output_ns_;
   progress.finished_nodes = finished_nodes_;
   progress.nodes = nodes_.size();
   progress.config_epoch = config_epoch_;

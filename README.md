@@ -16,6 +16,10 @@ Milestone A (this release) covers:
 - Run Plans (Prepare, Main, Finalize, Cleanup) with phase bindings, retries and rollback;
 - typed parameters with Hot/Warm/Cold updates, config transactions with a Config Epoch,
   operations, state stores and checkpoints;
+- revision cutover of a running graph instance (state carried over at a checkpoint barrier,
+  the old run kept on failure, an explicit stop/start downgrade for incompatible state) and
+  Warm updates of an execution domain's workers and CPU placement
+  ([docs/cutover.md](docs/cutover.md));
 - the optional `fe_text` module: JSON documents, static validation, compile report and
   semantic diff, and the `flowengine` CLI;
 - the optional `fe_plugins` module: dynamic library plugins through a versioned pure-C ABI

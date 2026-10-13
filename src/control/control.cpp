@@ -108,6 +108,14 @@ std::vector<std::string> operation_permissions(const Principal& caller,
 
 }  // namespace
 
+OutputCallback output_counter(Deployment& deployment) {
+  Deployment* counted = &deployment;
+  return [counted](std::string_view output, const PacketRef& /*packet*/) {
+    const std::scoped_lock lock(counted->mutex);
+    ++counted->outputs[std::string(output)];
+  };
+}
+
 // ---- LogRing / RecordingTap ----
 
 // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
@@ -295,13 +303,13 @@ DeploymentInfo ControlCore::describe(Deployment& deployment) {
   DeploymentInfo info;
   info.id = deployment.id;
   info.graph = deployment.graph;
-  info.graph_revision = deployment.graph_revision;
   info.profile = deployment.profile;
   info.run_config = deployment.run_config;
-  info.progress = deployment.instance->progress();
+  const std::shared_ptr<GraphInstance> instance = deployment.current();
+  info.progress = instance->progress();
   if (is_terminal(info.progress.state)) {
     // Collects the ended run's result once (wait() hands it over to one caller).
-    Result<RunResult> result = deployment.instance->wait(0);
+    Result<RunResult> result = instance->wait(0);
     if (result.ok()) {
       const std::scoped_lock lock(deployment.mutex);
       deployment.has_result = true;
@@ -310,10 +318,15 @@ DeploymentInfo ControlCore::describe(Deployment& deployment) {
     }
   }
   const std::scoped_lock lock(deployment.mutex);
+  info.graph_revision = deployment.graph_revision;
+  if (deployment.instance != instance) {
+    info.progress = deployment.instance->progress();  // cut over meanwhile: the new run
+  }
   // A result belongs to the run the progress shows (not to one a later start() replaced).
   info.has_result = deployment.has_result && deployment.result_run == info.progress.run_id;
   info.result = info.has_result ? deployment.result : Status();
   info.outputs = deployment.outputs;
+  info.last_cutover = deployment.last_cutover;
   return info;
 }
 
@@ -745,9 +758,10 @@ Result<DeploymentMetrics> ControlPlane::deployment_metrics(const Principal& call
                                                            std::uint64_t id) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "deployments.metrics"));
   FE_ASSIGN_OR_RETURN(const std::shared_ptr<Deployment> deployment, core_->find_deployment(id));
+  const std::shared_ptr<GraphInstance> instance = deployment->current();
   DeploymentMetrics metrics;
-  metrics.nodes = deployment->instance->node_metrics();
-  metrics.edges = deployment->instance->edge_metrics();
+  metrics.nodes = instance->node_metrics();
+  metrics.edges = instance->edge_metrics();
   return metrics;
 }
 
@@ -764,10 +778,7 @@ Status ControlPlane::start(const Principal& caller, std::uint64_t id, RunMode mo
   RunOptions options;
   options.mode = mode;
   options.inputs = deployment->inputs;
-  options.on_output = [deployment](std::string_view output, const PacketRef& /*packet*/) {
-    const std::scoped_lock lock(deployment->mutex);
-    ++deployment->outputs[std::string(output)];
-  };
+  options.on_output = detail::output_counter(*deployment);
   {
     // A run that ended uncollected is discarded by start().
     const std::scoped_lock lock(deployment->mutex);
@@ -776,7 +787,7 @@ Status ControlPlane::start(const Principal& caller, std::uint64_t id, RunMode mo
     deployment->result = {};
   }
   return core_->audit(caller, AuditClass::RunStart, kAction, detail::deployment_target(id),
-                      deployment->instance->start(std::move(options)), detail);
+                      deployment->current()->start(std::move(options)), detail);
 }
 
 namespace {
@@ -788,7 +799,7 @@ Status control_deployment(detail::ControlCore& core, const Principal& caller, st
                           std::string detail = {}) {
   FE_RETURN_IF_ERROR(core.authorize(caller, Permission::Operate, action));
   Result<std::shared_ptr<Deployment>> found = core.find_deployment(id);
-  const Status status = found.ok() ? control(*(*found)->instance) : found.status();
+  const Status status = found.ok() ? control(*(*found)->current()) : found.status();
   return core.audit(caller, audit_class, action, detail::deployment_target(id), status,
                     std::move(detail));
 }
@@ -824,7 +835,7 @@ Result<ConfigCommit> ControlPlane::commit_config(const Principal& caller, std::u
   transaction.caller = caller.name;
   std::string detail = detail::transaction_summary(transaction);
   Result<std::shared_ptr<Deployment>> found = core_->find_deployment(id);
-  Result<ConfigCommit> commit = found.ok() ? (*found)->instance->commit_config(transaction)
+  Result<ConfigCommit> commit = found.ok() ? (*found)->current()->commit_config(transaction)
                                            : Result<ConfigCommit>(found.status());
   if (commit.ok()) {
     detail += "; committed epoch " + std::to_string(commit->epoch);
@@ -840,7 +851,7 @@ Result<std::vector<ParamProvenance>> ControlPlane::config_provenance(const Princ
                                                                      const std::string& node) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "deployments.provenance"));
   FE_ASSIGN_OR_RETURN(const std::shared_ptr<Deployment> deployment, core_->find_deployment(id));
-  return deployment->instance->config_provenance(node);
+  return deployment->current()->config_provenance(node);
 }
 
 Result<OperationRecord> ControlPlane::invoke_operation(const Principal& caller, std::uint64_t id,
@@ -852,8 +863,9 @@ Result<OperationRecord> ControlPlane::invoke_operation(const Principal& caller, 
   Result<OperationRecord> record = found.status();
   if (found.ok()) {
     request.caller = caller.name;
-    request.permissions = detail::operation_permissions(caller, *(*found)->instance, request);
-    record = (*found)->instance->invoke_operation(request);
+    const std::shared_ptr<GraphInstance> instance = (*found)->current();
+    request.permissions = detail::operation_permissions(caller, *instance, request);
+    record = instance->invoke_operation(request);
   }
   if (record.ok()) {
     detail += " #" + std::to_string(record->id) + " (" + record->param_summary +
@@ -871,7 +883,7 @@ Result<OperationRecord> ControlPlane::watch_operation(const Principal& caller, s
                                                       std::int64_t timeout_ns) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "deployments.watchOperation"));
   FE_ASSIGN_OR_RETURN(const std::shared_ptr<Deployment> deployment, core_->find_deployment(id));
-  return deployment->instance->watch_operation(operation, timeout_ns);
+  return deployment->current()->watch_operation(operation, timeout_ns);
 }
 
 // ---- Runs ----

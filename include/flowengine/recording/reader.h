@@ -32,7 +32,7 @@ namespace fe::recording {
 
 // Format version this SDK writes; readers accept any minor version of this major version.
 inline constexpr std::uint16_t kFormatMajor = 1;
-inline constexpr std::uint16_t kFormatMinor = 3;
+inline constexpr std::uint16_t kFormatMinor = 4;
 
 struct RecordedPort {
   std::string id;

@@ -165,7 +165,7 @@ void InstanceCore::capture_finished_locked(std::size_t n) {
 }
 
 Result<std::shared_ptr<CheckpointBuild>> InstanceCore::begin_checkpoint_locked(
-    const std::string& name) {
+    const std::string& name, bool cutover) {
   if (store_ == nullptr) {
     return failed_precondition_error("graph '" + graph_.name() + "': no state store");
   }
@@ -194,6 +194,9 @@ Result<std::shared_ptr<CheckpointBuild>> InstanceCore::begin_checkpoint_locked(
     if (nodes_[n]->phase == NodePhase::Finished) {
       (void)capture_checkpoint_locked(n, build->barrier);
     }
+  }
+  if (cutover) {
+    cutover_barrier_ = build->barrier;
   }
   drain_locked();  // only now may the sources insert the barrier
   return build;
@@ -314,13 +317,21 @@ NodeCheckpoint InstanceCore::node_checkpoint(std::size_t n, const CheckpointBuil
   return checkpoint;
 }
 
-Result<CheckpointInfo> InstanceCore::checkpoint(const CheckpointRequest& request) {
-  const std::string name = request.name.empty() ? std::string("checkpoint") : request.name;
+namespace {
+
+Status check_checkpoint_name(const std::string& graph, const std::string& name) {
   if (!std::all_of(name.begin(), name.end(),
                    [](char c) { return is_identifier_char(c) || c == '.'; })) {
-    return invalid_argument_error("graph '" + graph_.name() + "': invalid checkpoint name '" +
-                                  name + "'");
+    return invalid_argument_error("graph '" + graph + "': invalid checkpoint name '" + name + "'");
   }
+  return {};
+}
+
+}  // namespace
+
+Result<CheckpointInfo> InstanceCore::checkpoint(const CheckpointRequest& request) {
+  const std::string name = request.name.empty() ? std::string("checkpoint") : request.name;
+  FE_RETURN_IF_ERROR(check_checkpoint_name(graph_.name(), name));
   // No config transaction commits during a checkpoint: the runtime layer saved and the
   // epochs the nodes are captured at belong to the same committed configuration.
   const std::scoped_lock txn_lock(txn_mutex_);
@@ -330,6 +341,108 @@ Result<CheckpointInfo> InstanceCore::checkpoint(const CheckpointRequest& request
   const Status settled = await_checkpoint(lock, *build, request.timeout_ns, barrier);
   const std::uint64_t run_id = run_id_;
   lock.unlock();
+  return commit_checkpoint(*build, barrier, settled, run_id);
+}
+
+// ---- Revision cutover ----
+
+Status InstanceCore::cutover_refusal() const {
+  const std::scoped_lock lock(mutex_);
+  Status error;
+  const std::string what = "graph '" + graph_.name() + "': cutover: ";
+  if (!control_api_ready_locked(error, "cutover")) {
+    return error;
+  }
+  if (reconfiguring_) {
+    return failed_precondition_error(what + "a Warm update or another cutover holds the run");
+  }
+  if (stopping_) {
+    return failed_precondition_error(what + "the run is stopping");
+  }
+  if (paused_) {
+    return failed_precondition_error(what + "the run is paused (resume it first)");
+  }
+  if (debug_ != nullptr) {
+    return failed_precondition_error(what + "a debug session is open (close it first)");
+  }
+  return {};
+}
+
+void InstanceCore::halt_for_cutover_locked() {
+  if (!busy_ || !run_active_ || cancelled() || stopping_) {
+    return;
+  }
+  paused_ = true;
+  draining_ = false;
+  set_state_locked(in_flight_ == 0 ? RunState::Paused : RunState::Pausing);
+  notify_controller_locked();
+}
+
+Result<CheckpointInfo> InstanceCore::cutover_checkpoint(const std::string& name,
+                                                        std::int64_t timeout_ns,
+                                                        std::int64_t& halted_ns) {
+  FE_RETURN_IF_ERROR(check_checkpoint_name(graph_.name(), name));
+  FE_RETURN_IF_ERROR(cutover_refusal());
+  const std::scoped_lock txn_lock(txn_mutex_);
+  std::unique_lock lock(mutex_);
+  if (reconfiguring_ || stopping_ || paused_ || debug_ != nullptr) {
+    lock.unlock();
+    return cutover_refusal();  // changed meanwhile
+  }
+  cutover_resume_ = draining_ ? WarmResume::Drained : WarmResume::Running;
+  reconfiguring_ = true;
+  cutover_active_ = true;
+  // Drain at the barrier: a source inserts it after its last activation and is not
+  // activated again, so the old run emits nothing the checkpoint does not cover.
+  draining_ = true;
+  if (state_ != RunState::Starting && state_ != RunState::Drained) {
+    set_state_locked(RunState::Draining);
+  }
+  mark_all_dirty_locked();
+  Result<std::shared_ptr<CheckpointBuild>> build = begin_checkpoint_locked(name, true);
+  if (!build.ok()) {
+    cutover_barrier_ = 0;
+    lock.unlock();
+    cutover_release(true);
+    return build.status();
+  }
+  notify_controller_locked();
+  BarrierInfo barrier;
+  Status settled = await_checkpoint(lock, **build, timeout_ns, barrier);
+  cutover_barrier_ = 0;
+  if (settled.ok() && (stopping_ || cancelled())) {
+    settled = failed_precondition_error("graph '" + graph_.name() +
+                                        "': cutover: the run was stopped meanwhile");
+  }
+  if (settled.ok()) {
+    halt_for_cutover_locked();  // if the barrier completed before it was registered
+    halted_ns = barrier.completed_ns;
+  }
+  const std::uint64_t run_id = run_id_;
+  lock.unlock();
+  Result<CheckpointInfo> info = commit_checkpoint(**build, barrier, settled, run_id);
+  if (!info.ok()) {
+    cutover_release(true);
+  }
+  return info;
+}
+
+void InstanceCore::cutover_release(bool resume) {
+  const std::scoped_lock lock(mutex_);
+  cutover_active_ = false;
+  if (resume) {
+    resume_after_warm_locked(cutover_resume_);
+  } else {
+    reconfiguring_ = false;
+    state_cv_.notify_all();
+  }
+}
+
+Result<CheckpointInfo> InstanceCore::commit_checkpoint(CheckpointBuild& build,
+                                                       const BarrierInfo& barrier,
+                                                       const Status& settled,
+                                                       std::uint64_t run_id) {
+  const std::string& name = build.name;
   const auto failed = [this, &name, run_id](const Status& error) {
     Event event;
     event.kind = EventKind::Checkpoint;
@@ -341,14 +454,14 @@ Result<CheckpointInfo> InstanceCore::checkpoint(const CheckpointRequest& request
     return error;
   };
   if (!settled.ok()) {
-    remove_records(*store_, *build, {});
+    remove_records(*store_, build, {});
     return failed(settled);
   }
   CheckpointInfo info;
   std::vector<std::string> written;
-  const Status status = write_checkpoint(*build, barrier, info, written);
+  const Status status = write_checkpoint(build, barrier, info, written);
   if (!status.ok()) {
-    remove_records(*store_, *build, written);
+    remove_records(*store_, build, written);
     return failed(Status(status.code(), "graph '" + graph_.name() + "': checkpoint '" + name +
                                             "' could not be written: " + status.message()));
   }
@@ -603,43 +716,75 @@ const ManifestNode* find_saved(const Manifest& manifest, const std::string& id) 
   return nullptr;
 }
 
+const NodeCheckpoint* find_saved_info(const std::vector<NodeCheckpoint>& saved,
+                                      const std::string& id) {
+  for (const NodeCheckpoint& node : saved) {
+    if (node.node == id) {
+      return &node;
+    }
+  }
+  return nullptr;
+}
+
 }  // namespace
+
+std::vector<RestoreIssue> restore_issues(std::string_view saved_graph,
+                                         const std::vector<NodeCheckpoint>& saved,
+                                         const GraphRevision& graph) {
+  std::vector<RestoreIssue> issues;
+  if (saved_graph != graph.name()) {
+    issues.push_back({{}, "the checkpoint belongs to graph '" + std::string(saved_graph) + "'"});
+  }
+  for (const NodeCheckpoint& node : saved) {
+    const GraphNode* found = graph.find_node(node.node);
+    if (found == nullptr || found->type_id != node.type_id) {
+      issues.push_back({node.node, "checkpoint node '" + node.node + "' (type '" + node.type_id +
+                                       "') is not in the graph" +
+                                       (found != nullptr ? " with that type" : "")});
+    }
+  }
+  for (const GraphNode& node : graph.nodes()) {
+    const NodeCheckpoint* found = find_saved_info(saved, node.id);
+    if (found == nullptr) {
+      if (snapshots_state(node.descriptor.state)) {
+        issues.push_back({node.id, "stateful node '" + node.id + "' is not in the checkpoint"});
+      }
+      continue;
+    }
+    if (found->type_id != node.type_id) {
+      continue;  // reported above
+    }
+    Result<std::vector<const StateMigrator*>> path = migration_path(
+        node.descriptor, found->state_schema_version, node.descriptor.state_schema_version);
+    if (!path.ok()) {
+      issues.push_back({node.id, "node '" + node.id + "': " + path.status().message()});
+    }
+  }
+  return issues;
+}
 
 Status InstanceCore::validate_restore(const Manifest& manifest,
                                       std::vector<std::vector<const StateMigrator*>>& paths) const {
-  const std::string where =
-      "graph '" + graph_.name() + "': restore of '" + options_.restore_from + "'";
-  if (manifest.info.graph != graph_.name()) {
-    return failed_precondition_error(where + ": the checkpoint belongs to graph '" +
-                                     manifest.info.graph + "'");
+  std::vector<NodeCheckpoint> saved;
+  saved.reserve(manifest.nodes.size());
+  for (const ManifestNode& node : manifest.nodes) {
+    saved.push_back(node.info);
   }
-  for (const ManifestNode& saved : manifest.nodes) {
-    const GraphNode* node = graph_.find_node(saved.info.node);
-    if (node == nullptr || node->type_id != saved.info.type_id) {
-      return failed_precondition_error(where + ": checkpoint node '" + saved.info.node +
-                                       "' (type '" + saved.info.type_id + "') is not in the graph" +
-                                       (node != nullptr ? " with that type" : ""));
-    }
+  const std::vector<RestoreIssue> issues = restore_issues(manifest.info.graph, saved, graph_);
+  if (!issues.empty()) {
+    return failed_precondition_error("graph '" + graph_.name() + "': restore of '" +
+                                     options_.restore_from + "': " + issues.front().message);
   }
   paths.assign(nodes_.size(), {});
   for (std::size_t n = 0; n < nodes_.size(); ++n) {
     const NodeRuntime& node = *nodes_[n];
-    const ManifestNode* saved =
+    const ManifestNode* found =
         node.role == NodeRole::User ? find_saved(manifest, node.id) : nullptr;
-    if (saved == nullptr) {
-      if (node.role == NodeRole::User && snapshots_state(node.descriptor.state)) {
-        return failed_precondition_error(where + ": stateful node '" + node.id +
-                                         "' is not in the checkpoint");
-      }
-      continue;
+    if (found != nullptr) {
+      FE_ASSIGN_OR_RETURN(paths[n],
+                          migration_path(node.descriptor, found->info.state_schema_version,
+                                         node.descriptor.state_schema_version));
     }
-    Result<std::vector<const StateMigrator*>> path = migration_path(
-        node.descriptor, saved->info.state_schema_version, node.descriptor.state_schema_version);
-    if (!path.ok()) {
-      return failed_precondition_error(where + ": node '" + node.id +
-                                       "': " + path.status().message());
-    }
-    paths[n] = std::move(path).value();
   }
   return {};
 }

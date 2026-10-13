@@ -63,6 +63,7 @@ fe_add_test(config_test)
 fe_add_test(config_stress_test)
 fe_add_test(operation_test)
 fe_add_internal_test(state_test)
+fe_add_test(cutover_test)
 fe_add_test(finalize_test)
 fe_add_test(finalize_stress_test)
 fe_add_internal_test(cpu_topology_test)
@@ -179,6 +180,15 @@ endif()
 # fe_control tests (Control API: permissions, audit, diagnostics, repository, run control).
 if(TARGET fe_control)
   fe_add_test(control_test fe_control)
+  # Revision cutover and Domain updates through the Control API (shadow runs and recordings
+  # need fe_recording).
+  if(TARGET fe_recording)
+    fe_add_test(cutover_control_test fe_control fe_recording)
+    target_compile_definitions(cutover_control_test PRIVATE FE_TEST_RECORDING=1)
+  else()
+    fe_add_test(cutover_control_test fe_control)
+  endif()
+  set_tests_properties(cutover_control_test PROPERTIES TIMEOUT 300)
   if(TARGET fe_recording)
     # Repro bundles (needs fe_recording besides the Control API).
     fe_add_test(repro_test fe_control fe_recording)

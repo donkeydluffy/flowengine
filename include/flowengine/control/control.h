@@ -12,8 +12,11 @@
 //   Deployments  a published graph revision instantiated on the engine (nodes created,
 //                configured, prepared, warmed up) with a deployment profile and a run
 //                config; runs start, pause, resume, drain and stop on it, runtime config
-//                transactions commit to it and Operations are invoked on it.
-//   Runs         executions of published Run Plans (Engine::start_run).
+//                transactions commit to it and Operations are invoked on it; a cutover
+//                switches its run to another revision of its graph (Engine::cutover()).
+//   Domains      the engine's execution domains: worker count, CPU placement and QoS
+//                updated on the Warm path (Engine::update_domain()).
+//   Runs       executions of published Run Plans (Engine::start_run).
 //   Recording    one recording at a time (with fe_recording), of the graph instances and
 //                Runs created while it is active (a tap is chosen per edge when an
 //                instance is created, so instances created before it are not recorded),
@@ -30,8 +33,10 @@
 // needs one Permission and a role grants a fixed set of them:
 //   read-only  read                          (documents, status, metrics, events)
 //   operate    read, operate                 (run control, Operations, Run Plan runs)
-//   configure  read, operate, configure      (+ runtime config transactions)
-//   publish    read, operate, configure, publish (+ drafts, publish, rollback, deploy)
+//   configure  read, operate, configure      (+ runtime config transactions, execution
+//                                            domain updates)
+//   publish    read, operate, configure, publish (+ drafts, publish, rollback, deploy,
+//                                            revision cutover)
 //   debug      read, debug                   (recording, version comparison, shadow runs,
 //                                            diagnostic bundle export, debug sessions,
 //                                            packet intervention, repro bundles)
@@ -43,14 +48,14 @@
 // whose descriptor requires "configure" needs a role holding that permission (admin holds
 // every tag).
 //
-// Audit (FR-SEC-007). Publish, rollback, run start and stop, config transactions,
-// Operations, debugging (recording, version comparison, shadow run start and stop, every
-// debug session call except debug.status), data export (diagnostic and repro bundles) and
-// permission changes (tokens) are recorded with the caller, its role, the target, the outcome and a
-// detail, whether they succeed or fail; calls refused for lack of permission and failed
-// authentications are recorded as Access. Records are appended to
-// ControlOptions::audit_log (JSON lines, flushed per record) and the last ones kept in
-// memory.
+// Audit (FR-SEC-007). Publish, rollback, deployments (created, cut over, removed), run
+// start and stop, config transactions and execution domain updates, Operations, debugging
+// (recording, version comparison, shadow run start and stop, every debug session call except
+// debug.status), data export (diagnostic and repro bundles) and permission changes (tokens) are
+// recorded with the caller, its role, the target, the outcome and a detail, whether they succeed or
+// fail; calls refused for lack of permission and failed authentications are recorded as Access.
+// Records are appended to ControlOptions::audit_log (JSON lines, flushed per record) and the last
+// ones kept in memory.
 //
 // Secrets (FR-SEC-004). Documents only hold SecretRefs. Values resolved through
 // EngineOptions::secret_resolver and token values are remembered so redact() can remove
@@ -129,13 +134,14 @@ struct Principal {
 
 // Audit event classes (FR-SEC-007).
 enum class AuditClass : std::uint8_t {
-  // Drafts saved, revisions published, deployments created and removed.
+  // Drafts saved, revisions published, deployments created, cut over and removed.
   Publish = 0,
   Rollback = 1,
   // Runs started or resumed (deployments and Run Plans).
   RunStart = 2,
   // Runs paused, drained, stopped or canceled.
   RunStop = 3,
+  // Runtime config transactions and execution domain updates.
   Config = 4,
   Operation = 5,
   // Recording started or stopped, versions compared, shadow runs started or stopped, debug
@@ -217,9 +223,30 @@ struct DeploymentInfo {
   // The last run's outcome, once it ended.
   bool has_result = false;
   Status result;
-  // Packets that reached each graph output in the current (or last) run.
+  // Packets that reached each graph output in the current (or last) run; a cutover keeps
+  // counting into them.
   std::map<std::string, std::uint64_t> outputs;
+  // The last revision cutover (cutover()), whether it succeeded or not; its from_revision and
+  // to_revision are repository revisions.
+  std::optional<CutoverReport> last_cutover;
 };
+
+// A revision cutover of a deployment (Engine::cutover(); docs/control-api.md "Revision
+// cutover"): its run switches to another published revision of its graph, instantiated with
+// the deployment's profile and run config (their current revisions, as deploy() does).
+struct CutoverRequest {
+  std::uint64_t deployment = 0;
+  // A published revision of the deployment's graph (0 = current).
+  std::uint64_t revision = 0;
+  // Downgrade to stop/start when the state cannot carry over (otherwise refused).
+  bool allow_stop_start = false;
+  // Bound on each step, 1..kMaxCutoverTimeoutNs nanoseconds.
+  std::int64_t timeout_ns = kDefaultCutoverTimeoutNs;
+};
+
+// Bound on a cutover's or a Domain update's steps: the call holds the caller's thread (a
+// service connection).
+inline constexpr std::int64_t kMaxCutoverTimeoutNs = kDefaultCutoverTimeoutNs;
 
 struct DeploymentMetrics {
   std::vector<NodeMetrics> nodes;
@@ -656,6 +683,22 @@ class ControlPlane {
   Result<OperationRecord> watch_operation(const Principal& caller, std::uint64_t id,
                                           std::uint64_t operation,
                                           std::int64_t timeout_ns = kWaitForever);
+  // Switches the deployment's active run to another revision of its graph (publish; audited
+  // as Publish) and returns the report (also kept as DeploymentInfo::last_cutover). The
+  // deployment's profile's remote peers are connected first. Engine::cutover()'s errors;
+  // NotFound for an unknown deployment or revision; InvalidArgument for a timeout outside
+  // 1..kMaxCutoverTimeoutNs; FailedPrecondition while a debug session is open on the
+  // deployment or another cutover runs. A shadow run of the deployment ends with the cutover
+  // (its last report says so).
+  Result<CutoverReport> cutover(const Principal& caller, const CutoverRequest& request);
+
+  // ---- Execution domains (configure; audited as Config) ----
+
+  // Engine::update_domain() (worker count, CPU placement, QoS of a domain on the Warm
+  // path); `timeout_ns` 1..kMaxCutoverTimeoutNs.
+  Result<DomainUpdateReport> update_domain(const Principal& caller,
+                                           const ExecutionDomainOptions& options,
+                                           std::int64_t timeout_ns = kMaxCutoverTimeoutNs);
 
   // ---- Run Plan runs (operate: start, cancel, stop_phase; read: the rest) ----
 
