@@ -368,8 +368,9 @@ Each shadow runs on an engine of its own created from the service's engine optio
 their execution domains (it never runs on the deployment's CPUs), with `workers` workers, its
 own in-memory state store and artifact directory; its logs go to the log history. One shadow
 per deployment (`409 FailedPrecondition` for a second) and at most 4 at once
-(`429 ResourceExhausted`). It ends with the deployment's run, at `shadow.stop`, or when the
-deployment is deleted.
+(`429 ResourceExhausted`). A deployment that has not run yet may be shadowed (its first run
+feeds the shadow); one whose run ended is refused (`409 FailedPrecondition`). The shadow ends
+with the deployment's run, at `shadow.stop`, or when the deployment is deleted.
 
 The report (`shadow.start`, `shadow.status`, `shadow.stop`) has `deployment`, `active`,
 `graph`, `revision`, `state` (`Running`, `Stopping`, `Finished`, `Failed`), `status` (null

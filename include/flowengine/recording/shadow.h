@@ -247,7 +247,9 @@ class ShadowRun {
   // creates the shadow engine and instance, checks every compared output against its
   // comparator (begin(): InvalidArgument for an output it refuses), starts the shadow run
   // (ContinuousStream) and attaches the tap. FailedPrecondition when another shadow (or
-  // runtime tap) is attached to `production`; InvalidArgument for bad options.
+  // runtime tap) is attached to `production`, or when its run already ended (an instance
+  // that never ran may be shadowed: its first run feeds the shadow); InvalidArgument for bad
+  // options.
   static Result<std::unique_ptr<ShadowRun>> start(GraphInstance& production,
                                                   const GraphRevision& graph,
                                                   ShadowOptions options = {});

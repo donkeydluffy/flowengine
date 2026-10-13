@@ -1158,6 +1158,49 @@ TEST_CASE("shadow.start runs a published revision beside a deployment; debug onl
         "graph scan@2; 0 injections; 1 comparators; pairing frame; revision 2");
 }
 
+TEST_CASE("a shadow covers one run of its deployment") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  auto plane = fe_test::make_control(fe_test::control_options(registry));
+  fe_test::publish_control_documents(*plane);
+  const std::uint64_t id =
+      id_of(call(*plane, kAdmin, "deployments.create", R"({"graph": "scan"})"));
+  const std::string target = R"({"id": )" + std::to_string(id) + "}";
+  const std::string deployment = R"({"deployment": )" + std::to_string(id) + "}";
+  const std::string request = R"({"deployment": )" + std::to_string(id) +
+                              R"(, "graph": {"graph": "scan"}, "queuePackets": 8})";
+  const fe::control::Principal debug = fe_test::as(Role::Debug);
+  call(*plane, kAdmin, "deployments.start", target);
+  wait_state(*plane, id, fe::RunState::Running);
+  call(*plane, kAdmin, "deployments.stop", target);
+  wait_state(*plane, id, fe::RunState::Completed);
+
+  // The deployment's run ended: nothing would ever feed the shadow.
+  const fe::Result<JsonValue> late =
+      fe::control::dispatch(*plane, debug, "shadow.start", parse(request));
+  if (late.status().code() == fe::StatusCode::Unimplemented) {
+    return;
+  }
+  CHECK(late.status().code() == fe::StatusCode::FailedPrecondition);
+  CHECK(fe::control::dispatch(*plane, kAdmin, "shadow.status", parse(deployment)).status().code() ==
+        fe::StatusCode::NotFound);
+
+  // A shadow of the next run ends with it.
+  call(*plane, kAdmin, "deployments.start", target);
+  wait_state(*plane, id, fe::RunState::Running);
+  CHECK(call(*plane, debug, "shadow.start", request).find("state")->as_string() == "Running");
+  call(*plane, kAdmin, "deployments.stop", target);
+  wait_state(*plane, id, fe::RunState::Completed);
+  bool finished = false;
+  for (int i = 0; i < 5000 && !finished; ++i) {
+    finished =
+        call(*plane, kAdmin, "shadow.status", deployment).find("state")->as_string() == "Finished";
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(finished);
+  CHECK(call(*plane, debug, "shadow.stop", deployment).find("state")->as_string() == "Finished");
+}
+
 TEST_CASE("The timeline of a recording is paged by cursor and filtered by kind") {
   fe::NodeRegistry registry;
   fe_test::register_control_types(registry);
