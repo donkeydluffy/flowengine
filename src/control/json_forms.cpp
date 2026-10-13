@@ -93,15 +93,59 @@ JsonValue cpu_metrics_json(const CpuMetrics& cpu) {
   return out;
 }
 
-bool credential_key(std::string_view key) {
-  std::string lower(key);
-  std::transform(lower.begin(), lower.end(), lower.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  if (lower == "secretref") {
-    return false;
+// The lowercase words of a key: split at '_', '-', '.', ' ' and camelCase boundaries
+// ("maxTokens" -> max, tokens; "APIKey" -> api, key).
+std::vector<std::string> key_words(std::string_view key) {
+  std::vector<std::string> words;
+  std::string word;
+  const auto flush = [&] {
+    if (!word.empty()) {
+      words.push_back(std::move(word));
+      word.clear();
+    }
+  };
+  for (std::size_t i = 0; i < key.size(); ++i) {
+    const auto c = static_cast<unsigned char>(key[i]);
+    if (c == '_' || c == '-' || c == '.' || c == ' ') {
+      flush();
+      continue;
+    }
+    if (std::isupper(c) != 0 && i > 0) {
+      const auto previous = static_cast<unsigned char>(key[i - 1]);
+      const bool next_lower =
+          i + 1 < key.size() && std::islower(static_cast<unsigned char>(key[i + 1])) != 0;
+      if (std::islower(previous) != 0 || std::isdigit(previous) != 0 ||
+          (std::isupper(previous) != 0 && next_lower)) {
+        flush();
+      }
+    }
+    word.push_back(static_cast<char>(std::tolower(c)));
   }
-  return lower.find("token") != std::string::npos || lower.find("password") != std::string::npos ||
-         lower.find("secret") != std::string::npos || lower == "apikey" || lower == "api_key";
+  flush();
+  return words;
+}
+
+bool ends_with(std::string_view text, std::string_view suffix) {
+  return text.size() >= suffix.size() && text.substr(text.size() - suffix.size()) == suffix;
+}
+
+// A key naming a credential: a word containing "password" or "secret", a last word ending in
+// "token" (token, access_token, authtoken; not max_tokens or tokenCount), or an API key
+// (apiKey, api_key, x-api-key).
+bool credential_key(std::string_view key) {
+  const std::vector<std::string> words = key_words(key);
+  if (words.empty() || (words.size() == 1 && words[0] == "secretref") ||
+      (words.size() == 2 && words[0] == "secret" && words[1] == "ref")) {
+    return false;  // a SecretRef member
+  }
+  for (std::size_t i = 0; i < words.size(); ++i) {
+    const std::string& word = words[i];
+    if (word.find("password") != std::string::npos || word.find("secret") != std::string::npos ||
+        ends_with(word, "apikey") || (word == "key" && i > 0 && words[i - 1] == "api")) {
+      return true;
+    }
+  }
+  return ends_with(words.back(), "token");
 }
 
 }  // namespace

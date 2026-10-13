@@ -919,3 +919,19 @@ TEST_CASE("a session opened after Run::cancel() never holds a phase") {
   CHECK(result->outcome == fe::RunOutcome::Canceled);
   CHECK((**opened).breakpoints().front().hits == 0);
 }
+
+TEST_CASE("a node stop is tainted as soon as wait_stop() can see it") {
+  // The instance opens the stop (waking wait_stop()) and then publishes the Stopped event;
+  // a client must never see the stop without the taint mark.
+  fe::detail::DebugCore core({}, nullptr, false, 0, "g", {"n"}, {});
+  fe::DebugStop stop;
+  stop.point = StopPoint::BeforeActivation;
+  stop.node = "n";
+  const std::uint64_t id = core.open_stop(stop, {}, 0, {});
+  REQUIRE(id != 0);
+  const fe::Result<fe::DebugStop> seen = core.wait_stop(0);
+  REQUIRE(seen.ok());
+  CHECK(seen->id == id);
+  CHECK(core.tainted());
+  core.close();
+}

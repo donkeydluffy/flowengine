@@ -825,6 +825,30 @@ TEST_CASE("Redaction replaces every value under a credential key but SecretRefs"
   CHECK(redacted.find("name")->as_string() == "plain");
 }
 
+TEST_CASE("Redaction keeps options that only mention tokens, masks credential keys") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  auto plane = fe_test::make_control(fe_test::control_options(registry));
+  const JsonValue redacted = fe::control::detail::redact_json(*plane, parse(R"({
+    "max_tokens": 256, "maxTokens": 512, "tokenCount": 3, "num-tokens": 4,
+    "access_token": "a", "refreshToken": 7, "authtoken": "b", "x-api-key": "c", "APIKey": 1,
+    "api_key": "d", "client_secret": "e", "secretKey": "f", "secret_name": "g",
+    "db_password": 9, "PASSWORD": "h", "Token": "i"
+  })"));
+  for (const char* key : {"max_tokens", "maxTokens", "tokenCount", "num-tokens"}) {
+    INFO(key);
+    REQUIRE(redacted.find(key) != nullptr);
+    CHECK(redacted.find(key)->is_number());
+  }
+  for (const char* key : {"access_token", "refreshToken", "authtoken", "x-api-key", "APIKey",
+                          "api_key", "client_secret", "secretKey", "secret_name", "db_password",
+                          "PASSWORD", "Token"}) {
+    INFO(key);
+    REQUIRE(redacted.find(key) != nullptr);
+    CHECK(redacted.find(key)->as_string() == "[REDACTED]");
+  }
+}
+
 #ifdef FE_TEST_CLI_SCRIPT
 TEST_CASE("The CLI control script calls every command") {
   std::ifstream in(FE_TEST_CLI_SCRIPT);

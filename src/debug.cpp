@@ -1321,6 +1321,9 @@ std::uint64_t DebugCore::open_stop(DebugStop stop, std::weak_ptr<InstanceCore> i
   const std::uint64_t id = next_stop_++;
   stop.id = id;
   stops_[id] = StopEntry{std::move(stop), std::move(instance), node, std::move(capture)};
+  // Tainted before wait_stop() can return the stop (the instance's note_tainted() comes
+  // after it published the Stopped event).
+  tainted_ = true;
   cv_.notify_all();
   return id;
 }
