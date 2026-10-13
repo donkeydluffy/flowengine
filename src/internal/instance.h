@@ -401,6 +401,7 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
 
   // Configuration (instance_config.cpp).
   std::uint64_t config_epoch() const;
+  std::uint64_t membership_epoch() const noexcept { return membership_epoch_; }
   Result<ConfigCommit> commit_config(const ConfigTransaction& transaction);
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): epoch, then timeout.
   Status wait_config(std::uint64_t epoch, std::int64_t timeout_ns);
@@ -510,7 +511,9 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): state, port, packet forms.
   Status emit_checked_locked(ActivationState& state, std::size_t port, const PacketRef& shared,
                              Packet* owned);
-  // Stamps the emitting activation's epoch on a data packet whose epoch is unset.
+  // Stamps the emitting activation's Config Epoch and the instance's Membership Epoch on a
+  // data packet whose epochs are unset (a graph input's packets always).
+  void stamp_owned_locked(const ActivationState& state, Packet& packet);
   PacketRef stamp_locked(const ActivationState& state, const PacketRef& packet);
   std::uint64_t emit_epoch_locked(const ActivationState& state) const;
   // Validates, prepares and commits a transaction (commit_config() without its event).
@@ -578,6 +581,9 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
                           std::vector<std::vector<const StateMigrator*>>& paths) const;
   Status load_node_restore(NodeRuntime& node, const ManifestNode& saved,
                            const std::vector<const StateMigrator*>& path);
+  // A restored group's data packets without a Membership Epoch (format-1 checkpoints) take
+  // the instance's.
+  void adopt_membership(GroupSnapshot& group, EpochRule rule) const;
   void join_operations() noexcept;
   void reap_operations_locked();
   // The node index of an invocable operation: NotFound, PermissionDenied otherwise.
@@ -925,6 +931,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // `txn_mutex_` (taken before the instance lock).
   std::mutex txn_mutex_;
   std::uint64_t config_epoch_ = 1;
+  // InstanceOptions::membership_epoch as resolved by create(); constant afterwards.
+  std::uint64_t membership_epoch_ = 1;
   // A Warm transaction owns the instance: no run may start; while nodes apply it, a run
   // that ends waits before stopping its nodes.
   bool reconfiguring_ = false;

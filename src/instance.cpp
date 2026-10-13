@@ -143,6 +143,12 @@ Result<std::shared_ptr<InstanceCore>> InstanceCore::create(const GraphRevision& 
   // A restore is validated before anything is reserved or created.
   std::unique_ptr<Manifest> manifest;
   FE_RETURN_IF_ERROR(core->read_restore_manifest(manifest));
+  // Before the taps are set up: they report it.
+  if (core->options_.membership_epoch != 0) {
+    core->membership_epoch_ = core->options_.membership_epoch;
+  } else if (manifest != nullptr) {
+    core->membership_epoch_ = std::max<std::uint64_t>(1, manifest->info.membership_epoch);
+  }
   FE_RETURN_IF_ERROR(core->reserve_matcher_budget());
   FE_RETURN_IF_ERROR(core->build_nodes(data));
   FE_RETURN_IF_ERROR(core->setup_config(manifest.get()));
@@ -235,6 +241,7 @@ TapPoint InstanceCore::tap_point(std::size_t e) const {
   const NodeRuntime& to = *nodes_[edge_consumer_[e]];
   TapPoint point;
   point.graph = &graph_;
+  point.membership_epoch = membership_epoch_;
   if (services_ != nullptr) {
     point.plan_run_id = services_->run_id();
     point.phase = services_->phase();
@@ -1135,10 +1142,8 @@ Status InstanceCore::emit_checked_locked(ActivationState& state, std::size_t por
   }
   PacketRef packet;
   if (owned != nullptr) {
-    // Packets entering through a graph input belong to this instance's configuration.
-    if (kind == ControlKind::None &&
-        (owned->header().config_epoch == 0 || node.role == NodeRole::GraphInput)) {
-      owned->header().config_epoch = emit_epoch_locked(state);
+    if (kind == ControlKind::None) {
+      stamp_owned_locked(state, *owned);
     }
     packet = std::make_shared<const Packet>(std::move(*owned));
   } else {

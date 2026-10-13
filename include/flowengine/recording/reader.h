@@ -32,7 +32,7 @@ namespace fe::recording {
 
 // Format version this SDK writes; readers accept any minor version of this major version.
 inline constexpr std::uint16_t kFormatMajor = 1;
-inline constexpr std::uint16_t kFormatMinor = 2;
+inline constexpr std::uint16_t kFormatMinor = 3;
 
 struct RecordedPort {
   std::string id;
@@ -99,6 +99,18 @@ struct RecordedChannel {
   std::string to_port;
 };
 
+// The Membership Epoch of a graph instance whose edges were offered to the recorder (format
+// 1.3; FR-REC-006): one per graph revision, Run, phase and epoch.
+struct RecordedMembership {
+  std::string graph;
+  std::uint64_t graph_revision = 0;
+  std::uint64_t plan_run_id = 0;
+  std::optional<PhaseKind> phase;
+  std::uint64_t membership_epoch = 0;
+  // Record time (recorder clock) when the recorder first saw the instance.
+  std::int64_t time_ns = 0;
+};
+
 // Steady clock and system clock (since the epoch) read together, nanoseconds: maps record
 // times (recorder clock, by default the steady clock) to wall time (FR-REC-006).
 struct ClockSync {
@@ -160,6 +172,9 @@ struct RecordingInfo {
   std::uint64_t last_sequence = 0;
   std::int64_t min_time_ns = 0;
   std::int64_t max_time_ns = 0;
+  // Membership Epochs of the graph instances recorded (format 1.3; empty in older
+  // recordings, whose packet headers still carry the epoch they were stamped with).
+  std::vector<RecordedMembership> memberships;
 
   // The metadata value of `key`, or empty.
   std::string metadata_value(std::string_view key) const;

@@ -682,6 +682,9 @@ JsonValue entry_json(const ControlPlane& plane, const recording::RecordingEntry&
       artifact.set("producer", JsonValue::string(info.producer_node));
       artifact.set("size", JsonValue::unsigned_integer(info.size));
       artifact.set("configEpoch", JsonValue::unsigned_integer(info.config_epoch));
+      if (info.freeze.has_value()) {
+        artifact.set("membershipEpoch", JsonValue::unsigned_integer(info.freeze->membership_epoch));
+      }
       out.set("artifact", std::move(artifact));
       break;
     }
@@ -794,6 +797,20 @@ JsonValue header_json(const ControlPlane& plane, const std::string& name,
     plans.push_back(std::move(item));
   }
   out.set("plans", std::move(plans));
+  JsonValue memberships = JsonValue::array();
+  for (const recording::RecordedMembership& membership : info.memberships) {
+    JsonValue item = JsonValue::object();
+    item.set("graph", JsonValue::string(membership.graph));
+    item.set("revision", JsonValue::unsigned_integer(membership.graph_revision));
+    item.set("planRunId", JsonValue::unsigned_integer(membership.plan_run_id));
+    item.set("phase", membership.phase.has_value()
+                          ? detail::string_json(phase_kind_name(*membership.phase))
+                          : JsonValue::null());
+    item.set("membershipEpoch", JsonValue::unsigned_integer(membership.membership_epoch));
+    item.set("timeNs", JsonValue::integer(membership.time_ns));
+    memberships.push_back(std::move(item));
+  }
+  out.set("memberships", std::move(memberships));
   JsonValue channels = JsonValue::array();
   for (const recording::RecordedChannel& channel : info.channels) {
     channels.push_back(channel_json(channel));

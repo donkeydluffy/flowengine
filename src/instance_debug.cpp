@@ -320,6 +320,9 @@ Result<PacketRef> InstanceCore::debug_inject_locked(std::size_t e, Packet& packe
   if (packet.header().config_epoch == 0 && producer.config != nullptr) {
     packet.header().config_epoch = producer.config->epoch;
   }
+  if (packet.header().membership_epoch == 0) {
+    packet.header().membership_epoch = membership_epoch_;
+  }
   PacketRef shared = std::make_shared<const Packet>(std::move(packet));
   FE_RETURN_IF_ERROR(edges_[e]->debug_insert(edges_[e]->size(), shared, now));
   tap_locked(e, shared);

@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "kind": "flowengine.subgraph",
+  "name": "counter_chain",
+  "version": 1,
+  "nodes": [
+    {"id": "source", "type": "fe.ref.counter_source"},
+    {"id": "pass", "type": "fe.ref.passthrough"}
+  ],
+  "edges": [{"from": "source.out", "to": "pass.in"}],
+  "outputs": [{"name": "out", "from": "pass.out"}],
+  "params": [{"name": "count", "targets": ["source.count"], "default": 3}]
+}

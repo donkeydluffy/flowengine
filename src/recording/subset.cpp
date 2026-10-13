@@ -79,14 +79,23 @@ detail::StringPairs subset_metadata(const RecordingInfo& info,
   return metadata;
 }
 
-Status write_headers(SegmentWriter& writer, const RecordingInfo& info,
-                     const std::vector<RecordingEntry>& entries) {
+// The source's graph, plan and membership records.
+Status write_descriptions(SegmentWriter& writer, const RecordingInfo& info) {
   for (const RecordedGraph& graph : info.graphs) {
     FE_RETURN_IF_ERROR(writer.add_graph(graph));
   }
   for (const RecordedPlan& plan : info.plans) {
     FE_RETURN_IF_ERROR(writer.add_plan(plan));
   }
+  for (const RecordedMembership& membership : info.memberships) {
+    FE_RETURN_IF_ERROR(writer.add_membership(membership));
+  }
+  return {};
+}
+
+Status write_headers(SegmentWriter& writer, const RecordingInfo& info,
+                     const std::vector<RecordingEntry>& entries) {
+  FE_RETURN_IF_ERROR(write_descriptions(writer, info));
   std::set<std::uint32_t> channels;
   for (const RecordingEntry& entry : entries) {
     if (entry.kind == EntryKind::Packet) {

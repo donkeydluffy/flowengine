@@ -1132,7 +1132,8 @@ void RunCore::report_freeze(PhaseKind kind, std::uint32_t attempt, const PhaseSe
   const FreezePoint& point = freeze.point;
   std::string where = "barrier " + std::to_string(point.barrier_id) + " of graph " + point.graph +
                       "@" + std::to_string(point.graph_revision) + ", config epoch " +
-                      std::to_string(point.config_epoch) + "; participants:";
+                      std::to_string(point.config_epoch) + ", membership epoch " +
+                      std::to_string(point.membership_epoch) + "; participants:";
   for (const std::string& participant : point.participants) {
     where += " " + participant;
   }

@@ -214,6 +214,8 @@ void put_artifact(ByteWriter& out, const ArtifactInfo& artifact) {
     for (const std::string& participant : freeze.participants) {
       out.put_text(participant);
     }
+    // Format 1.3: a trailing field, which older readers skip.
+    out.put(freeze.membership_epoch);
   }
 }
 
@@ -245,6 +247,10 @@ bool get_artifact(ByteReader& in, ArtifactInfo& artifact) {
         return false;
       }
       freeze.participants.push_back(std::move(participant));
+    }
+    // Absent before format 1.3.
+    if (!in.at_end() && !in.get(freeze.membership_epoch)) {
+      return false;
     }
     artifact.freeze = std::move(freeze);
   }
@@ -411,6 +417,23 @@ bool decode_channel(ByteReader& in, RecordedChannel& channel) {
   channel.point_kind = static_cast<PointKind>(kind);
   channel.level = static_cast<RecordLevel>(level);
   return true;
+}
+
+std::vector<std::uint8_t> encode_membership(const RecordedMembership& membership) {
+  ByteWriter out;
+  out.put_text(membership.graph);
+  out.put(membership.graph_revision);
+  out.put(membership.plan_run_id);
+  put_phase(out, membership.phase);
+  out.put(membership.membership_epoch);
+  out.put(membership.time_ns);
+  return finish(out);
+}
+
+bool decode_membership(ByteReader& in, RecordedMembership& membership) {
+  return in.get_text(membership.graph) && in.get(membership.graph_revision) &&
+         in.get(membership.plan_run_id) && get_phase(in, membership.phase) &&
+         in.get(membership.membership_epoch) && in.get(membership.time_ns);
 }
 
 std::vector<std::uint8_t> encode_clock(const ClockSync& clock) {

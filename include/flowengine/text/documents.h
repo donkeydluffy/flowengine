@@ -1,12 +1,13 @@
-// Versioned JSON documents for graphs, Run Plans, deployment profiles and run configs
-// (FR-GRAPH-011, FR-PROTO-002; optional module fe_text). The C++ Builder API stays the
+// Versioned JSON documents for graphs, subgraphs, Run Plans, deployment profiles and run
+// configs (FR-GRAPH-011, FR-PROTO-002; optional module fe_text). The C++ Builder API stays the
 // authoritative interface (FR-PROTO-001): loading a document drives GraphBuilder /
 // RunPlanBuilder, so a document is valid exactly when the builders accept it.
 //
 // Every document is a JSON object with "schemaVersion" (this release reads and writes 1;
-// any other value is rejected) and "kind" (kGraphKind, kRunPlanKind, kDeploymentKind or
-// kRunConfigKind). Unknown fields are rejected, with the JSON path of the offending member
-// ("$.nodes[2].tpye: unknown field"), so a typo never silently falls back to a default.
+// any other value is rejected) and "kind" (kGraphKind, kRunPlanKind, kDeploymentKind,
+// kRunConfigKind or kSubgraphKind). Unknown fields are rejected, with the JSON path of the
+// offending member ("$.nodes[2].tpye: unknown field"), so a typo never silently falls back
+// to a default.
 // Names of enumerations are the C++ enumerator names ("DropOldest", "NearestTimestamp").
 // Field names are the C++ member names in lowerCamelCase; omitted fields keep the C++
 // defaults, and savers omit fields equal to them, so saved documents are canonical:
@@ -81,6 +82,47 @@
 //   "flags": ["Watermark"]}, "metadata": {"key": <bool|int|double|string>}}. Payloads
 //   cannot be written in text (saving a packet with payloads fails).
 //
+// Subgraph document (FR-GRAPH-007): { ..., "kind": "flowengine.subgraph", "name": "camera",
+//   "version": 2,
+//   "nodes": [...], "edges": [...],                               as in a graph document
+//   "inputs":  [ {"name": "trigger", "to": "capture.in"} ],        external input ports
+//   "outputs": [ {"name": "frames", "from": "decode.out"} ],       external output ports
+//   "params": [ {"name": "exposure", "targets": ["capture.exposureUs"], "default": 100,
+//                "required": false} ],
+//   "operations": [ {"name": "reset", "node": "capture", "operation": "reset"} ],
+//   "resources": {"domains": [ {"name": "io", "minWorkers": 1} ],
+//                 "matcherBudget": {"maxPackets": 0, "maxBytes": 0}} }
+//   "version" (>= 1) is required where a graph defines the subgraph inline; in the Control API
+//   repository the revision number is the version and a draft must not set it. External
+//   ports take no "options" (edges to them have their own). A parameter's value becomes the
+//   Graph-layer "config" value of every target; a required parameter has no default. Every
+//   execution domain a node names must be listed in "resources.domains" (the default domain
+//   need not be); "minWorkers" is checked against a deployment profile's domains. A subgraph
+//   holds no instances of other subgraphs in this release.
+//
+// Instances and device templates (FR-GRAPH-008), in a graph document:
+//   "subgraphs": [ <subgraph document with "version"> ],   (optional: inline definitions)
+//   "instances": [ {"id": "cam", "subgraph": "camera", "version": 2, "params": {...}},
+//                  {"id": "cams", "subgraph": "camera", "version": 2, "params": {...},
+//                   "items": [ {"key": "dev0", "params": {"exposure": 50}}, ... ]} ]
+//   An instance without "items" adds the subgraph's nodes once, with IDs "<id>__<node>"; a
+//   template (with "items", possibly empty: a device or channel list) adds them once per item,
+//   with IDs "<id>__<key>__<node>", so adding an item never renames another item's nodes.
+//   Instance IDs and item keys use letters, digits, '_' and '-', never "__", and instance IDs
+//   differ from node IDs. Edges and graph inputs/outputs name external ports as
+//   "cam.trigger" or "cams[dev0].frames"; one end of an edge may name "cams[*].frames", which
+//   adds one edge per item. Item parameters override the instance's, which override the
+//   subgraph's defaults. Subgraphs come from "subgraphs", else LoadOptions::resolve_subgraph
+//   (the Control API resolves published subgraph revisions). Instances are expanded when the
+//   graph is loaded or validated: the GraphRevision holds the flat graph, and deployment and
+//   run config parameters, Operations, checkpoints and recordings name its flat node IDs.
+//   Saving it writes the document with its instances, in canonical form, with every subgraph
+//   it uses inlined (so a published revision never changes under it); expand_graph() returns
+//   the flat graph. Errors in an expanded element carry the path of the instance or item and
+//   the subgraph element ("$.instances[1].items[0] -> camera@2:$.nodes[0].config").
+//   "subgraphs" and "instances" were added without a schemaVersion change: documents without
+//   them read as before.
+//
 // Not representable (saving fails with InvalidArgument naming the path): coalesce
 // functions of Coalesce edges (EdgeOptions::coalesce; a Coalesce edge loaded from text
 // replaces the newest packet), payloads of default or input packets, non-finite numbers
@@ -112,12 +154,14 @@ inline constexpr std::string_view kGraphKind = "flowengine.graph";
 inline constexpr std::string_view kRunPlanKind = "flowengine.runplan";
 inline constexpr std::string_view kDeploymentKind = "flowengine.deployment";
 inline constexpr std::string_view kRunConfigKind = "flowengine.runconfig";
+inline constexpr std::string_view kSubgraphKind = "flowengine.subgraph";
 
 enum class DocumentKind : std::uint8_t {
   Graph = 0,
   RunPlan = 1,
   Deployment = 2,
   RunConfig = 3,
+  Subgraph = 4,
 };
 
 std::string_view document_kind_name(DocumentKind kind) noexcept;
@@ -129,6 +173,10 @@ Result<DocumentKind> document_kind(const JsonValue& document);
 
 // Reads the document a Run Plan references with {"file": path}; NotFound when absent.
 using FileReader = std::function<Result<std::string>(std::string_view path)>;
+// Returns the text of version `version` of subgraph `name` (a subgraph document); NotFound
+// when there is none.
+using SubgraphResolver =
+    std::function<Result<std::string>(std::string_view name, std::uint64_t version)>;
 
 struct LoadOptions {
   // Node types of graphs; nullptr = NodeRegistry::global().
@@ -136,6 +184,9 @@ struct LoadOptions {
   // Resolves {"file": ...} graph references of Run Plans; empty = such references fail.
   FileReader read_file;
   JsonParseOptions json;
+  // Resolves the subgraphs graph instances use that the graph does not define inline;
+  // empty = such instances fail (NotFound).
+  SubgraphResolver resolve_subgraph;
 };
 
 // A remote host whose node types a deployment uses (RemoteNodeLoader::connect() and the
@@ -180,7 +231,47 @@ Result<RunConfigDocument> load_run_config(std::string_view json,
                                           const JsonParseOptions& options = {});
 Result<RunConfigDocument> load_run_config(const JsonValue& document);
 
+// Checks a subgraph document (it builds as a graph whose inputs and outputs are its external
+// ports; parameter targets, Operations and domains name its nodes; with a registry, targets
+// are declared parameters and Operations declared Operations) and returns its canonical
+// text. InvalidArgument / NotFound with the JSON path otherwise.
+Result<std::string> canonical_subgraph(std::string_view json, const LoadOptions& options = {});
+
+// One instance (or template item) of a graph and what it expanded to.
+struct InstanceExpansion {
+  // "<instance>" or "<template>[<item>]".
+  std::string id;
+  std::string instance;
+  // The item key (empty for a plain instance).
+  std::string item;
+  std::string subgraph;
+  std::uint64_t version = 0;
+  // Effective parameter values (item over instance over the subgraph's default).
+  std::map<std::string, ParamValue, std::less<>> params;
+  // Flat node IDs, and the edges ("<from>-><to>") it contributed.
+  std::vector<std::string> nodes;
+  std::vector<std::string> edges;
+  // Its Operations: name -> "<flat node>.<operation>".
+  std::map<std::string, std::string, std::less<>> operations;
+  // Its resource requirements: execution domain -> minimum workers.
+  std::map<std::string, std::uint32_t, std::less<>> domains;
+  // JSON path of the instance or item.
+  std::string path;
+};
+
+struct GraphExpansion {
+  // The flat graph document (no "instances"), as the engine runs it.
+  JsonValue document;
+  std::vector<InstanceExpansion> instances;
+};
+
+// Expands the instances of a graph document into the flat graph (see "Subgraphs and device
+// templates" above), without building it; load_graph() errors otherwise.
+Result<GraphExpansion> expand_graph(std::string_view json, const LoadOptions& options = {});
+
 // Savers return the canonical document (see above).
+// graph_to_json() of a graph loaded from a document with instances returns that document in
+// canonical form (instances kept, every subgraph it uses inlined), not the flat graph.
 Result<JsonValue> graph_to_json(const GraphRevision& graph);
 Result<JsonValue> run_plan_to_json(const RunPlan& plan);
 Result<JsonValue> deployment_to_json(const DeploymentDocument& deployment);

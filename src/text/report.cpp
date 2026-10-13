@@ -411,6 +411,28 @@ void format_remote_bandwidth(const GraphReport& g, std::string& out) {
   }
 }
 
+// Expansion provenance: one line per instance or template item.
+void format_instances(const GraphReport& g, std::string& out) {
+  if (g.instances.empty()) {
+    return;
+  }
+  out += "  subgraph instances:\n";
+  for (const InstanceExpansion& instance : g.instances) {
+    out += "    " + printable(instance.id) + ": " + printable(instance.subgraph) + "@" +
+           std::to_string(instance.version) + " from " + printable(instance.path) + "; nodes";
+    for (const std::string& node : instance.nodes) {
+      out += " " + printable(node);
+    }
+    for (const auto& [name, target] : instance.operations) {
+      out += "; operation " + printable(name) + " = " + printable(target);
+    }
+    for (const auto& [name, workers] : instance.domains) {
+      out += "; domain " + printable(name) + " >= " + std::to_string(workers) + " workers";
+    }
+    out += "\n";
+  }
+}
+
 // Names and messages come from documents: printable() keeps them on one line.
 void format_graph(const GraphReport& g, std::string& out) {
   out += "graph '" + printable(g.graph) + "'";
@@ -463,6 +485,7 @@ void format_graph(const GraphReport& g, std::string& out) {
            std::string(update_mode_name(p.mode)) + ", " +
            std::string(param_category_name(p.category)) + ")\n";
   }
+  format_instances(g, out);
 }
 
 JsonValue str(std::string text) {
@@ -473,6 +496,38 @@ JsonValue str(std::string_view text) {
 }
 JsonValue num(std::size_t value) {
   return JsonValue::unsigned_integer(value);
+}
+
+// Expansion provenance of one instance or template item.
+JsonValue instance_json(const InstanceExpansion& instance) {
+  JsonValue out = JsonValue::object();
+  out.set("id", str(instance.id));
+  out.set("instance", str(instance.instance));
+  out.set("item", str(instance.item));
+  out.set("subgraph", str(instance.subgraph));
+  out.set("version", JsonValue::unsigned_integer(instance.version));
+  out.set("path", str(instance.path));
+  JsonValue params = JsonValue::object();
+  for (const auto& [name, value] : instance.params) {
+    params.set(name, param_value_to_json(value));
+  }
+  out.set("params", std::move(params));
+  JsonValue nodes = JsonValue::array();
+  for (const std::string& node : instance.nodes) {
+    nodes.push_back(str(node));
+  }
+  out.set("nodes", std::move(nodes));
+  JsonValue operations = JsonValue::object();
+  for (const auto& [name, target] : instance.operations) {
+    operations.set(name, str(target));
+  }
+  out.set("operations", std::move(operations));
+  JsonValue domains = JsonValue::object();
+  for (const auto& [name, workers] : instance.domains) {
+    domains.set(name, JsonValue::unsigned_integer(workers));
+  }
+  out.set("minWorkers", std::move(domains));
+  return out;
 }
 
 JsonValue graph_json(const GraphReport& g) {
@@ -577,6 +632,11 @@ JsonValue graph_json(const GraphReport& g) {
     params.push_back(std::move(item));
   }
   out.set("nonHotParams", std::move(params));
+  JsonValue instances = JsonValue::array();
+  for (const InstanceExpansion& instance : g.instances) {
+    instances.push_back(instance_json(instance));
+  }
+  out.set("instances", std::move(instances));
   return out;
 }
 
@@ -594,6 +654,7 @@ CompileReport compile_report(std::string_view json, const ValidationOptions& opt
   report.validation = std::move(validated.report);
   for (detail::ValidatedGraph& graph : validated.graphs) {
     report.graphs.push_back(GraphReporter(graph.graph, options).build(std::move(graph.phases)));
+    report.graphs.back().instances = std::move(graph.instances);
   }
   return report;
 }

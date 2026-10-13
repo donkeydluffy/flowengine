@@ -191,6 +191,10 @@ Status SegmentWriter::add_channel(const RecordedChannel& channel) {
   return add_header(Op::Channel, encode_channel(channel));
 }
 
+Status SegmentWriter::add_membership(const RecordedMembership& membership) {
+  return add_header(Op::Membership, encode_membership(membership));
+}
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): sequence, time, channel.
 void SegmentWriter::note_entry(std::uint64_t sequence, std::int64_t time_ns, std::uint32_t channel,
                                bool packet) {

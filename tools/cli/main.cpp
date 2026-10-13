@@ -78,7 +78,11 @@ commands:
   validate <document.json>        static validation of a graph, run plan, deployment or
                                   run config document (FR-GRAPH-004)
   report <document.json>          compile report of a graph or run plan (FR-GRAPH-012)
-  diff <before.json> <after.json> semantic diff of two documents of one kind (FR-GRAPH-006)
+  diff <before.json> <after.json> semantic diff of two documents of one kind (FR-GRAPH-006);
+                                  graphs with subgraph instances compare as their expansion
+  expand <graph.json>             the flat graph a graph's subgraph instances and device
+                                  templates expand to (FR-GRAPH-008), with --format json also
+                                  each instance's nodes, operations and resources
   run <runplan.json>              runs a run plan with the reference nodes and prints its
                                   audit events and outputs
   types                           lists the node types this binary provides
@@ -106,6 +110,9 @@ options:
                                   (repeatable; FE_WITH_PROCESS_PLUGINS)
   --plugin-host <executable>      the plugin host for --process-plugin (default:
                                   flowengine-plugin-host next to this executable)
+  --subgraph <subgraph.json>      a versioned subgraph document (with "name" and "version")
+                                  that graph instances may use when the graph does not define
+                                  it inline (repeatable; validate, report, diff, expand, run)
   --args <json> | @<file>         arguments of a control command (a JSON object)
   --repo <dir>                    control: document repository kept across invocations,
                                   with the audit log <dir>/audit.jsonl
@@ -170,6 +177,8 @@ struct Args {
   std::vector<std::string> injections;
   std::vector<std::string> compares;
   std::vector<std::string> comparators;
+  // --subgraph documents, in order.
+  std::vector<std::string> subgraphs;
   // Options without a value (--fast, --allow-side-effects).
   std::set<std::string, std::less<>> flags;
 
@@ -214,7 +223,8 @@ std::optional<Args> parse_args(int argc, char** argv, std::string& error) {
         "--compare",      "--time-mode",  "--loop",    "--process-plugin",
         "--plugin-host",  "--args",       "--script",  "--repo",
         "--comparator",   "--pairing",    "--out",     "--packet",
-        "--frame",        "--node",       "--history", "--lookahead"};
+        "--frame",        "--node",       "--history", "--lookahead",
+        "--subgraph"};
     static const std::vector<std::string> kFlags = {"--fast", "--allow-side-effects",
                                                     "--allow-partial-packets"};
     if (std::find(kFlags.begin(), kFlags.end(), word) != kFlags.end()) {
@@ -247,6 +257,10 @@ std::optional<Args> parse_args(int argc, char** argv, std::string& error) {
     }
     if (word == "--comparator") {
       args.comparators.push_back(words[++i]);
+      continue;
+    }
+    if (word == "--subgraph") {
+      args.subgraphs.push_back(words[++i]);
       continue;
     }
     args.options[word] = words[++i];
@@ -282,6 +296,40 @@ void print_json(const text::JsonValue& value) {
   std::cout << text::write_json(value);
 }
 
+// The --subgraph documents by name and version; empty without any. False with `error` when
+// one cannot be read or has no name or version.
+bool subgraph_resolver(const Args& args, text::SubgraphResolver& out, std::string& error) {
+  using Key = std::pair<std::string, std::uint64_t>;
+  std::map<Key, std::string> documents;
+  for (const std::string& path : args.subgraphs) {
+    fe::Result<std::string> content = read_file(path);
+    fe::Result<text::JsonValue> json =
+        content.ok() ? text::parse_json(*content) : fe::Result<text::JsonValue>(content.status());
+    const text::JsonValue* name = json.ok() ? json->find("name") : nullptr;
+    const text::JsonValue* version = json.ok() ? json->find("version") : nullptr;
+    if (!json.ok() || name == nullptr || !name->is_string() || version == nullptr ||
+        !version->is_integer() || version->as_int() < 1) {
+      error = path + ": " +
+              (json.ok() ? R"(a --subgraph document needs "name" and "version" (>= 1))"
+                         : json.status().message());
+      return false;
+    }
+    documents[Key{name->as_string(), version->as_uint()}] = std::move(content).value();
+  }
+  if (!documents.empty()) {
+    out = [documents = std::move(documents)](std::string_view name,
+                                             std::uint64_t version) -> fe::Result<std::string> {
+      const auto found = documents.find(Key{std::string(name), version});
+      if (found == documents.end()) {
+        return fe::not_found_error("no --subgraph document for " + std::string(name) + "@" +
+                                   std::to_string(version));
+      }
+      return found->second;
+    };
+  }
+  return true;
+}
+
 // --profile / --run-config / --secrets / --queue-budget.
 struct Inputs {
   std::optional<text::DeploymentDocument> deployment;
@@ -290,12 +338,14 @@ struct Inputs {
   std::string run_config_path;
   std::optional<std::vector<std::string>> secrets;
   std::size_t queue_budget = 0;
+  text::SubgraphResolver subgraphs;
 
   text::ValidationOptions validation(const fe::NodeRegistry& registry,
                                      const fs::path& document) const {
     text::ValidationOptions options;
     options.registry = &registry;
     options.read_file = reader_for(document);
+    options.resolve_subgraph = subgraphs;
     options.deployment = deployment.has_value() ? &*deployment : nullptr;
     options.run_config = run_config.has_value() ? &*run_config : nullptr;
     options.known_secrets = secrets;
@@ -306,6 +356,9 @@ struct Inputs {
 
 std::optional<Inputs> load_inputs(const Args& args, std::string& error) {
   Inputs inputs;
+  if (!subgraph_resolver(args, inputs.subgraphs, error)) {
+    return std::nullopt;
+  }
   inputs.profile_path = args.option("--profile");
   if (!inputs.profile_path.empty()) {
     fe::Result<std::string> content = read_file(inputs.profile_path);
@@ -461,6 +514,58 @@ int cmd_report(const Args& args, const fe::NodeRegistry& registry) {
   return report.validation.ok() ? kOk : kFailed;
 }
 
+text::JsonValue expansion_json(const text::GraphExpansion& expansion) {
+  text::JsonValue instances = text::JsonValue::array();
+  for (const text::InstanceExpansion& instance : expansion.instances) {
+    text::JsonValue item = text::JsonValue::object();
+    item.set("id", text::JsonValue::string(instance.id));
+    item.set("subgraph", text::JsonValue::string(instance.subgraph));
+    item.set("version", text::JsonValue::unsigned_integer(instance.version));
+    item.set("path", text::JsonValue::string(instance.path));
+    text::JsonValue nodes = text::JsonValue::array();
+    for (const std::string& node : instance.nodes) {
+      nodes.push_back(text::JsonValue::string(node));
+    }
+    item.set("nodes", std::move(nodes));
+    text::JsonValue operations = text::JsonValue::object();
+    for (const auto& [name, target] : instance.operations) {
+      operations.set(name, text::JsonValue::string(target));
+    }
+    item.set("operations", std::move(operations));
+    text::JsonValue domains = text::JsonValue::object();
+    for (const auto& [name, workers] : instance.domains) {
+      domains.set(name, text::JsonValue::unsigned_integer(workers));
+    }
+    item.set("minWorkers", std::move(domains));
+    instances.push_back(std::move(item));
+  }
+  text::JsonValue out = text::JsonValue::object();
+  out.set("document", expansion.document);
+  out.set("instances", std::move(instances));
+  return out;
+}
+
+int cmd_expand(const Args& args, const fe::NodeRegistry& registry) {
+  std::string error;
+  const std::optional<Document> document = read_document(args, 1, error);
+  if (!document.has_value()) {
+    return args.positional.size() != 1 ? usage_error(error) : input_error(error);
+  }
+  text::LoadOptions load;
+  load.registry = &registry;
+  if (!subgraph_resolver(args, load.resolve_subgraph, error)) {
+    return input_error(error);
+  }
+  const fe::Result<text::GraphExpansion> expansion = text::expand_graph(document->content, load);
+  if (!expansion.ok()) {
+    std::cerr << text::printable(document->path.string()) << ": "
+              << text::printable(expansion.status().to_string()) << "\n";
+    return kFailed;
+  }
+  print_json(args.json() ? expansion_json(*expansion) : expansion->document);
+  return kOk;
+}
+
 int cmd_diff(const Args& args, const fe::NodeRegistry& registry) {
   if (args.positional.size() != 2) {
     return usage_error("'diff' takes two documents");
@@ -476,6 +581,10 @@ int cmd_diff(const Args& args, const fe::NodeRegistry& registry) {
   options.registry = &registry;
   options.read_file = reader_for(before_path);
   options.read_file_after = reader_for(after_path);
+  std::string error;
+  if (!subgraph_resolver(args, options.resolve_subgraph, error)) {
+    return input_error(error);
+  }
   fe::Result<std::vector<text::DiffEntry>> entries = text::diff_documents(*before, *after, options);
   if (!entries.ok()) {
     return input_error(entries.status().message());
@@ -817,6 +926,7 @@ int cmd_run(const Args& args, const fe::NodeRegistry& registry, const PeerConnec
   text::LoadOptions load;
   load.registry = &registry;
   load.read_file = reader_for(document->path);
+  load.resolve_subgraph = inputs->subgraphs;
   fe::Result<fe::RunPlan> plan = text::load_run_plan(document->content, load);
   if (!plan.ok()) {
     std::cerr << document->path.string() << ": " << text::printable(plan.status().to_string())
@@ -1097,6 +1207,21 @@ text::JsonValue recording_info_json(const std::string& path, const rec::Recordin
     plans.push_back(std::move(item));
   }
   out.set("plans", std::move(plans));
+  text::JsonValue memberships = text::JsonValue::array();
+  for (const rec::RecordedMembership& membership : info.memberships) {
+    text::JsonValue item = text::JsonValue::object();
+    item.set("graph", text::JsonValue::string(membership.graph));
+    item.set("revision", text::JsonValue::unsigned_integer(membership.graph_revision));
+    if (membership.phase.has_value()) {
+      item.set("phase",
+               text::JsonValue::string(std::string(fe::phase_kind_name(*membership.phase))));
+    }
+    item.set("planRunId", text::JsonValue::unsigned_integer(membership.plan_run_id));
+    item.set("membershipEpoch", text::JsonValue::unsigned_integer(membership.membership_epoch));
+    item.set("timeNs", text::JsonValue::integer(membership.time_ns));
+    memberships.push_back(std::move(item));
+  }
+  out.set("memberships", std::move(memberships));
   text::JsonValue channels = text::JsonValue::array();
   for (const rec::RecordedChannel& channel : info.channels) {
     text::JsonValue item = text::JsonValue::object();
@@ -1161,6 +1286,14 @@ void print_recording_info(const std::string& path, const rec::RecordingInfo& inf
   }
   for (const rec::RecordedPlan& plan : info.plans) {
     std::cout << "plan: " << text::printable(plan.name) << "@" << plan.revision << "\n";
+  }
+  for (const rec::RecordedMembership& membership : info.memberships) {
+    std::cout << "membership: " << text::printable(membership.graph) << "@"
+              << membership.graph_revision;
+    if (membership.phase.has_value()) {
+      std::cout << " " << fe::phase_kind_name(*membership.phase);
+    }
+    std::cout << " epoch " << membership.membership_epoch << "\n";
   }
   std::cout << "channels:\n";
   for (const rec::RecordedChannel& channel : info.channels) {
@@ -2211,6 +2344,23 @@ int cmd_capabilities(const Args& args) {
   return kOk;
 }
 
+// The commands that check documents without running them; nullopt for another command.
+std::optional<int> run_document_command(const Args& args, const fe::NodeRegistry& registry) {
+  if (args.command == "validate") {
+    return cmd_validate(args, registry);
+  }
+  if (args.command == "report") {
+    return cmd_report(args, registry);
+  }
+  if (args.command == "diff") {
+    return cmd_diff(args, registry);
+  }
+  if (args.command == "expand") {
+    return cmd_expand(args, registry);
+  }
+  return std::nullopt;
+}
+
 int run(int argc, char** argv) {
   std::string error;
   const std::optional<Args> args = parse_args(argc, argv, error);
@@ -2287,14 +2437,8 @@ int run(int argc, char** argv) {
   if (connected != kOk) {
     return connected;
   }
-  if (command == "validate") {
-    return cmd_validate(*args, registry);
-  }
-  if (command == "report") {
-    return cmd_report(*args, registry);
-  }
-  if (command == "diff") {
-    return cmd_diff(*args, registry);
+  if (const std::optional<int> code = run_document_command(*args, registry)) {
+    return *code;
   }
   if (command == "run") {
     return cmd_run(*args, registry, peers);

@@ -121,8 +121,15 @@ support; Web Studio is served from the same origin.
 ## Commands
 
 Arguments are JSON object members; unknown members are rejected. `kind` is `graph`,
-`runplan`, `deployment` or `runconfig`; a `revision` is a number (0 or absent = current) or
-`"draft"`. IDs are the numbers earlier results returned. `flowengine control commands`
+`runplan`, `deployment`, `runconfig` or `subgraph`; a `revision` is a number (0 or absent =
+current) or `"draft"`. A subgraph's published revisions are its versions: graph instances name
+one (`"subgraph": "camera", "version": 2`), a subgraph draft must not set `version`, and a
+published graph or Run Plan stores every subgraph it uses inline, so publishing a new subgraph
+version never changes it. Validation, reports, diffs and deployments of graphs resolve
+instances against the published subgraph revisions; `documents.report` lists each instance's
+expansion (`graphs[].instances`: id, item, subgraph, version, path, parameters, flat nodes,
+Operations, `minWorkers`), and `documents.diff` compares expansion results (an added device is
+one `instance` entry; entries inside an instance carry its `origin`). IDs are the numbers earlier results returned. `flowengine control commands`
 prints this list from the binary.
 
 | Command | Permission | Arguments | Result |
@@ -142,7 +149,7 @@ prints this list from the binary.
 | `deployments.create` | publish | `graph`, `revision`, `profile`, `runConfig` | `{id}` |
 | `deployments.delete` | publish | `id` | `{}` |
 | `deployments.list` | read | — | deployments |
-| `deployments.get` | read | `id` | `{id, graph, graphRevision, profile, runConfig, progress, result, outputs}` |
+| `deployments.get` | read | `id` | `{id, graph, graphRevision, profile, runConfig, progress, result, outputs}`; `progress.membershipEpoch` is the instance's Membership Epoch |
 | `deployments.metrics` | read | `id` | `{nodes, edges}` |
 | `deployments.start` | operate | `id`, `mode` (`ContinuousStream`, `FiniteBatch`) | `{}` |
 | `deployments.pause` / `resume` / `drain` | operate | `id` | `{}` |

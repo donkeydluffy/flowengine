@@ -1150,6 +1150,7 @@ RunProgress InstanceCore::progress_locked(std::int64_t now) const {
   progress.finished_nodes = finished_nodes_;
   progress.nodes = nodes_.size();
   progress.config_epoch = config_epoch_;
+  progress.membership_epoch = membership_epoch_;
   progress.debug_tainted = debug_tainted_;
   progress.debug_stops = debug_holds_;
   double done = 0.0;

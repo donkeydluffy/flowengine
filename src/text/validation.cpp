@@ -114,7 +114,8 @@ class Checker {
   // Structure, ports, types, groups, budgets and cycles (GraphBuilder::check()), then, for a
   // graph that is instantiated, the checks of every accepted node. Returns the built graph
   // when it has no problem.
-  std::optional<GraphRevision> check_graph(const GraphSpec& graph, bool instantiated = true) {
+  std::optional<GraphRevision> check_graph(const detail::GraphBody& graph,
+                                           bool instantiated = true) {
     const GraphBuilder builder = detail::make_builder(graph, *registry_);
     const std::vector<GraphIssue> issues = builder.check();
     std::set<std::size_t> rejected;
@@ -140,6 +141,89 @@ class Checker {
     }
     check_queue_budget(graph, *built);
     return std::move(built).value();
+  }
+
+  // Expands the instances of `source` into `out` (the graph itself when it has none),
+  // reporting expansion problems, problems of the subgraphs it uses and inline definitions it
+  // does not use. False when the flat graph is incomplete.
+  bool expand(GraphSpec& source, detail::Expansion& out) {
+    std::set<std::pair<std::string, std::uint64_t>> used;
+    for (const detail::InstanceSpec& instance : source.instances) {
+      used.emplace(instance.subgraph, instance.version);
+    }
+    for (const detail::SubgraphSpec& subgraph : source.subgraphs) {
+      if (used.count({subgraph.name, subgraph.version}) == 0) {
+        add(Severity::Warning, "subgraph.unused", subgraph.path,
+            "subgraph " + subgraph.name + "@" + std::to_string(subgraph.version) +
+                " is used by no instance");
+      }
+    }
+    if (source.instances.empty()) {
+      out.flat = source;
+      return true;
+    }
+    const std::vector<detail::TextIssue> issues =
+        detail::expand_graph(source, registry_, options_->resolve_subgraph, options_->json, out);
+    for (const detail::TextIssue& issue : issues) {
+      error(issue.code, issue.path, issue.status.message());
+    }
+    for (const detail::SubgraphSpec& subgraph : source.subgraphs) {
+      if (used.count({subgraph.name, subgraph.version}) != 0) {
+        for (const detail::TextIssue& issue : detail::subgraph_issues(subgraph, registry_)) {
+          error(issue.code, issue.path, issue.status.message());
+        }
+        for (const detail::TextIssue& issue :
+             detail::subgraph_budget_issues(subgraph, *registry_)) {
+          error(issue.code, issue.path, issue.status.message());
+        }
+      }
+    }
+    for (const detail::ExpandedInstance& instance : out.instances) {
+      check_min_workers(instance.info);
+    }
+    return issues.empty();
+  }
+
+  // A subgraph's minWorkers against the domains of the deployment it will run with.
+  void check_min_workers(const InstanceExpansion& instance) {
+    if (options_->deployment == nullptr) {
+      return;
+    }
+    for (const auto& required : instance.domains) {
+      const std::string& name = required.first;
+      const std::uint32_t min_workers = required.second;
+      const auto& domains = options_->deployment->domains;
+      const auto domain =
+          std::find_if(domains.begin(), domains.end(),
+                       [&name](const ExecutionDomainOptions& d) { return d.name == name; });
+      if (domain != domains.end() && domain->workers < min_workers) {
+        error("subgraph.resources", instance.path,
+              "instance " + instance.id + ": subgraph " + instance.subgraph + "@" +
+                  std::to_string(instance.version) + " needs " + std::to_string(min_workers) +
+                  " workers in execution domain '" + name + "', the deployment has " +
+                  std::to_string(domain->workers));
+      }
+    }
+  }
+
+  // A subgraph document: its graph (external ports as graph inputs and outputs) as
+  // GraphBuilder::check() finds it, then its parameters, Operations and domains.
+  void check_subgraph(const detail::SubgraphSpec& subgraph) {
+    (void)check_graph(subgraph.graph, false);
+    for (const detail::TextIssue& issue : detail::subgraph_issues(subgraph, registry_)) {
+      error(issue.code, issue.path, issue.status.message());
+    }
+    if (options_->deployment == nullptr) {
+      return;
+    }
+    InstanceExpansion requirements;
+    requirements.id = subgraph.name;
+    requirements.subgraph = subgraph.name;
+    requirements.path = "$.resources.domains";
+    for (const detail::SubgraphDomainSpec& domain : subgraph.domains) {
+      requirements.domains[domain.name] = domain.min_workers;
+    }
+    check_min_workers(requirements);
   }
 
   // Deployment and Run Config layers against the nodes of `graphs`.
@@ -409,7 +493,7 @@ class Checker {
     }
   }
 
-  void check_queue_budget(const GraphSpec& spec, const GraphRevision& graph) {
+  void check_queue_budget(const detail::GraphBody& spec, const GraphRevision& graph) {
     if (options_->queue_memory_budget == 0) {
       return;
     }
@@ -557,6 +641,15 @@ class Checker {
   ValidationReport* report_;
 };
 
+std::vector<InstanceExpansion> infos(const detail::Expansion& expansion) {
+  std::vector<InstanceExpansion> out;
+  out.reserve(expansion.instances.size());
+  for (const detail::ExpandedInstance& instance : expansion.instances) {
+    out.push_back(instance.info);
+  }
+  return out;
+}
+
 void validate_graph_document(Checker& checker, const JsonValue& document, detail::Validated& out) {
   Decoder decoder;
   GraphSpec spec;
@@ -565,10 +658,14 @@ void validate_graph_document(Checker& checker, const JsonValue& document, detail
     checker.decode_failure(decoder);
     return;
   }
-  std::optional<GraphRevision> graph = checker.check_graph(spec);
-  checker.check_overlays({&spec});
+  detail::Expansion expansion;
+  if (!checker.expand(spec, expansion)) {
+    return;
+  }
+  std::optional<GraphRevision> graph = checker.check_graph(expansion.flat);
+  checker.check_overlays({&expansion.flat});
   if (graph.has_value()) {
-    out.graphs.push_back({std::move(*graph), {}});
+    out.graphs.push_back({std::move(*graph), {}, infos(expansion)});
   }
 }
 
@@ -588,17 +685,26 @@ void validate_plan_document(Checker& checker, const JsonValue& document, detail:
     used.insert(phase.graph);
   }
   std::map<std::string, GraphRevision, std::less<>> graphs;
+  std::map<std::string, std::vector<InstanceExpansion>, std::less<>> instances;
+  // Sized once: `specs` points into it.
+  std::vector<detail::Expansion> expansions(plan.graphs.size());
   std::vector<const GraphSpec*> specs;
   bool all_built = true;
-  for (const detail::GraphEntry& entry : plan.graphs) {
+  for (std::size_t i = 0; i < plan.graphs.size(); ++i) {
+    detail::GraphEntry& entry = plan.graphs[i];
     const bool instantiated = used.count(entry.spec.name) != 0;
-    if (instantiated) {
-      specs.push_back(&entry.spec);
-    } else {
+    if (!instantiated) {
       checker.add(Severity::Warning, "plan.unused-graph", entry.spec.path,
                   "graph '" + entry.spec.name + "' is run by no phase");
     }
-    std::optional<GraphRevision> graph = checker.check_graph(entry.spec, instantiated);
+    if (!checker.expand(entry.spec, expansions[i])) {
+      all_built = false;
+      continue;
+    }
+    if (instantiated) {
+      specs.push_back(&expansions[i].flat);
+    }
+    std::optional<GraphRevision> graph = checker.check_graph(expansions[i].flat, instantiated);
     if (!graph.has_value()) {
       all_built = false;
       continue;
@@ -608,6 +714,7 @@ void validate_plan_document(Checker& checker, const JsonValue& document, detail:
       checker.error("plan.graph-ref", member_path(entry.spec.path, "name"),
                     "duplicate graph name '" + entry.spec.name + "'");
     }
+    instances[entry.spec.name] = infos(expansions[i]);
   }
   checker.check_overlays(specs);
   if (!all_built) {
@@ -622,7 +729,7 @@ void validate_plan_document(Checker& checker, const JsonValue& document, detail:
       }
     }
     if (!phases.empty()) {
-      out.graphs.push_back({graph, std::move(phases)});
+      out.graphs.push_back({graph, std::move(phases), instances[name]});
     }
   }
 }
@@ -669,6 +776,16 @@ Validated validate(const JsonValue& document, const ValidationOptions& options) 
       decode_run_config(decoder, document, run_config);
       if (!decoder.ok()) {
         checker.decode_failure(decoder);
+      }
+      break;
+    }
+    case DocumentKind::Subgraph: {
+      SubgraphSpec subgraph;
+      decode_subgraph(decoder, document, "$", &checker.registry(), subgraph);
+      if (!decoder.ok()) {
+        checker.decode_failure(decoder);
+      } else {
+        checker.check_subgraph(subgraph);
       }
       break;
     }

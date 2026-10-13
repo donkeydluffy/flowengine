@@ -54,7 +54,7 @@ std::string_view storage_domain_name(StorageDomain storage) noexcept;
 // The consistency point a Finalize freeze froze its participants at (FR-FINAL-001): every
 // participant of the freeze sees the same point, and it is recorded in the State Snapshot
 // and in every artifact the participants export (see PhaseOptions::freeze in
-// flowengine/run_plan.h). Membership Epochs are not modelled yet.
+// flowengine/run_plan.h).
 struct FreezePoint {
   // The Run (not the graph run).
   std::uint64_t run_id = 0;
@@ -73,6 +73,9 @@ struct FreezePoint {
   // Location (CheckpointInfo::location) of the State Snapshot in the graph instance's
   // state store; empty until the participants' state was frozen.
   std::string snapshot_location;
+  // The Membership Epoch of the graph instance (InstanceOptions::membership_epoch); every
+  // participant belongs to that instance, so all share it.
+  std::uint64_t membership_epoch = 0;
 };
 
 // Metadata of an artifact (FR-ART-001).

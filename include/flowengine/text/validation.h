@@ -33,6 +33,14 @@
 //                        trustedNetwork: RemoteNodeLoader::connect() refuses it, FR-REMOTE-005),
 //                        remote.endpoint-undeclared (a node's type is served by a remote peer
 //                        the given deployment does not list in remotePeers)
+//   subgraphs and        subgraph.ref (an instance's subgraph version is unknown),
+//   templates            subgraph.instance (instance IDs, item keys), subgraph.port
+//                        (references to instance ports),
+//                        subgraph.param (parameter names, targets, required values),
+//                        subgraph.operation, subgraph.resources (undeclared domains; a domain of
+//                        the given deployment with fewer workers than minWorkers),
+//                        subgraph.unused (warning: an inline definition no instance uses);
+//                        problems of the expanded graph carry the instance or item path
 //   phase bindings       plan.graph-ref, plan.phase, plan.binding, plan.unfed-input (warning),
 //                        plan.unused-graph (warning; such a graph is only checked to build),
 //                        runconfig.unknown-phase, runconfig.unknown-input,
@@ -98,6 +106,9 @@ struct ValidationOptions {
   std::optional<std::vector<std::string>> known_secrets;
   // Bound on the bytes the edge queues of one graph may hold together (0 = none).
   std::size_t queue_memory_budget = 0;
+  // Resolves the subgraphs of instances a graph does not define inline
+  // (LoadOptions::resolve_subgraph).
+  SubgraphResolver resolve_subgraph;
 };
 
 struct ValidationReport {
@@ -214,6 +225,8 @@ struct GraphReport {
   std::vector<std::string> domain_conflicts;
   // Parameters that cannot change without pausing (Warm) or a new revision (Cold).
   std::vector<ReportParam> non_hot_params;
+  // Expansion provenance: what each subgraph instance or template item expanded to.
+  std::vector<InstanceExpansion> instances;
 };
 
 struct CompileReport {

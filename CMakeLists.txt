@@ -153,6 +153,7 @@ if(FE_WITH_TEXT)
     src/text/documents.cpp
     src/text/json.cpp
     src/text/report.cpp
+    src/text/subgraphs.cpp
     src/text/validation.cpp
     src/text/values.cpp
   )

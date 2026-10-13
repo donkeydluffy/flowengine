@@ -62,7 +62,7 @@ fe_add_test(run_isolation_test)
 fe_add_test(config_test)
 fe_add_test(config_stress_test)
 fe_add_test(operation_test)
-fe_add_test(state_test)
+fe_add_internal_test(state_test)
 fe_add_test(finalize_test)
 fe_add_test(finalize_stress_test)
 fe_add_internal_test(cpu_topology_test)
@@ -173,6 +173,7 @@ if(TARGET fe_text)
   fe_add_text_test(text_json_test)
   fe_add_text_test(text_documents_test)
   fe_add_text_test(text_validation_test)
+  fe_add_text_test(text_subgraph_test)
 endif()
 
 # fe_control tests (Control API: permissions, audit, diagnostics, repository, run control).
@@ -285,6 +286,27 @@ if(TARGET fe_cli)
   fe_add_cli_test(usage_bad_format 2 "validate|bad_graph.json|--format|xml" EXPECT "--format")
   fe_add_cli_test(usage_unknown_option 2 "validate|bad_graph.json|--frob|1" EXPECT "unknown option")
   fe_add_cli_test(missing_file 2 "validate|no_such_file.json" EXPECT "cannot read")
+  # Subgraphs and device templates (FR-GRAPH-007/008): --subgraph supplies a versioned
+  # subgraph the graph does not define inline.
+  set(fe_subgraph "--subgraph|counter_subgraph.json")
+  fe_add_cli_test(expand_template 0 "expand|template_graph.json|${fe_subgraph}"
+                  EXPECT "cams__dev0__source|cams__dev1__source\\.out"
+                  REJECT "\"instances\"")
+  fe_add_cli_test(expand_template_json 0
+                  "expand|template_graph.json|${fe_subgraph}|--format|json"
+                  JSON "instances.1.id=cams[dev1]|instances.1.nodes.0=cams__dev1__source|document.outputs.0.from=cams__dev0__pass.out")
+  fe_add_cli_test(expand_unresolved 1 "expand|template_graph.json"
+                  EXPECT "\\$\\.instances\\[0\\]\\.subgraph: .*counter_chain@1")
+  fe_add_cli_test(validate_template 0 "validate|template_graph.json|${fe_subgraph}"
+                  EXPECT "valid flowengine\\.graph")
+  fe_add_cli_test(report_template 0 "report|template_graph.json|${fe_subgraph}"
+                  EXPECT "subgraph instances:|cams\\[dev1\\]: counter_chain@1 from \\$\\.instances\\[0\\]\\.items\\[1\\]")
+  fe_add_cli_test(diff_template 1
+                  "diff|template_graph.json|template_graph_more.json|${fe_subgraph}"
+                  EXPECT "\\+ instance +instances\\[cams\\[dev2\\]\\]|1 difference"
+                  REJECT "\\+ node")
+  fe_add_cli_test(usage_subgraph_version 2 "validate|template_graph.json|--subgraph|template_graph.json"
+                  EXPECT "needs \"name\" and \"version\"")
   fe_add_cli_test(diff_identical 0 "diff|${fe_examples}/basic_graph.json|${fe_examples}/basic_graph.json"
                   EXPECT "no differences")
   fe_add_cli_test(diff_changed 1 "diff|${fe_examples}/basic_graph.json|basic_graph_changed.json"
@@ -384,7 +406,7 @@ if(TARGET fe_cli)
     set_tests_properties(cli_run_record PROPERTIES FIXTURES_SETUP cli_recording
                                                    FIXTURES_REQUIRED cli_recording_clean)
     fe_add_cli_test(recording_info 0 "recording|info|${fe_cli_recording}"
-                    EXPECT "format: 1\\.2|segments: 1 \\(1 complete\\)|fe\\.engine\\.version = |basic_graph@[0-9]+: 5 nodes|fe\\.ref\\.counter_source 1\\.0\\.0|plan: basic_plan@|Run FullPayload basic_graph@[0-9]+ Main edge source\\.out->fanout\\.in|index: [0-9]+ chunks|packets_recorded = 30")
+                    EXPECT "format: 1\\.3|membership: basic_graph@[0-9]+ Main epoch 1|segments: 1 \\(1 complete\\)|fe\\.engine\\.version = |basic_graph@[0-9]+: 5 nodes|fe\\.ref\\.counter_source 1\\.0\\.0|plan: basic_plan@|Run FullPayload basic_graph@[0-9]+ Main edge source\\.out->fanout\\.in|index: [0-9]+ chunks|packets_recorded = 30")
     fe_add_cli_test(recording_info_json 0 "recording|info|${fe_cli_recording}|--format|json"
                     EXPECT "\"truncated\": false|\"packets\": 30|\"kind\": \"Run\"")
     set_tests_properties(cli_recording_info cli_recording_info_json
