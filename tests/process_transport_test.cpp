@@ -36,6 +36,13 @@
 #include "process_plugin/protocol.h"
 #include "process_support.h"
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 namespace pp = fe::process_plugin;
 namespace platform = fe::platform;
 
@@ -417,3 +424,59 @@ TEST_CASE("This engine and plugin host negotiate the current protocol version") 
   fe_test::ProcessPlugins plugins;
   CHECK(plugins.info.protocol_version == pp::kProtocolVersion);
 }
+
+#ifndef _WIN32
+// A full non-blocking stream fails send() with EAGAIN; write_all() waits for the reader
+// instead of reporting the peer gone ("write: Resource temporarily unavailable"). The ENOBUFS
+// retry in the same loop cannot be forced from a test.
+TEST_CASE("IpcStream::write_all() waits on a full non-blocking stream") {
+  int fds[2] = {-1, -1};
+  REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  const int small = 16 * 1024;
+  setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+#ifdef SO_NOSIGPIPE
+  const int one = 1;
+  setsockopt(fds[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg, *-signed-bitwise): the fcntl API.
+  REQUIRE(fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK) == 0);
+  const platform::IpcStream stream = platform::IpcStream::adopt(fds[0], true);
+
+  std::vector<std::uint8_t> sent(std::size_t{4} << 20U);
+  for (std::size_t i = 0; i < sent.size(); ++i) {
+    sent[i] = static_cast<std::uint8_t>((i * 7U + 3U) & 0xFFU);
+  }
+  std::vector<std::uint8_t> got;
+  std::atomic<bool> written{false};
+  std::thread reader([&] {
+    // Start late so the writer fills the stream first; stop once the writer has returned and
+    // nothing more arrives (without the fix it returns early, short of the payload).
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::vector<std::uint8_t> chunk(std::size_t{1} << 16U);
+    while (got.size() < sent.size()) {
+      pollfd waiting{fds[1], POLLIN, 0};
+      if (poll(&waiting, 1, 100) <= 0) {
+        if (written.load()) {
+          break;
+        }
+        continue;
+      }
+      const ssize_t n = read(fds[1], chunk.data(), chunk.size());
+      if (n <= 0) {
+        break;
+      }
+      got.insert(got.end(), chunk.begin(), chunk.begin() + n);
+    }
+  });
+  const fe::Status status = stream.write_all(sent.data(), sent.size());
+  written.store(true);
+  reader.join();
+  CHECK(status.ok());
+  CHECK(got.size() == sent.size());
+  CHECK((got == sent));  // parenthesized: no 4 MiB dump on failure
+
+  // A peer that is gone still fails the write instead of waiting.
+  close(fds[1]);
+  CHECK(stream.write_all(sent.data(), sent.size()).code() == fe::StatusCode::Unavailable);
+}
+#endif
