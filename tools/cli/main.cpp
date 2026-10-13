@@ -842,14 +842,14 @@ fe::Result<std::string> publish_profile(fe::control::ControlPlane& control, cons
 // is built in.
 class RunRecording {
  public:
-  // Checks the options; an exit code on failure.
-  std::optional<int> check(const Args& args) {
+  // Checks the options; kOk, or an exit code on failure. (An int, not std::optional<int>:
+  // GCC's -Wmaybe-uninitialized misfires on the inlined optional in -O2 sanitizer builds.)
+  int check(const Args& args) {
     const bool record = args.options.count("--record") != 0;
     const bool level = args.options.count("--record-level") != 0;
 #ifdef FE_CLI_RECORDING
     if (!record) {
-      return level ? std::optional<int>(usage_error("--record-level needs --record"))
-                   : std::nullopt;
+      return level ? usage_error("--record-level needs --record") : kOk;
     }
     const std::string name = args.option("--record-level");
     if (!name.empty() && name != "header" && name != "metadata" && name != "payload") {
@@ -862,7 +862,7 @@ class RunRecording {
       return usage_error("this flowengine was built without recording (FE_WITH_RECORDING=OFF)");
     }
 #endif
-    return std::nullopt;
+    return kOk;
   }
 
   // Starts recording the instances and Runs created from now on.
@@ -934,8 +934,8 @@ int cmd_run(const Args& args, const fe::NodeRegistry& registry, const PeerConnec
     return kFailed;
   }
   RunRecording recording;
-  if (const std::optional<int> code = recording.check(args)) {
-    return *code;
+  if (const int code = recording.check(args); code != kOk) {
+    return code;
   }
   fe::Result<std::unique_ptr<fe::control::ControlPlane>> control =
       create_control(registry, *inputs, {}, reader_for(document->path), peers);
