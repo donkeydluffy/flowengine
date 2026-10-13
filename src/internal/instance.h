@@ -424,6 +424,13 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
                       std::optional<StepKind> step);
   // Node `node` as it is now, bounded by `max_packets` per collection.
   Result<NodeSnapshot> debug_snapshot(std::string_view node, std::size_t max_packets) const;
+  // Intervention `kind` at `stop` (DebugCore::intervene()) on the packet `held` it holds
+  // (Replace, Drop, Duplicate) or into edge `edge` (Inject); returns what the stop holds
+  // afterwards (the replacement, null once dropped). NotFound once the stop ended.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the stop, then the intervention.
+  Result<PacketRef> debug_intervene(const DebugCore* core, const DebugStop& stop,
+                                    const PacketRef& held, Intervention kind, std::string_view edge,
+                                    Packet* packet);
 
   const GraphRevision& revision() const noexcept { return graph_; }
   std::vector<EdgeMetrics> edge_metrics() const;
@@ -769,6 +776,16 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Resumes every stop of this instance (stop, end of run, session closed).
   void debug_release_all_locked();
   void debug_taint_locked();
+  // Intervention helpers: the input edge `edge` of held node `node`, the edits, and the
+  // Debug event of an intervention.
+  Result<std::size_t> debug_input_edge_locked(std::size_t node, std::string_view edge) const;
+  Status debug_check_packet_locked(std::size_t edge, const Packet& packet) const;
+  Result<PacketRef> debug_inject_locked(std::size_t edge, Packet& packet, std::int64_t now);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): kind, edge, then the packets.
+  Result<PacketRef> debug_edit_locked(Intervention kind, std::size_t edge, const PacketRef& held,
+                                      Packet* packet, std::int64_t now);
+  void debug_intervened_locked(std::size_t node, const DebugStop& stop, Intervention kind,
+                               std::size_t edge, const Packet& packet);
 
   GraphRevision graph_;
   EngineEnvironment environment_;

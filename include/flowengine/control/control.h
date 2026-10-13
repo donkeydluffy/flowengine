@@ -31,7 +31,8 @@
 //   configure  read, operate, configure      (+ runtime config transactions)
 //   publish    read, operate, configure, publish (+ drafts, publish, rollback, deploy)
 //   debug      read, debug                   (recording, version comparison, diagnostic
-//                                            bundle export, debug sessions)
+//                                            bundle export, debug sessions, packet
+//                                            intervention, repro bundles)
 //   admin      every permission              (+ tokens, audit log)
 // A call the role does not allow fails with PermissionDenied before its arguments are
 // looked at. Tokens authenticate remote callers (authenticate()); in-process callers such
@@ -42,7 +43,7 @@
 //
 // Audit (FR-SEC-007). Publish, rollback, run start and stop, config transactions,
 // Operations, debugging (recording, version comparison, every debug session call except
-// debug.status), data export (diagnostic bundles) and
+// debug.status), data export (diagnostic and repro bundles) and
 // permission changes (tokens) are recorded with the caller, its role, the target, the outcome and a
 // detail, whether they succeed or fail; calls refused for lack of permission and failed
 // authentications are recorded as Access. Records are appended to
@@ -69,12 +70,14 @@
 #include <vector>
 
 #include "flowengine/config.h"
+#include "flowengine/control/repro.h"
 #include "flowengine/debug.h"
 #include "flowengine/engine.h"
 #include "flowengine/event.h"
 #include "flowengine/metrics.h"
 #include "flowengine/node_registry.h"
 #include "flowengine/operation.h"
+#include "flowengine/packet.h"
 #include "flowengine/run_plan.h"
 #include "flowengine/status.h"
 #include "flowengine/text/diff.h"
@@ -134,9 +137,9 @@ enum class AuditClass : std::uint8_t {
   Config = 4,
   Operation = 5,
   // Recording started or stopped, versions compared, debug session calls (breakpoints,
-  // steps, inspection; refusals in safe mode included).
+  // steps, inspection, packet intervention; refusals in safe mode included).
   Debug = 6,
-  // Data left the engine (diagnostic bundles).
+  // Data left the engine (diagnostic bundles, repro bundles).
   Export = 7,
   // Tokens created or revoked.
   Permission = 8,
@@ -396,6 +399,50 @@ struct DebugSessionInfo {
 // Bound on debug_wait(): it holds the caller's thread (a service connection).
 inline constexpr std::int64_t kMaxDebugWaitNs = 30'000'000'000;
 
+// A packet intervention (DebugSession::inject, replace, drop, duplicate).
+enum class InterventionKind : std::uint8_t {
+  Inject = 0,
+  Replace = 1,
+  Drop = 2,
+  Duplicate = 3,
+};
+
+// "Inject", "Replace", "Drop", "Duplicate".
+std::string_view intervention_kind_name(InterventionKind kind) noexcept;
+
+struct InterventionRequest {
+  InterventionKind kind = InterventionKind::Inject;
+  // The stop (0 = the oldest).
+  std::uint64_t stop = 0;
+  // Inject: the held node's input edge.
+  std::string edge;
+  // Inject, Replace: the packet (Replace takes its metadata and payloads).
+  Packet packet;
+};
+
+// Payload bytes of a packet written through the Control API (debug.inject, debug.replace).
+inline constexpr std::size_t kMaxDebugPacketBytes = std::size_t{1} << 20U;
+
+// Bounds of ReproRequest::history and ::lookahead through the Control API (packets per port
+// held in memory while a bundle is made).
+inline constexpr std::size_t kMaxReproHistory = 65536;
+inline constexpr std::size_t kMaxReproLookahead = 4096;
+
+// A minimal repro bundle (debug_repro(); flowengine/control/repro.h).
+struct ReproBundleRequest {
+  // A recording name under ControlOptions::recording_root (a path when the root is empty);
+  // empty = the active or last recording.
+  std::string recording;
+  // The bundle directory: a name under ControlOptions::recording_root (a path when the root
+  // is empty) that does not exist yet.
+  std::string directory;
+  // The graph the recording was made with: a repository graph (empty = the only graph the
+  // recording holds) and its published revision (0 = current).
+  std::string graph;
+  std::uint64_t revision = 0;
+  ReproRequest repro;
+};
+
 // ---- Snapshot (resynchronization) ----
 
 struct Snapshot {
@@ -641,6 +688,18 @@ class ControlPlane {
   // opened meanwhile.
   Result<std::optional<DebugStop>> debug_wait(const Principal& caller, const DebugTarget& target,
                                               std::int64_t timeout_ns);
+  // Packet intervention at a stop (DebugSession::inject, replace, drop, duplicate; refused in
+  // safe mode like breakpoints). The detail of its audit record names the kind, stop, edge
+  // and packet ID.
+  Status debug_intervene(const Principal& caller, const DebugTarget& target,
+                         const InterventionRequest& request);
+  // Writes a minimal repro bundle of a problem packet (create_repro_bundle()) with strings
+  // redacted (redact()); data leaves the engine, so it is audited as Export. InvalidArgument
+  // for a directory that is not a name under the recording root or history / lookahead beyond
+  // kMaxReproHistory / kMaxReproLookahead; FailedPrecondition for the active recording (stop
+  // it first); NotFound for an unknown recording or graph; Unimplemented without
+  // fe_recording.
+  Result<ReproBundleInfo> debug_repro(const Principal& caller, const ReproBundleRequest& request);
 
   // ---- Events and state (read) ----
 

@@ -42,8 +42,10 @@ Milestone A (this release) covers:
   on-graph monitoring ([docs/web-studio.md](docs/web-studio.md));
 - debug sessions (`debug.h`) on graph instances and Run Plan Runs: breakpoints (before/after
   a node's activation, on an edge, conditional, by packet ID, before a phase), stepping by
-  packet, bundle, activation and phase, data inspection, the debug-tainted mark of a run and
-  a production safe mode ([docs/debugging.md](docs/debugging.md));
+  packet, bundle, activation and phase, data inspection, packet injection, replacement,
+  dropping and duplication, the debug-tainted mark of a run, a production safe mode and
+  minimal repro bundles of a recorded problem packet that the Node Test Harness runs
+  (`flowengine repro`; [docs/debugging.md](docs/debugging.md));
 - the Node Test Harness (`node_test_harness.h`) for testing one node type in isolation.
 - `flowengine-soak` and `flowengine-bench`: long-run stability (no sustained RSS / handle /
   thread growth) and the reference throughput graph ([docs/benchmarking.md](docs/benchmarking.md)).
@@ -82,7 +84,7 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 | `FE_WITH_PLUGINS` | ON on Windows, macOS, Linux; OFF on Android, iOS | optional `fe_plugins` module (dynamic library plugins); `fe_core` never depends on it |
 | `FE_WITH_PROCESS_PLUGINS` | as `FE_WITH_PLUGINS` (needs it) | optional `fe_process_plugins` module and `flowengine-plugin-host` (process plugins); `fe_core` never depends on it |
 | `FE_WITH_REMOTE` | ON | optional `fe_remote` module (remote nodes, every platform) and, with `FE_WITH_PROCESS_PLUGINS`, `flowengine-remote-host` ([docs/remote-nodes.md](docs/remote-nodes.md)); `fe_core` never depends on it |
-| `FE_WITH_RECORDING` | ON | optional `fe_recording` module (recorder, reader, replay) and the CLI's `run --record`, `recording` and `replay`; `fe_core` never depends on it |
+| `FE_WITH_RECORDING` | ON | optional `fe_recording` module (recorder, reader, replay) and the CLI's `run --record`, `recording`, `replay` and `repro`; `fe_core` never depends on it |
 | `FE_WITH_SERVICE` | ON on Windows, macOS, Linux (needs `FE_WITH_TEXT`); OFF on Android, iOS | optional `fe_service` module and `flowengine-service` ([docs/control-api.md](docs/control-api.md)); `fe_control` is built with it or the CLI; `fe_core` depends on neither |
 | `FE_BUILD_TOOLS` | ON when top level on Windows, macOS, Linux; OFF on Android, iOS | `flowengine-soak` and `flowengine-bench` (long-run stability and reference throughput, [docs/benchmarking.md](docs/benchmarking.md)); need only `fe_core` |
 | `FE_SANITIZE` | empty | `address`, `undefined` or `thread` for all targets |

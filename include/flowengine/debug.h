@@ -1,12 +1,12 @@
-// Debugging of graph instances and Run Plan Runs (PRD §16.3, FR-DEBUG-002/003/004/006;
-// docs/debugging.md): breakpoints, single-stepping, data inspection and the debug-tainted
-// mark of a run.
+// Debugging of graph instances and Run Plan Runs (PRD §16.3, FR-DEBUG-002..006;
+// docs/debugging.md): breakpoints, single-stepping, data inspection, packet intervention
+// (inject, replace, drop, duplicate) and the debug-tainted mark of a run.
 //
 // A DebugSession is opened at run time on a graph instance (GraphInstance::
 // open_debug_session) or on a Run (Run::open_debug_session); there is no build switch.
 // EngineOptions::debug decides whether sessions may be opened at all and, in production
-// safe mode (FR-SEC-010), refuses every intrusive action (breakpoints, stepping) while
-// read-only inspection of a live node may stay allowed.
+// safe mode (FR-SEC-010), refuses every intrusive action (breakpoints, stepping, packet
+// intervention) while read-only inspection of a live node may stay allowed.
 //
 // What pauses. A breakpoint hit or a completed step holds ONE node of the instance (a
 // "stop"): the node starts no activation and takes no input until the stop is resumed or
@@ -331,6 +331,37 @@ class DebugSession {
   // no instance is attached (a Run between phases).
   Result<Inspection> inspect_node(std::string_view node, const PreviewOptions& options = {});
 
+  // ---- Packet intervention (FR-DEBUG-005; docs/debugging.md "Packet intervention") ----
+  //
+  // Each call acts on open stop `stop` (0 = the oldest) while it holds its node, and is
+  // refused like a breakpoint in safe mode (FailedPrecondition). The stop already marked
+  // the run debug-tainted; every intervention also publishes a Debug event (DebugAction::
+  // Injected, Replaced, Dropped, Duplicated) that an active recording writes as an
+  // Intervention entry. Packets an intervention puts into an edge reach the engine's packet
+  // tap like pushed ones; they never hit breakpoints. Common errors: NotFound for an unknown
+  // stop, FailedPrecondition without a stop, for a Phase stop, or once the session closed.
+
+  // Appends data packet `packet` to input edge `edge` (EdgeMetrics::id) of the held node, as
+  // its producer would have pushed it (ahead of an End-of-Stream already queued; a zero
+  // config_epoch takes the producer's current epoch). No queue-full policy applies:
+  // ResourceExhausted when the edge has no room, or packets wait behind it in the spill
+  // store or staged by backpressure. NotFound for an edge the instance does not have;
+  // InvalidArgument for an edge into another node, a control packet, a schema ID / version
+  // (both non-zero) other than the consuming port's, or a payload outside the port's memory
+  // domain; FailedPrecondition once the node took the edge's End-of-Stream.
+  Status inject(std::uint64_t stop, std::string_view edge, Packet packet);
+  // The packet an Edge or PacketId breakpoint holds in its edge (StopPoint::EdgePush; other
+  // stop points are FailedPrecondition, as is a packet that left the edge's queue, was
+  // dropped already, or waits staged or spilled):
+  //   replace()   keeps its header and takes the metadata and payloads of `packet` (payload
+  //               checks as for inject(); ResourceExhausted beyond the edge's max_bytes);
+  //   drop()      removes it from the edge (EdgeMetrics::dropped counts it);
+  //   duplicate() queues a copy (same header, shared payloads) right behind it
+  //               (ResourceExhausted when the edge has no room).
+  Status replace(std::uint64_t stop, Packet packet);
+  Status drop(std::uint64_t stop);
+  Status duplicate(std::uint64_t stop);
+
   // Some graph run (or the Run) was tainted since the session opened.
   bool tainted() const;
 
@@ -359,6 +390,12 @@ enum class DebugAction : std::uint8_t {
   Resumed = 5,
   // The graph run (run_id) or the Run (plan_run_id) became debug-tainted.
   Tainted = 6,
+  // A packet intervention at `stop` (DebugSession::inject, replace, drop, duplicate) on
+  // `edge`; the event's packet is the one injected or held.
+  Injected = 7,
+  Replaced = 8,
+  Dropped = 9,
+  Duplicated = 10,
 };
 
 std::string_view debug_action_name(DebugAction action) noexcept;

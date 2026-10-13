@@ -1,6 +1,8 @@
 // Debug sessions of the Control API (flowengine/control/control.h "Debugging",
 // flowengine/debug.h): one session per deployment or Run, every call but debug.status
 // audited as Debug.
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -23,6 +25,13 @@ namespace {
 
 using detail::Deployment;
 using detail::PlanRunEntry;
+
+std::string text_lower(std::string_view text) {
+  std::string out(text);
+  std::transform(out.begin(), out.end(), out.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return out;
+}
 
 std::string target_name(const DebugTarget& target) {
   return target.deployment != 0 ? "deployment " + std::to_string(target.deployment)
@@ -126,7 +135,49 @@ void redact_inspection(const ControlPlane& plane, Inspection& inspection) {
   }
 }
 
+std::string describe(const InterventionRequest& request) {
+  std::string text =
+      std::string(intervention_kind_name(request.kind)) + " at " +
+      (request.stop == 0 ? "the oldest stop" : "stop " + std::to_string(request.stop));
+  if (request.kind == InterventionKind::Inject) {
+    text += " into edge " + request.edge;
+  }
+  if (request.kind == InterventionKind::Inject || request.kind == InterventionKind::Replace) {
+    text += "; packet " + std::to_string(request.packet.header().packet_id) + ", " +
+            std::to_string(request.packet.payload_count()) + " payloads";
+  }
+  return text;
+}
+
+Status intervene(DebugSession& session, const InterventionRequest& request) {
+  switch (request.kind) {
+    case InterventionKind::Inject:
+      return session.inject(request.stop, request.edge, request.packet);
+    case InterventionKind::Replace:
+      return session.replace(request.stop, request.packet);
+    case InterventionKind::Drop:
+      return session.drop(request.stop);
+    case InterventionKind::Duplicate:
+      return session.duplicate(request.stop);
+  }
+  return invalid_argument_error("unknown intervention");
+}
+
 }  // namespace
+
+std::string_view intervention_kind_name(InterventionKind kind) noexcept {
+  switch (kind) {
+    case InterventionKind::Inject:
+      return "Inject";
+    case InterventionKind::Replace:
+      return "Replace";
+    case InterventionKind::Drop:
+      return "Drop";
+    case InterventionKind::Duplicate:
+      return "Duplicate";
+  }
+  return "Unknown";
+}
 
 Result<DebugSessionInfo> ControlPlane::debug_open(const Principal& caller,
                                                   const DebugTarget& target) {
@@ -253,6 +304,16 @@ Result<Inspection> ControlPlane::debug_inspect(const Principal& caller, const De
   FE_RETURN_IF_ERROR(inspection.status());
   redact_inspection(*this, *inspection);
   return inspection;
+}
+
+Status ControlPlane::debug_intervene(const Principal& caller, const DebugTarget& target,
+                                     const InterventionRequest& request) {
+  const std::string action = "debug." + text_lower(intervention_kind_name(request.kind));
+  FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, action));
+  Result<std::shared_ptr<DebugSession>> session = session_of(*core_, target);
+  const Status status = session.ok() ? intervene(**session, request) : session.status();
+  return core_->audit(caller, AuditClass::Debug, action, target_name(target), status,
+                      describe(request));
 }
 
 Result<std::optional<DebugStop>> ControlPlane::debug_wait(const Principal& caller,

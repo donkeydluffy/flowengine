@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -21,6 +22,7 @@
 #include "flowengine/artifact.h"
 #include "flowengine/control/commands.h"
 #include "flowengine/control/control.h"
+#include "flowengine/control/repro.h"
 #include "flowengine/debug.h"
 #include "flowengine/engine.h"
 #include "flowengine/event.h"
@@ -1440,6 +1442,90 @@ Result<JsonValue> ControlPlane::compare_revisions(const Principal& caller,
   return comparison_json(*this, where->name, *options, *comparison, revisions);
 #else
   return core_->audit(caller, AuditClass::Debug, kAction, target, not_built(), detail);
+#endif
+}
+
+#ifdef FE_CONTROL_RECORDING
+namespace {
+
+// The repository graph a repro bundle uses: the one named, else the only graph name the
+// recording knows.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the recording, then the request.
+Result<std::string> repro_graph_name(const std::string& path, const std::string& requested) {
+  if (!requested.empty()) {
+    return requested;
+  }
+  FE_ASSIGN_OR_RETURN(const std::unique_ptr<recording::RecordingReader> reader,
+                      recording::RecordingReader::open(path));
+  std::set<std::string> names;
+  for (const recording::RecordedGraph& graph : reader->info().graphs) {
+    names.insert(graph.name);
+  }
+  if (names.size() != 1) {
+    return invalid_argument_error("the recording holds " + std::to_string(names.size()) +
+                                  " graphs: name the graph of the repro bundle");
+  }
+  return *names.begin();
+}
+
+}  // namespace
+#endif
+
+Result<ReproBundleInfo> ControlPlane::debug_repro(const Principal& caller,
+                                                  const ReproBundleRequest& request) {
+  constexpr std::string_view kAction = "debug.repro";
+  FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
+  const std::string target =
+      "recording " + (request.recording.empty() ? std::string("(last)") : request.recording);
+  std::string summary = "packet " + std::to_string(request.repro.packet_id) +
+                        (request.repro.node.empty() ? "" : " node " + request.repro.node) +
+                        " into " + request.directory;
+#ifdef FE_CONTROL_RECORDING
+  const auto fail = [&](const Status& status) {
+    return core_->audit(caller, AuditClass::Export, kAction, target, status, summary);
+  };
+  const std::string& root = core_->options_.recording_root;
+  if (!root.empty() && !detail::valid_name(request.directory)) {
+    return fail(invalid_argument_error(
+        "repro bundle directory must be a name under the recording root, not a path"));
+  }
+  Result<Target> where = resolve_recording(*core_, request.recording);
+  if (!where.ok()) {
+    return fail(where.status());
+  }
+  if (where->path == where->active_directory) {
+    return fail(failed_precondition_error("recording '" + where->name +
+                                          "' is active: stop it before making a repro bundle"));
+  }
+  if (request.repro.history > kMaxReproHistory || request.repro.lookahead > kMaxReproLookahead) {
+    return fail(invalid_argument_error(
+        "repro bundle: history is at most " + std::to_string(kMaxReproHistory) +
+        " and lookahead at most " + std::to_string(kMaxReproLookahead) + " packets per port"));
+  }
+  Result<std::string> graph_name = repro_graph_name(where->path, request.graph);
+  if (!graph_name.ok()) {
+    return fail(graph_name.status());
+  }
+  Result<std::string> json =
+      core_->repository_.get(text::DocumentKind::Graph, *graph_name, request.revision);
+  Result<GraphRevision> graph = json.ok() ? text::load_graph(*json, core_->load_options())
+                                          : Result<GraphRevision>(json.status());
+  if (!graph.ok()) {
+    return fail(graph.status());
+  }
+  const std::string directory = root.empty() ? request.directory : root + "/" + request.directory;
+  Result<ReproBundleInfo> info =
+      create_repro_bundle(where->path, *graph, request.repro, directory,
+                          [this](std::string_view text) { return redact(text); });
+  if (!info.ok()) {
+    return fail(info.status());
+  }
+  info->directory = request.directory;
+  summary += "; node " + info->node + ", " + "entry " + std::to_string(info->entry_sequence);
+  (void)core_->audit(caller, AuditClass::Export, kAction, target, {}, summary);
+  return info;
+#else
+  return core_->audit(caller, AuditClass::Export, kAction, target, not_built(), summary);
 #endif
 }
 

@@ -174,6 +174,11 @@ prints this list from the binary.
 | `debug.step` | debug | `deployment` or `run`, `kind` (`Packet`, `Bundle`, `Activation`, `Phase`), `stop` (absent = the oldest) | `{}` |
 | `debug.inspect` | debug | `deployment` or `run`, `stop` (absent = the oldest) or `node` (read-only, no stop needed), `maxPackets` (≤ 256), `maxBytes` (≤ 4096), `sample` | `{stop, node, packet, bundle, bundleGroup, bundleReason, bundleKey, outputs, candidates, inputs, truncated}` |
 | `debug.wait` | debug | `deployment` or `run`, `timeoutNs` (≤ 30 s) | `{stop}` (`null` when none opened in time) |
+| `debug.inject` | debug | `deployment` or `run`, `stop` (absent = the oldest), `edge`, `packet` | `{}` |
+| `debug.replace` | debug | `deployment` or `run`, `stop`, `packet` | `{}` |
+| `debug.drop` | debug | `deployment` or `run`, `stop` | `{}` |
+| `debug.duplicate` | debug | `deployment` or `run`, `stop` | `{}` |
+| `debug.repro` | debug | `directory`, `packetId` and/or `sequence`; `recording`, `graph`, `revision`, `node`, `history`, `lookahead`, `allowPartialPackets`, `expectCode`, `expectMessage` | `{directory, node, type, packet, port, entrySequence, inputs, expected}` |
 | `tokens.list` | admin | — | `[{name, role}]` |
 | `tokens.create` | admin | `name`, `role` | `{name, role, token}` (the token is shown once) |
 | `tokens.revoke` | admin | `name` | `{}` |
@@ -416,11 +421,63 @@ POST /v1/debug.resume  {"deployment": 3}
   (`hex`, at most `maxBytes` per payload) with metadata keys naming credentials and every
   known secret redacted.
 
-| Policy | `debug.open` | `debug.break` / `step` / `resume` | `debug.inspect` with `node` |
+| Policy | `debug.open` | `debug.break` / `step` / `resume`, packet intervention | `debug.inspect` with `node` |
 |---|---|---|---|
 | default | ✓ | ✓ | ✓ |
 | `--safe-mode` (`ControlOptions::engine.debug.safe_mode`) | ✓ (`intrusive: false`) | `412 FailedPrecondition` naming safe mode, audited `Debug` | ✓ |
 | `--no-debug` (`engine.debug.enabled = false`) | `412 FailedPrecondition` | — | — |
+
+### Packet intervention
+
+While a stop holds a node (FR-DEBUG-005; semantics in
+[debugging.md](debugging.md#packet-intervention)), `debug` callers change its input:
+
+```bash
+POST /v1/debug.inject    {"deployment": 3, "stop": 7, "edge": "pass.out->detector.in",
+                          "packet": {"header": {"packetId": 9001, "sequence": 100},
+                                     "metadata": {"label": "probe"},
+                                     "payloads": [{"hex": "0a0b0c"}]}}
+POST /v1/debug.replace   {"deployment": 3, "stop": 7, "packet": {"metadata": {"gain": 2.5}}}
+POST /v1/debug.drop      {"deployment": 3, "stop": 7}
+POST /v1/debug.duplicate {"deployment": 3, "stop": 7}
+```
+
+- `stop` defaults to the oldest stop. `debug.inject` needs `edge`, an input edge of the held
+  node; `debug.replace`, `debug.drop` and `debug.duplicate` act on the packet an `Edge` or
+  `PacketId` breakpoint holds in its edge.
+- A packet is `{"header": {packetId, streamKey, sequence (or frame), eventTimeNs,
+  ingestTimeNs, schemaId, schemaVersion, configEpoch}, "metadata": {key: bool | integer |
+  number | string}, "payloads": [{"hex": "<hex digits>"}]}`, every member optional, at most
+  `kMaxDebugPacketBytes` (1 MiB) of payload; anything else is `400 InvalidArgument` naming
+  the member. `debug.replace` keeps the held packet's header.
+- A schema ID / version or payload memory domain the consuming port does not take is
+  `400 InvalidArgument`; an edge without room `429 ResourceExhausted`; a stop that holds no
+  packet in an edge (or one already dropped) `412 FailedPrecondition`.
+- Each one publishes a `Debug` event (action `Injected`, `Replaced`, `Dropped`,
+  `Duplicated`), is written to an active recording as an Intervention entry, and is audited
+  `Debug` with the stop, edge and packet ID.
+
+### Minimal repro bundles
+
+`debug.repro` (permission `debug`, audited `Export`: data leaves the engine) writes a repro
+bundle of a recorded problem packet ([recording-format.md](recording-format.md#repro-bundles))
+into `directory`, a name under `ControlOptions::recording_root` (a path when no root is set),
+with every string redacted as in diagnostic bundles:
+
+```bash
+POST /v1/debug.repro {"recording": "night-run", "packetId": 4211, "directory": "repro-4211",
+                      "graph": "inspection", "revision": 0, "node": "detector",
+                      "history": 1024, "lookahead": 16, "allowPartialPackets": false,
+                      "expectCode": "Internal", "expectMessage": "process failed: ..."}
+```
+
+`recording` (default: the last recording; the active one is refused with
+`412 FailedPrecondition` until it is stopped), `graph` (default: the only graph the
+recording holds; `revision` 0 = the current published one), `node`, `sequence` (instead of
+or besides `packetId`), `history`, `lookahead`, `allowPartialPackets` and the expectation
+are optional (`history` ≤ 65536, `lookahead` ≤ 4096). The result names the bundle `directory`, the `node` and its `type`, the
+problem `packet` header, its `port` and `entrySequence`, the packets per input port
+(`inputs`) and the `expected` status. Run it with `flowengine repro run <bundle>`.
 
 ## Audit log
 
@@ -442,8 +499,8 @@ skipped):
 | `RunStop` | `deployments.pause`, `deployments.drain`, `deployments.stop`, `runs.cancel`, `runs.stopPhase` |
 | `Config` | `deployments.config` |
 | `Operation` | `deployments.operation` |
-| `Debug` | `recording.start` (with a summary of the policy), `recording.stop`, `replay.compare`, `debug.open`, `debug.close`, `debug.break`, `debug.unbreak`, `debug.resume`, `debug.step`, `debug.inspect` (safe-mode refusals included) |
-| `Export` | `diagnostics.export` |
+| `Debug` | `recording.start` (with a summary of the policy), `recording.stop`, `replay.compare`, `debug.open`, `debug.close`, `debug.break`, `debug.unbreak`, `debug.resume`, `debug.step`, `debug.inspect`, `debug.inject`, `debug.replace`, `debug.drop`, `debug.duplicate` (safe-mode refusals included) |
+| `Export` | `diagnostics.export`, `debug.repro` |
 | `Permission` | `tokens.create`, `tokens.revoke` |
 | `Access` | calls refused for lack of permission, failed authentications, remote peers refused by the allow-list |
 

@@ -293,6 +293,7 @@ if(FE_WITH_RECORDING)
     src/recording/replay.cpp
     src/recording/replay_graph.cpp
     src/recording/storage.cpp
+    src/recording/subset.cpp
     src/recording/writer.cpp
     src/platform/build_info.cpp
   )
@@ -318,6 +319,7 @@ if(FE_WITH_TEXT AND (FE_BUILD_CLI OR FE_WITH_SERVICE))
     src/control/json_forms.cpp
     src/control/recording_control.cpp
     src/control/repository.cpp
+    src/control/repro.cpp
   )
   add_library(flowengine::control ALIAS fe_control)
   target_link_libraries(fe_control PUBLIC fe_text)

@@ -1,0 +1,460 @@
+// Minimal repro bundles (flowengine/control/repro.h; FR-DEBUG-007): a node fails on one
+// packet, a bundle is made from the recording, and the bundle reproduces the same failure in
+// the Node Test Harness. Also the bundle's contents, the selection of context packets, the
+// configuration layers, every refusal, and the Control API entry point (debug.repro).
+#include "flowengine/control/repro.h"
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "flowengine/buffer.h"
+#include "flowengine/buffer_view.h"
+#include "flowengine/config.h"
+#include "flowengine/control/commands.h"
+#include "flowengine/control/control.h"
+#include "flowengine/engine.h"
+#include "flowengine/graph.h"
+#include "flowengine/node.h"
+#include "flowengine/node_registry.h"
+#include "flowengine/packet.h"
+#include "flowengine/recording/reader.h"
+#include "flowengine/recording/recording.h"
+#include "flowengine/status.h"
+#include "flowengine/text/json.h"
+
+#include "control_support.h"
+#include "doctest/doctest.h"
+#include "engine_support.h"
+#include "recording_support.h"
+#include "run_support.h"
+#include "stream_support.h"
+#include "test_support.h"
+
+namespace {
+
+namespace fs = std::filesystem;
+namespace rec = fe::recording;
+using fe::StatusCode;
+using fe::control::ReproRequest;
+using fe::text::JsonValue;
+
+constexpr std::size_t kPayloadBytes = 8;
+constexpr std::uint64_t kPackets = 6;
+// The failing node fails on the packet whose "value" is the threshold (packet 103).
+constexpr std::int64_t kThreshold = 3;
+constexpr const char* kSecretToken = "tok-5e1f0a77c2";
+
+// "r.fail_on": forwards its input; fails with InvalidArgument on the packet whose metadata
+// "value" equals parameter "threshold", naming how many packets it saw before (so only the
+// same history reproduces the same message) and the payload size. Parameter "token" is a plain
+// string the bundle must redact. `broken` false: a fixed version that never fails.
+class FailOn final : public fe::Node {
+ public:
+  static fe::NodeDescriptor descriptor() {
+    fe::NodeDescriptor d = fe_test::describe("r.fail_on", {"in"}, {"out"});
+    fe::ParamSpec threshold;
+    threshold.id = "threshold";
+    threshold.type = fe::ParamType::Int;
+    threshold.default_value = std::int64_t{-1};
+    fe::ParamSpec token;
+    token.id = "token";
+    token.type = fe::ParamType::String;
+    token.default_value = std::string();
+    d.params = {threshold, token};
+    return d;
+  }
+
+  explicit FailOn(bool broken) : broken_(broken) {}
+
+  fe::Status configure(const fe::NodeConfig& config) override {
+    const std::int64_t* threshold = config.values.get<std::int64_t>("threshold");
+    threshold_ = threshold != nullptr ? *threshold : -1;
+    return {};
+  }
+  fe::Status start(fe::LifecycleContext&) override {
+    seen_ = 0;
+    return {};
+  }
+  fe::Status process(fe::ProcessContext& ctx) override {
+    const fe::PacketRef& input = ctx.input_ref(0);
+    const std::int64_t* value = input->metadata().get<std::int64_t>("value");
+    if (broken_ && value != nullptr && *value == threshold_) {
+      std::size_t bytes = 0;
+      for (std::size_t i = 0; i < input->payload_count(); ++i) {
+        bytes += input->payload(i).length();
+      }
+      return fe::invalid_argument_error("bad value " + std::to_string(*value) + " after " +
+                                        std::to_string(seen_) + " packets, payload " +
+                                        std::to_string(bytes) + " bytes");
+    }
+    ++seen_;
+    return ctx.emit(0, input);
+  }
+
+ private:
+  bool broken_;
+  std::int64_t threshold_ = -1;
+  std::uint64_t seen_ = 0;
+};
+
+void register_types(fe::NodeRegistry& registry, const fe::BufferPool& pool, bool broken = true) {
+  fe::NodeDescriptor source = fe_test::describe("r.source", {}, {"out"});
+  fe_test::NodeHooks emit;
+  auto next = std::make_shared<std::uint64_t>(0);
+  emit.start = [next](fe::LifecycleContext&) {
+    *next = 0;
+    return fe::Status();
+  };
+  emit.process = [next, pool](fe::ProcessContext& ctx) {
+    const std::uint64_t n = (*next)++;
+    fe::Packet packet = fe_test::seq_packet(n);
+    packet.header().packet_id = 100 + n;
+    REQUIRE(packet.metadata().set_int("value", static_cast<std::int64_t>(n)).ok());
+    REQUIRE(packet.add_payload(fe::BufferView(fe_test::make_filled(pool, kPayloadBytes))).ok());
+    const fe::Status status = ctx.emit(0, std::move(packet));
+    if (n + 1 >= kPackets) {
+      ctx.source_done();
+    }
+    return status.code() == StatusCode::Cancelled ? fe::Status() : status;
+  };
+  fe_test::add_type(registry, source, emit);
+  fe_test::NodeHooks pass;
+  pass.process = [](fe::ProcessContext& ctx) { return ctx.emit(0, ctx.input_ref(0)); };
+  fe_test::add_type(registry, fe_test::describe("r.pass", {"in"}, {"out"}), pass);
+  fe_test::add_type(registry, fe_test::describe("r.sink", {"in"}, {}), {});
+  REQUIRE(registry
+              .register_node(FailOn::descriptor(),
+                             [broken] { return std::unique_ptr<fe::Node>(new FailOn(broken)); })
+              .ok());
+}
+
+constexpr const char* kGraph = R"({
+  "schemaVersion": 1, "kind": "flowengine.graph", "name": "chain",
+  "nodes": [ {"id": "source", "type": "r.source"}, {"id": "pre", "type": "r.pass"},
+             {"id": "work", "type": "r.fail_on", "config": {"threshold": 3, "token": "tok-5e1f0a77c2"}},
+             {"id": "sink", "type": "r.sink"} ],
+  "edges": [ {"from": "source.out", "to": "pre.in"}, {"from": "pre.out", "to": "work.in"},
+             {"from": "work.out", "to": "sink.in"} ]
+})";
+
+std::string read_text(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  std::ostringstream content;
+  content << in.rdbuf();
+  return content.str();
+}
+
+JsonValue read_json(const std::string& path) {
+  fe::Result<JsonValue> value = fe::text::parse_json(read_text(path));
+  INFO(path << ": " << value.status().to_string());
+  REQUIRE(value.ok());
+  return std::move(value).value();
+}
+
+// Registers the node types and loads kGraph.
+fe::GraphRevision chain_graph(fe::NodeRegistry& registry, const fe::BufferPool& pool) {
+  register_types(registry, pool);
+  fe::text::LoadOptions load;
+  load.registry = &registry;
+  fe::Result<fe::GraphRevision> graph = fe::text::load_graph(kGraph, load);
+  INFO(graph.status().to_string());
+  REQUIRE(graph.ok());
+  return std::move(graph).value();
+}
+
+// A recording of one FiniteBatch run of kGraph ("work" fails on packet 103), with the timeline.
+struct Recorded {
+  explicit Recorded(rec::RecordLevel level = rec::RecordLevel::FullPayload)
+      : pool(fe_test::make_pool(64, 64)), graph(chain_graph(registry, pool)) {
+    rec::RecordingPolicy policy;
+    policy.directory = recording();
+    policy.points = {fe_test::point(rec::PointKind::Run, level),
+                     fe_test::point(rec::PointKind::Run, rec::RecordLevel::Timeline)};
+    auto recorder = fe_test::make_recorder(policy);
+    {
+      fe::EngineOptions options;
+      options.hooks.packet_tap = recorder->tap();
+      const auto engine = fe_test::make_engine(std::move(options));
+      REQUIRE(recorder->attach(*engine).ok());
+      fe::RunOptions run;
+      run.mode = fe::RunMode::FiniteBatch;
+      auto instance = std::move(engine->instantiate(graph)).value();
+      REQUIRE(instance->start(std::move(run)).ok());
+      status = fe_test::wait_result(*instance).status;
+      REQUIRE(fe_test::eventually([&] { return recorder->stats().timeline_recorded >= 2; }));
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    REQUIRE(recorder->stop().ok());
+  }
+
+  std::string recording() const { return dir.path() + "/recording"; }
+  std::string bundle(const std::string& name = "bundle") const { return dir.path() + "/" + name; }
+
+  fe::Result<fe::control::ReproBundleInfo> create(const ReproRequest& request,
+                                                  const std::string& name = "bundle") const {
+    return fe::control::create_repro_bundle(recording(), graph, request, bundle(name));
+  }
+
+  fe::NodeRegistry registry;
+  fe::BufferPool pool;
+  fe_test::ScratchDir dir;
+  fe::GraphRevision graph;
+  fe::Status status;
+};
+
+ReproRequest packet(std::uint64_t id) {
+  ReproRequest request;
+  request.packet_id = id;
+  return request;
+}
+
+fe::control::ReproRunResult run_bundle(const std::string& directory,
+                                       const fe::NodeRegistry& registry) {
+  fe::Result<fe::control::ReproRunResult> result =
+      fe::control::run_repro_bundle(directory, registry);
+  INFO(result.status().to_string());
+  REQUIRE(result.ok());
+  return std::move(result).value();
+}
+
+}  // namespace
+
+TEST_CASE("a bundle of the packet a node failed on reproduces the failure in the harness") {
+  const Recorded r;
+  REQUIRE(r.status.code() == StatusCode::InvalidArgument);
+  CHECK(r.status.message().find("bad value 3 after 3 packets, payload 8 bytes") !=
+        std::string::npos);
+
+  // The node is not named: the recording's error names it.
+  fe::Result<fe::control::ReproBundleInfo> info = r.create(packet(103));
+  INFO(info.status().to_string());
+  REQUIRE(info.ok());
+  CHECK(info->node == "work");
+  CHECK(info->type_id == "r.fail_on");
+  CHECK(info->port == "in");
+  CHECK(info->packet.packet_id == 103);
+  CHECK(info->packet.sequence == 3);
+  CHECK(info->inputs.at("in") == 4);  // packets 0..2 before it, and the problem packet
+  CHECK(info->expected.code() == StatusCode::InvalidArgument);
+  CHECK(info->expected.message() == "process failed: bad value 3 after 3 packets, payload 8 bytes");
+
+  const fe::control::ReproRunResult result = run_bundle(r.bundle(), r.registry);
+  INFO(result.status.to_string());
+  CHECK(result.reproduced);
+  CHECK(result.status.code() == StatusCode::InvalidArgument);
+  CHECK(result.status.message().find("bad value 3 after 3 packets, payload 8 bytes") !=
+        std::string::npos);
+  CHECK(result.inputs.at("in") == 4);
+
+  // A fixed release of the node type does not reproduce it.
+  fe::NodeRegistry fixed;
+  register_types(fixed, r.pool, false);
+  const fe::control::ReproRunResult after_fix = run_bundle(r.bundle(), fixed);
+  CHECK_FALSE(after_fix.reproduced);
+  CHECK(after_fix.status.ok());
+  CHECK(after_fix.outputs.at("out") == 4);
+}
+
+TEST_CASE("a bundle holds the node alone, its redacted config, a recording subset and a script") {
+  const Recorded r;
+  REQUIRE(r.create(packet(103)).ok());
+  CHECK(fs::exists(r.bundle() + "/repro.json"));
+
+  const JsonValue graph = read_json(r.bundle() + "/graph.json");
+  CHECK(graph.find("kind")->as_string() == "flowengine.graph");
+  REQUIRE(graph.find("nodes")->size() == 1);
+  const JsonValue& node = graph.find("nodes")->items()[0];
+  CHECK(node.find("id")->as_string() == "work");
+  CHECK(node.find("config")->find("threshold")->as_int() == kThreshold);
+  CHECK(node.find("config")->find("token")->as_string() == "[REDACTED]");
+  CHECK(read_text(r.bundle() + "/graph.json").find(kSecretToken) == std::string::npos);
+  CHECK(graph.find("inputs")->items()[0].find("to")->as_string() == "work.in");
+  CHECK(graph.find("outputs")->items()[0].find("from")->as_string() == "work.out");
+  CHECK(graph.find("edges") == nullptr);
+
+  const JsonValue script = read_json(r.bundle() + "/repro.json");
+  CHECK(script.find("kind")->as_string() == "flowengine.repro");
+  CHECK(script.find("schemaVersion")->as_int() == 1);
+  CHECK(script.find("node")->as_string() == "work");
+  CHECK(script.find("type")->as_string() == "r.fail_on");
+  CHECK(script.find("version")->as_string() == "1.0.0");
+  CHECK(script.find("problem")->find("packetId")->as_uint() == 103);
+  CHECK(script.find("problem")->find("entrySequence")->as_uint() == 4);
+  CHECK(script.find("expected")->find("code")->as_string() == "InvalidArgument");
+  CHECK(script.find("source")->find("graph")->as_string() == "chain");
+
+  const auto reader = fe_test::open_recording(r.bundle() + "/recording");
+  CHECK(reader->info().format_minor == rec::kFormatMinor);
+  CHECK(reader->info().metadata_value("fe.repro.node") == "work");
+  CHECK(!reader->info().metadata_value("fe.repro.source").empty());
+  const std::vector<rec::RecordedPacket> packets =
+      fe_test::data_packets(fe_test::read_entries(*reader));
+  REQUIRE(packets.size() == 4);
+  for (std::size_t i = 0; i < packets.size(); ++i) {
+    CHECK(packets[i].packet->header().packet_id == 100 + i);
+    CHECK(packets[i].packet->payload_count() == 1);
+    CHECK(packets[i].packet->payload(0).length() == kPayloadBytes);
+  }
+  CHECK(reader->info().channels.size() == 1);
+  CHECK(reader->info().channels[0].edge == "pre.out->work.in");
+}
+
+TEST_CASE("bundles select their packet by ID or sequence and keep a bounded history") {
+  const Recorded r;
+  ReproRequest request;
+  request.sequence = 3;
+  request.node = "work";
+  request.history = 1;
+  fe::Result<fe::control::ReproBundleInfo> info = r.create(request, "short");
+  REQUIRE(info.ok());
+  CHECK(info->packet.packet_id == 103);
+  CHECK(info->inputs.at("in") == 2);
+  // With one packet of history the node's message differs: not reproduced.
+  const fe::control::ReproRunResult result = run_bundle(r.bundle("short"), r.registry);
+  CHECK(result.status.code() == StatusCode::InvalidArgument);
+  CHECK(result.status.message().find("after 1 packets") != std::string::npos);
+  CHECK_FALSE(result.reproduced);
+
+  // Another node: "pre" saw packet 103 and did not fail, so the bundle expects success.
+  ReproRequest pre = packet(103);
+  pre.node = "pre";
+  info = r.create(pre, "pre");
+  REQUIRE(info.ok());
+  CHECK(info->node == "pre");
+  CHECK(info->expected.ok());
+  CHECK(info->inputs.at("in") == 4);
+  CHECK(run_bundle(r.bundle("pre"), r.registry).reproduced);
+}
+
+TEST_CASE("the bundle carries the node's Deployment and Run Config layers to the harness") {
+  const Recorded r;
+  ReproRequest request = packet(103);
+  request.run_config["work"].set("threshold", std::int64_t{2});
+  request.run_config["sink"].set("ignored", std::int64_t{1});
+  REQUIRE(r.create(request).ok());
+  const JsonValue script = read_json(r.bundle() + "/repro.json");
+  CHECK(script.find("runConfig")->find("threshold")->as_int() == 2);
+  CHECK(script.find("runConfig")->find("ignored") == nullptr);
+  // The Run Config layer wins over the graph's threshold: the node now fails on packet 102.
+  const fe::control::ReproRunResult result = run_bundle(r.bundle(), r.registry);
+  CHECK(result.status.message().find("bad value 2 after 2 packets") != std::string::npos);
+  CHECK_FALSE(result.reproduced);
+}
+
+TEST_CASE("bad bundle requests are refused with a clear status") {
+  const Recorded r;
+  CHECK(r.create(ReproRequest{}).status().code() == StatusCode::InvalidArgument);
+  CHECK(r.create(packet(999)).status().code() == StatusCode::NotFound);
+  ReproRequest unknown = packet(103);
+  unknown.node = "nope";
+  CHECK(r.create(unknown).status().code() == StatusCode::NotFound);
+  ReproRequest source = packet(103);
+  source.node = "source";
+  CHECK(r.create(source).status().code() == StatusCode::InvalidArgument);
+  fs::create_directories(r.bundle("taken"));
+  CHECK(r.create(packet(103), "taken").status().code() == StatusCode::AlreadyExists);
+  CHECK(fe::control::create_repro_bundle(r.dir.path() + "/missing", r.graph, packet(103),
+                                         r.bundle("x"))
+            .status()
+            .code() == StatusCode::NotFound);
+  CHECK_FALSE(fs::exists(r.bundle("x")));
+  CHECK(fe::control::run_repro_bundle(r.bundle("missing"), r.registry).status().code() ==
+        StatusCode::NotFound);
+
+  // Packets recorded without their payloads are refused unless allowed.
+  const Recorded partial(rec::RecordLevel::HeaderMetadata);
+  const fe::Status refused = partial.create(packet(103)).status();
+  CHECK(refused.code() == StatusCode::InvalidArgument);
+  CHECK(refused.message().find("HeaderMetadata") != std::string::npos);
+  CHECK_FALSE(fs::exists(partial.bundle()));
+  ReproRequest allowed = packet(103);
+  allowed.allow_partial_packets = true;
+  REQUIRE(partial.create(allowed).ok());
+  // Without payloads the node's message differs.
+  CHECK_FALSE(run_bundle(partial.bundle(), partial.registry).reproduced);
+}
+
+TEST_CASE("debug.repro writes a redacted bundle under the recording root, audited as Export") {
+  fe::NodeRegistry registry;
+  const fe::BufferPool pool = fe_test::make_pool(64, 64);
+  register_types(registry, pool);
+  fe_test::ScratchDir dir;
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.recording_root = dir.path() + "/recordings";
+  options.audit_log = dir.path() + "/audit.jsonl";
+  auto plane = fe_test::make_control(std::move(options));
+  REQUIRE(plane->put_draft(fe_test::kAdmin, fe::text::DocumentKind::Graph, "chain", kGraph).ok());
+  REQUIRE(plane->publish(fe_test::kAdmin, fe::text::DocumentKind::Graph, "chain").ok());
+  const auto call = [&](const fe::control::Principal& caller, const std::string& command,
+                        const std::string& args) {
+    fe::Result<JsonValue> parsed = fe::text::parse_json(args);
+    REQUIRE(parsed.ok());
+    return fe::control::dispatch(*plane, caller, command, *parsed);
+  };
+  REQUIRE(
+      call(fe_test::kAdmin, "recording.start", R"({"directory": "run", "level": "payload"})").ok());
+  fe::Result<JsonValue> created =
+      call(fe_test::kAdmin, "deployments.create", R"({"graph": "chain"})");
+  REQUIRE(created.ok());
+  const std::string id = std::to_string(created->find("id")->as_uint());
+  REQUIRE(
+      call(fe_test::kAdmin, "deployments.start", R"({"id": )" + id + R"(, "mode": "FiniteBatch"})")
+          .ok());
+  REQUIRE(fe_test::eventually([&] {
+    const fe::Result<fe::control::DeploymentInfo> deployment =
+        plane->deployment(fe_test::kAdmin, std::stoull(id));
+    return deployment.ok() && deployment->progress.state == fe::RunState::Failed;
+  }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  // The active recording is refused: its last chunk may not be written yet.
+  CHECK(call(fe_test::kAdmin, "debug.repro", R"({"recording": "run", "packetId": 103,
+                                                  "directory": "early"})")
+            .status()
+            .code() == StatusCode::FailedPrecondition);
+  REQUIRE(call(fe_test::kAdmin, "recording.stop", "{}").ok());
+
+  const fe::control::Principal debugger = fe_test::as(fe::control::Role::Debug);
+  const std::string request = R"({"recording": "run", "packetId": 103, "directory": )";
+  CHECK(call(fe_test::as(fe::control::Role::Operate), "debug.repro", request + R"("b"})")
+            .status()
+            .code() == StatusCode::PermissionDenied);
+  CHECK(call(debugger, "debug.repro", request + R"("../escape"})").status().code() ==
+        StatusCode::InvalidArgument);
+  CHECK(call(debugger, "debug.repro", request + R"("b", "history": 1000000000})").status().code() ==
+        StatusCode::InvalidArgument);
+  const fe::Result<JsonValue> bundle = call(debugger, "debug.repro", request + R"("bundle"})");
+  INFO(bundle.status().to_string());
+  REQUIRE(bundle.ok());
+  CHECK(bundle->find("directory")->as_string() == "bundle");
+  CHECK(bundle->find("node")->as_string() == "work");
+  CHECK(bundle->find("inputs")->find("in")->as_uint() == 4);
+  CHECK(bundle->find("expected")->find("code")->as_string() == "InvalidArgument");
+  const std::string path = dir.path() + "/recordings/bundle";
+  CHECK(run_bundle(path, registry).reproduced);
+  CHECK(call(debugger, "debug.repro", request + R"("bundle"})").status().code() ==
+        StatusCode::AlreadyExists);
+  CHECK(run_bundle(path, registry).reproduced);  // the first bundle is untouched
+  CHECK(read_text(path + "/graph.json").find(kSecretToken) == std::string::npos);
+
+  bool audited = false;
+  std::ifstream audit(dir.path() + "/audit.jsonl");
+  for (std::string line; std::getline(audit, line);) {
+    const JsonValue record = std::move(fe::text::parse_json(line)).value();
+    if (record.find("action")->as_string() == "debug.repro" &&
+        record.find("outcome")->as_string() == "Ok") {
+      audited = true;
+      CHECK(record.find("class")->as_string() == "Export");
+      CHECK(record.find("detail")->as_string().find("node work") != std::string::npos);
+    }
+  }
+  CHECK(audited);
+}

@@ -70,8 +70,9 @@ options:
                                 connect (repeatable; [<IPv6>] in brackets; no port = any
                                 port). Loopback peers and the peers of --profile are
                                 always allowed
-  --safe-mode                   production safe mode: breakpoints and stepping are refused
-                                (debug.inspect of a live node stays allowed)
+  --safe-mode                   production safe mode: breakpoints, stepping and packet
+                                intervention are refused (debug.inspect of a live node
+                                stays allowed)
   --no-debug                    no debug sessions at all
 
 On the first start an admin token is written to <dir>/tokens. Every request but GET

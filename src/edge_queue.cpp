@@ -360,6 +360,74 @@ Status EdgeQueue::unstage(std::int64_t now_ns) {
   return {};
 }
 
+std::size_t EdgeQueue::debug_find(const Packet* packet) const noexcept {
+  for (std::size_t position = 0; position < queue_.size(); ++position) {
+    if (queue_[position].packet.get() == packet) {
+      return position;
+    }
+  }
+  return queue_.size();
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): see the declaration.
+Status EdgeQueue::debug_insert(std::size_t position, PacketRef packet, std::int64_t now_ns) {
+  const std::size_t bytes = payload_bytes(*packet);
+  if (position >= queue_.size()) {
+    if (!staged_.empty() || (spill_ != nullptr && !spill_->empty())) {
+      return resource_exhausted_error("edge '" + id_ +
+                                      "': older packets wait staged or spilled behind its queue");
+    }
+    // The tail of the stream: before a queued End-of-Stream, which stays last.
+    position = queue_.size();
+    while (position > 0 && queue_[position - 1].control &&
+           control_kind(*queue_[position - 1].packet) == ControlKind::EndOfStream) {
+      --position;
+    }
+  }
+  if (!fits(bytes)) {
+    return resource_exhausted_error("edge '" + id_ + "' has no room (" +
+                                    std::to_string(data_count_) + " packets, " +
+                                    std::to_string(bytes_) + " bytes queued; max_packets " +
+                                    std::to_string(options_.max_packets) + ", max_bytes " +
+                                    std::to_string(options_.max_bytes) + ")");
+  }
+  ++pushed_;
+  if (position == queue_.size()) {
+    enqueue(std::move(packet), bytes, now_ns, false);
+    return {};
+  }
+  const QueuedPacket& before = queue_[position == 0 ? 0 : position - 1];
+  QueuedPacket entry{std::move(packet), bytes, before.enqueued_ns, before.arrival, false};
+  queue_.insert(queue_.begin() + static_cast<std::ptrdiff_t>(position), std::move(entry));
+  bytes_ += bytes;
+  ++data_count_;
+  peak_depth_ = std::max(peak_depth_, data_count_);
+  peak_bytes_ = std::max(peak_bytes_, bytes_);
+  return {};
+}
+
+Status EdgeQueue::debug_replace(std::size_t position, PacketRef packet) {
+  QueuedPacket& entry = queue_[position];
+  const std::size_t bytes = payload_bytes(*packet);
+  const std::size_t total = bytes_ - entry.bytes + bytes;
+  if (data_count_ > 1 && total > options_.max_bytes) {
+    return resource_exhausted_error("edge '" + id_ + "': the replacement (" +
+                                    std::to_string(bytes) + " bytes) exceeds max_bytes " +
+                                    std::to_string(options_.max_bytes));
+  }
+  entry.packet = std::move(packet);
+  entry.bytes = bytes;
+  bytes_ = total;
+  peak_bytes_ = std::max(peak_bytes_, bytes_);
+  return {};
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): see the declaration.
+Status EdgeQueue::debug_remove(std::size_t position, std::int64_t now_ns) {
+  drop_data_at(position);
+  return refill(now_ns);
+}
+
 std::size_t EdgeQueue::clear(std::int64_t now_ns) noexcept {
   sample_counter_ = 0;  // Sample counts overflows per run
   std::size_t discarded = data_count_;

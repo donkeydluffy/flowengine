@@ -32,7 +32,7 @@ namespace fe::recording {
 
 // Format version this SDK writes; readers accept any minor version of this major version.
 inline constexpr std::uint16_t kFormatMajor = 1;
-inline constexpr std::uint16_t kFormatMinor = 1;
+inline constexpr std::uint16_t kFormatMinor = 2;
 
 struct RecordedPort {
   std::string id;
@@ -180,7 +180,8 @@ enum class EntryKind : std::uint8_t {
   // The packet level cap changed (degradation or recovery).
   LevelChange = 5,
   // A debug session acted: a stop, a resume, the debug taint of a run (DebugRecord; format
-  // 1.1, skipped by 1.0 readers).
+  // 1.1, skipped by 1.0 readers), or a packet intervention (format 1.2 Intervention entries,
+  // skipped by 1.0 and 1.1 readers).
   Debug = 6,
 };
 
@@ -360,5 +361,16 @@ class RecordingReader {
   RecordingInfo info_;
   ReaderOptions options_;
 };
+
+// Writes `entries`, read from `source`, as a new recording into `directory` (created; one
+// that exists already is refused with AlreadyExists): one segment holding the source's
+// consistency metadata ("fe.format" and "fe.segment.index" are this recording's own) followed
+// by `metadata`, its graphs and plans, the channels the packet entries name, and the entries
+// in the given order, renumbered from 1 (record times kept). Used for the recording subset
+// of a repro bundle (flowengine/control/repro.h).
+Status write_recording_subset(
+    const RecordingReader& source, const std::vector<RecordingEntry>& entries,
+    const std::string& directory,
+    const std::vector<std::pair<std::string, std::string>>& metadata = {});
 
 }  // namespace fe::recording

@@ -6,6 +6,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -14,6 +17,7 @@
 #include <vector>
 
 #include "flowengine/buffer.h"
+#include "flowengine/buffer_view.h"
 #include "flowengine/config.h"
 #include "flowengine/control/commands.h"
 #include "flowengine/control/control.h"
@@ -26,6 +30,7 @@
 #include "flowengine/operation.h"
 #include "flowengine/packet.h"
 #include "flowengine/run_plan.h"
+#include "flowengine/status.h"
 #include "flowengine/text/documents.h"
 #include "flowengine/text/json.h"
 
@@ -408,14 +413,16 @@ JsonValue provenance_json(const ParamProvenance& provenance) {
 }
 
 // NOLINTNEXTLINE(misc-no-recursion): bounded by the value's nesting.
-JsonValue redact_json(const ControlPlane& plane, const JsonValue& value) {
+JsonValue redact_json(const JsonValue& value,
+                      const std::function<std::string(std::string_view)>& redact) {
+  const auto text = [&redact](const std::string& in) { return redact ? redact(in) : in; };
   switch (value.type()) {
     case text::JsonType::String:
-      return JsonValue::string(plane.redact(value.as_string()));
+      return JsonValue::string(text(value.as_string()));
     case text::JsonType::Array: {
       JsonValue out = JsonValue::array();
       for (const JsonValue& item : value.items()) {
-        out.push_back(redact_json(plane, item));
+        out.push_back(redact_json(item, redact));
       }
       return out;
     }
@@ -427,15 +434,18 @@ JsonValue redact_json(const ControlPlane& plane, const JsonValue& value) {
         // holding it.
         const JsonValue* ref = member.is_object() ? member.find("secretRef") : nullptr;
         const bool secret_ref = ref != nullptr && ref->is_string() && member.size() == 1;
-        out.set(plane.redact(key), credential_key(key) && !secret_ref
-                                       ? JsonValue::string("[REDACTED]")
-                                       : redact_json(plane, member));
+        out.set(text(key), credential_key(key) && !secret_ref ? JsonValue::string("[REDACTED]")
+                                                              : redact_json(member, redact));
       }
       return out;
     }
     default:
       return value;
   }
+}
+
+JsonValue redact_json(const ControlPlane& plane, const JsonValue& value) {
+  return redact_json(value, [&plane](std::string_view text) { return plane.redact(text); });
 }
 
 // ---- Debugging ----
@@ -635,6 +645,224 @@ JsonValue inspection_json(const Inspection& inspection) {
   out.set("inputs", std::move(inputs));
   out.set("truncated", u64(inspection.truncated));
   return out;
+}
+
+JsonValue status_json(const Status& status) {
+  JsonValue out = JsonValue::object();
+  out.set("code", string_json(status_code_name(status.code())));
+  out.set("message", JsonValue::string(status.message()));
+  return out;
+}
+
+JsonValue repro_bundle_json(const ReproBundleInfo& info) {
+  JsonValue out = JsonValue::object();
+  out.set("directory", JsonValue::string(info.directory));
+  out.set("node", JsonValue::string(info.node));
+  out.set("type", JsonValue::string(info.type_id));
+  out.set("packet", header_json(info.packet));
+  out.set("port", JsonValue::string(info.port));
+  out.set("entrySequence", u64(info.entry_sequence));
+  JsonValue inputs = JsonValue::object();
+  for (const auto& [port, count] : info.inputs) {
+    inputs.set(port, u64(count));
+  }
+  out.set("inputs", std::move(inputs));
+  out.set("expected", status_json(info.expected));
+  return out;
+}
+
+// ---- Packets of debug interventions ----
+
+namespace {
+
+Status packet_error(const std::string& where, const std::string& problem) {
+  return invalid_argument_error("packet." + where + ": " + problem);
+}
+
+Result<std::uint64_t> header_u64(const JsonValue& member, const std::string& key) {
+  const bool non_negative = member.type() == text::JsonType::UInt ||
+                            (member.type() == text::JsonType::Int && member.as_int() >= 0);
+  if (!non_negative) {
+    return packet_error("header." + key, "must be a non-negative integer");
+  }
+  return member.as_uint();
+}
+
+std::uint64_t* u64_field(PacketHeader& header, const std::string& key) {
+  if (key == "packetId") {
+    return &header.packet_id;
+  }
+  if (key == "streamKey") {
+    return &header.stream_key;
+  }
+  if (key == "sequence" || key == "frame") {
+    return &header.sequence;
+  }
+  return key == "configEpoch" ? &header.config_epoch : nullptr;
+}
+
+std::uint32_t* u32_field(PacketHeader& header, const std::string& key) {
+  if (key == "schemaId") {
+    return &header.schema_id;
+  }
+  return key == "schemaVersion" ? &header.schema_version : nullptr;
+}
+
+Status header_from_json(const JsonValue& value, PacketHeader& header) {
+  if (!value.is_object()) {
+    return packet_error("header", "must be an object");
+  }
+  for (const auto& [key, member] : value.members()) {
+    if (key == "eventTimeNs" || key == "ingestTimeNs") {
+      if (member.type() != text::JsonType::Int) {
+        return packet_error("header." + key, "must be an integer");
+      }
+      (key == "eventTimeNs" ? header.event_time_ns : header.ingest_time_ns) = member.as_int();
+      continue;
+    }
+    std::uint64_t* wide = u64_field(header, key);
+    std::uint32_t* narrow = u32_field(header, key);
+    if (wide == nullptr && narrow == nullptr) {
+      return packet_error("header", "unknown member \"" + key + "\"");
+    }
+    FE_ASSIGN_OR_RETURN(const std::uint64_t number, header_u64(member, key));
+    if (wide != nullptr) {
+      *wide = number;
+    } else if (number <= std::numeric_limits<std::uint32_t>::max()) {
+      *narrow = static_cast<std::uint32_t>(number);
+    } else {
+      return packet_error("header." + key, "is out of range");
+    }
+  }
+  return {};
+}
+
+Status metadata_from_json(const JsonValue& value, Metadata& metadata) {
+  if (!value.is_object()) {
+    return packet_error("metadata", "must be an object");
+  }
+  for (const auto& [key, member] : value.members()) {
+    Status status;
+    switch (member.type()) {
+      case text::JsonType::Bool:
+        status = metadata.set_bool(key, member.as_bool());
+        break;
+      case text::JsonType::Int:
+        status = metadata.set_int(key, member.as_int());
+        break;
+      case text::JsonType::Double:
+        status = metadata.set_double(key, member.as_double());
+        break;
+      case text::JsonType::String:
+        status = metadata.set_string(key, member.as_string());
+        break;
+      default:
+        return packet_error("metadata." + key, "must be a boolean, integer, number or string");
+    }
+    if (!status.ok()) {
+      return packet_error("metadata." + key, status.message());
+    }
+  }
+  return {};
+}
+
+int hex_digit(char c) noexcept {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'a' && c <= 'f') {
+    return c - 'a' + 10;
+  }
+  if (c >= 'A' && c <= 'F') {
+    return c - 'A' + 10;
+  }
+  return -1;
+}
+
+Result<std::vector<std::string>> payload_bytes_from_json(const JsonValue& value) {
+  if (!value.is_array() || value.size() > Packet::kMaxPayloads) {
+    return packet_error("payloads", "must be an array of at most " +
+                                        std::to_string(Packet::kMaxPayloads) + " objects");
+  }
+  std::vector<std::string> payloads;
+  std::size_t total = 0;
+  for (std::size_t i = 0; i < value.size(); ++i) {
+    const std::string where = "payloads[" + std::to_string(i) + "]";
+    const JsonValue& item = value.items()[i];
+    const JsonValue* hex = item.is_object() ? item.find("hex") : nullptr;
+    if (hex == nullptr || !hex->is_string() || item.size() != 1) {
+      return packet_error(where, R"(must be {"hex": "<hex digits>"})");
+    }
+    const std::string& digits = hex->as_string();
+    total += digits.size() / 2;
+    if (digits.empty() || digits.size() % 2 != 0 || total > kMaxDebugPacketBytes) {
+      return packet_error(where, "needs a non-empty, even number of hex digits (at most " +
+                                     std::to_string(kMaxDebugPacketBytes) +
+                                     " payload bytes per packet)");
+    }
+    std::string bytes(digits.size() / 2, '\0');
+    for (std::size_t b = 0; b < bytes.size(); ++b) {
+      const int high = hex_digit(digits[2 * b]);
+      const int low = hex_digit(digits[(2 * b) + 1]);
+      if (high < 0 || low < 0) {
+        return packet_error(where, "holds a character that is not a hex digit");
+      }
+      bytes[b] = static_cast<char>((high << 4) | low);
+    }
+    payloads.push_back(std::move(bytes));
+  }
+  return payloads;
+}
+
+Status add_payloads(const std::vector<std::string>& payloads, Packet& packet) {
+  if (payloads.empty()) {
+    return {};
+  }
+  std::size_t largest = 0;
+  for (const std::string& bytes : payloads) {
+    largest = std::max(largest, bytes.size());
+  }
+  BufferPoolOptions options;
+  options.name = "debug_packet";
+  options.size_classes.push_back({largest, static_cast<std::uint32_t>(payloads.size()), 0});
+  FE_ASSIGN_OR_RETURN(const BufferPool pool, BufferPool::create(std::move(options)));
+  for (const std::string& bytes : payloads) {
+    FE_ASSIGN_OR_RETURN(WritableLease lease, pool.acquire(bytes.size()));
+    std::memcpy(lease.data(), bytes.data(), bytes.size());
+    FE_RETURN_IF_ERROR(packet.add_payload(BufferView(std::move(lease).publish())));
+  }
+  return {};
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the member, then the outputs.
+Status packet_member(const std::string& key, const JsonValue& member, Packet& packet,
+                     std::vector<std::string>& payloads) {
+  if (key == "header") {
+    return header_from_json(member, packet.header());
+  }
+  if (key == "metadata") {
+    return metadata_from_json(member, packet.metadata());
+  }
+  if (key == "payloads") {
+    FE_ASSIGN_OR_RETURN(payloads, payload_bytes_from_json(member));
+    return {};
+  }
+  return invalid_argument_error("packet: unknown member \"" + key + "\"");
+}
+
+}  // namespace
+
+Result<Packet> packet_from_json(const JsonValue& value) {
+  if (!value.is_object()) {
+    return invalid_argument_error("packet: must be an object");
+  }
+  Packet packet;
+  std::vector<std::string> payloads;
+  for (const auto& [key, member] : value.members()) {
+    FE_RETURN_IF_ERROR(packet_member(key, member, packet, payloads));
+  }
+  FE_RETURN_IF_ERROR(add_payloads(payloads, packet));
+  return packet;
 }
 
 }  // namespace fe::control::detail

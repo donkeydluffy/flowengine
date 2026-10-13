@@ -33,6 +33,7 @@
 
 #include "flowengine/control/commands.h"
 #include "flowengine/control/control.h"
+#include "flowengine/control/repro.h"
 #include "flowengine/flowengine.h"
 #include "flowengine/reference_nodes.h"
 #include "flowengine/text/diff.h"
@@ -142,6 +143,19 @@ recording (fe_recording):
                                       exact | float[:abs=<x>,rel=<x>,element=f32|f64]
                                       | pointcloud[:chamfer=<x>,hausdorff=<x>,declared]
   --pairing order|frame               packet pairing for comparators (default order)
+  repro create <recording> <graph-or-runplan.json> --out <dir> --packet <id> | --frame <n>
+                                      writes a minimal repro bundle (docs/recording-format.md):
+                                      the first recorded packet with that packet ID and/or
+                                      sequence into its node, the node's configuration (with
+                                      the --profile and --run-config layers), the upstream
+                                      packets it needed and a Node Test Harness script
+  --node <id>                         the node that failed (default: the node the recording's
+                                      first error names, else the packet's only consumer)
+  --history <n> | --lookahead <n>     packets kept per port before the problem packet
+                                      (default 1024) / after it on the other ports (16)
+  --allow-partial-packets             bundles channels recorded below payload level
+  repro run <bundle>                  runs a bundle in the Node Test Harness; exit 0 when the
+                                      recorded outcome is reproduced, 1 otherwise
 )";
 #endif
 
@@ -194,13 +208,15 @@ std::optional<Args> parse_args(int argc, char** argv, std::string& error) {
       continue;
     }
     static const std::vector<std::string> kValued = {
-        "--profile",      "--run-config", "--format", "--secrets",
-        "--queue-budget", "--plugin",     "--record", "--record-level",
-        "--speed",        "--from",       "--to",     "--inject",
-        "--compare",      "--time-mode",  "--loop",   "--process-plugin",
-        "--plugin-host",  "--args",       "--script", "--repo",
-        "--comparator",   "--pairing"};
-    static const std::vector<std::string> kFlags = {"--fast", "--allow-side-effects"};
+        "--profile",      "--run-config", "--format",  "--secrets",
+        "--queue-budget", "--plugin",     "--record",  "--record-level",
+        "--speed",        "--from",       "--to",      "--inject",
+        "--compare",      "--time-mode",  "--loop",    "--process-plugin",
+        "--plugin-host",  "--args",       "--script",  "--repo",
+        "--comparator",   "--pairing",    "--out",     "--packet",
+        "--frame",        "--node",       "--history", "--lookahead"};
+    static const std::vector<std::string> kFlags = {"--fast", "--allow-side-effects",
+                                                    "--allow-partial-packets"};
     if (std::find(kFlags.begin(), kFlags.end(), word) != kFlags.end()) {
       args.flags.insert(word);
       continue;
@@ -1874,6 +1890,161 @@ int cmd_replay(const Args& args, const fe::NodeRegistry& registry) {
   }
   return result->status.ok() ? kOk : kFailed;
 }
+
+// ---- repro ----
+
+// --packet / --frame / --node / --history / --lookahead / --allow-partial-packets.
+std::optional<fe::control::ReproRequest> repro_request(const Args& args, const Inputs& inputs,
+                                                       std::string& error) {
+  fe::control::ReproRequest request;
+  const auto number = [&](const char* option, std::uint64_t fallback) -> std::uint64_t {
+    const std::string text = args.option(option);
+    if (text.empty()) {
+      return fallback;
+    }
+    const std::optional<std::uint64_t> parsed = parse_number<std::uint64_t>(text);
+    if (!parsed.has_value()) {
+      error = std::string(option) + " needs a non-negative integer";
+    }
+    return parsed.value_or(fallback);
+  };
+  request.packet_id = number("--packet", 0);
+  if (!args.option("--frame").empty()) {
+    request.sequence = number("--frame", 0);
+  }
+  request.history = number("--history", request.history);
+  request.lookahead = number("--lookahead", request.lookahead);
+  request.node = args.option("--node");
+  request.allow_partial_packets = args.flags.count("--allow-partial-packets") != 0;
+  if (error.empty() && request.packet_id == 0 && !request.sequence.has_value()) {
+    error = "repro create needs --packet <id> or --frame <n>";
+  }
+  if (inputs.deployment.has_value()) {
+    request.deployment = inputs.deployment->profile.params;
+  }
+  if (inputs.run_config.has_value()) {
+    request.run_config = inputs.run_config->params;
+  }
+  return error.empty() ? std::optional<fe::control::ReproRequest>(std::move(request))
+                       : std::nullopt;
+}
+
+text::JsonValue counts_json(const std::map<std::string, std::size_t, std::less<>>& counts) {
+  text::JsonValue out = text::JsonValue::object();
+  for (const auto& [port, count] : counts) {
+    out.set(port, text::JsonValue::unsigned_integer(count));
+  }
+  return out;
+}
+
+std::string counts_text(const std::map<std::string, std::size_t, std::less<>>& counts) {
+  std::string out;
+  for (const auto& [port, count] : counts) {
+    out += (out.empty() ? "" : ", ") + port + " " + std::to_string(count);
+  }
+  return out.empty() ? "none" : out;
+}
+
+text::JsonValue status_json(const fe::Status& status) {
+  text::JsonValue out = text::JsonValue::object();
+  out.set("code", text::JsonValue::string(std::string(fe::status_code_name(status.code()))));
+  out.set("message", text::JsonValue::string(status.message()));
+  return out;
+}
+
+int cmd_repro_create(const Args& args, const fe::NodeRegistry& registry) {
+  const std::string out = args.option("--out");
+  if (args.positional.size() != 3 || out.empty()) {
+    return usage_error(
+        "usage: flowengine repro create <recording> <graph-or-runplan.json> --out <dir> "
+        "--packet <id> | --frame <n> [options]");
+  }
+  std::string error;
+  const std::optional<Inputs> inputs = load_inputs(args, error);
+  if (!inputs.has_value()) {
+    return input_error(error);
+  }
+  const std::optional<fe::control::ReproRequest> request = repro_request(args, *inputs, error);
+  if (!request.has_value()) {
+    return usage_error(error);
+  }
+  fe::Result<fe::GraphRevision> graph = load_replay_graph(args.positional[2], registry);
+  if (!graph.ok()) {
+    std::cerr << args.positional[2] << ": " << text::printable(graph.status().to_string()) << "\n";
+    return kFailed;
+  }
+  const fe::Result<fe::control::ReproBundleInfo> info =
+      fe::control::create_repro_bundle(args.positional[1], *graph, *request, out);
+  if (!info.ok()) {
+    std::cerr << "repro: " << text::printable(info.status().to_string()) << "\n";
+    return kFailed;
+  }
+  if (args.json()) {
+    text::JsonValue json = text::JsonValue::object();
+    json.set("directory", text::JsonValue::string(info->directory));
+    json.set("node", text::JsonValue::string(info->node));
+    json.set("type", text::JsonValue::string(info->type_id));
+    json.set("packetId", text::JsonValue::unsigned_integer(info->packet.packet_id));
+    json.set("sequence", text::JsonValue::unsigned_integer(info->packet.sequence));
+    json.set("port", text::JsonValue::string(info->port));
+    json.set("inputs", counts_json(info->inputs));
+    json.set("expected", status_json(info->expected));
+    print_json(json);
+  } else {
+    std::cout << "bundle: " << text::printable(info->directory)
+              << "\nnode: " << text::printable(info->node) << " (" << text::printable(info->type_id)
+              << ")\nproblem packet: " << info->packet.packet_id << " (sequence "
+              << info->packet.sequence << ") on port " << text::printable(info->port)
+              << "\ninputs: " << text::printable(counts_text(info->inputs))
+              << "\nexpected: " << text::printable(info->expected.to_string()) << "\n";
+  }
+  return kOk;
+}
+
+int cmd_repro_run(const Args& args, const fe::NodeRegistry& registry) {
+  if (args.positional.size() != 2) {
+    return usage_error("usage: flowengine repro run <bundle>");
+  }
+  fe::EngineOptions engine;
+  engine.secret_resolver = environment_secrets();
+  const fe::Result<fe::control::ReproRunResult> result =
+      fe::control::run_repro_bundle(args.positional[1], registry, std::move(engine));
+  if (!result.ok()) {
+    std::cerr << "repro: " << text::printable(result.status().to_string()) << "\n";
+    return result.status().code() == fe::StatusCode::NotFound ? kUsage : kFailed;
+  }
+  if (args.json()) {
+    text::JsonValue json = text::JsonValue::object();
+    json.set("node", text::JsonValue::string(result->node));
+    json.set("type", text::JsonValue::string(result->type_id));
+    json.set("status", status_json(result->status));
+    json.set("expected", status_json(result->expected));
+    json.set("reproduced", text::JsonValue::boolean(result->reproduced));
+    json.set("inputs", counts_json(result->inputs));
+    json.set("outputs", counts_json(result->outputs));
+    print_json(json);
+  } else {
+    std::cout << "node: " << text::printable(result->node) << " ("
+              << text::printable(result->type_id)
+              << ")\ninputs: " << text::printable(counts_text(result->inputs))
+              << "\noutputs: " << text::printable(counts_text(result->outputs))
+              << "\nstatus: " << text::printable(result->status.to_string())
+              << "\nexpected: " << text::printable(result->expected.to_string())
+              << "\nreproduced: " << (result->reproduced ? "yes" : "no") << "\n";
+  }
+  return result->reproduced ? kOk : kFailed;
+}
+
+int cmd_repro(const Args& args, const fe::NodeRegistry& registry) {
+  const std::string action = args.positional.empty() ? "" : args.positional[0];
+  if (action == "create") {
+    return cmd_repro_create(args, registry);
+  }
+  if (action == "run") {
+    return cmd_repro_run(args, registry);
+  }
+  return usage_error("usage: flowengine repro create|run ...");
+}
 #endif
 
 // ---- types, capabilities ----
@@ -2141,8 +2312,11 @@ int run(int argc, char** argv) {
   if (command == "replay") {
     return cmd_replay(*args, registry);
   }
+  if (command == "repro") {
+    return cmd_repro(*args, registry);
+  }
 #else
-  if (command == "replay") {
+  if (command == "replay" || command == "repro") {
     return usage_error("this flowengine was built without recording (FE_WITH_RECORDING=OFF)");
   }
 #endif

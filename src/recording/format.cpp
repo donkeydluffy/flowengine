@@ -636,12 +636,15 @@ void encode_debug(ByteWriter& out, std::uint64_t sequence, std::int64_t time_ns,
   body.put(record.packet_id);
   body.put(record.packet_sequence);
   body.put_text(record.message);
-  put_inner(out, Inner::Debug, sequence, time_ns, body);
+  const bool intervention = record.action >= DebugAction::Injected;
+  put_inner(out, intervention ? Inner::Intervention : Inner::Debug, sequence, time_ns, body);
 }
 
 namespace {
 
-bool decode_debug(ByteReader& in, DebugRecord& record) {
+// `intervention`: an Intervention entry (actions Injected..Duplicated), else a Debug entry
+// (actions up to Tainted).
+bool decode_debug(ByteReader& in, DebugRecord& record, bool intervention) {
   std::uint8_t action = 0;
   std::uint8_t point = 0;
   std::uint8_t step = 0;
@@ -653,7 +656,11 @@ bool decode_debug(ByteReader& in, DebugRecord& record) {
                   in.get_text(record.edge) && in.get(record.stop) && in.get(record.breakpoint) &&
                   in.get(point) && in.get(step) && in.get(has_packet) && in.get(record.packet_id) &&
                   in.get(record.packet_sequence) && in.get_text(record.message);
-  if (!ok || action > static_cast<std::uint8_t>(DebugAction::Tainted) ||
+  const auto first =
+      static_cast<std::uint8_t>(intervention ? DebugAction::Injected : DebugAction::SessionOpened);
+  const auto last =
+      static_cast<std::uint8_t>(intervention ? DebugAction::Duplicated : DebugAction::Tainted);
+  if (!ok || action < first || action > last ||
       point > static_cast<std::uint8_t>(StopPoint::PhaseStart) ||
       (step != kNoStep && step >= kStepKindCount)) {
     return false;
@@ -713,8 +720,9 @@ Status decode_entry(ByteReader& in, const BufferPool& pool, RecordingEntry& entr
       break;
     }
     case Inner::Debug:
+    case Inner::Intervention:
       entry.kind = EntryKind::Debug;
-      ok = decode_debug(body, entry.debug);
+      ok = decode_debug(body, entry.debug, type == Inner::Intervention);
       break;
     default:
       known = false;  // a later minor version: skipped

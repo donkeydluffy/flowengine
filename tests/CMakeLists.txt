@@ -74,6 +74,7 @@ fe_add_test(node_metrics_test)
 fe_add_test(observability_overhead_test)
 fe_add_test(packet_tap_test)
 fe_add_internal_test(debug_test)
+fe_add_test(debug_intervention_test)
 fe_add_test(node_test_harness_test)
 
 if(TARGET fe_reference_nodes)
@@ -176,6 +177,11 @@ endif()
 # fe_control tests (Control API: permissions, audit, diagnostics, repository, run control).
 if(TARGET fe_control)
   fe_add_test(control_test fe_control)
+  if(TARGET fe_recording)
+    # Repro bundles (needs fe_recording besides the Control API).
+    fe_add_test(repro_test fe_control fe_recording)
+    target_include_directories(repro_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  endif()
   target_include_directories(control_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
   target_compile_definitions(control_test PRIVATE
     FE_TEST_CLI_SCRIPT="${CMAKE_CURRENT_SOURCE_DIR}/cli/control_script.json")
@@ -368,7 +374,8 @@ if(TARGET fe_cli)
     set(fe_cli_recording ${CMAKE_CURRENT_BINARY_DIR}/cli_recording)
     # A recorder never overwrites a recording: start from an empty directory.
     add_test(NAME cli_recording_clean
-             COMMAND ${CMAKE_COMMAND} -E rm -rf ${fe_cli_recording} ${fe_cli_recording}-x)
+             COMMAND ${CMAKE_COMMAND} -E rm -rf ${fe_cli_recording} ${fe_cli_recording}-x
+                     ${fe_cli_recording}-repro)
     set_tests_properties(cli_recording_clean PROPERTIES FIXTURES_SETUP cli_recording_clean)
     fe_add_cli_test(run_record 0
                     "run|${fe_examples}/basic_plan.json|${basic_inputs}|--record|${fe_cli_recording}|--record-level|payload"
@@ -376,7 +383,7 @@ if(TARGET fe_cli)
     set_tests_properties(cli_run_record PROPERTIES FIXTURES_SETUP cli_recording
                                                    FIXTURES_REQUIRED cli_recording_clean)
     fe_add_cli_test(recording_info 0 "recording|info|${fe_cli_recording}"
-                    EXPECT "format: 1\\.1|segments: 1 \\(1 complete\\)|fe\\.engine\\.version = |basic_graph@[0-9]+: 5 nodes|fe\\.ref\\.counter_source 1\\.0\\.0|plan: basic_plan@|Run FullPayload basic_graph@[0-9]+ Main edge source\\.out->fanout\\.in|index: [0-9]+ chunks|packets_recorded = 30")
+                    EXPECT "format: 1\\.2|segments: 1 \\(1 complete\\)|fe\\.engine\\.version = |basic_graph@[0-9]+: 5 nodes|fe\\.ref\\.counter_source 1\\.0\\.0|plan: basic_plan@|Run FullPayload basic_graph@[0-9]+ Main edge source\\.out->fanout\\.in|index: [0-9]+ chunks|packets_recorded = 30")
     fe_add_cli_test(recording_info_json 0 "recording|info|${fe_cli_recording}|--format|json"
                     EXPECT "\"truncated\": false|\"packets\": 30|\"kind\": \"Run\"")
     set_tests_properties(cli_recording_info cli_recording_info_json
@@ -413,6 +420,23 @@ if(TARGET fe_cli)
     fe_add_cli_test(replay_inject_json 0
                     "${fe_replay}|replay_changed_graph.json|--speed|50|--inject|pass.out=add.a|--time-mode|virtual|--format|json"
                     EXPECT "\"removedNodes\": \\[\"pass\"\\]|\"stubbedNodes\": \\[\"sink\"\\]|\"targets\": \\[\"add\\.a\"\\]|\"timeMode\": \"VirtualClock\"|\"runState\": \"Completed\"")
+    # A minimal repro bundle of the recorded run (FR-DEBUG-007): the join "add" and frame 2,
+    # then the bundle in the Node Test Harness (no failure was recorded: success reproduces).
+    fe_add_cli_test(repro_create 0
+                    "repro|create|${fe_cli_recording}|${fe_examples}/basic_graph.json|--out|${fe_cli_recording}-repro|--frame|2|--node|add"
+                    EXPECT "node: add \\(fe\\.ref\\.add\\)|problem packet: 0 \\(sequence 2\\) on port [ab]|inputs: a [0-9]+, b [0-9]+|expected: Ok")
+    set_tests_properties(cli_repro_create PROPERTIES FIXTURES_REQUIRED cli_recording
+                                                     FIXTURES_SETUP cli_repro)
+    fe_add_cli_test(repro_run 0 "repro|run|${fe_cli_recording}-repro"
+                    EXPECT "node: add \\(fe\\.ref\\.add\\)|outputs: out [1-9]|status: Ok|reproduced: yes")
+    fe_add_cli_test(repro_run_json 0 "repro|run|${fe_cli_recording}-repro|--format|json"
+                    JSON "node=add|status.code=Ok|expected.code=Ok")
+    set_tests_properties(cli_repro_run cli_repro_run_json PROPERTIES FIXTURES_REQUIRED cli_repro)
+    fe_add_cli_test(usage_repro_create 2
+                    "repro|create|${fe_cli_recording}|${fe_examples}/basic_graph.json|--frame|2"
+                    EXPECT "--out <dir>")
+    fe_add_cli_test(usage_repro 2 "repro|explain" EXPECT "repro create.run")
+    fe_add_cli_test(repro_run_missing 2 "repro|run|no_such_bundle" EXPECT "NotFound: repro bundle")
     set_tests_properties(cli_replay_plan cli_replay_compare_equal cli_replay_compare_differs
                          cli_replay_compare_many_json cli_replay_compare_unknown_layout
                          cli_usage_replay_comparator cli_usage_replay_comparator_alone

@@ -126,7 +126,7 @@ TEST_CASE(
   const std::string path = dir.path() + "/debug.ferec";
   fe_test::write_file(path, as_string(write(static_cast<std::uint8_t>(fmt::Inner::Debug))));
   const auto reader = fe_test::open_recording(path);
-  CHECK(reader->info().format_minor == 1);
+  CHECK(reader->info().format_minor == rec::kFormatMinor);
   const auto read = fe_test::read_entries(*reader);
   REQUIRE(read.size() == 3);
   REQUIRE(read[1].kind == rec::EntryKind::Debug);
@@ -157,4 +157,64 @@ TEST_CASE(
   REQUIRE(skipped.size() == 2);
   CHECK(skipped[0].kind == rec::EntryKind::Loss);
   CHECK(skipped[1].kind == rec::EntryKind::Trigger);
+}
+
+TEST_CASE("Intervention entries (format 1.2) round-trip; a Debug entry never carries one") {
+  rec::DebugRecord record;
+  record.action = fe::DebugAction::Replaced;
+  record.graph = "g";
+  record.node = "n";
+  record.edge = "a.out->n.in";
+  record.stop = 3;
+  record.point = fe::StopPoint::EdgePush;
+  record.has_packet = true;
+  record.packet_id = 9;
+  record.message = "replaced";
+  fmt::ByteWriter intervention;
+  fmt::encode_debug(intervention, 1, 100, record);
+  CHECK(intervention.bytes()[0] == static_cast<std::uint8_t>(fmt::Inner::Intervention));
+
+  const auto file_of = [](const std::vector<std::uint8_t>& entry) {
+    std::vector<std::uint8_t> file = fmt::file_header();
+    fmt::append_record(file, fmt::Op::Metadata, fmt::encode_metadata({{"fe.platform", "test"}}));
+    rec::ChunkInfo chunk;
+    chunk.first_sequence = 1;
+    chunk.last_sequence = 1;
+    chunk.min_time_ns = 100;
+    chunk.max_time_ns = 100;
+    chunk.entries = 1;
+    chunk.raw_bytes = entry.size();
+    fmt::ByteWriter body;
+    fmt::encode_chunk_header(body, chunk);
+    body.put_raw(entry.data(), entry.size());
+    fmt::append_record(file, fmt::Op::Chunk, body.bytes());
+    return file;
+  };
+  fe_test::ScratchDir dir;
+  const std::string path = dir.path() + "/intervention.ferec";
+  fe_test::write_file(path, as_string(file_of(intervention.bytes())));
+  const auto read = fe_test::read_entries(*fe_test::open_recording(path));
+  REQUIRE(read.size() == 1);
+  CHECK(read[0].kind == rec::EntryKind::Debug);
+  CHECK(read[0].debug.action == fe::DebugAction::Replaced);
+  CHECK(read[0].debug.edge == "a.out->n.in");
+  CHECK(read[0].debug.packet_id == 9);
+
+  // As a 1.1 reader sees it under the Debug type: an action it does not know is corrupt, which
+  // is why interventions have a type of their own (1.1 readers skip it).
+  std::vector<std::uint8_t> as_debug = intervention.bytes();
+  as_debug[0] = static_cast<std::uint8_t>(fmt::Inner::Debug);
+  const std::string corrupt = dir.path() + "/corrupt.ferec";
+  fe_test::write_file(corrupt, as_string(file_of(as_debug)));
+  const auto reader = fe_test::open_recording(corrupt);
+  CHECK(reader->read_all().status().code() == fe::StatusCode::DataLoss);
+  // And a Debug action under the Intervention type is refused the same way.
+  record.action = fe::DebugAction::Stopped;
+  fmt::ByteWriter stopped;
+  fmt::encode_debug(stopped, 1, 100, record);
+  std::vector<std::uint8_t> as_intervention = stopped.bytes();
+  as_intervention[0] = static_cast<std::uint8_t>(fmt::Inner::Intervention);
+  const std::string mismatch = dir.path() + "/mismatch.ferec";
+  fe_test::write_file(mismatch, as_string(file_of(as_intervention)));
+  CHECK(fe_test::open_recording(mismatch)->read_all().status().code() == fe::StatusCode::DataLoss);
 }

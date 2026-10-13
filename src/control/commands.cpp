@@ -41,6 +41,8 @@ constexpr std::size_t kMaxEventsPerCall = 1000;
 // Bound on the waits of runs.wait, deployments.watchOperation and events.list, so a
 // request never holds its connection (and a service stop) longer; clients wait again.
 constexpr std::int64_t kMaxWaitNs = 30'000'000'000;
+constexpr std::size_t kStatusCodes =
+    static_cast<std::size_t>(StatusCode::RequiresNewGraphRevision) + 1;
 
 // Reads the members of a command's argument object; the first problem is kept and
 // finish() rejects members nobody read.
@@ -906,6 +908,74 @@ Result<JsonValue> debug_wait(ControlPlane& plane, const Principal& caller, Args&
   return out;
 }
 
+// debug.inject, debug.replace, debug.drop, debug.duplicate.
+Result<JsonValue> debug_intervention(ControlPlane& plane, const Principal& caller, Args& args,
+                                     InterventionKind kind) {
+  const DebugTarget target = debug_target(args);
+  InterventionRequest request;
+  request.kind = kind;
+  request.stop = args.u64("stop", false, 0);
+  if (kind == InterventionKind::Inject) {
+    request.edge = args.string("edge", true);
+  }
+  if (kind == InterventionKind::Inject || kind == InterventionKind::Replace) {
+    const JsonValue* packet = args.member("packet");
+    if (packet == nullptr) {
+      args.fail("missing \"packet\"");
+    } else {
+      Result<Packet> parsed = detail::packet_from_json(*packet);
+      if (!parsed.ok()) {
+        args.fail(parsed.status().message());
+      } else {
+        request.packet = std::move(parsed).value();
+      }
+    }
+  }
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.debug_intervene(caller, target, request));
+}
+
+Result<JsonValue> debug_inject(ControlPlane& plane, const Principal& caller, Args& args) {
+  return debug_intervention(plane, caller, args, InterventionKind::Inject);
+}
+
+Result<JsonValue> debug_replace(ControlPlane& plane, const Principal& caller, Args& args) {
+  return debug_intervention(plane, caller, args, InterventionKind::Replace);
+}
+
+Result<JsonValue> debug_drop(ControlPlane& plane, const Principal& caller, Args& args) {
+  return debug_intervention(plane, caller, args, InterventionKind::Drop);
+}
+
+Result<JsonValue> debug_duplicate(ControlPlane& plane, const Principal& caller, Args& args) {
+  return debug_intervention(plane, caller, args, InterventionKind::Duplicate);
+}
+
+Result<JsonValue> debug_repro(ControlPlane& plane, const Principal& caller, Args& args) {
+  ReproBundleRequest request;
+  request.recording = args.string("recording", false);
+  request.directory = args.string("directory", true);
+  request.graph = args.string("graph", false);
+  request.revision = args.u64("revision", false, 0);
+  ReproRequest& repro = request.repro;
+  repro.packet_id = args.u64("packetId", false, 0);
+  if (args.member("sequence") != nullptr) {
+    repro.sequence = args.u64("sequence", false, 0);
+  }
+  repro.node = args.string("node", false);
+  repro.history = args.u64("history", false, repro.history);
+  repro.lookahead = args.u64("lookahead", false, repro.lookahead);
+  repro.allow_partial_packets = args.boolean("allowPartialPackets", false);
+  if (args.member("expectCode") != nullptr) {
+    const StatusCode code =
+        args.enumeration("expectCode", StatusCode::Ok, kStatusCodes, status_code_name);
+    repro.expected = Status(code, args.string("expectMessage", false));
+  }
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const ReproBundleInfo info, plane.debug_repro(caller, request));
+  return detail::redact_json(plane, detail::repro_bundle_json(info));
+}
+
 Result<JsonValue> tokens_list(ControlPlane& plane, const Principal& caller, Args& args) {
   FE_RETURN_IF_ERROR(args.finish());
   FE_ASSIGN_OR_RETURN(const std::vector<TokenInfo> tokens, plane.tokens(caller));
@@ -1016,6 +1086,14 @@ const std::vector<Command>& command_table() {
       {{"debug.inspect", P::Debug, "header, metadata, matcher candidates and payload previews"},
        debug_inspect},
       {{"debug.wait", P::Debug, "waits for a debug stop (long poll)"}, debug_wait},
+      {{"debug.inject", P::Debug, "injects a packet into an input edge of a held node"},
+       debug_inject},
+      {{"debug.replace", P::Debug, "replaces the metadata and payloads of a held packet"},
+       debug_replace},
+      {{"debug.drop", P::Debug, "drops a held packet from its edge"}, debug_drop},
+      {{"debug.duplicate", P::Debug, "queues a copy of a held packet behind it"}, debug_duplicate},
+      {{"debug.repro", P::Debug, "writes a minimal repro bundle of a recorded packet"},
+       debug_repro},
       {{"tokens.list", P::Admin, "token names and roles"}, tokens_list},
       {{"tokens.create", P::Admin, "creates a token"}, tokens_create},
       {{"tokens.revoke", P::Admin, "revokes a token"}, tokens_revoke},

@@ -1,4 +1,4 @@
-# Recording container format 1.1
+# Recording container format 1.2
 
 Recordings written by `fe::recording::Recorder` (`include/flowengine/recording/`) and read by
 `fe::recording::RecordingReader`. The layout borrows MCAP's ideas (chunks of entries, a
@@ -79,6 +79,7 @@ unless `RecorderOptions::clock` is set); it does not decrease within a channel.
 | 5 | Artifact | artifact metadata (id, name, type, schema version, run, phase, attempt, producer, storage, uri, size, checksum, config epoch, optional freeze point) |
 | 6 | LevelChange | u8 new packet level cap, reason |
 | 7 | Debug (1.1) | u64 engine sequence, i64 event time, i64 wall time, u8 action, u64 run id, u64 plan run id, u8 phase (0xFF none), graph, node, edge, u64 stop, u64 breakpoint, u8 stop point, u8 step (0xFF none), u8 has packet, u64 packet id, u64 packet sequence, message |
+| 8 | Intervention (1.2) | the Debug body, with action 7 Injected, 8 Replaced, 9 Dropped or 10 Duplicated |
 
 Readers skip entries with an unknown type.
 
@@ -91,6 +92,14 @@ entries, whose event kind a 1.0 reader would not know): a recording of a run tha
 breakpoint or step disturbed carries its `Tainted` entry (`run id`, or `plan run id` for a
 Run).
 
+An Intervention entry records a packet intervention of a debug session (`DebugSession::
+inject`, `replace`, `drop`, `duplicate`): the stop, the edge and the packet concerned (the
+injected one, or the held one). It is a type of its own because a 1.1 reader checks the
+Debug action and would report a chunk with an unknown action as corrupt; 1.0 and 1.1 readers
+skip type 8. Readers of 1.2 return both types as `EntryKind::Debug`. Packets an intervention
+puts into an edge are tapped like pushed packets, so a recording that observes the edge holds
+them as Packet entries too.
+
 ## Consistency metadata (FR-REC-006, NFR-DET-001)
 
 `fe.format`, `fe.engine.version`, `fe.platform`, `fe.arch`, `fe.compiler`, `fe.byte_order`,
@@ -101,7 +110,8 @@ implementation versions and port schemas; Plan records the Run Plan revisions; C
 records map record times to wall time (one per segment open, close and at most once a second
 between chunks); the Config Epoch timeline is the `ConfigCommitted` timeline entries, which
 are always recorded. Membership Epochs (not modelled yet) appear in each packet header.
-Debug-tainted runs are marked by Debug entries (1.1, above).
+Debug-tainted runs are marked by Debug entries (1.1, above), packet interventions by
+Intervention entries (1.2).
 
 ## Crash tolerance
 
@@ -121,3 +131,51 @@ trailing fields, which older readers skip.
 |---|---|
 | 1.0 | — |
 | 1.1 | Debug entries (type 7) |
+| 1.2 | Intervention entries (type 8) |
+
+## Repro bundles
+
+A minimal repro bundle (FR-DEBUG-007; [debugging.md](debugging.md#minimal-repro-bundles);
+`flowengine/control/repro.h`) is a directory:
+
+| File | Contents |
+|---|---|
+| `repro.json` | the Node Test Harness script (below) |
+| `graph.json` | a graph document (`flowengine.graph`) named `<graph>-repro` holding the node alone with its options (Graph-layer configuration); each input port is bound to a graph input and each output port to a graph output named after the port. Strings are redacted |
+| `recording/` | a recording subset in this format: one segment with the source's consistency metadata (plus `fe.repro.source` = the source's `fe.recording.id` and `fe.repro.node`), its graph and plan records, the channels into the node, and the kept packet entries in recording order, renumbered from 1 at their recorded level and record times (`recording::write_recording_subset()`) |
+
+`repro.json`:
+
+```json
+{
+  "schemaVersion": 1,
+  "kind": "flowengine.repro",
+  "node": "work",
+  "type": "r.fail_on",
+  "version": "1.0.0",
+  "implementationVersion": "test",
+  "graph": "graph.json",
+  "recording": "recording",
+  "inputs": {"in": [3]},
+  "deployment": {},
+  "runConfig": {"threshold": 2},
+  "problem": {"packetId": 103, "sequence": 3, "port": "in", "channel": 3, "entrySequence": 4},
+  "expected": {"code": "InvalidArgument", "message": "process failed: bad value 3 ..."},
+  "source": {"recording": "/data/rec", "recordingId": "...", "entrySequence": 912,
+             "graph": "chain", "graphRevision": 7}
+}
+```
+
+| Member | Meaning |
+|---|---|
+| `node`, `type`, `version`, `implementationVersion` | the node and the type it ran (the harness takes the type from its registry) |
+| `inputs` | per input port, the channels of the subset whose packets it receives, fed in recording order, then End-of-Stream |
+| `deployment`, `runConfig` | the node's parameter values in those layers (`NodeTestCase::deployment`, `::run_config`) |
+| `problem` | the problem packet: header packet ID and sequence, port, channel and its sequence in the subset |
+| `expected` | the status to reproduce: a `StatusCode` name and the message after the engine's `node '<id>' (type <t>) ` prefix (empty = any) |
+| `source` | where it was taken from: recording path and ID, the problem packet's recording sequence there, graph name and revision |
+
+`run_repro_bundle()` (CLI `flowengine repro run <bundle>`) loads `graph.json` with the
+registry, runs the node in the Node Test Harness on the subset's packets and reports
+`reproduced` when the status code matches and the expected message is found in the actual
+one. A newer `schemaVersion` is refused.
