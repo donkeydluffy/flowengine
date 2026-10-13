@@ -6,10 +6,12 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "flowengine/status.h"
@@ -161,12 +163,22 @@ Result<std::size_t> TcpStream::write_some(const void* data, std::size_t size,
                                           std::int64_t timeout_ns) const {
   const SOCKET socket = as_socket(handle_);
   const int chunk = static_cast<int>(std::min<std::size_t>(size, 1U << 30U));
+  const auto began = std::chrono::steady_clock::now();
   for (;;) {
     const int sent = ::send(socket, static_cast<const char*>(data), chunk, 0);
     if (sent > 0 || (sent == 0 && chunk == 0)) {
       return static_cast<std::size_t>(sent);
     }
     const int error = WSAGetLastError();
+    // Windows is out of buffer space for now (under load), not the connection: retry shortly.
+    // WSAPoll() would report the socket writable at once, so sleep instead.
+    if (sent == SOCKET_ERROR && error == WSAENOBUFS) {
+      if (std::chrono::steady_clock::now() - began >= std::chrono::nanoseconds(timeout_ns)) {
+        return Status(StatusCode::DeadlineExceeded, wsa_error("send", WSAENOBUFS));
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      continue;
+    }
     if (sent == SOCKET_ERROR && error != WSAEWOULDBLOCK) {
       return Status(StatusCode::Unavailable, wsa_error("send", error));
     }

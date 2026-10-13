@@ -1,5 +1,6 @@
 // POSIX: Unix domain stream sockets in a private (0700) directory.
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -7,6 +8,7 @@
 #include <filesystem>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #include "flowengine/status.h"
@@ -24,6 +26,10 @@ namespace {
 
 // sockaddr_un::sun_path holds 104 (macOS) or 108 (Linux) bytes including the NUL.
 constexpr std::size_t kMaxSocketPath = sizeof(sockaddr_un::sun_path) - 1;
+
+// How long write_all() waits for a non-blocking stream to become writable before it tries
+// again. shutdown() makes the next send fail; the slice bounds the wait where it does not wake.
+constexpr int kWriteSliceMs = 100;
 
 std::string os_error(const char* what, int code) {
   return std::string(what) + ": " + std::strerror(code);  // NOLINT(concurrency-mt-unsafe)
@@ -149,10 +155,25 @@ Status IpcStream::write_all(const void* data, std::size_t size) const {
     const ssize_t n = socket_ ? send(fd, bytes, size, 0) : write(fd, bytes, size);
 #endif
     if (n < 0) {
-      if (errno == EINTR) {
+      const int error = errno;
+      if (error == EINTR) {
         continue;
       }
-      return {StatusCode::Unavailable, os_error("write", errno)};
+      // The kernel is out of buffers for now (Darwin under load), not the peer: retry shortly.
+      // poll() would report the stream writable at once, so sleep instead.
+      if (error == ENOBUFS) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
+      // A non-blocking stream is full: wait until the peer reads.
+      if (error == EAGAIN || error == EWOULDBLOCK) {
+        pollfd waiting{fd, POLLOUT, 0};
+        if (poll(&waiting, 1, kWriteSliceMs) < 0 && errno != EINTR) {
+          return {StatusCode::Unavailable, os_error("poll", errno)};
+        }
+        continue;
+      }
+      return {StatusCode::Unavailable, os_error("write", error)};
     }
     bytes += n;
     size -= static_cast<std::size_t>(n);
