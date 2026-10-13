@@ -155,6 +155,7 @@
       if (args.error) { toast(args.error, 'warn'); return; }
       if (!(await this.ack())) return;
       const r = await call('debug.break', Object.assign(targetArgs(this.t), args), '添加断点');
+      this.form.touched = false;  // The canvas selection fills the form again.
       toast(`已添加断点 ${r.id}（${KIND_ZH[args.kind]}）`);
       await this.refresh();
     }
@@ -174,6 +175,7 @@
     }
     async resume(all) {
       const st = this.stop();
+      if (!st) return;  // Resumed meanwhile (another client, a step).
       const args = targetArgs(this.t);
       if (!all) args.stop = st.id;  // Explicit: without it, debug.resume resumes every stop.
       await call('debug.resume', args, '继续');
@@ -181,7 +183,9 @@
     }
     async step(kind) {
       if (!(await this.ack())) return;
-      await call('debug.step', Object.assign(targetArgs(this.t), { kind, stop: this.stop().id }), '单步');
+      const st = this.stop();
+      if (!st) return;
+      await call('debug.step', Object.assign(targetArgs(this.t), { kind, stop: st.id }), '单步');
       await this.refresh();
     }
     // debug.inspect of the selected stop, or of `node` (read-only, also in safe mode).
@@ -207,6 +211,7 @@
     // Packet intervention, after a confirmation naming the taint (FR-DEBUG-005).
     async intervene(kind, packet) {
       const st = this.stop();
+      if (!st) return;
       const what = { inject: '注入 Packet', replace: '替换 Packet', drop: '丢弃 Packet', duplicate: '复制 Packet' }[kind];
       const detail = {
         inject: `向边 ${this.inject.edge} 追加一个 Packet，节点 ${st.node} 会像上游推入的一样接收它。`,
