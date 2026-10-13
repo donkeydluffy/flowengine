@@ -201,6 +201,7 @@
       recTimer = setTimeout(async () => {
         try { S.recording = await call('recording.status', {}, null); } catch (_) { /* shown on the next poll */ }
         if (left) return;  // The view was left while the call was in flight.
+        showRec();
         const host = insp.querySelector('.recstatus');
         if (ed.mode === 'record' && host) {
           // A recording started or stopped elsewhere changes the form (start button); else
@@ -639,6 +640,8 @@
     let drawerTab = ed.mode === 'record' ? 'timeline' : 'diag';
     let timeline = null;
     let evCnt = null;  // The 事件 tab's count, kept current while another tab is shown.
+    let recCnt = null;  // The 时间线 tab's REC badge, likewise.
+    const showRec = () => { recCnt.hidden = !(S.recording && S.recording.active); };
     const graphEvents = () => S.events.filter(e => e.graph === name);
     const tlHost = h('div', { class: 'tlhost' });
     function drawDrawer(tab, recording) {
@@ -646,12 +649,13 @@
       const diag = ed.diag;
       const evs = graphEvents().slice(-200).reverse();
       evCnt = h('span', { class: 'cnt' }, String(evs.length));
+      recCnt = h('span', { class: 'cnt crit' }, 'REC');
+      showRec();
       const bar = h('div', { class: 'dbar', role: 'tablist' },
         h('button', { type: 'button', class: 'tab', role: 'tab', 'aria-selected': String(drawerTab === 'diag'), onclick: () => drawDrawer('diag') }, '校验 / 资源检查',
           diag ? h('span', { class: `cnt ${diag.errors ? 'crit' : ''}` }, String(diag.errors + diag.warnings)) : null),
         h('button', { type: 'button', class: 'tab', role: 'tab', 'aria-selected': String(drawerTab === 'events'), onclick: () => drawDrawer('events') }, '事件', evCnt),
-        h('button', { type: 'button', class: 'tab', role: 'tab', 'aria-selected': String(drawerTab === 'timeline'), onclick: () => drawDrawer('timeline') }, icon('tl'), '时间线',
-          S.recording && S.recording.active ? h('span', { class: 'cnt crit' }, 'REC') : null),
+        h('button', { type: 'button', class: 'tab', role: 'tab', 'aria-selected': String(drawerTab === 'timeline'), onclick: () => drawDrawer('timeline') }, icon('tl'), '时间线', recCnt),
         ed.mode === 'debug' ? h('button', { type: 'button', class: 'tab', role: 'tab', 'aria-selected': String(drawerTab === 'payload'), onclick: () => drawDrawer('payload') }, 'Payload Viewer') : null,
         h('span', { class: 'grow' }));
       const body = h('div', { class: 'dbody' });
@@ -679,6 +683,7 @@
       if (ed.mode === 'debug') { if (!insp.contains(document.activeElement)) drawBar(); dbg.liveTick(); }
       if (drawerTab === 'events') drawDrawer();
       else evCnt.textContent = String(Math.min(graphEvents().length, 200));
+      showRec();
       if (drawerTab === 'timeline' && timeline) timeline.liveTick();
     };
     canvas.setGraph(ed.doc, S.types, { readonly: readonly() });
