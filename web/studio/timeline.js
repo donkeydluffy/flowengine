@@ -448,6 +448,8 @@
       let names = [];
       try { names = await call('recordings.list', {}, '读取录制列表'); } catch (_) { return; }
       const rec = S.recording;
+      // Just started: its writer may not have created the directory yet.
+      if (rec && rec.active && rec.name && !names.some(n => n.name === rec.name)) names = [{ name: rec.name, active: true, segments: 0, bytes: 0 }, ...names];
       replace(listHost, names.length ? h('table', { class: 't' },
         h('thead', null, h('tr', null, h('th', null, '名称'), h('th', null, '状态'), h('th', { class: 'r' }, '段'), h('th', { class: 'r' }, '大小'), h('th', { class: 'r' }, ''))),
         h('tbody', null, names.map(n => h('tr', null, h('td', { class: 'mono' }, n.name),
