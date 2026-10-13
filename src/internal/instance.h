@@ -583,6 +583,7 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
                                            const Status& settled, std::uint64_t run_id);
   // A cutover's checkpoint barrier completed: dispatch stops (as pause()).
   void halt_for_cutover_locked();
+  Status cutover_refusal_locked() const;
   Status await_checkpoint(std::unique_lock<std::mutex>& lock, CheckpointBuild& build,
                           std::int64_t timeout_ns, BarrierInfo& barrier);
   Status write_checkpoint(CheckpointBuild& build, const BarrierInfo& barrier, CheckpointInfo& info,

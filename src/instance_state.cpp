@@ -348,6 +348,10 @@ Result<CheckpointInfo> InstanceCore::checkpoint(const CheckpointRequest& request
 
 Status InstanceCore::cutover_refusal() const {
   const std::scoped_lock lock(mutex_);
+  return cutover_refusal_locked();
+}
+
+Status InstanceCore::cutover_refusal_locked() const {
   Status error;
   const std::string what = "graph '" + graph_.name() + "': cutover: ";
   if (!control_api_ready_locked(error, "cutover")) {
@@ -382,13 +386,9 @@ Result<CheckpointInfo> InstanceCore::cutover_checkpoint(const std::string& name,
                                                         std::int64_t timeout_ns,
                                                         std::int64_t& halted_ns) {
   FE_RETURN_IF_ERROR(check_checkpoint_name(graph_.name(), name));
-  FE_RETURN_IF_ERROR(cutover_refusal());
   const std::scoped_lock txn_lock(txn_mutex_);
   std::unique_lock lock(mutex_);
-  if (reconfiguring_ || stopping_ || paused_ || debug_ != nullptr) {
-    lock.unlock();
-    return cutover_refusal();  // changed meanwhile
-  }
+  FE_RETURN_IF_ERROR(cutover_refusal_locked());
   cutover_resume_ = draining_ ? WarmResume::Drained : WarmResume::Running;
   reconfiguring_ = true;
   cutover_active_ = true;

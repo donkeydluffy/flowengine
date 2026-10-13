@@ -324,6 +324,27 @@ TEST_CASE("cutover compatibility: incompatible state is refused, or downgraded t
     CHECK(first_b->sequence == 0);
     CHECK(first_b->count == 1);
   }
+  SUBCASE("a stop/start whose new run fails restarts the old one") {
+    fe::GraphBuilder builder(b, v2);
+    builder.add_node("probe", "c.badstart").connect({"src", "out"}, {"probe", "in"});
+    const fe::GraphRevision failing = fe_test::build(builder);
+    fe::CutoverOptions options;
+    options.run = stream(sink, 'A');  // the run the old instance restarts with
+    options.allow_stop_start = true;
+    options.stop_old = fe::StopRequest::immediate();
+    const fe::CutoverResult result = engine->cutover(old_run, failing, std::move(options));
+    CHECK(result.status.code() == fe::StatusCode::Unavailable);
+    CHECK(result.instance == nullptr);
+    CHECK(steps_of(result.report) ==
+          std::vector<fe::CutoverStep>{fe::CutoverStep::Check, fe::CutoverStep::Instantiate,
+                                       fe::CutoverStep::StopOld, fe::CutoverStep::Start,
+                                       fe::CutoverStep::RestartOld});
+    CHECK(result.report.steps.back().status.ok());
+    CHECK(result.report.old_state == fe::RunState::Running);
+    const std::size_t before = sink.count('A');
+    REQUIRE(sink.wait_for('A', before + 5));
+    stop(old_run);
+  }
 }
 
 TEST_CASE("Warm cutover migrates a node's state to a new schema version") {

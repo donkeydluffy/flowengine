@@ -283,13 +283,16 @@ class Cutover {
       instance.membership_epoch = from_.membership_epoch();
     }
     Status status = instantiate(std::move(instance));
-    if (status.ok()) {
-      status = step(CutoverStep::StopOld, [this] {
-        return stop_run(from_, options_.stop_old, options_.step_timeout_ns);
-      });
-      report_.old_halted_ns = monotonic_ns();
-      report_.old_last_output_ns = from_.progress().last_output_ns;
+    if (!status.ok()) {
+      result_.instance.reset();
+      result_.status = status;
+      return;
     }
+    status = step(CutoverStep::StopOld, [this] {
+      return stop_run(from_, options_.stop_old, options_.step_timeout_ns);
+    });
+    report_.old_halted_ns = monotonic_ns();
+    report_.old_last_output_ns = from_.progress().last_output_ns;
     if (!status.ok()) {
       result_.instance.reset();
       result_.status = status;
