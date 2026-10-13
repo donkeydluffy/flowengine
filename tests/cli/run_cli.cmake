@@ -3,8 +3,13 @@
 #   [-DEXPECT_OUTPUT=<regex|regex|...>] [-DREJECT_OUTPUT=<regex|...>]
 #   [-DEXPECT_JSON=<member.member.index=value|...>]: standard output parses as JSON and each
 #   member (dot-separated object keys and array indices) has the value given.
+#   [-DCLEAN=<path|path|...>]: removed before the run (outputs of a previous run).
 # Arguments and regexes are '|'-separated (CMake lists cannot cross the command line).
 string(REPLACE "|" ";" args "${ARGS}")
+if(DEFINED CLEAN)
+  string(REPLACE "|" ";" clean "${CLEAN}")
+  file(REMOVE_RECURSE ${clean})
+endif()
 if(NOT DEFINED WORKDIR)
   set(WORKDIR ".")
 endif()
