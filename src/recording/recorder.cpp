@@ -344,6 +344,8 @@ class RecorderCore final : public PacketTap, public LogSink {
   double fill_locked() const noexcept;
   std::uint32_t channel_for_locked(std::uint32_t point, const TapPoint& site);
 
+  // `text` with the directory replaced by RecorderOptions::name.
+  std::string named(std::string text) const;
   void publish(std::vector<Notice>& notices);
   void pump_events();
   void handle_event(const Event& event);
@@ -892,9 +894,28 @@ void RecorderCore::write(const LogRecord& record) noexcept {
 
 // ---- Events, triggers ----
 
+std::string RecorderCore::named(std::string text) const {
+  const std::string& directory = policy_.directory;
+  const std::string& name = options_.name;
+  if (name.empty() || directory.empty() || name == directory) {
+    return text;
+  }
+  for (std::size_t at = text.find(directory); at != std::string::npos;
+       at = text.find(directory, at + name.size())) {
+    text.replace(at, directory.size(), name);
+  }
+  return text;
+}
+
 void RecorderCore::publish(std::vector<Notice>& notices) {
   if (notices.empty()) {
     return;
+  }
+  for (Notice& notice : notices) {
+    notice.message = named(std::move(notice.message));
+    if (!notice.error.ok()) {
+      notice.error = Status(notice.error.code(), named(notice.error.message()));
+    }
   }
   std::shared_ptr<fe::detail::EventBus> bus;
   {

@@ -225,6 +225,10 @@ Notes:
   and `recording.status` and `recordings.list` work as usual.
 - A recording covers the deployments and Runs created after `recording.start`: start the
   recording, then deploy (or start a Run Plan).
+- `Recording` and `DiskPressure` events of a recording (and the `recording.start` refusal
+  while one is active) name it by its `directory` argument, never by its path under the data
+  directory: `recording to 'run-1'`, `cannot write recording file 'run-1/segment-000002.ferec'`.
+  `recording.status` still returns the full `directory`.
 - A recording that stopped by itself (writer queue overflow, disk full or a write error under
   the `StopRecording` policies) is no longer `active` in `recording.status`,
   `recordings.list` and `snapshot`. `recording.stop` still ends it and returns its final

@@ -1236,7 +1236,7 @@ Status ControlPlane::start_recording(const Principal& caller, const RecordingReq
     if (core_->recorder_->stats().state == recording::RecorderState::Recording) {
       return core_->audit(caller, AuditClass::Debug, kAction, target,
                           failed_precondition_error("a recording is active (" +
-                                                    core_->recorder_->directory() + ")"),
+                                                    core_->recording_name_ + ")"),
                           detail);
     }
     // The held recording stopped by itself: it becomes the last recording.
@@ -1257,6 +1257,8 @@ Status ControlPlane::start_recording(const Principal& caller, const RecordingReq
   recording::RecorderOptions recorder_options;
   // LogRing already forwards every record to the configured sink.
   recorder_options.forward_log_sink = &core_->null_sink_;
+  // Events name the recording, not its directory under the data directory.
+  recorder_options.name = request.directory;
   Result<std::unique_ptr<recording::Recorder>> recorder =
       recording::Recorder::create(std::move(policy).value(), recorder_options);
   Status status = recorder.ok() ? (*recorder)->attach(*core_->engine_) : recorder.status();

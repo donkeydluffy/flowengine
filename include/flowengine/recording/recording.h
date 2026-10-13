@@ -300,6 +300,11 @@ struct RecorderOptions {
   std::function<std::int64_t()> clock;
   // Where log_sink() forwards every record; null = default_log_sink().
   LogSink* forward_log_sink = nullptr;
+  // How the recorder's events and log records name the recording: every occurrence of
+  // RecordingPolicy::directory in their messages and errors (the storage's errors name its
+  // files) is replaced by it. Empty = the directory (nothing is replaced). The Control API
+  // sets the recording's name, so its events never show the data directory.
+  std::string name;
 };
 
 enum class RecorderState : std::uint8_t {

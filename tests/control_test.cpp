@@ -990,6 +990,7 @@ TEST_CASE("Recording events mark start, stop and self-stop; a self-stopped recor
   TempDir dir("fe-control-recording-events");
   fe::control::ControlOptions options = fe_test::control_options(registry);
   options.recording_root = dir.file("recordings");
+  const std::string root = options.recording_root;
   auto plane = fe_test::make_control(std::move(options));
   fe_test::publish_control_documents(*plane);
   // What Web Studio follows (the service streams every kind): Recording, and DiskPressure of
@@ -1012,7 +1013,9 @@ TEST_CASE("Recording events mark start, stop and self-stop; a self-stopped recor
   REQUIRE(started.ok());
   fe::Event event = next();
   CHECK(event.kind == fe::EventKind::Recording);
-  CHECK(event.message.find("recording to '") == 0);
+  // Events name the recording, never its directory under the data directory.
+  CHECK(event.message == "recording to 'manual'");
+  CHECK(event.message.find(root) == std::string::npos);
   REQUIRE(plane->stop_recording(kAdmin).ok());
   event = next();
   CHECK(event.kind == fe::EventKind::Recording);
@@ -1032,6 +1035,8 @@ TEST_CASE("Recording events mark start, stop and self-stop; a self-stopped recor
   CHECK(event.kind == fe::EventKind::DiskPressure);
   CHECK(event.severity == fe::LogLevel::Error);
   CHECK(event.error.code() == fe::StatusCode::ResourceExhausted);
+  CHECK(event.message.find(root) == std::string::npos);
+  CHECK(event.error.message().find(root) == std::string::npos);
   // recording.status, which Studio reads on the event, no longer reports it active.
   JsonValue status = call(*plane, fe_test::as(Role::ReadOnly), "recording.status");
   CHECK_FALSE(status.find("active")->as_bool());
