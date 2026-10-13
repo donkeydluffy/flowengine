@@ -16,8 +16,9 @@
 // (one null test per pushed edge while none is). It hands each packet pushed into a tapped edge,
 // under the production instance's scheduling lock, to a bounded queue of the shadow (one short
 // critical section of the shadow's own lock, no allocation of payloads, no call into the shadow
-// engine): when the queue is full the packet is dropped for the shadow only and counted
-// (ShadowReport::dropped). The shadow's driver thread feeds the queued packets to the shadow's
+// engine, no thread wake-up): when the queue is full the packet is dropped for the shadow only
+// and counted (ShadowReport::dropped). The shadow's driver thread polls the queue every
+// millisecond and feeds the queued packets to the shadow's
 // source node, which emits them as they are (the same PacketRef: payload bytes are never
 // copied), one per activation, so a slow shadow fills its own edges, then the queue, then
 // drops. Nothing the shadow does reaches the production instance: no backpressure, no packets,
@@ -153,7 +154,7 @@ struct ShadowInfo {
   // because of their side effects, in graph order.
   std::vector<std::string> removed_nodes;
   std::vector<std::string> stubbed_nodes;
-  // Graph outputs both graphs have, compared, and their comparators' names.
+  // Graph outputs both graphs have (compared), by name.
   std::vector<std::string> compared_outputs;
 };
 
@@ -247,8 +248,8 @@ class ShadowRun {
   // (ContinuousStream) and attaches the tap. FailedPrecondition when another shadow (or
   // runtime tap) is attached to `production`; InvalidArgument for bad options.
   static Result<std::unique_ptr<ShadowRun>> start(GraphInstance& production,
-                                                   const GraphRevision& graph,
-                                                   ShadowOptions options = {});
+                                                  const GraphRevision& graph,
+                                                  ShadowOptions options = {});
 
   ShadowRun(const ShadowRun&) = delete;
   ShadowRun& operator=(const ShadowRun&) = delete;

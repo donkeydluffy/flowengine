@@ -164,6 +164,9 @@ prints this list from the binary.
 | `recordings.list` | read | — | `[{name, active, segments, bytes}]`: the recordings under the recording root |
 | `recording.timeline` | read | `recording` (a name; absent = the active or last one), `kinds`, `after`, `limit` (1..1000, default 200), `fromTimeNs`, `toTimeNs`, `buckets` (≤ 2000) | `{recording, entries, next, complete, scanned, overview}` (see [Recording timeline](#recording-timeline)) |
 | `replay.compare` | debug | `recording` (a name; absent = the active or last one), `base` and `candidates` (1..8 of `{graph, revision}`, published revisions), `comparators` (≤ 64), `pairing`, `timeMode`, `allowPartialPackets`, `timeoutNs` (≤ 30 s; 0 = 30 s), `maxComparedPackets` (≤ 100 000; 0 = 100 000), `maxComparedBytes` (≤ 256 MiB; 0 = 256 MiB) | `{recording, timeMode, pairing, pass, base, candidates}` (see [Version comparison](#version-comparison)) |
+| `shadow.start` | debug | `deployment`, `graph` (`{graph, revision}`, a published revision), `injections` (≤ 64 of `{fromNode, fromPort, node, port}`), `comparators` (≤ 64, as for `replay.compare`), `pairing` (`frame` default, `order`), `queuePackets`, `maxPending` (1..4096), `maxHeldBytes` (≤ 1 GiB), `workers` (1..16) | the shadow's report (see [Shadow runs](#shadow-runs)) |
+| `shadow.stop` | debug | `deployment` | the final report |
+| `shadow.status` | read | `deployment` | the report of the active or last shadow run |
 | `diagnostics.export` | debug | `includeDocuments`, `includeLogs` | the diagnostic bundle |
 | `debug.open` | debug | `deployment` or `run` (an ID) | the session: `{deployment, run, open, intrusive, tainted, breakpoints, stops}` |
 | `debug.close` | debug | `deployment` or `run` | `{}` (breakpoints removed, stops resumed) |
@@ -346,6 +349,44 @@ cannot read (an unknown payload layout) is refused with `400 InvalidArgument` be
 replay runs. Every call, successful or not, is audited as `Debug` with the revisions, the
 number of comparators and the outcome.
 
+## Shadow runs
+
+`shadow.start` runs a published graph revision beside a deployment with
+`fe::recording::ShadowRun` ([shadow-run.md](shadow-run.md)): the deployment's packets feed it
+through a tap (shared, never copied; dropped for the shadow when it falls behind, never
+holding the deployment back), side-effect nodes are stubbed, and its graph outputs are compared
+online with the deployment's. The shadowed segment roughly doubles its CPU and memory.
+
+```json
+{"deployment": 3, "graph": {"graph": "scan", "revision": 5},
+ "comparators": [{"output": "cloud", "kind": "pointcloud", "maxChamfer": 0.002,
+                  "maxHausdorff": 0.01}],
+ "queuePackets": 16, "maxPending": 64, "workers": 2}
+```
+
+Each shadow runs on an engine of its own created from the service's engine options without
+their execution domains (it never runs on the deployment's CPUs), with `workers` workers, its
+own in-memory state store and artifact directory; its logs go to the log history. One shadow
+per deployment (`409 FailedPrecondition` for a second) and at most 4 at once
+(`429 ResourceExhausted`). It ends with the deployment's run, at `shadow.stop`, or when the
+deployment is deleted.
+
+The report (`shadow.start`, `shadow.status`, `shadow.stop`) has `deployment`, `active`,
+`graph`, `revision`, `state` (`Running`, `Stopping`, `Finished`, `Failed`), `status` (null
+unless failed), the counters `offered`, `fed`, `dropped`, `droppedBytes`, `queued`, `queuePeak`,
+`heldBytes`, `heldPeakBytes`, `pairs`, `differences`, `outputs` (per graph output: `name`,
+`inProduction`, `inShadow`, `comparator`, `productionPackets`, `shadowPackets`, `pairs`,
+`differences`, `unpairedProduction`, `unpairedShadow`, `pendingProduction`, `pendingShadow`),
+`recentDifferences` (the last 64: `id`, `output`, `timeNs`, `streamKey`, `sequence`,
+`productionPacketId`, `shadowPacketId`, `comparator`, `metrics`, `detail`), `run` (the shadow
+run's progress) and `shadow` (`sourceNode`, `injections`, `removedNodes`, `stubbedNodes`,
+`comparedOutputs`). Packets never appear. Differences are also published as `Alert` events with
+component `shadow` (at most one per output and second).
+
+`shadow.start` and `shadow.stop` need `debug` and are audited as `Debug` (target `deployment
+<id>`; the detail names the revision, injections, comparators and pairing, or the final pairs,
+differences and drops); `shadow.status` needs `read`.
+
 ## Events
 
 `GET /v1/events` streams the engine's event stream (`include/flowengine/event.h`):
@@ -499,7 +540,7 @@ skipped):
 | `RunStop` | `deployments.pause`, `deployments.drain`, `deployments.stop`, `runs.cancel`, `runs.stopPhase` |
 | `Config` | `deployments.config` |
 | `Operation` | `deployments.operation` |
-| `Debug` | `recording.start` (with a summary of the policy), `recording.stop`, `replay.compare`, `debug.open`, `debug.close`, `debug.break`, `debug.unbreak`, `debug.resume`, `debug.step`, `debug.inspect`, `debug.inject`, `debug.replace`, `debug.drop`, `debug.duplicate` (safe-mode refusals included) |
+| `Debug` | `recording.start` (with a summary of the policy), `recording.stop`, `replay.compare`, `shadow.start`, `shadow.stop`, `debug.open`, `debug.close`, `debug.break`, `debug.unbreak`, `debug.resume`, `debug.step`, `debug.inspect`, `debug.inject`, `debug.replace`, `debug.drop`, `debug.duplicate` (safe-mode refusals included) |
 | `Export` | `diagnostics.export`, `debug.repro` |
 | `Permission` | `tokens.create`, `tokens.revoke` |
 | `Access` | calls refused for lack of permission, failed authentications, remote peers refused by the allow-list |

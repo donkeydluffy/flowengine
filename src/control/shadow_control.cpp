@@ -40,8 +40,8 @@ std::string shadow_target(std::uint64_t deployment) {
 
 std::string shadow_summary(const ShadowRequest& request) {
   return "graph " + request.graph.graph + "@" +
-         (request.graph.revision == 0 ? "current" : std::to_string(request.graph.revision)) +
-         "; " + std::to_string(request.injections.size()) + " injections; " +
+         (request.graph.revision == 0 ? "current" : std::to_string(request.graph.revision)) + "; " +
+         std::to_string(request.injections.size()) + " injections; " +
          std::to_string(request.comparators.size()) + " comparators; pairing " + request.pairing;
 }
 
@@ -175,7 +175,8 @@ JsonValue output_json(const recording::ShadowOutputReport& output) {
   return out;
 }
 
-JsonValue difference_json(const ControlPlane& plane, const recording::ShadowDifference& difference) {
+JsonValue difference_json(const ControlPlane& plane,
+                          const recording::ShadowDifference& difference) {
   JsonValue out = JsonValue::object();
   out.set("id", u64(difference.id));
   out.set("output", JsonValue::string(difference.output));
@@ -207,9 +208,9 @@ void set_counters(JsonValue& out, const recording::ShadowReport& report) {
   out.set("differences", u64(report.differences));
 }
 
-JsonValue report_json(const ControlPlane& plane, std::uint64_t deployment,
-                      const ShadowEntry& entry, const recording::ShadowRun& run,
-                      const recording::ShadowReport& report, bool active) {
+JsonValue report_json(const ControlPlane& plane, std::uint64_t deployment, const ShadowEntry& entry,
+                      const recording::ShadowRun& run, const recording::ShadowReport& report,
+                      bool active) {
   JsonValue out = JsonValue::object();
   out.set("deployment", u64(deployment));
   out.set("active", JsonValue::boolean(active));
@@ -311,7 +312,8 @@ Status reserve(detail::ControlCore& core, std::uint64_t deployment) {
 
 #endif
 
-Result<JsonValue> ControlPlane::shadow_start(const Principal& caller, const ShadowRequest& request) {
+Result<JsonValue> ControlPlane::shadow_start(const Principal& caller,
+                                             const ShadowRequest& request) {
   constexpr std::string_view kAction = "shadow.start";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
   const std::string target = shadow_target(request.deployment);
@@ -337,26 +339,31 @@ Result<JsonValue> ControlPlane::shadow_start(const Principal& caller, const Shad
   if (!reserved.ok()) {
     return fail(reserved);
   }
-  Result<std::unique_ptr<recording::ShadowRun>> run = recording::ShadowRun::start(
-      *(*deployment)->instance, *graph, std::move(options).value());
+  Result<std::unique_ptr<recording::ShadowRun>> run =
+      recording::ShadowRun::start(*(*deployment)->instance, *graph, std::move(options).value());
+  Status status = run.status();
   std::shared_ptr<recording::ShadowRun> started;
   ShadowEntry entry;
   {
     const std::scoped_lock lock(core_->shadow_mutex_);
-    if (!run.ok()) {
-      core_->shadows_.erase(request.deployment);
+    const auto slot = core_->shadows_.find(request.deployment);
+    if (slot == core_->shadows_.end()) {
+      // Undeployed meanwhile (drop_shadow() removed the reservation): `run` ends below.
+      status = status.ok() ? not_found_error("no deployment " + std::to_string(request.deployment))
+                           : status;
+    } else if (!run.ok()) {
+      core_->shadows_.erase(slot);
     } else {
       started = std::move(run).value();
-      ShadowEntry& slot = core_->shadows_[request.deployment];
-      slot.graph = request.graph.graph;
-      slot.revision = revision;
-      slot.run = started;
-      slot.stopping = false;
-      entry = slot;
+      slot->second.graph = request.graph.graph;
+      slot->second.revision = revision;
+      slot->second.run = started;
+      slot->second.stopping = false;
+      entry = slot->second;
     }
   }
   if (started == nullptr) {
-    return fail(run.status());
+    return fail(status);
   }
   detail += "; revision " + std::to_string(revision);
   (void)core_->audit(caller, AuditClass::Debug, kAction, target, {}, detail);
@@ -388,8 +395,8 @@ Result<JsonValue> ControlPlane::shadow_stop(const Principal& caller, std::uint64
                                                   " has no active shadow run"));
   }
   Result<recording::ShadowReport> report = run->stop();
-  JsonValue out = report.ok() ? report_json(*this, deployment, entry, *run, *report, false)
-                              : JsonValue::null();
+  JsonValue out =
+      report.ok() ? report_json(*this, deployment, entry, *run, *report, false) : JsonValue::null();
   {
     const std::scoped_lock lock(core_->shadow_mutex_);
     const auto it = core_->shadows_.find(deployment);

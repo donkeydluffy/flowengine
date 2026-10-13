@@ -175,6 +175,16 @@ Set `--latency-duration`, `--overhead-frames` or `--jitter-duration` to 0 to ski
 the throughput phase always runs. With `--fps 0`, the jitter phase's load runs at 30 FPS (an
 unpaced load would end long before the probe).
 
+`--shadow` (needs `fe_recording`) attaches a shadow run of an identical graph, on an engine of
+its own with 2 workers, to the throughput graph and to the latency probe
+([shadow-run.md](shadow-run.md)); the report adds `throughput.shadow`, `latency.shadow` and
+`jitter.shadow` (`fed`, `dropped`, `queuePeak`, `heldPeakBytes`). Compare the production
+figures (single-hop P99, frame drops, achieved rate) of runs with and without `--shadow`,
+alternating them several times on an otherwise idle machine. The shadow's queued packets keep
+pool blocks of the production sources allocated, so with the default `--pool-frames` 8 a
+shadow that falls behind can make paced sources drop frames: that is the pool sizing the
+shadow-run documentation asks for, not a scheduling cost.
+
 ### Gates
 
 Exit code 0 when the throughput run completes with every delivery made, zero payload bytes

@@ -801,8 +801,8 @@ Result<JsonValue> replay_compare(ControlPlane& plane, const Principal& caller, A
 // Control API refuses them).
 std::size_t bounded_count(Args& args, std::string_view key, std::size_t fallback,
                           std::size_t limit) {
-  return static_cast<std::size_t>(std::min<std::uint64_t>(args.u64(key, false, fallback),
-                                                          std::uint64_t{limit} + 1));
+  return static_cast<std::size_t>(
+      std::min<std::uint64_t>(args.u64(key, false, fallback), std::uint64_t{limit} + 1));
 }
 
 Result<JsonValue> shadow_start(ControlPlane& plane, const Principal& caller, Args& args) {
@@ -829,8 +829,8 @@ Result<JsonValue> shadow_start(ControlPlane& plane, const Principal& caller, Arg
       bounded_count(args, "queuePackets", request.queue_packets, kMaxShadowQueue);
   request.max_pending = bounded_count(args, "maxPending", request.max_pending, kMaxShadowQueue);
   request.max_held_bytes = args.u64("maxHeldBytes", false, request.max_held_bytes);
-  request.workers =
-      static_cast<std::uint32_t>(bounded_count(args, "workers", request.workers, kMaxShadowWorkers));
+  request.workers = static_cast<std::uint32_t>(
+      bounded_count(args, "workers", request.workers, kMaxShadowWorkers));
   FE_RETURN_IF_ERROR(args.finish());
   return plane.shadow_start(caller, request);
 }
@@ -1134,10 +1134,8 @@ const std::vector<Command>& command_table() {
       {{"shadow.start", P::Debug,
         "runs a published graph revision beside a deployment, outputs compared online"},
        shadow_start},
-      {{"shadow.stop", P::Debug, "stops the shadow run and returns its final report"},
-       shadow_stop},
-      {{"shadow.status", P::Read, "the shadow run's drops, pairs and differences"},
-       shadow_status},
+      {{"shadow.stop", P::Debug, "stops the shadow run and returns its final report"}, shadow_stop},
+      {{"shadow.status", P::Read, "the shadow run's drops, pairs and differences"}, shadow_status},
       {{"diagnostics.export", P::Debug, "the redacted diagnostic bundle"}, diagnostics_export},
       {{"debug.open", P::Debug, "opens the debug session of a deployment or Run"}, debug_open},
       {{"debug.close", P::Debug, "closes it: breakpoints removed, stops resumed"}, debug_close},

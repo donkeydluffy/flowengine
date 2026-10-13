@@ -969,7 +969,6 @@ Result<Page> read_page(const ControlPlane& plane, const recording::RecordingRead
 
 // ---- Version comparison (docs/control-api.md "Version comparison") ----
 
-
 Result<recording::CompareOptions> compare_options(const CompareRequest& request) {
   if (request.candidates.empty() || request.candidates.size() > kMaxCompareCandidates) {
     return invalid_argument_error("candidates must name 1.." +

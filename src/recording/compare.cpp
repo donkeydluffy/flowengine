@@ -805,7 +805,8 @@ Result<std::vector<Planned>> plan_outputs(const std::map<std::string, OutputDesc
     planned.in_base = in_base != base.end();
     planned.in_candidate = in_candidate != candidate.end();
     if (planned.in_base && planned.in_candidate) {
-      const ComparatorRule* rule = detail::find_comparator_rule(options.comparators, in_base->second);
+      const ComparatorRule* rule =
+          detail::find_comparator_rule(options.comparators, in_base->second);
       planned.comparator = rule != nullptr ? rule->factory() : exact_comparator()();
       if (planned.comparator == nullptr) {
         return invalid_argument_error("the comparator factory for output '" + name +

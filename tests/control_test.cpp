@@ -1091,8 +1091,8 @@ TEST_CASE("shadow.start runs a published revision beside a deployment; debug onl
   bool paired = false;
   for (int i = 0; i < 5000 && !paired; ++i) {
     // Readers may follow it.
-    const JsonValue status = call(*plane, fe_test::as(Role::ReadOnly), "shadow.status",
-                                  deployment + "}");
+    const JsonValue status =
+        call(*plane, fe_test::as(Role::ReadOnly), "shadow.status", deployment + "}");
     paired = status.find("pairs")->as_uint() > 0;
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }

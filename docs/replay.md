@@ -183,6 +183,10 @@ edge). Each candidate carries its delta against the base (`ReplayCostDelta`).
 is cancelled, comparators stop between pairs (the point cloud comparator also between query
 points of one pair), and the call returns `DeadlineExceeded`.
 
+The same comparators judge a candidate revision online against live production data in a
+shadow run ([shadow-run.md](shadow-run.md)): its graph is derived by these rules, with the
+production instance's output ports in place of recorded channels.
+
 ## Node Test Harness (FR-DEBUG-001)
 
 `include/flowengine/node_test_harness.h` (core) runs one node type in isolation with

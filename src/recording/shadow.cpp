@@ -55,7 +55,9 @@ constexpr std::string_view kGraphInputPrefix = "input:";
 constexpr std::string_view kGraphOutputPrefix = "output:";
 // Difference alerts per output, at most one per this period.
 constexpr std::int64_t kAlertPeriodNs = 1'000'000'000;
-// How often the driver looks at the shadow run's state while it ends.
+// How often the driver looks for queued packets (the tap never wakes it: a wake-up would be a
+// system call on the production thread), and at the shadow run's state while it ends.
+constexpr std::chrono::milliseconds kFeedPoll{1};
 constexpr std::chrono::milliseconds kEndPoll{10};
 
 bool starts_with(std::string_view text, std::string_view prefix) {
@@ -168,9 +170,9 @@ Status check_options(const ShadowOptions& options) {
 
 // The verdict of one pair, from a fresh comparator (header comment of shadow.h).
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): production side first.
-ComparatorVerdict compare_pair(const ComparatorFactory& factory, const OutputDescription& production,
-                               const OutputDescription& shadow, const Packet& left,
-                               const Packet& right) {
+ComparatorVerdict compare_pair(const ComparatorFactory& factory,
+                               const OutputDescription& production, const OutputDescription& shadow,
+                               const Packet& left, const Packet& right) {
   const std::unique_ptr<OutputComparator> comparator = factory();
   const Status began = comparator->begin(production, shadow);
   if (!began.ok()) {
@@ -202,7 +204,8 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
   // ---- creation ----
 
   Status setup(GraphInstance& production, const GraphRevision& graph) {
-    const std::shared_ptr<fe::detail::InstanceCore> core = fe::detail::EngineAccess::instance(production);
+    const std::shared_ptr<fe::detail::InstanceCore> core =
+        fe::detail::EngineAccess::instance(production);
     production_ = core;
     production_graph_ = production.revision().name();
     bus_ = core->environment().events;
@@ -217,7 +220,7 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
     };
     FE_RETURN_IF_ERROR(instance_->start(std::move(run)));
     driver_ = std::thread([this] { drive(); });
-    const Status attached = core->attach_tap(shared_from_this());
+    Status attached = core->attach_tap(shared_from_this());
     if (!attached.ok()) {
       shutdown();
       return attached;
@@ -251,21 +254,19 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
     return static_cast<TapToken>(sites_.size());
   }
 
+  // Queues and returns: the driver finds the packet at its next poll (kFeedPoll).
+  // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
   void on_packet(TapToken token, const PacketRef& packet) noexcept override {
-    bool wake = false;
-    {
-      const std::scoped_lock lock(mutex_);
-      if (token == kNoTap || token > sites_.size()) {
-        return;
-      }
-      for (const Site& site : sites_[token - 1]) {
-        wake = (site.input ? on_input_locked(site.index, packet)
-                           : on_production_output_locked(site.index, packet)) ||
-               wake;
-      }
+    const std::scoped_lock lock(mutex_);
+    if (token == kNoTap || token > sites_.size()) {
+      return;
     }
-    if (wake) {
-      wake_.notify_one();
+    for (const Site& site : sites_[token - 1]) {
+      if (site.input) {
+        on_input_locked(site.index, packet);
+      } else {
+        on_production_output_locked(site.index, packet);
+      }
     }
   }
 
@@ -334,8 +335,8 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
       }
       input_closed_ = true;
       wake_.notify_one();
-      const bool ended = done_cv_.wait_for(
-          lock, std::chrono::nanoseconds(options_.stop_timeout_ns), [this] { return done_; });
+      const bool ended = done_cv_.wait_for(lock, std::chrono::nanoseconds(options_.stop_timeout_ns),
+                                           [this] { return done_; });
       if (!ended) {
         lock.unlock();
         instance_->cancel();
@@ -464,10 +465,9 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
         feeds_.push_back(Feed{from, {}, false});
       }
       feeds_[it->second].ports.push_back(port);
-      info_->injections.push_back(ShadowInjectionInfo{from.node, from.port,
-                                                      std::move(injection.port),
-                                                      std::move(injection.targets),
-                                                      std::move(injection.outputs)});
+      info_->injections.push_back(
+          ShadowInjectionInfo{from.node, from.port, std::move(injection.port),
+                              std::move(injection.targets), std::move(injection.outputs)});
     }
   }
 
@@ -524,40 +524,39 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
 
   // ---- production side ----
 
-  // A packet of feed `f`: true when the driver has something new.
-  bool on_input_locked(std::size_t f, const PacketRef& packet) {
+  // A packet of feed `f`.
+  void on_input_locked(std::size_t f, const PacketRef& packet) {
     const ControlKind kind = control_kind(*packet);
     if (kind == ControlKind::EndOfStream) {
       if (!feeds_[f].ended) {
         feeds_[f].ended = true;
         ++ended_feeds_;
       }
-      return ended_feeds_ == feeds_.size();
+      return;
     }
-    if (kind == ControlKind::Barrier || source_finished_ || input_closed_) {
-      return false;
+    if (kind == ControlKind::Barrier || source_finished_ || input_closed_ || done_) {
+      return;
     }
     ++offered_;
     const std::uint64_t bytes = bytes_of(*packet);
     if (queue_.size() >= options_.queue_packets || held_bytes_ + bytes > options_.max_held_bytes) {
       ++dropped_;
       dropped_bytes_ += bytes;
-      return false;
+      return;
     }
     queue_.push_back(Queued{f, packet, bytes});
     queue_peak_ = std::max(queue_peak_, queue_.size());
     hold_locked(bytes);
-    return true;
   }
 
-  bool on_production_output_locked(std::size_t o, const PacketRef& packet) {
+  void on_production_output_locked(std::size_t o, const PacketRef& packet) {
     if (is_control(*packet)) {
-      return false;
+      return;
     }
     OutputState& output = outputs_[o];
     ++output.report.production_packets;
     if (!output.compared || done_) {
-      return false;
+      return;
     }
     const std::uint64_t bytes = bytes_of(*packet);
     std::deque<Held>& pending = output.production_pending;
@@ -569,12 +568,11 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
     }
     if (held_bytes_ + bytes > options_.max_held_bytes) {
       ++output.report.unpaired_production;
-      return false;
+      return;
     }
     pending.push_back(Held{packet, bytes});
     hold_locked(bytes);
     output.dirty = true;
-    return true;
   }
 
   void hold_locked(std::uint64_t bytes) {
@@ -609,21 +607,20 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
   void drive() {
     std::unique_lock lock(mutex_);
     while (true) {
+      // Neither the tap nor the shadow run reaching a terminal state (a node failure at start,
+      // the end of a drain) wakes the driver: it polls for both.
       if (source_finished_ || run_cancelled_) {
-        // Ending: nothing wakes the driver when the run reaches its terminal state.
         wake_.wait_for(lock, kEndPoll, [this] { return any_dirty_locked(); });
       } else {
-        wake_.wait(lock, [this] { return run_cancelled_ || has_work_locked(); });
+        wake_.wait_for(lock, kFeedPoll, [this] { return run_cancelled_ || has_work_locked(); });
       }
       feed_locked(lock);
       compare_locked(lock);
-      if (source_finished_ || run_cancelled_) {
-        lock.unlock();
-        const bool ended = is_terminal(instance_->state());
-        lock.lock();
-        if (ended) {
-          break;
-        }
+      lock.unlock();
+      const bool ended = is_terminal(instance_->state());
+      lock.lock();
+      if (ended) {
+        break;
       }
     }
     lock.unlock();
@@ -794,6 +791,7 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
 
   // The shadow run ended: its result, the last pairs, and what is left unpaired.
   void finish() {
+    detach();  // nothing more to feed: the production instance no longer pays for the tap
     Result<RunResult> result = instance_->wait();
     {
       std::unique_lock lock(mutex_);
@@ -826,8 +824,8 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
     }
     done_cv_.notify_all();
     if (!failure.ok()) {
-      publish(LogLevel::Error, "shadow run of graph '" + info_->graph.name() +
-                                   "' failed: " + failure.message(),
+      publish(LogLevel::Error,
+              "shadow run of graph '" + info_->graph.name() + "' failed: " + failure.message(),
               failure.code(), nullptr);
     }
   }
