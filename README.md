@@ -29,7 +29,9 @@ Milestone A (this release) covers:
   ([docs/remote-nodes.md](docs/remote-nodes.md));
 - the optional `fe_recording` module: recordings ([docs/recording-format.md](docs/recording-format.md))
   and their replay into a graph with playback control, time modes, mid-graph injection,
-  side-effect isolation and version comparison ([docs/replay.md](docs/replay.md));
+  side-effect isolation and version comparison ([docs/replay.md](docs/replay.md)), and shadow
+  runs: a graph revision fed a live production instance's packets beside it, its outputs
+  compared online ([docs/shadow-run.md](docs/shadow-run.md));
 - the Control API (`fe_control`, `include/flowengine/control/`): document repository with
   publish and rollback, deployments with run control, config transactions, Operations, Run
   Plan runs, recording control, events, role-based permissions, an audit log and redacted

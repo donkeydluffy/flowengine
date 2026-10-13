@@ -177,6 +177,9 @@ TEST_CASE("Every command is allowed or denied per role, and denials are audited"
       {"recordings.list", Permission::Read},
       {"recording.timeline", Permission::Read},
       {"replay.compare", Permission::Debug},
+      {"shadow.start", Permission::Debug},
+      {"shadow.stop", Permission::Debug},
+      {"shadow.status", Permission::Read},
       {"diagnostics.export", Permission::Debug},
       {"debug.open", Permission::Debug},
       {"debug.close", Permission::Debug},
@@ -1037,6 +1040,122 @@ TEST_CASE("replay.compare replays a recording into published revisions; debug on
   CHECK(ok->find("target")->as_string() == "recording cmp");
   CHECK(ok->find("detail")->as_string() ==
         "base scan@2; candidates scan@2 scan@1; 0 comparators; differs");
+}
+
+TEST_CASE("shadow.start runs a published revision beside a deployment; debug only, audited") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  TempDir dir("fe-control-shadow");
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.audit_log = dir.file("audit.jsonl");
+  auto plane = fe_test::make_control(std::move(options));
+  fe_test::publish_control_documents(*plane);
+  // Revision 2 of "scan" adds a graph output on the source's port.
+  REQUIRE(plane
+              ->put_draft(kAdmin, DocumentKind::Graph, "scan", R"({
+    "schemaVersion": 1, "kind": "flowengine.graph", "name": "scan",
+    "nodes": [ {"id": "source", "type": "c.source"}, {"id": "sink", "type": "c.sink"} ],
+    "edges": [ {"from": "source.out", "to": "sink.in"} ],
+    "outputs": [ {"name": "frames", "from": "source.out"} ]
+  })")
+              .ok());
+  REQUIRE(plane->publish(kAdmin, DocumentKind::Graph, "scan").ok());
+  const std::uint64_t id =
+      id_of(call(*plane, kAdmin, "deployments.create", R"({"graph": "scan", "revision": 2})"));
+  const std::string deployment = R"({"deployment": )" + std::to_string(id);
+  const std::string request = deployment + R"(, "graph": {"graph": "scan", "revision": 2},
+      "comparators": [{"output": "frames"}], "queuePackets": 8, "maxPending": 128})";
+  const auto code = [&](const fe::control::Principal& caller, const std::string& command,
+                        const std::string& args) {
+    return fe::control::dispatch(*plane, caller, command, parse(args)).status().code();
+  };
+  const fe::control::Principal debug = fe_test::as(Role::Debug);
+
+  const fe::Result<JsonValue> started =
+      fe::control::dispatch(*plane, debug, "shadow.start", parse(request));
+  if (started.status().code() == fe::StatusCode::Unimplemented) {
+    CHECK(code(kAdmin, "shadow.status", deployment + "}") == fe::StatusCode::Unimplemented);
+    return;
+  }
+  REQUIRE_MESSAGE(started.ok(), started.status().to_string());
+  CHECK(started->find("active")->as_bool());
+  CHECK(started->find("revision")->as_uint() == 2);
+  CHECK(started->find("shadow")->find("removedNodes")->items()[0].as_string() == "source");
+  CHECK(started->find("shadow")->find("comparedOutputs")->items()[0].as_string() == "frames");
+  // One per deployment.
+  CHECK(code(debug, "shadow.start", request) == fe::StatusCode::FailedPrecondition);
+
+  const std::string target = R"({"id": )" + std::to_string(id);
+  call(*plane, kAdmin, "deployments.start", target + "}");
+  wait_state(*plane, id, fe::RunState::Running);
+  bool paired = false;
+  for (int i = 0; i < 5000 && !paired; ++i) {
+    // Readers may follow it.
+    const JsonValue status =
+        call(*plane, fe_test::as(Role::ReadOnly), "shadow.status", deployment + "}");
+    paired = status.find("pairs")->as_uint() > 0;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(paired);
+  const JsonValue stopped = call(*plane, debug, "shadow.stop", deployment + "}");
+  CHECK_FALSE(stopped.find("active")->as_bool());
+  CHECK(stopped.find("state")->as_string() == "Finished");
+  CHECK(stopped.find("differences")->as_uint() == 0);
+  const JsonValue& frames = stopped.find("outputs")->items()[0];
+  CHECK(frames.find("name")->as_string() == "frames");
+  CHECK(frames.find("comparator")->as_string() == "exact");
+  CHECK(frames.find("pairs")->as_uint() > 0);
+  CHECK(code(debug, "shadow.stop", deployment + "}") == fe::StatusCode::FailedPrecondition);
+  // The last report stays readable; the deployment kept running.
+  CHECK_FALSE(call(*plane, kAdmin, "shadow.status", deployment + "}").find("active")->as_bool());
+  CHECK(plane->deployment(kAdmin, id)->progress.state == fe::RunState::Running);
+
+  // Bad requests; a deployment removed with its shadow active.
+  CHECK(code(debug, "shadow.start", R"({"deployment": 99, "graph": {"graph": "scan"}})") ==
+        fe::StatusCode::NotFound);
+  CHECK(code(debug, "shadow.start", deployment + R"(, "graph": {"graph": "scan"},
+                 "queuePackets": 0})") == fe::StatusCode::InvalidArgument);
+  CHECK(code(debug, "shadow.start", deployment + R"(, "graph": {"graph": "scan"},
+                 "pairing": "fuzzy"})") == fe::StatusCode::InvalidArgument);
+  CHECK(code(debug, "shadow.start", deployment + R"(, "graph": {"graph": "scan"},
+                 "injections": [{"fromNode": "nope", "fromPort": "out"}]})") ==
+        fe::StatusCode::NotFound);
+  call(*plane, debug, "shadow.start", request);
+  call(*plane, kAdmin, "deployments.delete", target + "}");
+  CHECK(code(kAdmin, "shadow.status", deployment + "}") == fe::StatusCode::NotFound);
+
+  // Other roles are refused; starts and stops are audited as Debug.
+  for (const Role role : {Role::ReadOnly, Role::Operate, Role::Configure, Role::Publish}) {
+    CHECK(code(fe_test::as(role), "shadow.start", request) == fe::StatusCode::PermissionDenied);
+    CHECK(code(fe_test::as(role), "shadow.stop", deployment + "}") ==
+          fe::StatusCode::PermissionDenied);
+  }
+  const std::vector<JsonValue> lines = read_lines(dir.file("audit.jsonl"));
+  const auto count = [&lines](const std::string& action, const std::string& audit_class,
+                              const std::string& outcome) {
+    return std::count_if(lines.begin(), lines.end(), [&](const JsonValue& line) {
+      return line.find("action")->as_string() == action &&
+             line.find("class")->as_string() == audit_class &&
+             line.find("outcome")->as_string() == outcome;
+    });
+  };
+  CHECK(count("shadow.start", "Access", "PermissionDenied") == 4);
+  CHECK(count("shadow.stop", "Access", "PermissionDenied") == 4);
+  CHECK(count("shadow.start", "Debug", "Ok") == 2);
+  CHECK(count("shadow.start", "Debug", "FailedPrecondition") == 1);
+  CHECK(count("shadow.start", "Debug", "InvalidArgument") == 2);
+  CHECK(count("shadow.start", "Debug", "NotFound") == 2);
+  CHECK(count("shadow.stop", "Debug", "Ok") == 1);
+  CHECK(count("shadow.stop", "Debug", "FailedPrecondition") == 1);
+  const auto ok = std::find_if(lines.begin(), lines.end(), [](const JsonValue& line) {
+    return line.find("action")->as_string() == "shadow.start" &&
+           line.find("outcome")->as_string() == "Ok";
+  });
+  REQUIRE(ok != lines.end());
+  CHECK(ok->find("role")->as_string() == "debug");
+  CHECK(ok->find("target")->as_string() == "deployment " + std::to_string(id));
+  CHECK(ok->find("detail")->as_string() ==
+        "graph scan@2; 0 injections; 1 comparators; pairing frame; revision 2");
 }
 
 TEST_CASE("The timeline of a recording is paged by cursor and filtered by kind") {

@@ -15,6 +15,9 @@
 //               Automatic and then Restrict to one CPU (the forwarding domain Restrict to the
 //               others): P99 - P50 of both (NFR-PERF-005, §24.2). Not applicable where the
 //               platform cannot bind (macOS, iOS): reported as such, never estimated.
+// With --shadow (fe_recording) the throughput graph and the latency probe each run with a
+// shadow run of an identical graph attached (flowengine/recording/shadow.h), to compare the
+// production figures with and without one; its counters are reported under "*.shadow".
 //
 // Exit codes: 0 every gate passed (run completed, zero payload copies, peak memory within
 // budget, and --min-throughput-fraction when given), 1 a gate failed, 2 usage or setup error.
@@ -43,6 +46,10 @@
 #include "flowengine/node_registry.h"
 #include "flowengine/status.h"
 #include "flowengine/version.h"
+
+#ifdef FE_PERF_WITH_RECORDING
+#include "flowengine/recording/shadow.h"
+#endif
 
 #include "args.h"
 #include "nodes.h"
@@ -89,6 +96,8 @@ phases:
   --overhead-frames <n>       frames per source per overhead round, 0 = skip (default 2000)
   --overhead-rounds <n>       interleaved rounds (default 3)
   --jitter-duration <s>       per placement mode, 0 = skip (default 10)
+  --shadow                    attach a shadow run of an identical graph to the throughput
+                              graph and the latency probe (needs fe_recording)
 gates and output:
   --memory-overhead-mib <n>   allowance above the pools in the memory budget (default 128)
   --min-throughput-fraction <f>  fail below this fraction of the offered rate (default 0 = off)
@@ -117,6 +126,7 @@ struct Options {
   double jitter_duration_s = 10.0;
   double memory_overhead_bytes = 128 * kMiB;
   double min_throughput_fraction = 0.0;
+  bool shadow = false;
   std::string report;
   std::string label;
 };
@@ -128,7 +138,7 @@ std::optional<Options> parse_options(int argc, char** argv, std::string& error) 
                    "--pool-frames", "--workers", "--touch", "--warmup", "--latency-duration",
                    "--latency-rate", "--overhead-frames", "--overhead-rounds", "--jitter-duration",
                    "--memory-overhead-mib", "--min-throughput-fraction", "--report", "--label"},
-                  {"--help"});
+                  {"--help", "--shadow"});
   if (!parsed.ok()) {
     error = parsed.status().message();
     return std::nullopt;
@@ -176,6 +186,13 @@ std::optional<Options> parse_options(int argc, char** argv, std::string& error) 
   o.report = args.text(
       "--report", Report::json() ? "flowengine-bench-report.json" : "flowengine-bench-report.csv");
   o.label = args.text("--label", "unlabelled");
+  o.shadow = args.flag("--shadow");
+#ifndef FE_PERF_WITH_RECORDING
+  if (o.shadow && status.ok()) {
+    status = fe::Status(fe::StatusCode::InvalidArgument,
+                        "--shadow needs fe_recording (FE_WITH_RECORDING=ON)");
+  }
+#endif
   if (args.has("--touch")) {
     const fe::Result<fe::perf::Touch> touch = fe::perf::parse_touch(args.text("--touch"));
     if (!touch.ok() && status.ok()) {
@@ -344,6 +361,54 @@ fe::ExecutionDomainOptions domain(std::string name, std::uint32_t workers) {
   return d;
 }
 
+// --shadow: a shadow run of an identical graph (statistics of its own) beside a measured
+// instance; inert without fe_recording.
+class Shadow {
+ public:
+  fe::Status attach(fe::GraphInstance& production, const std::optional<fe::GraphRevision>& graph) {
+#ifdef FE_PERF_WITH_RECORDING
+    if (!graph.has_value()) {
+      return {fe::StatusCode::FailedPrecondition, "shadow graph not built"};
+    }
+    fe::recording::ShadowOptions options;
+    options.engine.default_domain_workers = 2;
+    FE_ASSIGN_OR_RETURN(run_, fe::recording::ShadowRun::start(production, *graph, options));
+#else
+    (void)production;
+    (void)graph;
+#endif
+    return {};
+  }
+
+  // Stops the shadow and writes its counters under `base`.
+  void finish(Report& report, const std::string& base) {
+#ifdef FE_PERF_WITH_RECORDING
+    if (run_ == nullptr) {
+      return;
+    }
+    const fe::Result<fe::recording::ShadowReport> stopped = run_->stop();
+    if (!stopped.ok()) {
+      report.set(base + ".status", stopped.status().to_string());
+      return;
+    }
+    report.set(base + ".fed", stopped->fed);
+    report.set(base + ".dropped", stopped->dropped);
+    report.set(base + ".queuePeak", static_cast<std::uint64_t>(stopped->queue_peak));
+    report.set(base + ".heldPeakBytes", stopped->held_peak_bytes);
+    std::cout << "  shadow: fed " << stopped->fed << ", dropped " << stopped->dropped
+              << ", queue peak " << stopped->queue_peak << "\n";
+#else
+    (void)report;
+    (void)base;
+#endif
+  }
+
+ private:
+#ifdef FE_PERF_WITH_RECORDING
+  std::unique_ptr<fe::recording::ShadowRun> run_;
+#endif
+};
+
 // Starts `graph` (built by build_workload / build_probe) as a ContinuousStream run.
 fe::Result<std::unique_ptr<fe::GraphInstance>> start(
     fe::Engine& engine, const std::optional<fe::GraphRevision>& graph) {
@@ -391,6 +456,7 @@ class Bench {
     report_.set("config.poolFrames", static_cast<std::uint64_t>(o_.pool_frames));
     report_.set("config.workers", static_cast<std::uint64_t>(o_.workers));
     report_.set("config.touch", std::string(fe::perf::touch_name(o_.touch)));
+    report_.set("config.shadow", o_.shadow);
     std::cout << "flowengine-bench on '" << o_.label << "' (" << fe::platform::os_name() << " "
               << fe::platform::arch_name() << ", " << std::thread::hardware_concurrency()
               << " logical CPUs)\n";
@@ -431,6 +497,10 @@ class Bench {
               : o_.frames;
     Workload w;
     FE_RETURN_IF_ERROR(build_workload(w, o_, {o_.fps, frames}, o_.touch, "work"));
+    Workload shadowed;
+    if (o_.shadow) {
+      FE_RETURN_IF_ERROR(build_workload(shadowed, o_, {o_.fps, frames}, o_.touch, "work"));
+    }
     fe::CopyStats copies;
     const fe::CopyStatsSnapshot global_before = fe::global_copy_stats().snapshot();
     const std::optional<std::uint64_t> rss_before = fe::platform::sample_process_stats().rss_bytes;
@@ -448,10 +518,15 @@ class Bench {
       w.sinks->record_after_ns =
           fe::perf::now_ns() + static_cast<std::int64_t>(o_.warmup_s * kNsPerSecond);
       FE_ASSIGN_OR_RETURN(std::unique_ptr<fe::GraphInstance> instance, start(*engine, w.graph));
+      Shadow shadow;
+      if (o_.shadow) {
+        FE_RETURN_IF_ERROR(shadow.attach(*instance, shadowed.graph));
+      }
       const fe::Status ended = finish(*instance, expected_s);
       if (!ended.ok()) {
         failures_.push_back("throughput run: " + ended.to_string());
       }
+      shadow.finish(report_, "throughput.shadow");
       std::uint64_t edge_dropped = 0;
       for (const fe::EdgeMetrics& edge : instance->edge_metrics()) {
         edge_dropped += edge.dropped;
@@ -565,7 +640,7 @@ class Bench {
   // Runs the latency probe on `engine` for `duration_s`, with `load` running alongside when
   // given; returns the hop latency after the warm-up.
   fe::Result<fe::LatencySummary> probe(fe::Engine& engine, double duration_s,
-                                       const Workload* load) const {
+                                       const Workload* load) {
     Probe p;
     const auto frames =
         std::max<std::uint64_t>(1, static_cast<std::uint64_t>(o_.latency_rate * duration_s));
@@ -577,7 +652,14 @@ class Bench {
       FE_ASSIGN_OR_RETURN(background, start(engine, load->graph));
     }
     FE_ASSIGN_OR_RETURN(std::unique_ptr<fe::GraphInstance> instance, start(engine, p.graph));
+    Probe shadowed;
+    Shadow shadow;
+    if (o_.shadow) {
+      FE_RETURN_IF_ERROR(build_probe(shadowed, {o_.latency_rate, frames}, "probe"));
+      FE_RETURN_IF_ERROR(shadow.attach(*instance, shadowed.graph));
+    }
     fe::Status ended = finish(*instance, duration_s);
+    shadow.finish(report_, load == nullptr ? "latency.shadow" : "jitter.shadow");
     if (background != nullptr) {
       (void)background->stop(fe::StopRequest::immediate());
       (void)background->wait(30 * 1'000'000'000LL);

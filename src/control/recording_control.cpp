@@ -969,40 +969,6 @@ Result<Page> read_page(const ControlPlane& plane, const recording::RecordingRead
 
 // ---- Version comparison (docs/control-api.md "Version comparison") ----
 
-Result<recording::ComparatorRule> comparator_rule(const ComparatorSpec& spec) {
-  if (spec.output.empty()) {
-    return invalid_argument_error("a comparator names no output");
-  }
-  if (spec.kind == "exact") {
-    return recording::ComparatorRule::for_output(spec.output, recording::exact_comparator());
-  }
-  if (spec.kind == "float") {
-    recording::FloatToleranceOptions options;
-    options.abs_tolerance = spec.abs_tolerance;
-    options.rel_tolerance = spec.rel_tolerance;
-    if (spec.element == "f32") {
-      options.element = recording::FloatElement::Float32;
-    } else if (spec.element == "f64") {
-      options.element = recording::FloatElement::Float64;
-    } else if (!spec.element.empty()) {
-      return invalid_argument_error("comparator of '" + spec.output +
-                                    "': element must be f32 or f64");
-    }
-    return recording::ComparatorRule::for_output(spec.output,
-                                                 recording::float_tolerance_comparator(options));
-  }
-  if (spec.kind == "pointcloud") {
-    recording::PointCloudOptions options;
-    options.max_chamfer = spec.max_chamfer;
-    options.max_hausdorff = spec.max_hausdorff;
-    options.declared_layout = spec.declared_layout;
-    return recording::ComparatorRule::for_output(spec.output,
-                                                 recording::point_cloud_comparator(options));
-  }
-  return invalid_argument_error("comparator of '" + spec.output + "': unknown kind '" + spec.kind +
-                                "' (exact, float, pointcloud)");
-}
-
 Result<recording::CompareOptions> compare_options(const CompareRequest& request) {
   if (request.candidates.empty() || request.candidates.size() > kMaxCompareCandidates) {
     return invalid_argument_error("candidates must name 1.." +
@@ -1044,7 +1010,7 @@ Result<recording::CompareOptions> compare_options(const CompareRequest& request)
   options.max_compared_packets = request.max_compared_packets;
   options.max_compared_bytes = request.max_compared_bytes;
   for (const ComparatorSpec& spec : request.comparators) {
-    FE_ASSIGN_OR_RETURN(recording::ComparatorRule rule, comparator_rule(spec));
+    FE_ASSIGN_OR_RETURN(recording::ComparatorRule rule, detail::comparator_rule(spec));
     options.comparators.push_back(std::move(rule));
   }
   return options;
@@ -1175,6 +1141,42 @@ std::string compare_summary(const CompareRequest& request) {
 }  // namespace
 
 namespace detail {
+
+#ifdef FE_CONTROL_RECORDING
+Result<recording::ComparatorRule> comparator_rule(const ComparatorSpec& spec) {
+  if (spec.output.empty()) {
+    return invalid_argument_error("a comparator names no output");
+  }
+  if (spec.kind == "exact") {
+    return recording::ComparatorRule::for_output(spec.output, recording::exact_comparator());
+  }
+  if (spec.kind == "float") {
+    recording::FloatToleranceOptions options;
+    options.abs_tolerance = spec.abs_tolerance;
+    options.rel_tolerance = spec.rel_tolerance;
+    if (spec.element == "f32") {
+      options.element = recording::FloatElement::Float32;
+    } else if (spec.element == "f64") {
+      options.element = recording::FloatElement::Float64;
+    } else if (!spec.element.empty()) {
+      return invalid_argument_error("comparator of '" + spec.output +
+                                    "': element must be f32 or f64");
+    }
+    return recording::ComparatorRule::for_output(spec.output,
+                                                 recording::float_tolerance_comparator(options));
+  }
+  if (spec.kind == "pointcloud") {
+    recording::PointCloudOptions options;
+    options.max_chamfer = spec.max_chamfer;
+    options.max_hausdorff = spec.max_hausdorff;
+    options.declared_layout = spec.declared_layout;
+    return recording::ComparatorRule::for_output(spec.output,
+                                                 recording::point_cloud_comparator(options));
+  }
+  return invalid_argument_error("comparator of '" + spec.output + "': unknown kind '" + spec.kind +
+                                "' (exact, float, pointcloud)");
+}
+#endif
 
 RecordingInfo ControlCore::recording_info() const {
   const std::scoped_lock lock(recording_mutex_);

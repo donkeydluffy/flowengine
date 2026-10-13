@@ -33,6 +33,7 @@
 #include "flowengine/recording/replay.h"
 #include "flowengine/status.h"
 
+#include "recording/compare_rules.h"
 #include "recording/point_distance.h"
 #include "recording/replay_graph.h"
 
@@ -696,26 +697,6 @@ Result<std::map<std::string, OutputDescription>> describe_outputs(const Recordin
   return out;
 }
 
-const ComparatorRule* find_rule(const std::vector<ComparatorRule>& rules,
-                                const OutputDescription& output) {
-  for (const ComparatorRule& rule : rules) {
-    if (!rule.output.empty() && rule.output == output.name) {
-      return &rule;
-    }
-  }
-  for (const ComparatorRule& rule : rules) {
-    if (rule.schema_id != 0 && rule.schema_id == output.schema_id) {
-      return &rule;
-    }
-  }
-  for (const ComparatorRule& rule : rules) {
-    if (!rule.data_type.empty() && rule.data_type == output.data_type) {
-      return &rule;
-    }
-  }
-  return nullptr;
-}
-
 Status check_compare_options(const CompareOptions& options, std::size_t candidates) {
   if (candidates == 0) {
     return invalid_argument_error("replay comparison: no candidate revision");
@@ -744,20 +725,7 @@ Status check_compare_options(const CompareOptions& options, std::size_t candidat
   if (options.timeout_ns < 0 && options.timeout_ns != kWaitForever) {
     return invalid_argument_error("replay comparison: timeout_ns must be >= 0 or kWaitForever");
   }
-  for (const ComparatorRule& rule : options.comparators) {
-    const int keys = static_cast<int>(!rule.output.empty()) +
-                     static_cast<int>(rule.schema_id != 0) +
-                     static_cast<int>(!rule.data_type.empty());
-    if (keys != 1) {
-      return invalid_argument_error(
-          "replay comparison: a comparator rule names exactly one of an output, a schema ID "
-          "and a data type");
-    }
-    if (!rule.factory) {
-      return invalid_argument_error("replay comparison: a comparator rule has no factory");
-    }
-  }
-  return {};
+  return detail::check_comparator_rules(options.comparators, "replay comparison");
 }
 
 // One output of one candidate: its comparator (null when only one side has it).
@@ -837,7 +805,8 @@ Result<std::vector<Planned>> plan_outputs(const std::map<std::string, OutputDesc
     planned.in_base = in_base != base.end();
     planned.in_candidate = in_candidate != candidate.end();
     if (planned.in_base && planned.in_candidate) {
-      const ComparatorRule* rule = find_rule(options.comparators, in_base->second);
+      const ComparatorRule* rule =
+          detail::find_comparator_rule(options.comparators, in_base->second);
       planned.comparator = rule != nullptr ? rule->factory() : exact_comparator()();
       if (planned.comparator == nullptr) {
         return invalid_argument_error("the comparator factory for output '" + name +
@@ -985,6 +954,47 @@ Status compare_outputs(std::vector<Planned>& plans, const RevisionReplay& base,
 }
 
 }  // namespace
+
+namespace detail {
+
+const ComparatorRule* find_comparator_rule(const std::vector<ComparatorRule>& rules,
+                                           const OutputDescription& output) {
+  for (const ComparatorRule& rule : rules) {
+    if (!rule.output.empty() && rule.output == output.name) {
+      return &rule;
+    }
+  }
+  for (const ComparatorRule& rule : rules) {
+    if (rule.schema_id != 0 && rule.schema_id == output.schema_id) {
+      return &rule;
+    }
+  }
+  for (const ComparatorRule& rule : rules) {
+    if (!rule.data_type.empty() && rule.data_type == output.data_type) {
+      return &rule;
+    }
+  }
+  return nullptr;
+}
+
+Status check_comparator_rules(const std::vector<ComparatorRule>& rules, std::string_view what) {
+  for (const ComparatorRule& rule : rules) {
+    const int keys = static_cast<int>(!rule.output.empty()) +
+                     static_cast<int>(rule.schema_id != 0) +
+                     static_cast<int>(!rule.data_type.empty());
+    if (keys != 1) {
+      return invalid_argument_error(std::string(what) +
+                                    ": a comparator rule names exactly one of an output, a schema "
+                                    "ID and a data type");
+    }
+    if (!rule.factory) {
+      return invalid_argument_error(std::string(what) + ": a comparator rule has no factory");
+    }
+  }
+  return {};
+}
+
+}  // namespace detail
 
 ComparatorRule ComparatorRule::for_output(std::string name, ComparatorFactory factory) {
   ComparatorRule rule;

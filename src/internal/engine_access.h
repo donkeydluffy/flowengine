@@ -13,11 +13,14 @@
 namespace fe::detail {
 
 class EventBus;
+class InstanceCore;
 
 struct EngineAccess {
   // The engine's event stream, for modules that publish their own events (never null; it
   // outlives the engine while a holder keeps it, discarding events once the engine is gone).
   static std::shared_ptr<EventBus> events(const Engine& engine);
+  // The core of a graph instance (internal/instance.h), e.g. to attach a tap at run time.
+  static std::shared_ptr<InstanceCore> instance(const GraphInstance& instance);
 };
 
 // A pool for payloads restored from files (spilled packets, recordings): size classes up

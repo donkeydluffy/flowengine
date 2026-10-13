@@ -194,6 +194,12 @@ ControlCore::~ControlCore() {
     }
 #endif
   }
+  std::map<std::uint64_t, ShadowEntry> shadows;
+  {
+    const std::scoped_lock lock(shadow_mutex_);
+    shadows.swap(shadows_);
+  }
+  shadows.clear();  // shadow runs end before the deployments they are fed by
   std::map<std::uint64_t, std::shared_ptr<PlanRunEntry>> runs;
   std::map<std::uint64_t, std::shared_ptr<Deployment>> deployments;
   {
@@ -679,6 +685,9 @@ Status ControlPlane::undeploy(const Principal& caller, std::uint64_t id) {
       removed = std::move(it->second);
       core_->deployments_.erase(it);
     }
+  }
+  if (removed != nullptr) {
+    core_->drop_shadow(id);
   }
   // The instance is destroyed (its run aborted) once no other call uses it.
   removed.reset();

@@ -33,7 +33,9 @@
 #include "flowengine/text/json.h"
 
 #ifdef FE_CONTROL_RECORDING
+#include "flowengine/recording/compare.h"
 #include "flowengine/recording/recording.h"
+#include "flowengine/recording/shadow.h"
 #endif
 
 namespace fe::control::detail {
@@ -237,6 +239,25 @@ struct Deployment {
   std::unique_ptr<GraphInstance> instance;
 };
 
+#ifdef FE_CONTROL_RECORDING
+// The comparator rule of a ComparatorSpec (version comparison, shadow runs).
+Result<recording::ComparatorRule> comparator_rule(const ComparatorSpec& spec);
+#endif
+
+// The shadow run of a deployment (shadow_control.cpp).
+struct ShadowEntry {
+  std::string graph;
+  std::uint64_t revision = 0;
+#ifdef FE_CONTROL_RECORDING
+  // Null once stopped.
+  std::shared_ptr<recording::ShadowRun> run;
+#endif
+  // shadow_stop() is waiting for it.
+  bool stopping = false;
+  // The final report once stopped.
+  text::JsonValue last;
+};
+
 struct PlanRunEntry {
   explicit PlanRunEntry(RunPlan run_plan) : plan(std::move(run_plan)) {}
 
@@ -303,6 +324,13 @@ class ControlCore {
   std::map<std::uint64_t, std::shared_ptr<Deployment>> deployments_;
   std::map<std::uint64_t, std::shared_ptr<PlanRunEntry>> runs_;
   std::uint64_t next_deployment_ = 1;
+
+  // Shadow runs by deployment ID (active or last); ended with their deployment. Lock order:
+  // shadow_mutex_ -> mutex_ (shadow_start checks the deployment still exists).
+  mutable std::mutex shadow_mutex_;
+  std::map<std::uint64_t, ShadowEntry> shadows_;
+  // Ends the shadow run of deployment `id`, if any, and forgets it (undeploy).
+  void drop_shadow(std::uint64_t id);
 
   // The active (or last) recording.
   mutable std::mutex recording_mutex_;
