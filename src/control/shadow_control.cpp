@@ -346,7 +346,12 @@ Result<JsonValue> ControlPlane::shadow_start(const Principal& caller,
   ShadowEntry entry;
   {
     const std::scoped_lock lock(core_->shadow_mutex_);
-    const auto slot = core_->shadows_.find(request.deployment);
+    auto slot = core_->shadows_.find(request.deployment);
+    if (slot != core_->shadows_.end() && !core_->find_deployment(request.deployment).ok()) {
+      // Undeployed before the reservation (drop_shadow() found nothing to remove).
+      core_->shadows_.erase(slot);
+      slot = core_->shadows_.end();
+    }
     if (slot == core_->shadows_.end()) {
       // Undeployed meanwhile (drop_shadow() removed the reservation): `run` ends below.
       status = status.ok() ? not_found_error("no deployment " + std::to_string(request.deployment))

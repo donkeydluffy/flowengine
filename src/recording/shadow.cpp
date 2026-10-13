@@ -225,6 +225,21 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
       shutdown();
       return attached;
     }
+    bool done = false;
+    {
+      const std::scoped_lock lock(mutex_);
+      // A port without an edge never carries a packet, nor its End-of-Stream.
+      for (Feed& feed : feeds_) {
+        if (!feed.tapped && !feed.ended) {
+          feed.ended = true;
+          ++ended_feeds_;
+        }
+      }
+      done = done_;
+    }
+    if (done) {
+      detach();  // the shadow run already ended (finish() ran before the tap was attached)
+    }
     return {};
   }
 
@@ -239,6 +254,7 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
       if (point.from_port_edge == 0 && point.from_node == feeds_[f].from.node &&
           point.from_port == feeds_[f].from.port) {
         sites.push_back(Site{true, f});
+        feeds_[f].tapped = true;
       }
     }
     if (starts_with(point.to_node, kGraphOutputPrefix)) {
@@ -378,6 +394,8 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
     // Output ports of the shadow source it is emitted on.
     std::vector<std::size_t> ports;
     bool ended = false;
+    // A production edge carries it (wants()).
+    bool tapped = false;
   };
 
   struct Held {
@@ -398,6 +416,8 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
     OutputDescription production;
     OutputDescription shadow;
     std::deque<Held> production_pending;
+    // Payload bytes of production_pending (part of held_bytes_).
+    std::uint64_t pending_bytes = 0;
     std::deque<Held> shadow_pending;
     bool dirty = false;
     std::int64_t last_alert_ns = 0;
@@ -560,17 +580,21 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
     }
     const std::uint64_t bytes = bytes_of(*packet);
     std::deque<Held>& pending = output.production_pending;
-    while (!pending.empty() && (pending.size() >= options_.max_pending ||
-                                held_bytes_ + bytes > options_.max_held_bytes)) {
-      held_bytes_ -= pending.front().bytes;
-      pending.pop_front();
-      ++output.report.unpaired_production;
-    }
-    if (held_bytes_ + bytes > options_.max_held_bytes) {
+    // Giving up this output's pending packets cannot make room when the rest (queued inputs,
+    // other outputs) already leaves none: then the arriving packet is not kept.
+    if (held_bytes_ - output.pending_bytes + bytes > options_.max_held_bytes) {
       ++output.report.unpaired_production;
       return;
     }
+    while (!pending.empty() && (pending.size() >= options_.max_pending ||
+                                held_bytes_ + bytes > options_.max_held_bytes)) {
+      held_bytes_ -= pending.front().bytes;
+      output.pending_bytes -= pending.front().bytes;
+      pending.pop_front();
+      ++output.report.unpaired_production;
+    }
     pending.push_back(Held{packet, bytes});
+    output.pending_bytes += bytes;
     hold_locked(bytes);
     output.dirty = true;
   }
@@ -672,7 +696,8 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
     }
     handle.complete(status.code() == StatusCode::Cancelled ? Status() : status);
     lock.lock();
-    ++fed_;
+    ++(status.ok() ? fed_ : dropped_);
+    dropped_bytes_ += status.ok() ? 0 : item.bytes;
   }
 
   // Pairs the pending outputs and compares the pairs without the lock.
@@ -707,29 +732,48 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
       }
       return;
     }
-    for (auto shadow = right.begin(); shadow != right.end();) {
-      const PacketHeader& key = (*shadow->packet).header();
-      const auto match = std::find_if(left.begin(), left.end(), [&key](const Held& held) {
-        return held.packet->header().stream_key == key.stream_key &&
-               held.packet->header().sequence == key.sequence;
-      });
-      if (match == left.end()) {
-        ++shadow;
+    // Indexed by key (O(n log n) under the lock the tap also takes, never O(n^2)): the k-th
+    // shadow packet with a key pairs with the k-th production packet with that key.
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::deque<std::size_t>> waiting;
+    for (std::size_t i = 0; i < left.size(); ++i) {
+      const PacketHeader& header = left[i].packet->header();
+      waiting[{header.stream_key, header.sequence}].push_back(i);
+    }
+    std::vector<bool> paired(left.size(), false);
+    std::deque<Held> unmatched;
+    for (Held& shadow : right) {
+      const PacketHeader& header = shadow.packet->header();
+      const auto it = waiting.find({header.stream_key, header.sequence});
+      if (it == waiting.end() || it->second.empty()) {
+        unmatched.push_back(std::move(shadow));
         continue;
       }
-      shadow = take_pair_locked(o, match, shadow, pairs);
+      const std::size_t i = it->second.front();
+      it->second.pop_front();
+      paired[i] = true;
+      pairs.push_back(Pair{o, left[i].packet, shadow.packet});
+      held_bytes_ -= left[i].bytes;
+      output.pending_bytes -= left[i].bytes;
     }
+    std::deque<Held> rest;
+    for (std::size_t i = 0; i < left.size(); ++i) {
+      if (!paired[i]) {
+        rest.push_back(std::move(left[i]));
+      }
+    }
+    left.swap(rest);
+    right.swap(unmatched);
   }
 
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): output, production, then shadow.
-  std::deque<Held>::iterator take_pair_locked(std::size_t o, std::deque<Held>::iterator left,
-                                              std::deque<Held>::iterator right,
-                                              std::vector<Pair>& pairs) {
+  void take_pair_locked(std::size_t o, std::deque<Held>::iterator left,
+                        std::deque<Held>::iterator right, std::vector<Pair>& pairs) {
     OutputState& output = outputs_[o];
     pairs.push_back(Pair{o, left->packet, right->packet});
     held_bytes_ -= left->bytes;
+    output.pending_bytes -= left->bytes;
     output.production_pending.erase(left);
-    return output.shadow_pending.erase(right);
+    output.shadow_pending.erase(right);
   }
 
   void record(const Pair& pair, ComparatorVerdict verdict) {
@@ -814,7 +858,13 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
         output.report.unpaired_production += output.production_pending.size();
         output.report.unpaired_shadow += output.shadow_pending.size();
         output.production_pending.clear();
+        output.pending_bytes = 0;
         output.shadow_pending.clear();
+      }
+      // Never fed: dropped for the shadow.
+      for (const Queued& item : queue_) {
+        ++dropped_;
+        dropped_bytes_ += item.bytes;
       }
       queue_.clear();
       held_bytes_ = 0;

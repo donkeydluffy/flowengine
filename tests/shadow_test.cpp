@@ -337,6 +337,7 @@ TEST_CASE("a stuck shadow never holds production back, and what it holds is boun
   CHECK(report->state == rec::ShadowState::Finished);
   CHECK(report->held_bytes == 0);
   CHECK(report->differences == 0);
+  CHECK(report->offered == report->fed + report->dropped);
   CHECK(output(*report, "out").pending_production == 0);
 }
 
@@ -429,6 +430,24 @@ TEST_CASE("shadow requests that cannot be honoured are refused") {
     CHECK(rec::ShadowRun::start(*production, build(builder), {}).status().code() ==
           fe::StatusCode::NotFound);
   }
+}
+
+TEST_CASE("a fed port without an edge in production does not keep the shadow running") {
+  auto engine = fe_test::make_engine();
+  // "idle" has no consumer: its port never carries a packet nor an End-of-Stream.
+  fe::GraphBuilder builder("line", registry());
+  builder.add_node("idle", "s.gen").add_node("gen", "s.gen").add_node("scale", "s.scale");
+  builder.connect({"gen", "out"}, {"scale", "in"}).add_output("out", {"scale", "out"});
+  auto production = engine->instantiate(build(builder)).value();
+  rec::ShadowOptions options = roomy();
+  options.injections.push_back(rec::ShadowInjection{"gen", "out", "", ""});
+  options.injections.push_back(rec::ShadowInjection{"idle", "out", "device", "in"});
+  gate().open();
+  auto shadow = start_shadow(*production, line({50, 2, true}), options);
+  CHECK(run_production(*production) == 50);
+  const rec::ShadowReport report = finish(*shadow);
+  CHECK(report.state == rec::ShadowState::Finished);
+  CHECK(report.pairs == 50);
 }
 
 TEST_CASE("the production instance may end before its shadow") {

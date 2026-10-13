@@ -214,7 +214,8 @@ struct ShadowReport {
   // Why the shadow failed (OK otherwise).
   Status status;
   // Data packets and watermarks the tap offered from the injected ports, fed to the shadow,
-  // and dropped for the shadow (queue full or max_held_bytes), with the dropped payload bytes.
+  // and dropped for the shadow (queue full, max_held_bytes, still queued or not emitted when the
+  // shadow ended), with the dropped payload bytes.
   std::uint64_t offered = 0;
   std::uint64_t fed = 0;
   std::uint64_t dropped = 0;

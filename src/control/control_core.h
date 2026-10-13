@@ -325,7 +325,8 @@ class ControlCore {
   std::map<std::uint64_t, std::shared_ptr<PlanRunEntry>> runs_;
   std::uint64_t next_deployment_ = 1;
 
-  // Shadow runs by deployment ID (active or last); ended with their deployment.
+  // Shadow runs by deployment ID (active or last); ended with their deployment. Lock order:
+  // shadow_mutex_ -> mutex_ (shadow_start checks the deployment still exists).
   mutable std::mutex shadow_mutex_;
   std::map<std::uint64_t, ShadowEntry> shadows_;
   // Ends the shadow run of deployment `id`, if any, and forgets it (undeploy).
