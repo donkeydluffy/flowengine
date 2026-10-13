@@ -905,6 +905,10 @@ ProcessPluginInfo Plugin::info() const {
   info.protocol_version = current_.version;
   info.max_message_bytes = options_.max_message_bytes;
   info.capabilities = current_.capabilities;
+  if ((current_.transport_capabilities & kTransportSharedMemory) != 0) {
+    // Payloads of SharedMemory pools travel without a copy (C13).
+    info.capabilities.emplace_back("shared-memory");
+  }
   info.limits_applied = current_.limits_applied;
   info.limits_unsupported = current_.limits_unsupported;
   info.host_cpu = current_.cpu;

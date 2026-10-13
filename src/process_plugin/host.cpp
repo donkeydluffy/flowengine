@@ -59,6 +59,9 @@
 #include "plugin/host.h"
 #include "process_plugin/protocol.h"
 #include "process_plugin/rate_limiter.h"
+#ifdef FE_WITH_SHM_IPC
+#include "process_plugin/shm_link.h"
+#endif
 
 namespace fe::process_plugin {
 
@@ -77,6 +80,9 @@ using detail::ByteWriter;
 
 // Longest log message forwarded to the engine.
 constexpr std::size_t kMaxLogLine = std::size_t{16} << 10U;
+// How long a host whose engine went away waits for the engine process to end before it
+// leaves the engine's shared memory segments alone (the engine only closed the connection).
+constexpr std::int64_t kOwnerExitWaitNs = 2'000'000'000;
 
 // The call this worker thread is serving (0 outside of calls) and the channel its request
 // came in on: Log messages carry the call, so the engine logs them with the context of that
@@ -638,9 +644,15 @@ Status Host::handshake(const Hello& hello, HelloReply& reply) {
   emit_window_ = hello.emit_window;
   heartbeat_timeout_ns_ = hello.heartbeat_timeout_ns;
   channel_->set_chunk_bytes(static_cast<std::size_t>(hello.chunk_bytes));
-  // Sent from version 2. No transport capability is offered yet: payloads are copied. The
-  // host has no message limit of its own yet: it accepts the engine's.
+  // Sent from version 2. The host has no message limit of its own yet: it accepts the
+  // engine's. Payloads are copied unless both ends share memory (C13; never a remote host).
   reply.transport = channel_->transport_kind();
+#ifdef FE_WITH_SHM_IPC
+  if (!remote_ && (hello.transport_capabilities & kTransportSharedMemory) != 0 &&
+      shared_memory_offered(reply.transport)) {
+    reply.transport_capabilities |= kTransportSharedMemory;
+  }
+#endif
   reply.max_message_bytes = hello.max_message_bytes;
   reply.session = setup_.session;
 
@@ -1182,7 +1194,9 @@ int Host::read_failed(const Status& status) {
     return kExitProtocol;
   }
   if (status.code() == StatusCode::Unavailable) {
-    // The engine went away: nothing is left to serve.
+    // The engine went away: nothing is left to serve. Once it has ended, its shared memory
+    // segments are removed here (C13), since it could not.
+    channel_->peer_lost(kOwnerExitWaitNs);
     end(kExitShutdown);
   }
   say(status.to_string());
@@ -1308,6 +1322,11 @@ int Host::run(const std::string& endpoint) {
     stop_workers();
     return kExitHandshake;
   }
+#ifdef FE_WITH_SHM_IPC
+  if ((reply.transport_capabilities & kTransportSharedMemory) != 0) {
+    channel_->share(make_borrower_link());
+  }
+#endif
   serving_.store(true);
   last_heard_ns_.store(detail::monotonic_ns());
   if (heartbeat_timeout_ns_ > 0) {

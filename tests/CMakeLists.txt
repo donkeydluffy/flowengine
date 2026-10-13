@@ -115,6 +115,9 @@ if(TARGET fe_process_plugins)
     target_compile_definitions(${name} PRIVATE
       FE_PLUGIN_HOST_PATH="$<TARGET_FILE:fe_plugin_host>"
       FE_BAD_HOST_PATH="$<TARGET_FILE:fe_bad_host>")
+    if(FE_WITH_SHM_IPC)
+      target_compile_definitions(${name} PRIVATE FE_WITH_SHM_IPC=1)
+    endif()
     set_tests_properties(${name} PROPERTIES TIMEOUT 300)
   endfunction()
 
@@ -123,6 +126,22 @@ if(TARGET fe_process_plugins)
   fe_add_process_plugin_test(process_transport_test)
   target_include_directories(process_transport_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
   target_link_libraries(process_transport_test PRIVATE fe_net)
+
+  # Zero-copy shared memory transfer (C13, FE_WITH_SHM_IPC): pools, leases, crashes of either
+  # side, version coexistence and cleanup. fe_shm_helper is the process the tests kill.
+  if(FE_WITH_SHM_IPC)
+    add_executable(fe_shm_helper shm_helper.cpp)
+    target_link_libraries(fe_shm_helper PRIVATE fe_process_plugins fe_proxy_nodes)
+    target_include_directories(fe_shm_helper PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_compile_definitions(fe_shm_helper PRIVATE FE_WITH_SHM_IPC=1)
+    fe_set_warnings(fe_shm_helper)
+    fe_add_process_plugin_test(shm_ipc_test)
+    target_include_directories(shm_ipc_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(shm_ipc_test PRIVATE fe_proxy_nodes fe_net)
+    add_dependencies(shm_ipc_test fe_shm_helper)
+    target_compile_definitions(shm_ipc_test PRIVATE
+      FE_SHM_HELPER_PATH="$<TARGET_FILE:fe_shm_helper>")
+  endif()
 endif()
 
 # Remote node tests (optional module fe_remote): the test plugin served by

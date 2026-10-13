@@ -12,9 +12,16 @@
 //             the negotiated chunk size
 //
 // Payload bytes are copied (CopyReason::Ipc) into buffers of the receiver's pool, one copy
-// per payload; packets refer to their payloads by index. A sender writes a whole frame under
-// its send lock, so frames never interleave. Every inbound frame is checked before anything
-// is allocated for it: magic, known type, head and payload sizes against the negotiated
+// per payload; packets refer to their payloads by index. With shared memory negotiated (C13,
+// FE_WITH_SHM_IPC, the kTransportSharedMemory bit on both ends) a payload may instead travel
+// as a location in a shared memory segment: the frame then sets kFrameShared in its reserved
+// field, and its head carries a location table (payload_count x kLocationSize bytes: place
+// u8, segment u32, block u64, offset u64) between the payload length table and the message
+// fields; only Inline payloads have bytes in the payload section. Lengths, payload_size,
+// the limits and frame_cost() stay those of the logical payloads, so flow control is the
+// same whichever way a payload travels. See process_plugin/shm_link.h. A sender writes a whole
+// frame under its send lock, so frames never interleave. Every inbound frame is checked before
+// anything is allocated for it: magic, known type, head and payload sizes against the negotiated
 // limits, payload lengths adding up; every message field is decoded with bounds checks.
 //
 // Conversation. The engine starts the host with the endpoint name, accepts its connection
@@ -69,7 +76,8 @@ inline constexpr std::uint32_t kSessionFieldsVersion = 3;
 
 // Transport capability bits of Hello and HelloReply (version 2). A capability is used only
 // when both ends set it; unknown bits are ignored.
-// The end can share payload memory with its peer instead of copying (C13; not set yet).
+// The end can share payload memory with its peer instead of copying (C13, FE_WITH_SHM_IPC:
+// set by an engine and a plugin host built with it, over a local transport only).
 inline constexpr std::uint32_t kTransportSharedMemory = 1U << 0U;
 
 // The role of a connection in a session (Hello, version 3). A process plugin has one Control
@@ -90,6 +98,10 @@ inline constexpr std::size_t kFrameHeaderSize = 32;
 inline constexpr std::size_t kHandshakeMaxHead = std::size_t{4} << 20U;
 // Payloads per frame.
 inline constexpr std::uint32_t kMaxPayloadsPerFrame = 4096;
+// Frame header flag (in the reserved u16): the head carries a location table.
+inline constexpr std::uint16_t kFrameShared = 1U << 0U;
+// Bytes of one location table entry.
+inline constexpr std::size_t kLocationSize = 21;
 
 // Sent as u16 on the wire.
 enum class MessageType : std::uint8_t {
@@ -100,6 +112,10 @@ enum class MessageType : std::uint8_t {
   Cancel = 4,
   Ping = 5,
   Shutdown = 6,
+  // Shared memory (C13), only when negotiated: the engine offers a segment of its pools, and
+  // withdraws it when the pool ended.
+  ShmAttach = 7,
+  ShmDetach = 8,
   // Host -> engine.
   HelloReply = 32,
   Reply = 33,
@@ -108,6 +124,10 @@ enum class MessageType : std::uint8_t {
   SourceDone = 36,
   Position = 37,
   Pong = 38,
+  // Shared memory (C13), only when negotiated: the host gives payload references back, and
+  // answers a ShmAttach.
+  ShmRelease = 39,
+  ShmAttached = 40,
 };
 
 bool known_message_type(std::uint16_t type) noexcept;
@@ -168,23 +188,84 @@ inline std::uint64_t frame_cost(std::uint64_t head_bytes, std::uint64_t payload_
 // table, or its payload bytes): the peer would refuse the frame as a protocol violation.
 Status check_limits(const Outgoing& message, const FrameLimits& limits);
 
-// A received message. `payloads` hold the copied payload bytes.
+// How a payload travels (location table, kFrameShared frames).
+enum class PayloadPlace : std::uint8_t {
+  // Its bytes are in the frame's payload section.
+  Inline = 0,
+  // In a segment of the sender's shared memory pools the receiver attached (ShmAttach).
+  SenderSegment = 1,
+  // In a segment of the receiver's pools: a payload the receiver sent by reference, sent back.
+  ReceiverSegment = 2,
+};
+
+inline constexpr std::uint8_t kMaxPayloadPlace = 2;
+
+// A payload's location: `block` is the offset of its buffer's first byte in the segment,
+// `offset` that of the payload's first byte.
+struct PayloadLocation {
+  PayloadPlace place = PayloadPlace::Inline;
+  std::uint32_t segment = 0;
+  std::uint64_t block = 0;
+  std::uint64_t offset = 0;
+};
+
+// A received message. `payloads` hold the copied payload bytes, or the buffers of payloads
+// that travelled through shared memory.
 struct Incoming {
   MessageType type = MessageType::Ping;
   std::uint64_t call = 0;
   std::vector<std::uint8_t> head;
-  // Where the message fields start in `head` (after the payload length table).
+  // Where the message fields start in `head` (after the payload length and location tables).
   std::size_t fields = 0;
+  // Bytes of the location table in `head` (0 without one).
+  std::size_t locations = 0;
   std::vector<BufferHandle> payloads;
-  // Payload bytes of the frame.
+  // With a location table: the payloads' bytes, one view per payload (a payload sent back by
+  // reference is a window of its buffer). Empty otherwise: each payload is its whole buffer.
+  std::vector<BufferView> windows;
+  // Payload bytes of the frame (logical: shared payloads count with their length).
   std::uint64_t payload_bytes = 0;
 
   detail::ByteReader reader() const noexcept {
     return {head.data() + fields, head.size() - fields};
   }
   std::uint64_t cost() const noexcept {
-    return frame_cost(head.size(), payload_bytes, payloads.size());
+    return frame_cost(head.size() - locations, payload_bytes, payloads.size());
   }
+};
+
+class Channel;
+
+// Payload transfer through shared memory on one channel (C13; the implementations are in
+// process_plugin/shm_link.h, built with FE_WITH_SHM_IPC). A channel without one copies every
+// payload and refuses kFrameShared frames and the shared memory messages as violations.
+class SharedPayloads {
+ public:
+  SharedPayloads() = default;
+  SharedPayloads(const SharedPayloads&) = delete;
+  SharedPayloads& operator=(const SharedPayloads&) = delete;
+  SharedPayloads(SharedPayloads&&) = delete;
+  SharedPayloads& operator=(SharedPayloads&&) = delete;
+  virtual ~SharedPayloads() = default;
+
+  // The channel took the link (Channel::share()).
+  virtual void start(Channel& channel) = 0;
+  // Under the channel's send lock, before every frame is written: where each payload of
+  // `message` goes (`places` stays empty when every payload is copied) and the frames to
+  // write first.
+  virtual void plan(const Outgoing& message, std::vector<PayloadLocation>& places,
+                    std::vector<Outgoing>& before) = 0;
+  // A received payload of `length` bytes at `place` (not Inline): its buffer and its bytes.
+  // DataLoss when the peer could not have sent it; another error when it cannot be taken.
+  virtual Status resolve(const PayloadLocation& place, std::uint64_t length, const BufferPool& pool,
+                         BufferHandle& buffer, BufferView& window) = 0;
+  // A ShmAttach, ShmDetach, ShmAttached or ShmRelease frame, on the reader thread; may answer
+  // on `channel`. DataLoss when it breaks the protocol.
+  virtual Status control(Channel& channel, const Incoming& message) = 0;
+  // The connection lost its peer without a Shutdown: removes what the peer could not.
+  virtual void peer_lost(std::int64_t timeout_ns) noexcept = 0;
+  // The channel ended: references the peer held are given back, threads stop.
+  virtual void close() noexcept = 0;
 };
 
 // One end of a connection: thread-safe sends, one reader.
@@ -195,6 +276,18 @@ class Channel {
   // payloads count in the receiving pool's CopyStats.
   Channel(std::unique_ptr<platform::Transport> transport, std::size_t chunk_bytes,
           CopyStats* stats) noexcept;
+  Channel(const Channel&) = delete;
+  Channel& operator=(const Channel&) = delete;
+  Channel(Channel&&) = delete;
+  Channel& operator=(Channel&&) = delete;
+  ~Channel();
+
+  // Payloads may travel through shared memory from now on (after the handshake negotiated
+  // it, before the reader starts).
+  void share(std::shared_ptr<SharedPayloads> link);
+  bool shared() const noexcept { return shared_ != nullptr; }
+  // The peer went away without a Shutdown (SharedPayloads::peer_lost()).
+  void peer_lost(std::int64_t timeout_ns) noexcept;
 
   // Writes `message` as one frame. Unavailable once the stream failed or was shut down.
   Status send(const Outgoing& message);
@@ -215,16 +308,25 @@ class Channel {
 
  private:
   Status write_locked(const Outgoing& message);
-  Status write_frame(const Outgoing& message);
-  // The payloads of a frame whose head was read, into buffers of `pool`.
+  // `places`: the location of each payload, or empty when all are inline.
+  Status write_frame(const Outgoing& message, const std::vector<PayloadLocation>& places);
+  // The bytes of an inline payload, in chunks.
+  Status write_payload(const BufferView& view);
+  // The next frame, whatever its type.
+  Result<Incoming> receive_frame(const FrameLimits& limits, const BufferPool& pool);
+  // The payloads of a frame whose head was read, into buffers of `pool` (or resolved
+  // through the shared memory link, per `places`).
   Status read_payloads(Incoming& message, const std::vector<std::uint64_t>& lengths,
-                       const BufferPool& pool);
+                       const std::vector<PayloadLocation>& places, const BufferPool& pool);
+  // The bytes of an inline payload, into a buffer of `pool`.
+  Result<BufferHandle> read_payload(std::size_t size, const BufferPool& pool);
 
   std::unique_ptr<platform::Transport> transport_;
   std::mutex send_mutex_;
   std::size_t chunk_bytes_;
   CopyStats* stats_;
   std::atomic<std::int64_t> writing_since_{0};
+  std::shared_ptr<SharedPayloads> shared_;
 };
 
 // ---- Field codecs (all decoders return false on malformed input) ----

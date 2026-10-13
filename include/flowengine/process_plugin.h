@@ -16,8 +16,11 @@
 // Data (FR-IPC-002): packet header, metadata and payloads are copied through the channel,
 // payload bytes in chunks of ProcessPluginOptions::chunk_bytes; every payload the engine
 // sends or receives is counted as one copy with CopyReason::Ipc
-// (ProcessPluginOptions::copy_stats). There is no zero-copy transport (FR-IPC-004 is not
-// implemented). Flow control is credit based: a node instance has at most max_inflight_bytes of
+// (ProcessPluginOptions::copy_stats). Zero-copy transfer (FR-IPC-004) is an optional
+// extension, off by default (build option FE_WITH_SHM_IPC, docs/shm-ipc-admission.md): with
+// it, payloads of MemoryDomain::SharedMemory pools reach a host that supports it without a
+// copy ("shared-memory" in ProcessPluginInfo::capabilities); everything else is copied as
+// above. Flow control is credit based: a node instance has at most max_inflight_bytes of
 // input payloads in the host, and an activation at most the same of unacknowledged outputs, so a
 // slow host makes the engine wait instead of buffering (NFR-STAB-003).
 //
@@ -149,7 +152,7 @@ struct ProcessPluginInfo {
   std::uint32_t protocol_version = 0;
   std::uint64_t max_message_bytes = 0;
   // Negotiated capabilities: "cancel", "checkpoint", "operations", "config-update",
-  // "freeze".
+  // "freeze", and "shared-memory" when payloads may travel without a copy (FE_WITH_SHM_IPC).
   std::vector<std::string> capabilities;
   // Resource limits in effect in the host, and requested ones the OS cannot enforce there.
   std::vector<std::string> limits_applied;

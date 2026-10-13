@@ -132,7 +132,8 @@ limit, chunk size and credit window, and the capabilities the node types need (c
 checkpoint, operations, config updates, freeze), and reports the plugin, its descriptors,
 the resource limits in effect and the host's CPU placement. From protocol version 2 both
 sides also state the transport (Unix socket, named pipe or TCP), transport capability bits
-(shared memory; none is offered yet, payloads are copied) and the message limit the host
+(shared memory: offered only by builds with `FE_WITH_SHM_IPC`, see below) and the message
+limit the host
 accepts (for now the engine's). Protocol version 3 adds the session fields: the role of the
 connection (control or data) and a session token, which bind the two connections of a
 [remote node](remote-nodes.md) session. A plugin host has only one connection, so it states
@@ -150,7 +151,22 @@ pool (`receive_pool`). The engine counts every payload it sends or receives as o
 with `CopyReason::Ipc` (`copy_stats`). Flow control is by credit: a node instance has at
 most `max_inflight_bytes` of inputs in the host, and an activation at most as many
 unacknowledged output bytes, so a slow host or a slow downstream makes the other side wait
-instead of buffering (NFR-STAB-003). There is no zero-copy transport (FR-IPC-004).
+instead of buffering (NFR-STAB-003).
+
+**Zero-copy extension** (FR-IPC-004, optional, build option `FE_WITH_SHM_IPC`, **OFF by
+default** until it passes the PRD §24.3 admission on reference hardware:
+[shm-ipc-admission.md](shm-ipc-admission.md)). In a build with it, `fe::BufferPool` also
+accepts `MemoryDomain::SharedMemory`: the pool keeps its payload bytes in shared memory
+segments (POSIX shared memory on macOS and Linux, file mappings on Windows). When the engine
+and the plugin host both offer the shared memory capability bit (the same build, a local
+channel; `FLOWENGINE_SHM_IPC=0` in the environment turns it off at run time), payloads of such
+pools reach the host without a copy: the host maps the segment read-only and the engine keeps
+each buffer the host holds alive (a lease) until the host gives it back or ends. A payload the
+plugin forwards comes back as the engine's own buffer, again without a copy. Every other
+payload, and every payload to a host without the capability (an older version, a remote
+host), is copied as above; `ProcessPluginInfo::capabilities` then lacks `"shared-memory"`. The
+plugin sees no difference except that `WritableLease::acquire()` never takes over such an input
+(the engine shares it): `CopyOnWrite` copies it, `RequireExclusive` fails.
 
 **Process management** (FR-IPC-003, FR-SEC-009, FR-CPU-009). The loader detects a host's
 exit or crash (end of the channel, exit code or signal), missed heartbeats (it then kills the

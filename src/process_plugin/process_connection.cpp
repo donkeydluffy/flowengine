@@ -23,6 +23,9 @@
 #include "platform/process.h"
 #include "process_plugin/protocol.h"
 #include "process_plugin/session.h"
+#ifdef FE_WITH_SHM_IPC
+#include "process_plugin/shm_link.h"
+#endif
 
 namespace fe::process_plugin {
 namespace {
@@ -79,6 +82,13 @@ Status ProcessConnection::start(HelloReply& reply) {
   auto channel = std::make_unique<Channel>(std::make_unique<platform::IpcStream>(std::move(stream)),
                                            options.chunk_bytes, &copy_stats_of(options));
   FE_RETURN_IF_ERROR(handshake(*channel, deadline, reply));
+#ifdef FE_WITH_SHM_IPC
+  // Both ends set the bit (handshake() kept only what both set): payloads of SharedMemory
+  // pools travel through shared memory (C13).
+  if ((reply.transport_capabilities & kTransportSharedMemory) != 0) {
+    channel->share(make_owner_link());
+  }
+#endif
   serve(std::move(channel), nullptr);
   return {};
 }
@@ -127,8 +137,13 @@ Status ProcessConnection::handshake(Channel& channel, std::int64_t deadline, Hel
   hello.max_cpu_time_ns =
       static_cast<std::uint64_t>(std::max<std::int64_t>(0, options.max_cpu_time_ns));
   hello.domain = options.host_domain;
-  // No transport capability is offered yet: payloads are copied (FR-IPC-002).
   hello.transport = channel.transport_kind();
+  // Without shared memory (C13) payloads are copied (FR-IPC-002).
+#ifdef FE_WITH_SHM_IPC
+  if (shared_memory_offered(hello.transport)) {
+    hello.transport_capabilities |= kTransportSharedMemory;
+  }
+#endif
   bool answered = false;
   Result<HelloReply> answer = exchange_hello(channel, hello, deadline, answered);
   if (!answer.ok()) {
@@ -139,6 +154,8 @@ Status ProcessConnection::handshake(Channel& channel, std::int64_t deadline, Hel
     return handshake_failure(answer.status(), deadline);
   }
   reply = std::move(answer).value();
+  // A capability is in use only when both ends set it.
+  reply.transport_capabilities &= hello.transport_capabilities;
   return check_reply(reply, "plugin host for '" + plugin().library() + "'");
 }
 
