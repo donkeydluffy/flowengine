@@ -105,14 +105,17 @@ struct Chain {
     return std::move(opened).value();
   }
 
-  // Holds the sink at the push of packet `sequence` into its edge.
-  fe::DebugStop hold_sink(fe::DebugSession& session, std::uint64_t sequence) {
+  // Starts a run of packets 0..count-1 (see start()) held at the push of packet `sequence`
+  // into the sink's edge. The breakpoint is armed before the run starts: armed after, the
+  // packet can pass the edge first (a loaded machine) and no stop ever comes.
+  fe::DebugStop start_held(fe::DebugSession& session, std::uint64_t count, std::uint64_t sequence) {
     fe::BreakpointSpec spec;
     spec.kind = fe::BreakpointKind::Edge;
     spec.edge = kSinkEdge;
     spec.condition = "sequence == " + std::to_string(sequence);
     const fe::Result<std::uint64_t> id = session.add_breakpoint(spec);
     REQUIRE(id.ok());
+    start(count);
     fe::Result<fe::DebugStop> stop = session.wait_stop(kWait);
     INFO(stop.status().to_string());
     REQUIRE(stop.ok());
@@ -167,8 +170,7 @@ TEST_CASE("replace, duplicate and inject change what the held node receives") {
   subscribe.kinds = fe::event_kind_bit(fe::EventKind::Debug);
   auto events = std::move(c.engine->subscribe(subscribe)).value();
   auto session = c.session();
-  c.start(4);
-  const fe::DebugStop stop = c.hold_sink(*session, 1);
+  const fe::DebugStop stop = c.start_held(*session, 4, 1);
   // The stop tainted the run (marked just after wait_stop() can see the stop).
   CHECK(fe_test::eventually([&] { return session->tainted(); }));
 
@@ -229,8 +231,7 @@ TEST_CASE("replace, duplicate and inject change what the held node receives") {
 TEST_CASE("drop removes the held packet; a dropped packet cannot be changed again") {
   Chain c;
   auto session = c.session();
-  c.start(4);
-  const fe::DebugStop stop = c.hold_sink(*session, 2);
+  const fe::DebugStop stop = c.start_held(*session, 4, 2);
   require_ok(session->drop(stop.id));
   for (const fe::Status& again : {session->drop(stop.id), session->duplicate(stop.id),
                                   session->replace(stop.id, c.packet(2, "late"))}) {
@@ -251,8 +252,7 @@ TEST_CASE("drop removes the held packet; a dropped packet cannot be changed agai
 TEST_CASE("interventions validate the packet against the consuming port") {
   Chain c;
   auto session = c.session();
-  c.start(2);
-  const fe::DebugStop stop = c.hold_sink(*session, 0);
+  const fe::DebugStop stop = c.start_held(*session, 2, 0);
 
   fe::Packet wrong_schema = c.packet(50, "x");
   wrong_schema.header().schema_id = kSchema + 1;
@@ -306,8 +306,7 @@ TEST_CASE("replace, drop and duplicate need a stop that holds a packet in an edg
 TEST_CASE("inject and duplicate respect the edge's bounds instead of its policy") {
   Chain c;
   auto session = c.session();
-  c.start(1);
-  const fe::DebugStop stop = c.hold_sink(*session, 0);
+  const fe::DebugStop stop = c.start_held(*session, 1, 0);
   const std::size_t room = c.sink_edge().max_packets - c.sink_edge().depth;
   for (std::size_t i = 0; i < room; ++i) {
     require_ok(session->inject(stop.id, kSinkEdge, c.packet(10 + i, "fill")));

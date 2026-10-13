@@ -270,6 +270,7 @@ TEST_CASE("A remote node runs end to end and payloads round-trip in chunks") {
   }
   auto result = (*instance)->run_single_shot(std::move(request));
   INFO(result.status().to_string());
+  INFO(host.errors());
   REQUIRE(result.ok());
   auto out = result->outputs.at("out");
   REQUIRE(out.size() == sizes.size());
@@ -592,6 +593,13 @@ bool any_message(const std::vector<fe::Event>& events, const std::string& text) 
   });
 }
 
+// The host's stderr reaches RemoteHost::errors() through a pipe and a drain thread, so a line
+// the host wrote just before closing a connection (or just after answering) can arrive after
+// the engine already saw the result: wait for it.
+bool host_said(const RemoteHost& host, const std::string& text) {
+  return fe_test::eventually([&] { return host.errors().find(text) != std::string::npos; });
+}
+
 bool has_limit(const std::vector<std::string>& limits, const std::string& text) {
   return std::any_of(limits.begin(), limits.end(),
                      [&](const std::string& line) { return line.find(text) != std::string::npos; });
@@ -658,7 +666,7 @@ TEST_CASE("A lost connection is reconnected and the same session resumed") {
   CHECK(info->sessions_new == 0);
   CHECK(info->last_reconnect == "resumed");
   CHECK(any_message(plugin_events(**events), "resumed its session"));
-  CHECK(host.errors().find("the engine resumed the session") != std::string::npos);
+  CHECK(host_said(host, "the engine resumed the session"));
 }
 
 TEST_CASE("A restarted host gives a new session, reported as such") {
@@ -912,7 +920,7 @@ TEST_CASE("The remote host limits the time of an activation and of an idle sessi
     CHECK(has_limit(peer.info.limits_applied, "idle: 300 ms without calls"));
     // The host ends the idle session; the engine's next call gets a new one.
     REQUIRE(fe_test::eventually([&] { return !peer.loader.info(host.endpoint())->connected; }));
-    CHECK(host.errors().find("idle limit") != std::string::npos);
+    CHECK(host_said(host, "idle limit"));
     auto engine = fe_test::make_engine();
     auto instance = engine->instantiate(counter_graph(peer.registry));
     REQUIRE(instance.ok());

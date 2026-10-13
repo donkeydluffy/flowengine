@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "flowengine/status.h"
@@ -190,12 +191,22 @@ Result<std::size_t> TcpStream::read_some(void* data, std::size_t size,
 Result<std::size_t> TcpStream::write_some(const void* data, std::size_t size,
                                           std::int64_t timeout_ns) const {
   const int fd = static_cast<int>(handle_);
+  const auto began = std::chrono::steady_clock::now();
   for (;;) {
     const ssize_t sent = ::send(fd, data, size, kSendFlags);
     if (sent > 0 || (sent == 0 && size == 0)) {
       return static_cast<std::size_t>(sent);
     }
     if (sent < 0 && errno == EINTR) {
+      continue;
+    }
+    // The kernel is out of network buffers for now (Darwin under load), not the connection:
+    // retry shortly. poll() would report the socket writable at once, so sleep instead.
+    if (sent < 0 && errno == ENOBUFS) {
+      if (std::chrono::steady_clock::now() - began >= std::chrono::nanoseconds(timeout_ns)) {
+        return Status(StatusCode::DeadlineExceeded, os_error("send", ENOBUFS));
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
       continue;
     }
     if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {

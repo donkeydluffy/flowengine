@@ -203,7 +203,7 @@ Notes:
   peer that cannot be connected fails that call; the endpoints are in the call's audit
   record. When the service starts with a repository, the current profiles connect their
   peers again (an unreachable peer is logged). A build without remote nodes refuses such a
-  profile with `412 FailedPrecondition`. The endpoints and their `trustedNetwork` come from
+  profile with `409 FailedPrecondition`. The endpoints and their `trustedNetwork` come from
   the profile, but the service connects a non-loopback peer only if the operator listed it
   (`--allow-remote-peer`, or the service's own `--profile`). Any other peer fails the call
   with `403 PermissionDenied` before anything is connected, and an `Access` audit record
@@ -211,7 +211,7 @@ Notes:
   applies no allow-list: its caller is the operator.
 - A build without `fe_recording` (`FE_WITH_RECORDING=OFF`) answers `recording.start`,
   `recording.validate` and `recording.timeline` with `501 Unimplemented`, before it reads
-  their arguments; `recording.stop` is `412 FailedPrecondition` (no recording is active),
+  their arguments; `recording.stop` is `409 FailedPrecondition` (no recording is active),
   and `recording.status` and `recordings.list` work as usual.
 - A recording covers the deployments and Runs created after `recording.start`: start the
   recording, then deploy (or start a Run Plan).
@@ -440,7 +440,7 @@ Breakpoints, stepping and inspection of a deployment or a Run Plan Run
 ([debugging.md](debugging.md) has the semantics: what a stop holds, backpressure, steps,
 the condition language, payload previews, the taint mark). A session is opened with
 `debug.open` and kept until `debug.close` or the deployment is removed; the other calls fail
-with `412 FailedPrecondition` without it.
+with `409 FailedPrecondition` without it.
 
 ```bash
 POST /v1/debug.open    {"deployment": 3}
@@ -465,8 +465,8 @@ POST /v1/debug.resume  {"deployment": 3}
 | Policy | `debug.open` | `debug.break` / `step` / `resume`, packet intervention | `debug.inspect` with `node` |
 |---|---|---|---|
 | default | ✓ | ✓ | ✓ |
-| `--safe-mode` (`ControlOptions::engine.debug.safe_mode`) | ✓ (`intrusive: false`) | `412 FailedPrecondition` naming safe mode, audited `Debug` | ✓ |
-| `--no-debug` (`engine.debug.enabled = false`) | `412 FailedPrecondition` | — | — |
+| `--safe-mode` (`ControlOptions::engine.debug.safe_mode`) | ✓ (`intrusive: false`) | `409 FailedPrecondition` naming safe mode, audited `Debug` | ✓ |
+| `--no-debug` (`engine.debug.enabled = false`) | `409 FailedPrecondition` | — | — |
 
 ### Packet intervention
 
@@ -493,7 +493,7 @@ POST /v1/debug.duplicate {"deployment": 3, "stop": 7}
   the member. `debug.replace` keeps the held packet's header.
 - A schema ID / version or payload memory domain the consuming port does not take is
   `400 InvalidArgument`; an edge without room `429 ResourceExhausted`; a stop that holds no
-  packet in an edge (or one already dropped) `412 FailedPrecondition`.
+  packet in an edge (or one already dropped) `409 FailedPrecondition`.
 - Each one publishes a `Debug` event (action `Injected`, `Replaced`, `Dropped`,
   `Duplicated`), is written to an active recording as an Intervention entry, and is audited
   `Debug` with the stop, edge and packet ID.
@@ -513,7 +513,7 @@ POST /v1/debug.repro {"recording": "night-run", "packetId": 4211, "directory": "
 ```
 
 `recording` (default: the last recording; the active one is refused with
-`412 FailedPrecondition` until it is stopped), `graph` (default: the only graph the
+`409 FailedPrecondition` until it is stopped), `graph` (default: the only graph the
 recording holds; `revision` 0 = the current published one), `node`, `sequence` (instead of
 or besides `packetId`), `history`, `lookahead`, `allowPartialPackets` and the expectation
 are optional (`history` ≤ 65536, `lookahead` ≤ 4096). The result names the bundle `directory`, the `node` and its `type`, the
