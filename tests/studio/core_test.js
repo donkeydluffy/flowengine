@@ -260,7 +260,7 @@ test('Debugger actions are gated by permission, safe mode and the stop point', (
   const open = { open: true, intrusive: true };
   const edgeStop = { id: 1, point: 'EdgePush', node: 'b' };
   const nodeStop = { id: 2, point: 'BeforeActivation', node: 'b' };
-  const phaseStop = { id: 3, point: 'Phase', node: '' };
+  const phaseStop = { id: 3, point: 'PhaseStart', node: '' };
   let g = C.debugGate({ canDebug: false, session: open, stop: edgeStop });
   assert.match(g.breakpoint, /调试/);
   assert.match(g.drop, /调试/);

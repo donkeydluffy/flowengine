@@ -15,7 +15,7 @@
   const App = root.FEApp;
   const { S, btn, call, can, empty } = App;
 
-  const POINT_ZH = { BeforeActivation: '激活前', AfterActivation: '激活后', EdgePush: 'Packet 推入边', PacketEmitted: '节点输出 Packet', Phase: '阶段开始前' };
+  const POINT_ZH = { BeforeActivation: '激活前', AfterActivation: '激活后', EdgePush: 'Packet 推入边', PacketEmitted: '节点输出 Packet', PhaseStart: '阶段开始前' };
   const KIND_ZH = { BeforeActivation: '节点前', AfterActivation: '节点后', Edge: 'Edge', PacketId: 'Packet ID', Phase: '阶段' };
   const STEPS = [['Packet', '单 Packet'], ['Bundle', '单 MatchBundle'], ['Activation', '单次激活'], ['Phase', '单阶段']];
   const PHASES = ['Prepare', 'Main', 'Finalize', 'Cleanup'];

@@ -566,7 +566,7 @@
     else if (!s.intrusive) base = '服务处于生产安全模式（--safe-mode）：断点、单步与 Packet 修改被禁用，只能只读检查节点';
     const st = o.stop;
     const noStop = base || (st ? '' : '没有停住的节点');
-    const phaseStop = st && st.point === 'Phase';
+    const phaseStop = st && st.point === 'PhaseStart';
     const edgePush = !noStop && st.point !== 'EdgePush' ? `只能作用于停在边里的 Packet（Edge / Packet ID 断点）；当前停止点 ${st.point}` : '';
     return {
       breakpoint: base,
