@@ -416,7 +416,7 @@ if(TARGET fe_cli)
     set_tests_properties(cli_run_record PROPERTIES FIXTURES_SETUP cli_recording
                                                    FIXTURES_REQUIRED cli_recording_clean)
     fe_add_cli_test(recording_info 0 "recording|info|${fe_cli_recording}"
-                    EXPECT "format: 1\\.3|membership: basic_graph@[0-9]+ Main epoch 1|segments: 1 \\(1 complete\\)|fe\\.engine\\.version = |basic_graph@[0-9]+: 5 nodes|fe\\.ref\\.counter_source 1\\.0\\.0|plan: basic_plan@|Run FullPayload basic_graph@[0-9]+ Main edge source\\.out->fanout\\.in|index: [0-9]+ chunks|packets_recorded = 30")
+                    EXPECT "format: 1\\.4|membership: basic_graph@[0-9]+ Main epoch 1|segments: 1 \\(1 complete\\)|fe\\.engine\\.version = |basic_graph@[0-9]+: 5 nodes|fe\\.ref\\.counter_source 1\\.0\\.0|plan: basic_plan@|Run FullPayload basic_graph@[0-9]+ Main edge source\\.out->fanout\\.in|index: [0-9]+ chunks|packets_recorded = 30")
     fe_add_cli_test(recording_info_json 0 "recording|info|${fe_cli_recording}|--format|json"
                     EXPECT "\"truncated\": false|\"packets\": 30|\"kind\": \"Run\"")
     set_tests_properties(cli_recording_info cli_recording_info_json
