@@ -44,6 +44,10 @@
   App.debugTainted = tainted;
   App.taintPill = taintPill;
 
+  // What a poll redraws for: not the breakpoints' hit counts, which grow with every push into a
+  // held node's edges (a redraw would collapse what the user expanded every 2 s).
+  const shape = (s, error, dirty) => JSON.stringify([error, dirty, s && [s.open, s.intrusive, s.tainted,
+    s.breakpoints.map(b => [b.id, b.kind, b.node, b.edge, b.packetId, b.phase, b.condition]), s.stops.map(x => [x.id, x.point, x.node, x.edge])]]);
   const headerText = v => `#${v.packetId} · frame ${v.frame} · stream ${v.streamKey}`;
 
   // ctx: name (graph), doc(), canvas, sel(), select(sel), redraw(), drawer(tab), revision().
@@ -94,7 +98,7 @@
       const t = this.t;
       if (this.gone) return;
       if (!t) { this.session = null; this.marks(); this.ctx.redraw(); return; }
-      const before = JSON.stringify([this.session, this.error, tainted(t, this.session)]);
+      const before = shape(this.session, this.error, tainted(t, this.session));
       try {
         const s = await call('debug.status', targetArgs(t), null);
         if (this.gone || targetKey(t) !== targetKey(this.t)) return;
@@ -111,7 +115,7 @@
       // A new stop is inspected once (debug.inspect is audited: never polled).
       if (st && this.inspOf !== `stop:${st.id}` && can('debug')) await this.inspect(null, true);
       else if (!st && this.inspOf.startsWith('stop:')) { this.insp = null; this.inspOf = ''; }
-      if (!poll || before !== JSON.stringify([this.session, this.error, tainted(t, this.session)])) this.ctx.redraw(poll);
+      if (!poll || before !== shape(this.session, this.error, tainted(t, this.session))) this.ctx.redraw(poll);
       if (this.session && this.session.open && !this.gone) this.timer = setTimeout(() => this.refresh(true), 2000);
     }
     liveTick() {
