@@ -106,6 +106,12 @@ struct StopCapture {
   std::uint64_t key = 0;
 };
 
+// A packet intervention (DebugSession::inject, replace, drop, duplicate).
+enum class Intervention : std::uint8_t { Inject, Replace, Drop, Duplicate };
+
+// "inject", "replace", "drop", "duplicate".
+std::string_view intervention_name(Intervention kind) noexcept;
+
 // Per-activation debug state (ActivationState::debug), created only while a session is
 // attached and the activation needs it.
 struct ActivationDebug {
@@ -162,6 +168,10 @@ class DebugCore : public std::enable_shared_from_this<DebugCore> {
   Status resume(std::uint64_t stop, std::optional<StepKind> step);
   Result<Inspection> inspect(std::uint64_t stop, const PreviewOptions& options);
   Result<Inspection> inspect_node(std::string_view node, const PreviewOptions& options);
+  // Intervention `kind` at stop `stop` (0 = the oldest): `edge` for Inject, `packet` for
+  // Inject and Replace (moved from).
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): kind, stop, then its arguments.
+  Status intervene(Intervention kind, std::uint64_t stop, std::string_view edge, Packet* packet);
   bool tainted() const;
   // Removes the breakpoints and resumes every stop; detaches from the instances.
   void close();

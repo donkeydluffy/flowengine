@@ -779,3 +779,62 @@ TEST_CASE("a debug-tainted run is marked in the recording by Debug entries") {
   CHECK(tainted);
   CHECK(stopped);
 }
+
+TEST_CASE("packet interventions are recorded as Intervention entries, their packets tapped") {
+  fe::NodeRegistry registry;
+  const fe::GraphRevision graph = fe_test::fan_graph(registry);
+  const fe::BufferPool pool = fe_test::make_pool(64, 8);
+  fe_test::ScratchDir dir;
+  rec::RecordingPolicy policy;
+  policy.directory = dir.path();
+  policy.points = {fe_test::point(PointKind::Run, RecordLevel::HeaderOnly)};
+  auto recorder = fe_test::make_recorder(policy);
+  {
+    fe::EngineOptions engine_options;
+    engine_options.hooks.packet_tap = recorder->tap();
+    const auto engine = fe_test::make_engine(std::move(engine_options));
+    REQUIRE(recorder->attach(*engine).ok());
+    auto instance = std::move(engine->instantiate(graph)).value();
+    auto session = std::move(instance->open_debug_session()).value();
+    fe::BreakpointSpec spec;
+    spec.kind = fe::BreakpointKind::Edge;
+    spec.edge = "pass.out->a.in";
+    spec.condition = "sequence == 0";
+    REQUIRE(session->add_breakpoint(spec).ok());
+    fe::RunOptions options;
+    options.mode = fe::RunMode::FiniteBatch;
+    options.inputs = packets_request(pool, 0, 2).inputs;
+    REQUIRE(instance->start(std::move(options)).ok());
+    fe::Result<fe::DebugStop> stop = session->wait_stop(30'000'000'000);
+    REQUIRE(stop.ok());
+    REQUIRE(session->inject(stop->id, "pass.out->a.in", fe_test::data_packet(pool, 77)).ok());
+    REQUIRE(session->duplicate(stop->id).ok());
+    session.reset();  // resumes the stop
+    fe::Result<fe::RunResult> result = instance->wait(30'000'000'000);
+    REQUIRE(result.ok());
+    REQUIRE(fe_test::eventually([&] { return recorder->stats().timeline_recorded >= 6; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  REQUIRE(recorder->stop().ok());
+  const auto reader = fe_test::open_recording(policy.directory);
+  std::vector<fe::DebugAction> interventions;
+  std::size_t injected_packets = 0;
+  for (const rec::RecordingEntry& entry : fe_test::read_entries(*reader)) {
+    if (entry.kind == EntryKind::Packet && !entry.packet.control &&
+        entry.packet.packet->header().sequence == 77) {
+      ++injected_packets;
+    }
+    if (entry.kind != EntryKind::Debug || entry.debug.action < fe::DebugAction::Injected) {
+      continue;
+    }
+    interventions.push_back(entry.debug.action);
+    CHECK(entry.debug.edge == "pass.out->a.in");
+    CHECK(entry.debug.node == "a");
+    CHECK(entry.debug.has_packet);
+    CHECK(entry.debug.packet_sequence ==
+          (entry.debug.action == fe::DebugAction::Injected ? 77U : 0U));
+  }
+  CHECK(interventions ==
+        std::vector<fe::DebugAction>{fe::DebugAction::Injected, fe::DebugAction::Duplicated});
+  CHECK(injected_packets == 1);  // the injected packet reached the tap of its edge
+}

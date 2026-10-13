@@ -89,6 +89,22 @@ class EdgeQueue {
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): position then time, as everywhere.
   Result<PacketRef> take(std::size_t position, std::int64_t now_ns);
 
+  // Debug interventions (flowengine/debug.h DebugSession::inject, replace, drop, duplicate):
+  // they bypass the queue-full policy and act on data packets only.
+  // Queue position of `packet` (by identity), or size() when it is not queued.
+  std::size_t debug_find(const Packet* packet) const noexcept;
+  // Inserts `packet` at `position` (size() = the tail, ahead of a queued End-of-Stream;
+  // inside the queue it takes the arrival of the packet before it). ResourceExhausted when
+  // the queue has no room for it, or at the tail while older packets wait staged or spilled.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): position then time, as in take().
+  Status debug_insert(std::size_t position, PacketRef packet, std::int64_t now_ns);
+  // Replaces the packet at `position`; ResourceExhausted when it would exceed max_bytes.
+  Status debug_replace(std::size_t position, PacketRef packet);
+  // Drops the packet at `position` (counted as dropped), then refills the queue as take()
+  // does. An error (spill restore) must fail the run.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): position then time, as in take().
+  Status debug_remove(std::size_t position, std::int64_t now_ns);
+
   std::size_t staged() const noexcept { return staged_.size(); }
   // Discards everything (queue, staged, spilled); returns the number of data packets
   // dropped (control packets are not counted).

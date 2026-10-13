@@ -187,6 +187,11 @@ TEST_CASE("Every command is allowed or denied per role, and denials are audited"
       {"debug.step", Permission::Debug},
       {"debug.inspect", Permission::Debug},
       {"debug.wait", Permission::Debug},
+      {"debug.inject", Permission::Debug},
+      {"debug.replace", Permission::Debug},
+      {"debug.drop", Permission::Debug},
+      {"debug.duplicate", Permission::Debug},
+      {"debug.repro", Permission::Debug},
       {"tokens.list", Permission::Admin},
       {"tokens.create", Permission::Admin},
       {"tokens.revoke", Permission::Admin},
@@ -1346,6 +1351,108 @@ TEST_CASE("Debug sessions over the Control API: break, wait, inspect redacted, r
                                          "debug.unbreak", "debug.resume", "debug.close"});
 }
 
+TEST_CASE("Packet intervention over the Control API: replace, duplicate, inject, drop; audited") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  TempDir dir("fe-control-intervene");
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.audit_log = dir.file("audit.jsonl");
+  auto plane = fe_test::make_control(std::move(options));
+  // A deep edge: the held sink's queue never fills during the test.
+  REQUIRE(plane
+              ->put_draft(kAdmin, DocumentKind::Graph, "deep", R"({
+    "schemaVersion": 1, "kind": "flowengine.graph", "name": "deep",
+    "nodes": [ {"id": "source", "type": "c.source"}, {"id": "sink", "type": "c.sink"} ],
+    "edges": [ {"from": "source.out", "to": "sink.in",
+                "options": {"policy": "Block", "maxPackets": 1000000}} ]
+  })")
+              .ok());
+  REQUIRE(plane->publish(kAdmin, DocumentKind::Graph, "deep").ok());
+  const std::uint64_t id =
+      id_of(call(*plane, kAdmin, "deployments.create", R"({"graph": "deep"})"));
+  const std::string target = R"({"deployment": )" + std::to_string(id);
+  const fe::control::Principal debugger = fe_test::as(Role::Debug);
+  call(*plane, debugger, "debug.open", target + "}");
+  call(*plane, debugger, "debug.break",
+       target + R"(, "kind": "Edge", "edge": "source.out->sink.in", "condition": "frame == 2"})");
+  call(*plane, kAdmin, "deployments.start", R"({"id": )" + std::to_string(id) + "}");
+  const JsonValue waited =
+      call(*plane, debugger, "debug.wait", target + R"(, "timeoutNs": 30000000000})");
+  REQUIRE(waited.find("stop")->is_object());
+  const std::string stop = std::to_string(waited.find("stop")->find("id")->as_uint());
+  const std::string at = target + R"(, "stop": )" + stop;
+
+  call(*plane, debugger, "debug.replace",
+       at + R"(, "packet": {"metadata": {"label": "replaced", "n": 2, "ok": true, "gain": 0.5},
+                            "payloads": [{"hex": "48690a"}]}})");
+  const JsonValue inspection = call(*plane, debugger, "debug.inspect", at + R"(, "maxBytes": 8})");
+  const JsonValue& held = *inspection.find("packet");
+  CHECK(held.find("frame")->as_uint() == 2);
+  CHECK(held.find("metadata")->find("label")->as_string() == "replaced");
+  CHECK(held.find("payloads")->items()[0].find("hex")->as_string() == "48690a");
+  call(*plane, debugger, "debug.duplicate", at + "}");
+  call(*plane, debugger, "debug.inject", at + R"(, "edge": "source.out->sink.in",
+                "packet": {"header": {"packetId": 77, "frame": 900}, "payloads": []}})");
+  call(*plane, debugger, "debug.drop", at + "}");
+
+  const auto refused = [&](const std::string& command, const std::string& args) {
+    return fe::control::dispatch(*plane, debugger, command, parse(args)).status();
+  };
+  CHECK(refused("debug.drop", at + "}").code() == fe::StatusCode::FailedPrecondition);
+  CHECK(refused("debug.inject", at + R"(, "edge": "nope", "packet": {}})").code() ==
+        fe::StatusCode::NotFound);
+  CHECK(refused("debug.inject", at + R"(, "packet": {}})").code() ==
+        fe::StatusCode::InvalidArgument);  // no edge
+  for (const char* bad :
+       {R"({"payloads": [{"hex": "abc"}]})", R"({"payloads": [{"hex": "zz"}]})",
+        R"({"header": {"packetId": -1}})", R"({"header": {"schemaId": 5000000000}})",
+        R"({"metadata": {"list": [1]}})", R"({"other": 1})"}) {
+    const fe::Status status =
+        refused("debug.inject", at + R"(, "edge": "source.out->sink.in", "packet": )" + bad + "}");
+    INFO(bad << ": " << status.to_string());
+    CHECK(status.code() == fe::StatusCode::InvalidArgument);
+  }
+  const std::string big(2 * (fe::control::kMaxDebugPacketBytes + 1), 'a');
+  CHECK(refused("debug.inject",
+                at + R"(, "edge": "source.out->sink.in", "packet": {"payloads": [{"hex": ")" + big +
+                    R"("}]}})")
+            .code() == fe::StatusCode::InvalidArgument);
+  CHECK(
+      fe::control::dispatch(*plane, fe_test::as(Role::Operate), "debug.duplicate", parse(at + "}"))
+          .status()
+          .code() == fe::StatusCode::PermissionDenied);
+
+  const JsonValue events =
+      call(*plane, kAdmin, "events.list", R"({"kinds": ["Debug"], "limit": 100})");
+  std::vector<std::string> actions;
+  for (const JsonValue& event : events.find("events")->items()) {
+    const std::string action = event.find("debug")->find("action")->as_string();
+    if (action == "Replaced" || action == "Duplicated" || action == "Injected" ||
+        action == "Dropped") {
+      actions.push_back(action);
+    }
+  }
+  CHECK(actions == std::vector<std::string>{"Replaced", "Duplicated", "Injected", "Dropped"});
+  CHECK(call(*plane, debugger, "debug.status", target + "}").find("tainted")->as_bool());
+  call(*plane, debugger, "debug.close", target + "}");
+  call(*plane, kAdmin, "deployments.stop",
+       R"({"id": )" + std::to_string(id) + R"(, "mode": "Immediate"})");
+
+  std::vector<std::string> audited;
+  for (const JsonValue& line : read_lines(dir.file("audit.jsonl"))) {
+    const std::string action = line.find("action")->as_string();
+    if (line.find("class")->as_string() == "Debug" &&
+        (action == "debug.replace" || action == "debug.duplicate" || action == "debug.inject" ||
+         action == "debug.drop") &&
+        line.find("outcome")->as_string() == "Ok") {
+      audited.push_back(action);
+      CHECK(line.find("detail")->as_string().find("stop " + stop) != std::string::npos);
+    }
+  }
+  CHECK(audited ==
+        std::vector<std::string>{"debug.replace", "debug.duplicate", "debug.inject", "debug.drop"});
+}
+
 TEST_CASE("Safe mode refuses intrusive debug calls with a clear status; refusals are audited") {
   fe::NodeRegistry registry;
   fe_test::register_control_types(registry);
@@ -1379,6 +1486,18 @@ TEST_CASE("Safe mode refuses intrusive debug calls with a clear status; refusals
   CHECK(fe::control::dispatch(*plane, debugger, "debug.resume", parse(target + "}"))
             .status()
             .code() == fe::StatusCode::FailedPrecondition);
+  // Packet intervention is refused like every intrusive call, and audited.
+  for (const auto& call_args :
+       {std::pair{"debug.inject", R"(, "edge": "source.out->sink.in", "packet": {}})"},
+        std::pair{"debug.replace", R"(, "packet": {}})"}, std::pair{"debug.drop", "}"},
+        std::pair{"debug.duplicate", "}"}}) {
+    const std::string command = call_args.first;
+    const fe::Status status =
+        fe::control::dispatch(*plane, debugger, command, parse(target + call_args.second)).status();
+    INFO(command << ": " << status.to_string());
+    CHECK(status.code() == fe::StatusCode::FailedPrecondition);
+    CHECK(status.message().find("safe mode") != std::string::npos);
+  }
   // Read-only inspection of a live node stays allowed.
   call(*plane, debugger, "debug.inspect", target + R"(, "node": "sink"})");
 
@@ -1395,4 +1514,12 @@ TEST_CASE("Safe mode refuses intrusive debug calls with a clear status; refusals
            line.find("action")->as_string() == "debug.open";
   });
   CHECK(denied == 4);
+  const auto interventions = std::count_if(lines.begin(), lines.end(), [](const JsonValue& line) {
+    const std::string action = line.find("action")->as_string();
+    return line.find("class")->as_string() == "Debug" &&
+           line.find("outcome")->as_string() == "FailedPrecondition" &&
+           (action == "debug.inject" || action == "debug.replace" || action == "debug.drop" ||
+            action == "debug.duplicate");
+  });
+  CHECK(interventions == 4);
 }

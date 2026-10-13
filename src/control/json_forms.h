@@ -3,6 +3,8 @@
 // lowerCamelCase, enumerations their C++ enumerator names, as in documents.
 #pragma once
 
+#include <functional>
+#include <string>
 #include <string_view>
 
 #include "flowengine/config.h"
@@ -12,7 +14,9 @@
 #include "flowengine/engine.h"
 #include "flowengine/node.h"
 #include "flowengine/operation.h"
+#include "flowengine/packet.h"
 #include "flowengine/run_plan.h"
+#include "flowengine/status.h"
 #include "flowengine/text/json.h"
 
 namespace fe::control::detail {
@@ -42,10 +46,23 @@ text::JsonValue debug_session_json(const DebugSessionInfo& info);
 text::JsonValue debug_event_json(const DebugEvent& event);
 text::JsonValue packet_view_json(const PacketView& view);
 text::JsonValue inspection_json(const Inspection& inspection);
+// {"code": "<StatusCode name>", "message"}.
+text::JsonValue status_json(const Status& status);
+text::JsonValue repro_bundle_json(const ReproBundleInfo& info);
 
 // `value` with every string (keys included) passed through `plane.redact()`, and the
 // values of members whose key names a credential ("token", "password", "secret", "apiKey";
 // any case) replaced by "[REDACTED]" whatever their type, unless they are SecretRef objects.
 text::JsonValue redact_json(const ControlPlane& plane, const text::JsonValue& value);
+// The same rules with `redact` (null = no string replacement) in place of plane.redact().
+text::JsonValue redact_json(const text::JsonValue& value,
+                            const std::function<std::string(std::string_view)>& redact);
+
+// A packet written for a debug intervention (docs/control-api.md "Packet intervention"):
+// {"header": {packetId, streamKey, sequence (or frame), eventTimeNs, ingestTimeNs, schemaId,
+// schemaVersion, configEpoch}, "metadata": {key: bool | integer | number | string},
+// "payloads": [{"hex": "<hex digits>"}]} (each member optional), at most
+// kMaxDebugPacketBytes of payload. InvalidArgument naming the member at fault.
+Result<Packet> packet_from_json(const text::JsonValue& value);
 
 }  // namespace fe::control::detail

@@ -124,6 +124,14 @@ std::string_view debug_action_name(DebugAction action) noexcept {
       return "Resumed";
     case DebugAction::Tainted:
       return "Tainted";
+    case DebugAction::Injected:
+      return "Injected";
+    case DebugAction::Replaced:
+      return "Replaced";
+    case DebugAction::Dropped:
+      return "Dropped";
+    case DebugAction::Duplicated:
+      return "Duplicated";
   }
   return "Unknown";
 }
@@ -1146,6 +1154,69 @@ Result<Inspection> DebugCore::inspect_node(std::string_view node, const PreviewO
   return build(nullptr, snapshot, options);
 }
 
+std::string_view intervention_name(Intervention kind) noexcept {
+  switch (kind) {
+    case Intervention::Inject:
+      return "inject";
+    case Intervention::Replace:
+      return "replace";
+    case Intervention::Drop:
+      return "drop";
+    case Intervention::Duplicate:
+      return "duplicate";
+  }
+  return "intervention";
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): kind, stop, then its arguments.
+Status DebugCore::intervene(Intervention kind, std::uint64_t stop, std::string_view edge,
+                            Packet* packet) {
+  const std::string what(intervention_name(kind));
+  if (!intrusive_allowed()) {
+    return safe_mode_error(what);
+  }
+  StopEntry entry;
+  {
+    const std::scoped_lock lock(mutex_);
+    if (closed_) {
+      return closed_error();
+    }
+    if (!find_stop_locked(stop, entry)) {
+      return stop == 0 ? failed_precondition_error(what + ": no debug stop is open")
+                       : not_found_error("no open debug stop " + std::to_string(stop));
+    }
+  }
+  const std::string at = what + " at debug stop " + std::to_string(entry.stop.id) + " (" +
+                         std::string(stop_point_name(entry.stop.point)) + ")";
+  if (entry.stop.point == StopPoint::PhaseStart) {
+    return failed_precondition_error(at + ": a phase stop holds no node");
+  }
+  if (kind != Intervention::Inject && entry.stop.point != StopPoint::EdgePush) {
+    return failed_precondition_error(
+        at + ": only a stop of an Edge or PacketId breakpoint holds a packet in an edge");
+  }
+  if (kind != Intervention::Inject && entry.capture.packet == nullptr) {
+    return failed_precondition_error(at + ": the held packet was dropped");
+  }
+  const std::shared_ptr<InstanceCore> instance = entry.instance.lock();
+  if (instance == nullptr) {
+    return failed_precondition_error(at + ": the graph instance is gone");
+  }
+  Result<PacketRef> held =
+      instance->debug_intervene(this, entry.stop, entry.capture.packet, kind, edge, packet);
+  if (!held.ok()) {
+    return Status(held.status().code(), at + ": " + held.status().message());
+  }
+  if (kind == Intervention::Replace || kind == Intervention::Drop) {
+    const std::scoped_lock lock(mutex_);
+    const auto it = stops_.find(entry.stop.id);
+    if (it != stops_.end()) {
+      it->second.capture.packet = std::move(held).value();
+    }
+  }
+  return {};
+}
+
 bool DebugCore::tainted() const {
   const std::scoped_lock lock(mutex_);
   return tainted_;
@@ -1420,6 +1491,22 @@ Result<Inspection> DebugSession::inspect(std::uint64_t stop, const PreviewOption
 Result<Inspection> DebugSession::inspect_node(std::string_view node,
                                               const PreviewOptions& options) {
   return core_->inspect_node(node, options);
+}
+
+Status DebugSession::inject(std::uint64_t stop, std::string_view edge, Packet packet) {
+  return core_->intervene(detail::Intervention::Inject, stop, edge, &packet);
+}
+
+Status DebugSession::replace(std::uint64_t stop, Packet packet) {
+  return core_->intervene(detail::Intervention::Replace, stop, {}, &packet);
+}
+
+Status DebugSession::drop(std::uint64_t stop) {
+  return core_->intervene(detail::Intervention::Drop, stop, {}, nullptr);
+}
+
+Status DebugSession::duplicate(std::uint64_t stop) {
+  return core_->intervene(detail::Intervention::Duplicate, stop, {}, nullptr);
 }
 
 bool DebugSession::tainted() const {

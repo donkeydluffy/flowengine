@@ -11,10 +11,12 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/buffer.h"
 #include "flowengine/debug.h"
 #include "flowengine/event.h"
 #include "flowengine/input_group.h"
 #include "flowengine/log.h"
+#include "flowengine/node.h"
 #include "flowengine/packet.h"
 #include "flowengine/status.h"
 
@@ -192,6 +194,203 @@ Result<NodeSnapshot> InstanceCore::debug_snapshot(std::string_view node,
     }
   }
   return out;
+}
+
+// ---- Packet intervention ----
+
+namespace {
+
+DebugAction intervention_action(Intervention kind) noexcept {
+  switch (kind) {
+    case Intervention::Inject:
+      return DebugAction::Injected;
+    case Intervention::Replace:
+      return DebugAction::Replaced;
+    case Intervention::Drop:
+      return DebugAction::Dropped;
+    case Intervention::Duplicate:
+      return DebugAction::Duplicated;
+  }
+  return DebugAction::Injected;
+}
+
+std::string_view intervention_past(Intervention kind) noexcept {
+  switch (kind) {
+    case Intervention::Inject:
+      return "injected";
+    case Intervention::Replace:
+      return "replaced";
+    case Intervention::Drop:
+      return "dropped";
+    case Intervention::Duplicate:
+      return "duplicated";
+  }
+  return "";
+}
+
+}  // namespace
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the stop, then the intervention.
+Result<PacketRef> InstanceCore::debug_intervene(const DebugCore* core, const DebugStop& stop,
+                                                const PacketRef& held, Intervention kind,
+                                                std::string_view edge, Packet* packet) {
+  const std::scoped_lock lock(mutex_);
+  const auto node = std::find_if(nodes_.begin(), nodes_.end(), [&stop](const auto& runtime) {
+    return runtime->debug_stop == stop.id;
+  });
+  if (debug_ == nullptr || debug_.get() != core || node == nodes_.end()) {
+    return not_found_error("debug stop " + std::to_string(stop.id) + " has ended");
+  }
+  const auto n = static_cast<std::size_t>(node - nodes_.begin());
+  FE_ASSIGN_OR_RETURN(const std::size_t e,
+                      debug_input_edge_locked(n, kind == Intervention::Inject ? edge : stop.edge));
+  const std::int64_t now = monotonic_ns();
+  Result<PacketRef> result = kind == Intervention::Inject
+                                 ? debug_inject_locked(e, *packet, now)
+                                 : debug_edit_locked(kind, e, held, packet, now);
+  FE_RETURN_IF_ERROR(result.status());
+  const Packet& subject =
+      kind == Intervention::Drop || kind == Intervention::Duplicate ? *held : **result;
+  debug_intervened_locked(n, stop, kind, e, subject);
+  mark_dirty_locked(n);
+  mark_dirty_locked(edge_producer_[e]);
+  drain_locked();
+  notify_controller_locked();
+  return kind == Intervention::Inject || kind == Intervention::Duplicate ? held : *result;
+}
+
+Result<std::size_t> InstanceCore::debug_input_edge_locked(std::size_t node,
+                                                          std::string_view edge) const {
+  const auto found = std::find_if(edges_.begin(), edges_.end(),
+                                  [edge](const auto& queue) { return queue->id() == edge; });
+  if (found == edges_.end()) {
+    return not_found_error("graph '" + graph_.name() + "' has no edge '" + std::string(edge) + "'");
+  }
+  const auto e = static_cast<std::size_t>(found - edges_.begin());
+  if (edge_consumer_[e] != node) {
+    return invalid_argument_error("edge '" + std::string(edge) + "' does not feed the held node '" +
+                                  nodes_[node]->id + "'");
+  }
+  return e;
+}
+
+Status InstanceCore::debug_check_packet_locked(std::size_t e, const Packet& packet) const {
+  const NodeRuntime& consumer = *nodes_[edge_consumer_[e]];
+  const PortDescriptor& port = consumer.descriptor.inputs[edge_consumer_port_[e]];
+  const std::string where =
+      "edge '" + edges_[e]->id() + "' (port '" + consumer.id + "." + port.id + "')";
+  if (is_control(packet)) {
+    return invalid_argument_error(where + ": only data packets can be injected, not " +
+                                  std::string(control_kind_name(control_kind(packet))) +
+                                  " packets");
+  }
+  const PacketHeader& header = packet.header();
+  if (header.schema_id != 0 && port.schema_id != 0 && header.schema_id != port.schema_id) {
+    return invalid_argument_error(where + ": packet schema " + std::to_string(header.schema_id) +
+                                  " does not match the port's schema " +
+                                  std::to_string(port.schema_id));
+  }
+  if (header.schema_version != 0 && port.schema_version != 0 &&
+      header.schema_version != port.schema_version) {
+    return invalid_argument_error(
+        where + ": packet schema version " + std::to_string(header.schema_version) +
+        " does not match the port's schema version " + std::to_string(port.schema_version));
+  }
+  for (std::size_t i = 0; i < packet.payload_count(); ++i) {
+    const MemoryDomain domain = packet.payload(i).memory_domain();
+    if (domain != port.memory_domain) {
+      return invalid_argument_error(where + ": payload " + std::to_string(i) + " is in " +
+                                    std::string(memory_domain_name(domain)) +
+                                    " memory, the port takes " +
+                                    std::string(memory_domain_name(port.memory_domain)));
+    }
+  }
+  return {};
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): edge, packet, then time.
+Result<PacketRef> InstanceCore::debug_inject_locked(std::size_t e, Packet& packet,
+                                                    std::int64_t now) {
+  FE_RETURN_IF_ERROR(debug_check_packet_locked(e, packet));
+  if (edge_control_[e].eos) {
+    return failed_precondition_error("edge '" + edges_[e]->id() +
+                                     "' has ended: its End-of-Stream was taken");
+  }
+  const NodeRuntime& producer = *nodes_[edge_producer_[e]];
+  if (packet.header().config_epoch == 0 && producer.config != nullptr) {
+    packet.header().config_epoch = producer.config->epoch;
+  }
+  PacketRef shared = std::make_shared<const Packet>(std::move(packet));
+  FE_RETURN_IF_ERROR(edges_[e]->debug_insert(edges_[e]->size(), shared, now));
+  if (tap_ != nullptr && edge_tap_[e] != kNoTap) {
+    tap_->on_packet(edge_tap_[e], shared);
+  }
+  return shared;
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): kind, edge, then the packets.
+Result<PacketRef> InstanceCore::debug_edit_locked(Intervention kind, std::size_t e,
+                                                  const PacketRef& held, Packet* packet,
+                                                  std::int64_t now) {
+  EdgeQueue& queue = *edges_[e];
+  const std::size_t position = held != nullptr ? queue.debug_find(held.get()) : queue.size();
+  if (position == queue.size()) {
+    return failed_precondition_error("the held packet is no longer queued in edge '" + queue.id() +
+                                     "' (taken, dropped, staged or spilled)");
+  }
+  PacketRef shared;
+  if (kind == Intervention::Drop) {
+    const Status removed = queue.debug_remove(position, now);
+    if (!removed.ok()) {
+      fail_locked(removed);
+      return removed;
+    }
+    return shared;
+  }
+  if (kind == Intervention::Replace) {
+    FE_RETURN_IF_ERROR(debug_check_packet_locked(e, *packet));
+    Packet replacement = std::move(*packet);
+    replacement.header() = held->header();
+    shared = std::make_shared<const Packet>(std::move(replacement));
+    FE_RETURN_IF_ERROR(queue.debug_replace(position, shared));
+  } else {
+    shared = std::make_shared<const Packet>(*held);  // header copy, payloads shared
+    FE_RETURN_IF_ERROR(queue.debug_insert(position + 1, shared, now));
+  }
+  if (tap_ != nullptr && edge_tap_[e] != kNoTap) {
+    tap_->on_packet(edge_tap_[e], shared);
+  }
+  return shared;
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node, stop, kind, edge, packet.
+void InstanceCore::debug_intervened_locked(std::size_t n, const DebugStop& stop, Intervention kind,
+                                           std::size_t e, const Packet& packet) {
+  const PacketHeader& header = packet.header();
+  Event event;
+  event.kind = EventKind::Debug;
+  event.severity = LogLevel::Warn;
+  event.component = "debug";
+  event.message =
+      "debug stop " + std::to_string(stop.id) + ": " + std::string(intervention_past(kind)) +
+      " packet " + std::to_string(header.packet_id) + " (sequence " +
+      std::to_string(header.sequence) + ") " + (kind == Intervention::Inject ? "into" : "in") +
+      " edge '" + edges_[e]->id() + "'";
+  DebugEvent detail;
+  detail.action = intervention_action(kind);
+  detail.stop = stop.id;
+  detail.breakpoint = stop.breakpoint;
+  detail.point = stop.point;
+  detail.step = stop.step;
+  detail.edge = edges_[e]->id();
+  event.debug = std::move(detail);
+  event.has_packet = true;
+  event.packet_id = header.packet_id;
+  event.packet_sequence = header.sequence;
+  event.trace_id_high = header.trace.trace_id_high;
+  event.trace_id_low = header.trace.trace_id_low;
+  publish(std::move(event), log_context(n, run_id_));
+  debug_taint_locked();  // the stop tainted the run already: normally a no-op
 }
 
 // ---- Hooks (instance lock held, debug_ set) ----

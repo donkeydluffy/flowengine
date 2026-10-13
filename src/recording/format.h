@@ -58,6 +58,10 @@ enum class Inner : std::uint8_t {
   LevelChange = 6,
   // Format 1.1.
   Debug = 7,
+  // Format 1.2: a Debug body whose action is a packet intervention (DebugAction::Injected
+  // and later). A type of its own because a 1.1 reader rejects Debug entries with these
+  // actions; it skips unknown types.
+  Intervention = 8,
 };
 inline constexpr std::size_t kInnerHeaderBytes = 25;
 

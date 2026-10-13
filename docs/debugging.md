@@ -1,11 +1,10 @@
 # Debugging graph instances and Runs
 
-Breakpoints, single-stepping, data inspection and the debug-tainted mark of a run (PRD
-§16.3, FR-DEBUG-002/003/004/006; FR-SEC-007 audit; FR-SEC-010 safe mode). API:
-`include/flowengine/debug.h`; Control API commands `debug.*`
-([control-api.md](control-api.md#debugging)). Packet injection, replacement, dropping and
-duplication and minimal repro bundles (FR-DEBUG-005/007) come with C7; the Web debugger with
-C9.
+Breakpoints, single-stepping, data inspection, packet intervention, minimal repro bundles and
+the debug-tainted mark of a run (PRD §16.3, FR-DEBUG-002..007; FR-SEC-007 audit; FR-SEC-010
+safe mode). API: `include/flowengine/debug.h`, `include/flowengine/control/repro.h`; Control
+API commands `debug.*` ([control-api.md](control-api.md#debugging)); CLI `flowengine repro`.
+The Web debugger comes with C9.
 
 ## Sessions and switches
 
@@ -24,7 +23,7 @@ One session per instance or Run at a time (`FailedPrecondition` for a second one
 |---|---|---|---|---|
 | `enabled = false` | `FailedPrecondition` | — | — | — |
 | default (`enabled`, no safe mode) | yes | yes | yes | yes |
-| `safe_mode = true` (production safe mode) | yes (read-only session) | `FailedPrecondition` naming safe mode | no stop can exist | yes |
+| `safe_mode = true` (production safe mode) | yes (read-only session) | `FailedPrecondition` naming safe mode (packet intervention too) | no stop can exist | yes |
 | `safe_mode = true`, `inspect_in_safe_mode = false` | yes | `FailedPrecondition` | — | `FailedPrecondition` |
 
 `flowengine-service --safe-mode` sets `safe_mode`; `--no-debug` clears `enabled`. Through
@@ -139,6 +138,76 @@ contains one of `DebugPolicy::redact_metadata_keys` (`secret`, `password`, `toke
 `credential`, `apikey`, ...) are `"[REDACTED]"`; the Control API additionally replaces every
 known secret (resolved secrets, tokens) in metadata strings and payload bytes.
 
+## Packet intervention
+
+While a stop holds a node, the session can change what that node receives (FR-DEBUG-005):
+
+| Call | Stop it needs | Effect |
+|---|---|---|
+| `inject(stop, edge, packet)` | any stop that holds a node | appends the data packet to `edge`, an input edge of the held node, as its producer would have pushed it: ahead of an End-of-Stream already queued; a zero `config_epoch` takes the producer's current Config Epoch |
+| `replace(stop, packet)` | `EdgePush` (an `Edge` or `PacketId` breakpoint) | the held packet keeps its header and takes `packet`'s metadata and payloads; later calls and `inspect()` see the replacement |
+| `drop(stop)` | `EdgePush` | removes the held packet from its edge (`EdgeMetrics::dropped` counts it); the node stays held |
+| `duplicate(stop)` | `EdgePush` | queues a copy (same header, shared payloads) right behind the held packet |
+
+- Interventions are intrusive: refused in safe mode like breakpoints, and with the Control API
+  they need the `debug` permission and are audited `Debug` (refusals included).
+- Packets are checked against the consuming port: data packets only (no control flags), a
+  schema ID / version that matches the port's when both are set, payloads in the port's memory
+  domain. The port's data type is not carried by a packet and is not checked. Violations are
+  `InvalidArgument` naming the edge and port.
+- No queue-full policy applies: an injection or duplicate that does not fit the edge's
+  `max_packets` / `max_bytes`, or one that would overtake packets staged by backpressure or
+  spilled to disk, is `ResourceExhausted`; nothing is dropped and the run never fails because
+  of it. A replacement beyond `max_bytes` is `ResourceExhausted` as well.
+- `replace`, `drop` and `duplicate` act on the packet while it is still queued in the edge of
+  the stop: `FailedPrecondition` at other stop points (`BeforeActivation`, `AfterActivation`,
+  `PacketEmitted`, whose consumers keep running) and once the packet was dropped, staged or
+  spilled. Injecting into an edge whose End-of-Stream the node already took is
+  `FailedPrecondition`.
+- Packets an intervention puts into an edge (injected, replacement, duplicate) reach the
+  engine's packet tap, so a recording observing that edge records them like pushed packets
+  (a replaced packet therefore appears twice: as pushed and as replaced). They never hit
+  breakpoints.
+- The stop already marked the run debug-tainted. Each intervention publishes a `Debug` event
+  (severity Warn) with action `Injected`, `Replaced`, `Dropped` or `Duplicated`, the stop, the
+  edge and the packet (the injected one, or the held one), which an active recording writes
+  as an Intervention entry (format 1.2, [recording-format.md](recording-format.md)).
+
+## Minimal repro bundles
+
+A repro bundle (FR-DEBUG-007) turns one problem packet of a recording into a self-contained
+directory that the Node Test Harness runs: the node that failed alone, with its configuration
+and the input packets it needed. Format: [recording-format.md](recording-format.md#repro-bundles).
+
+```
+flowengine run plan.json --record rec --record-level payload        # the failing run
+flowengine repro create rec graph.json --packet 4211 --out repro-4211
+flowengine repro run repro-4211                                      # exit 0: reproduced
+```
+
+- The problem packet is the first packet recorded going into the node with that header
+  `packet_id` (and/or `sequence`, `--frame`). The node is the one named (`--node`), else the
+  one the recording's first error event names (`node '<id>' (type <t>) ...`, recorded with a
+  Timeline point), else the only node the packet was recorded going into.
+- Per input edge of the node, the channel that recorded it is used (the highest level, then
+  the latest graph revision): an edge-level channel of that edge or a port-level channel of
+  its producer port. The bundle keeps, per input port, the `history` (default 1024) packets
+  before the problem packet and the problem packet, and on the other input ports `lookahead`
+  (default 16) packets after it (join partners still to come). Control packets are left out.
+- Channels recorded below `FullPayload` are refused unless partial packets are allowed: the
+  node would see packets without payloads.
+- The expected outcome is the recording's error for that node (code, and the message after
+  its `node '<id>' (type <t>) ` prefix), an explicit expectation, or success when the node did
+  not fail. `run_repro_bundle()` / `flowengine repro run` reports `reproduced` when the
+  harness run ends with the same code and its message (after the harness's own prefix)
+  contains the expected one.
+- The Graph-layer configuration comes with the node in `graph.json`; Deployment and Run
+  Config layers are taken from `--profile` / `--run-config` (`ReproRequest::deployment`,
+  `run_config`). Every string of `graph.json` and `repro.json` passes the Control API
+  redaction (credential-named members replaced, known secrets removed); sensitive parameters
+  are SecretRefs and are resolved again when the bundle runs.
+- Through the Control API: `debug.repro` ([control-api.md](control-api.md#minimal-repro-bundles)).
+
 ## Debug-tainted runs
 
 A breakpoint hit or a step changes live behaviour (timing, queue contents, drops), so the
@@ -153,6 +222,6 @@ first one in a graph run marks the run tainted:
   service's `/v1/events` stream as `event: Debug`, with a `debug` object);
 - a recording records every Debug event as a Debug entry (format 1.1,
   [recording-format.md](recording-format.md)), whatever its recording points; 1.0 readers
-  skip these entries.
+  skip these entries (packet interventions: Intervention entries, format 1.2).
 
 The mark resets with the next run of the instance.
