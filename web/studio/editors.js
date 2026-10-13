@@ -638,15 +638,18 @@
     /* drawer: validation, events and the recording timeline */
     let drawerTab = ed.mode === 'record' ? 'timeline' : 'diag';
     let timeline = null;
+    let evCnt = null;  // The 事件 tab's count, kept current while another tab is shown.
+    const graphEvents = () => S.events.filter(e => e.graph === name);
     const tlHost = h('div', { class: 'tlhost' });
     function drawDrawer(tab, recording) {
       if (tab) drawerTab = tab;
       const diag = ed.diag;
-      const evs = S.events.filter(e => e.graph === name).slice(-200).reverse();
+      const evs = graphEvents().slice(-200).reverse();
+      evCnt = h('span', { class: 'cnt' }, String(evs.length));
       const bar = h('div', { class: 'dbar', role: 'tablist' },
         h('button', { type: 'button', class: 'tab', role: 'tab', 'aria-selected': String(drawerTab === 'diag'), onclick: () => drawDrawer('diag') }, '校验 / 资源检查',
           diag ? h('span', { class: `cnt ${diag.errors ? 'crit' : ''}` }, String(diag.errors + diag.warnings)) : null),
-        h('button', { type: 'button', class: 'tab', role: 'tab', 'aria-selected': String(drawerTab === 'events'), onclick: () => drawDrawer('events') }, '事件', h('span', { class: 'cnt' }, String(evs.length))),
+        h('button', { type: 'button', class: 'tab', role: 'tab', 'aria-selected': String(drawerTab === 'events'), onclick: () => drawDrawer('events') }, '事件', evCnt),
         h('button', { type: 'button', class: 'tab', role: 'tab', 'aria-selected': String(drawerTab === 'timeline'), onclick: () => drawDrawer('timeline') }, icon('tl'), '时间线',
           S.recording && S.recording.active ? h('span', { class: 'cnt crit' }, 'REC') : null),
         ed.mode === 'debug' ? h('button', { type: 'button', class: 'tab', role: 'tab', 'aria-selected': String(drawerTab === 'payload'), onclick: () => drawDrawer('payload') }, 'Payload Viewer') : null,
@@ -675,6 +678,7 @@
       if (ed.mode === 'monitor') { drawBar(); if (!ed.sel) drawInspector(true); }
       if (ed.mode === 'debug') { if (!insp.contains(document.activeElement)) drawBar(); dbg.liveTick(); }
       if (drawerTab === 'events') drawDrawer();
+      else evCnt.textContent = String(Math.min(graphEvents().length, 200));
       if (drawerTab === 'timeline' && timeline) timeline.liveTick();
     };
     canvas.setGraph(ed.doc, S.types, { readonly: readonly() });
