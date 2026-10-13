@@ -13,6 +13,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -457,4 +458,67 @@ TEST_CASE("debug.repro writes a redacted bundle under the recording root, audite
     }
   }
   CHECK(audited);
+}
+
+TEST_CASE("debug.repro carries the Deployment and Run Config layers the caller names") {
+  fe::NodeRegistry registry;
+  const fe::BufferPool pool = fe_test::make_pool(64, 64);
+  register_types(registry, pool);
+  fe_test::ScratchDir dir;
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.recording_root = dir.path() + "/recordings";
+  auto plane = fe_test::make_control(std::move(options));
+  using fe::text::DocumentKind;
+  // The Run Config layer (threshold 2) wins over the profile's (5) and the graph's (3).
+  const std::vector<std::tuple<DocumentKind, std::string, std::string>> documents = {
+      {DocumentKind::Graph, "chain", kGraph},
+      {DocumentKind::Deployment, "lab",
+       R"({"schemaVersion": 1, "kind": "flowengine.deployment",
+           "params": {"work": {"threshold": 5}}})"},
+      {DocumentKind::RunConfig, "two",
+       R"({"schemaVersion": 1, "kind": "flowengine.runconfig",
+           "params": {"work": {"threshold": 2}}})"}};
+  for (const auto& [kind, name, json] : documents) {
+    REQUIRE(plane->put_draft(fe_test::kAdmin, kind, name, json).ok());
+    const fe::Result<std::uint64_t> published = plane->publish(fe_test::kAdmin, kind, name);
+    INFO(published.status().to_string());
+    REQUIRE(published.ok());
+  }
+  const auto call = [&](const std::string& command, const std::string& args) {
+    fe::Result<JsonValue> parsed = fe::text::parse_json(args);
+    REQUIRE(parsed.ok());
+    return fe::control::dispatch(*plane, fe_test::kAdmin, command, *parsed);
+  };
+  REQUIRE(call("recording.start", R"({"directory": "run", "level": "payload"})").ok());
+  const fe::Result<JsonValue> created =
+      call("deployments.create", R"({"graph": "chain", "profile": "lab", "runConfig": "two"})");
+  REQUIRE(created.ok());
+  const std::uint64_t id = created->find("id")->as_uint();
+  REQUIRE(
+      call("deployments.start", R"({"id": )" + std::to_string(id) + R"(, "mode": "FiniteBatch"})")
+          .ok());
+  REQUIRE(fe_test::eventually([&] {
+    const fe::Result<fe::control::DeploymentInfo> deployment =
+        plane->deployment(fe_test::kAdmin, id);
+    return deployment.ok() && deployment->progress.state == fe::RunState::Failed;
+  }));
+  REQUIRE(call("recording.stop", "{}").ok());
+
+  const fe::Result<JsonValue> bundle =
+      call("debug.repro", R"({"recording": "run", "packetId": 102, "directory": "bundle",
+                             "profile": "lab", "runConfig": "two"})");
+  INFO(bundle.status().to_string());
+  REQUIRE(bundle.ok());
+  const std::string path = dir.path() + "/recordings/bundle";
+  const JsonValue script = read_json(path + "/repro.json");
+  CHECK(script.find("deployment")->find("threshold")->as_int() == 5);
+  CHECK(script.find("runConfig")->find("threshold")->as_int() == 2);
+  const fe::control::ReproRunResult result = run_bundle(path, registry);
+  CHECK(result.status.message().find("bad value 2 after 2 packets") != std::string::npos);
+  CHECK(result.reproduced);
+  // A document that does not exist is named.
+  CHECK(call("debug.repro", R"({"recording": "run", "packetId": 102, "directory": "other",
+                               "profile": "missing"})")
+            .status()
+            .code() == StatusCode::NotFound);
 }

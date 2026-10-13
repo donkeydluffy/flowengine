@@ -191,7 +191,7 @@ prints this list from the binary.
 | `debug.replace` | debug | `deployment` or `run`, `stop`, `packet` | `{}` |
 | `debug.drop` | debug | `deployment` or `run`, `stop` | `{}` |
 | `debug.duplicate` | debug | `deployment` or `run`, `stop` | `{}` |
-| `debug.repro` | debug | `directory`, `packetId` and/or `sequence`; `recording`, `graph`, `revision`, `node`, `history`, `lookahead`, `allowPartialPackets`, `expectCode`, `expectMessage` | `{directory, node, type, packet, port, entrySequence, inputs, expected}` |
+| `debug.repro` | debug | `directory`, `packetId` and/or `sequence`; `recording`, `graph`, `revision`, `profile`, `runConfig`, `node`, `history`, `lookahead`, `allowPartialPackets`, `expectCode`, `expectMessage` | `{directory, node, type, packet, port, entrySequence, inputs, expected}` |
 | `tokens.list` | admin | — | `[{name, role}]` |
 | `tokens.create` | admin | `name`, `role` | `{name, role, token}` (the token is shown once) |
 | `tokens.revoke` | admin | `name` | `{}` |
@@ -630,14 +630,19 @@ with every string redacted as in diagnostic bundles:
 
 ```bash
 POST /v1/debug.repro {"recording": "night-run", "packetId": 4211, "directory": "repro-4211",
-                      "graph": "inspection", "revision": 0, "node": "detector",
+                      "graph": "inspection", "revision": 0, "profile": "line-3",
+                      "runConfig": "night", "node": "detector",
                       "history": 1024, "lookahead": 16, "allowPartialPackets": false,
                       "expectCode": "Internal", "expectMessage": "process failed: ..."}
 ```
 
 `recording` (default: the last recording; the active one is refused with
 `409 FailedPrecondition` until it is stopped), `graph` (default: the only graph the
-recording holds; `revision` 0 = the current published one), `node`, `sequence` (instead of
+recording holds; `revision` 0 = the current published one), `profile` and `runConfig` (the
+deployment profile and run config documents the recorded instance ran with, current
+revisions: the node's entries of their parameter layers go into the bundle's `deployment` and
+`runConfig`, as `flowengine repro create --deployment --run-config` does; without them the
+bundle has the Graph layer only), `node`, `sequence` (instead of
 or besides `packetId`), `history`, `lookahead`, `allowPartialPackets` and the expectation
 are optional (`history` ≤ 65536, `lookahead` ≤ 4096). The result names the bundle `directory`, the `node` and its `type`, the
 problem `packet` header, its `port` and `entrySequence`, the packets per input port

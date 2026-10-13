@@ -1599,9 +1599,26 @@ Result<ReproBundleInfo> ControlPlane::debug_repro(const Principal& caller,
   if (!graph.ok()) {
     return fail(graph.status());
   }
+  // The Deployment and Run Config layers, as the CLI takes them from its documents.
+  ReproRequest repro = request.repro;
+  Result<text::DeploymentDocument> profile = core_->load_profile(request.profile);
+  Result<text::RunConfigDocument> run_config = core_->load_run_config(request.run_config);
+  for (const Status* status : {&profile.status(), &run_config.status()}) {
+    if (!status->ok()) {
+      return fail(*status);
+    }
+  }
+  if (!request.profile.empty()) {
+    repro.deployment = profile->profile.params;
+    summary += "; profile " + request.profile;
+  }
+  if (!request.run_config.empty()) {
+    repro.run_config = run_config->params;
+    summary += "; run config " + request.run_config;
+  }
   const std::string directory = root.empty() ? request.directory : root + "/" + request.directory;
   Result<ReproBundleInfo> info =
-      create_repro_bundle(where->path, *graph, request.repro, directory,
+      create_repro_bundle(where->path, *graph, repro, directory,
                           [this](std::string_view text) { return redact(text); });
   if (!info.ok()) {
     return fail(info.status());

@@ -1103,6 +1103,8 @@ Result<JsonValue> debug_repro(ControlPlane& plane, const Principal& caller, Args
   request.directory = args.string("directory", true);
   request.graph = args.string("graph", false);
   request.revision = args.u64("revision", false, 0);
+  request.profile = args.string("profile", false);
+  request.run_config = args.string("runConfig", false);
   ReproRequest& repro = request.repro;
   repro.packet_id = args.u64("packetId", false, 0);
   if (args.member("sequence") != nullptr) {
