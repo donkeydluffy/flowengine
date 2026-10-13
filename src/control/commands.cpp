@@ -745,16 +745,9 @@ void revision_ref(Args& args, const JsonValue* value, const std::string& where, 
   }
 }
 
-Result<JsonValue> replay_compare(ControlPlane& plane, const Principal& caller, Args& args) {
-  CompareRequest request;
-  request.recording = args.string("recording", false);
-  revision_ref(args, args.member("base"), "base", request.base);
-  const std::vector<const JsonValue*> candidates = args.objects("candidates");
-  for (std::size_t i = 0; i < candidates.size(); ++i) {
-    RevisionRef ref;
-    revision_ref(args, candidates[i], "candidates[" + std::to_string(i) + "]", ref);
-    request.candidates.push_back(std::move(ref));
-  }
+// The "comparators" array: [{output, kind, absTolerance, ...}]; problems go to `args`.
+std::vector<ComparatorSpec> comparator_specs(Args& args) {
+  std::vector<ComparatorSpec> specs;
   const std::vector<const JsonValue*> comparators = args.objects("comparators");
   for (std::size_t i = 0; i < comparators.size(); ++i) {
     const std::string where = "comparators[" + std::to_string(i) + "]";
@@ -772,8 +765,22 @@ Result<JsonValue> replay_compare(ControlPlane& plane, const Principal& caller, A
     if (!status.ok()) {
       args.fail(status.message());
     }
-    request.comparators.push_back(std::move(spec));
+    specs.push_back(std::move(spec));
   }
+  return specs;
+}
+
+Result<JsonValue> replay_compare(ControlPlane& plane, const Principal& caller, Args& args) {
+  CompareRequest request;
+  request.recording = args.string("recording", false);
+  revision_ref(args, args.member("base"), "base", request.base);
+  const std::vector<const JsonValue*> candidates = args.objects("candidates");
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    RevisionRef ref;
+    revision_ref(args, candidates[i], "candidates[" + std::to_string(i) + "]", ref);
+    request.candidates.push_back(std::move(ref));
+  }
+  request.comparators = comparator_specs(args);
   request.pairing = args.string("pairing", false, request.pairing);
   request.time_mode = args.string("timeMode", false, request.time_mode);
   request.allow_partial_packets = args.boolean("allowPartialPackets", false);
@@ -788,6 +795,56 @@ Result<JsonValue> replay_compare(ControlPlane& plane, const Principal& caller, A
   request.max_compared_bytes = bytes == 0 ? kMaxCompareBytes : bytes;
   FE_RETURN_IF_ERROR(args.finish());
   return plane.compare_revisions(caller, request);
+}
+
+// A count member of at most `limit` (bigger values are passed on as limit + 1, so the
+// Control API refuses them).
+std::size_t bounded_count(Args& args, std::string_view key, std::size_t fallback,
+                          std::size_t limit) {
+  return static_cast<std::size_t>(std::min<std::uint64_t>(args.u64(key, false, fallback),
+                                                          std::uint64_t{limit} + 1));
+}
+
+Result<JsonValue> shadow_start(ControlPlane& plane, const Principal& caller, Args& args) {
+  ShadowRequest request;
+  request.deployment = args.u64("deployment", true);
+  revision_ref(args, args.member("graph"), "graph", request.graph);
+  const std::vector<const JsonValue*> injections = args.objects("injections");
+  for (std::size_t i = 0; i < injections.size(); ++i) {
+    Args nested(*injections[i], "injections[" + std::to_string(i) + "]");
+    ShadowInjectionSpec spec;
+    spec.from_node = nested.string("fromNode", true);
+    spec.from_port = nested.string("fromPort", true);
+    spec.node = nested.string("node", false);
+    spec.port = nested.string("port", false);
+    const Status status = nested.finish();
+    if (!status.ok()) {
+      args.fail(status.message());
+    }
+    request.injections.push_back(std::move(spec));
+  }
+  request.comparators = comparator_specs(args);
+  request.pairing = args.string("pairing", false, request.pairing);
+  request.queue_packets =
+      bounded_count(args, "queuePackets", request.queue_packets, kMaxShadowQueue);
+  request.max_pending = bounded_count(args, "maxPending", request.max_pending, kMaxShadowQueue);
+  request.max_held_bytes = args.u64("maxHeldBytes", false, request.max_held_bytes);
+  request.workers =
+      static_cast<std::uint32_t>(bounded_count(args, "workers", request.workers, kMaxShadowWorkers));
+  FE_RETURN_IF_ERROR(args.finish());
+  return plane.shadow_start(caller, request);
+}
+
+Result<JsonValue> shadow_stop(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t deployment = args.u64("deployment", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  return plane.shadow_stop(caller, deployment);
+}
+
+Result<JsonValue> shadow_status(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t deployment = args.u64("deployment", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  return plane.shadow_status(caller, deployment);
 }
 
 Result<JsonValue> recording_stop(ControlPlane& plane, const Principal& caller, Args& args) {
@@ -1074,6 +1131,13 @@ const std::vector<Command>& command_table() {
       {{"replay.compare", P::Debug,
         "replays a recording into graph revisions and compares their outputs"},
        replay_compare},
+      {{"shadow.start", P::Debug,
+        "runs a published graph revision beside a deployment, outputs compared online"},
+       shadow_start},
+      {{"shadow.stop", P::Debug, "stops the shadow run and returns its final report"},
+       shadow_stop},
+      {{"shadow.status", P::Read, "the shadow run's drops, pairs and differences"},
+       shadow_status},
       {{"diagnostics.export", P::Debug, "the redacted diagnostic bundle"}, diagnostics_export},
       {{"debug.open", P::Debug, "opens the debug session of a deployment or Run"}, debug_open},
       {{"debug.close", P::Debug, "closes it: breakpoints removed, stops resumed"}, debug_close},

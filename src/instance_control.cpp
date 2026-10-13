@@ -240,9 +240,7 @@ void InstanceCore::forward_control_locked(std::size_t n, const PacketRef& packet
   const std::int64_t now = monotonic_ns();
   for (const auto& port : nodes_[n]->output_edges) {
     for (const std::size_t e : port) {
-      if (tap_ != nullptr && edge_tap_[e] != kNoTap) {
-        tap_->on_packet(edge_tap_[e], packet);
-      }
+      tap_locked(e, packet);
       Result<PushOutcome> outcome = edges_[e]->push(packet, now);
       if (!outcome.ok()) {
         fail_locked(Status(outcome.status().code(),

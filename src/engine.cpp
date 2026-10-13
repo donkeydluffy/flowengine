@@ -336,6 +336,10 @@ std::shared_ptr<EventBus> EngineAccess::events(const Engine& engine) {
   return engine.core_->environment().events;
 }
 
+std::shared_ptr<InstanceCore> EngineAccess::instance(const GraphInstance& instance) {
+  return instance.core_;
+}
+
 Result<BufferPool> restore_pool(std::string name, const RuntimeHooks& hooks) {
   BufferPoolOptions options;
   options.name = std::move(name);

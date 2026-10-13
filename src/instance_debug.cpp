@@ -322,9 +322,7 @@ Result<PacketRef> InstanceCore::debug_inject_locked(std::size_t e, Packet& packe
   }
   PacketRef shared = std::make_shared<const Packet>(std::move(packet));
   FE_RETURN_IF_ERROR(edges_[e]->debug_insert(edges_[e]->size(), shared, now));
-  if (tap_ != nullptr && edge_tap_[e] != kNoTap) {
-    tap_->on_packet(edge_tap_[e], shared);
-  }
+  tap_locked(e, shared);
   return shared;
 }
 
@@ -357,9 +355,7 @@ Result<PacketRef> InstanceCore::debug_edit_locked(Intervention kind, std::size_t
     shared = std::make_shared<const Packet>(*held);  // header copy, payloads shared
     FE_RETURN_IF_ERROR(queue.debug_insert(position + 1, shared, now));
   }
-  if (tap_ != nullptr && edge_tap_[e] != kNoTap) {
-    tap_->on_packet(edge_tap_[e], shared);
-  }
+  tap_locked(e, shared);
   return shared;
 }
 

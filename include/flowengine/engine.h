@@ -726,6 +726,7 @@ class GraphInstance {
 
  private:
   friend class Engine;
+  friend struct detail::EngineAccess;
   explicit GraphInstance(std::shared_ptr<detail::InstanceCore> core) noexcept;
 
   std::shared_ptr<detail::InstanceCore> core_;

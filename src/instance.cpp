@@ -230,6 +230,31 @@ void InstanceCore::wire_edges(const GraphData& data) {
   }
 }
 
+TapPoint InstanceCore::tap_point(std::size_t e) const {
+  const NodeRuntime& from = *nodes_[edge_producer_[e]];
+  const NodeRuntime& to = *nodes_[edge_consumer_[e]];
+  TapPoint point;
+  point.graph = &graph_;
+  if (services_ != nullptr) {
+    point.plan_run_id = services_->run_id();
+    point.phase = services_->phase();
+  }
+  point.edge = edges_[e]->id();
+  point.from_node = from.id;
+  point.to_node = to.id;
+  point.to_port = to.descriptor.inputs[edge_consumer_port_[e]].id;
+  for (std::size_t port = 0; port < from.output_edges.size(); ++port) {
+    const std::vector<std::size_t>& port_edges = from.output_edges[port];
+    for (std::size_t i = 0; i < port_edges.size(); ++i) {
+      if (port_edges[i] == e) {
+        point.from_port = from.descriptor.outputs[port].id;
+        point.from_port_edge = i;
+      }
+    }
+  }
+  return point;
+}
+
 void InstanceCore::setup_taps() {
   PacketTap* tap = environment_.hooks.packet_tap;
   if (tap == nullptr) {
@@ -238,31 +263,37 @@ void InstanceCore::setup_taps() {
   edge_tap_.assign(edges_.size(), kNoTap);
   bool wanted = false;
   for (std::size_t e = 0; e < edges_.size(); ++e) {
-    const NodeRuntime& from = *nodes_[edge_producer_[e]];
-    const NodeRuntime& to = *nodes_[edge_consumer_[e]];
-    TapPoint point;
-    point.graph = &graph_;
-    if (services_ != nullptr) {
-      point.plan_run_id = services_->run_id();
-      point.phase = services_->phase();
-    }
-    point.edge = edges_[e]->id();
-    point.from_node = from.id;
-    point.to_node = to.id;
-    point.to_port = to.descriptor.inputs[edge_consumer_port_[e]].id;
-    for (std::size_t port = 0; port < from.output_edges.size(); ++port) {
-      const std::vector<std::size_t>& port_edges = from.output_edges[port];
-      for (std::size_t i = 0; i < port_edges.size(); ++i) {
-        if (port_edges[i] == e) {
-          point.from_port = from.descriptor.outputs[port].id;
-          point.from_port_edge = i;
-        }
-      }
-    }
-    edge_tap_[e] = tap->wants(point);
+    edge_tap_[e] = tap->wants(tap_point(e));
     wanted = wanted || edge_tap_[e] != kNoTap;
   }
   tap_ = wanted ? tap : nullptr;
+}
+
+Status InstanceCore::attach_tap(std::shared_ptr<PacketTap> tap) {
+  const std::scoped_lock lock(mutex_);
+  if (runtime_tap_ != nullptr) {
+    return failed_precondition_error("graph '" + graph_.name() +
+                                     "': another tap is attached to this instance");
+  }
+  std::vector<TapToken> tokens(edges_.size(), kNoTap);
+  bool wanted = false;
+  for (std::size_t e = 0; e < edges_.size(); ++e) {
+    tokens[e] = tap->wants(tap_point(e));
+    wanted = wanted || tokens[e] != kNoTap;
+  }
+  if (wanted) {
+    runtime_edge_tap_ = std::move(tokens);
+    runtime_tap_ = std::move(tap);
+  }
+  return {};
+}
+
+void InstanceCore::detach_tap(const PacketTap* tap) noexcept {
+  std::shared_ptr<PacketTap> detached;  // released without the lock
+  const std::scoped_lock lock(mutex_);
+  if (runtime_tap_ != nullptr && runtime_tap_.get() == tap) {
+    detached = std::move(runtime_tap_);
+  }
 }
 
 Status InstanceCore::reserve_matcher_budget() {
@@ -1131,9 +1162,7 @@ Status InstanceCore::emit_checked_locked(ActivationState& state, std::size_t por
 Status InstanceCore::emit_locked(std::size_t node, std::size_t port, const PacketRef& packet,
                                  std::int64_t now) {
   for (const std::size_t e : nodes_[node]->output_edges[port]) {
-    if (tap_ != nullptr && edge_tap_[e] != kNoTap) {
-      tap_->on_packet(edge_tap_[e], packet);
-    }
+    tap_locked(e, packet);
     Result<PushOutcome> outcome = edges_[e]->push(packet, now);
     if (!outcome.ok()) {
       return outcome.status();

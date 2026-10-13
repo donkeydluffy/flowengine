@@ -19,7 +19,9 @@
 //                instance is created, so instances created before it are not recorded),
 //                with a policy of recording points, filters, trigger windows and limits;
 //                recordings are listed and their timelines read page by page.
-//   Events       subscriptions to the engine's event stream (flowengine/event.h), and the
+//   Shadows      a published graph revision run beside a deployment (with fe_recording),
+//                fed the deployment's packets and its outputs compared online.
+//   Events      subscriptions to the engine's event stream (flowengine/event.h), and the
 //                last event sequence for resynchronization after a reconnect.
 //   Diagnostics  a bundle of version, configuration, topology, metrics, logs and system
 //                information with every known secret redacted.
@@ -30,9 +32,9 @@
 //   operate    read, operate                 (run control, Operations, Run Plan runs)
 //   configure  read, operate, configure      (+ runtime config transactions)
 //   publish    read, operate, configure, publish (+ drafts, publish, rollback, deploy)
-//   debug      read, debug                   (recording, version comparison, diagnostic
-//                                            bundle export, debug sessions, packet
-//                                            intervention, repro bundles)
+//   debug      read, debug                   (recording, version comparison, shadow runs,
+//                                            diagnostic bundle export, debug sessions,
+//                                            packet intervention, repro bundles)
 //   admin      every permission              (+ tokens, audit log)
 // A call the role does not allow fails with PermissionDenied before its arguments are
 // looked at. Tokens authenticate remote callers (authenticate()); in-process callers such
@@ -42,8 +44,8 @@
 // every tag).
 //
 // Audit (FR-SEC-007). Publish, rollback, run start and stop, config transactions,
-// Operations, debugging (recording, version comparison, every debug session call except
-// debug.status), data export (diagnostic and repro bundles) and
+// Operations, debugging (recording, version comparison, shadow run start and stop, every
+// debug session call except debug.status), data export (diagnostic and repro bundles) and
 // permission changes (tokens) are recorded with the caller, its role, the target, the outcome and a
 // detail, whether they succeed or fail; calls refused for lack of permission and failed
 // authentications are recorded as Access. Records are appended to
@@ -136,8 +138,9 @@ enum class AuditClass : std::uint8_t {
   RunStop = 3,
   Config = 4,
   Operation = 5,
-  // Recording started or stopped, versions compared, debug session calls (breakpoints,
-  // steps, inspection, packet intervention; refusals in safe mode included).
+  // Recording started or stopped, versions compared, shadow runs started or stopped, debug
+  // session calls (breakpoints, steps, inspection, packet intervention; refusals in safe
+  // mode included).
   Debug = 6,
   // Data left the engine (diagnostic bundles, repro bundles).
   Export = 7,
@@ -377,6 +380,45 @@ inline constexpr std::size_t kMaxCompareComparators = 64;
 // of a reported detail.
 inline constexpr std::size_t kMaxCompareOutputs = 256;
 inline constexpr std::size_t kMaxCompareDetail = 512;
+
+// ---- Shadow runs (flowengine/recording/shadow.h; docs/control-api.md "Shadow runs") ----
+
+// Where the packets of one production output port enter the shadow graph
+// (recording::ShadowInjection).
+struct ShadowInjectionSpec {
+  std::string from_node;
+  std::string from_port;
+  // Empty: the consumers of the same port in the shadow graph.
+  std::string node;
+  std::string port;
+};
+
+// Bounds of a shadow run started through the Control API.
+inline constexpr std::size_t kMaxShadows = 4;
+inline constexpr std::size_t kMaxShadowInjections = 64;
+inline constexpr std::size_t kMaxShadowQueue = 4096;
+inline constexpr std::uint64_t kMaxShadowHeldBytes = std::uint64_t{1} << 30U;
+inline constexpr std::uint32_t kMaxShadowWorkers = 16;
+
+// A shadow run of a published graph revision beside a deployment.
+struct ShadowRequest {
+  std::uint64_t deployment = 0;
+  // A published revision of a repository graph (0 = current).
+  RevisionRef graph;
+  // At most kMaxShadowInjections; empty = the deployment graph's sources.
+  std::vector<ShadowInjectionSpec> injections;
+  // At most kMaxCompareComparators; outputs without a spec are compared exactly.
+  std::vector<ComparatorSpec> comparators;
+  // "frame" (by stream key and frame) or "order".
+  std::string pairing = "frame";
+  // recording::ShadowOptions bounds: queue_packets and max_pending 1..kMaxShadowQueue,
+  // max_held_bytes 1..kMaxShadowHeldBytes.
+  std::size_t queue_packets = 16;
+  std::size_t max_pending = 64;
+  std::uint64_t max_held_bytes = std::uint64_t{256} << 20U;
+  // Workers of the shadow's own engine, 1..kMaxShadowWorkers.
+  std::uint32_t workers = 1;
+};
 
 // ---- Debugging (flowengine/debug.h; docs/control-api.md "Debugging") ----
 
@@ -653,6 +695,27 @@ class ControlPlane {
   // NotFound for unknown graphs or recordings, DeadlineExceeded, Unimplemented without
   // fe_recording.
   Result<text::JsonValue> compare_revisions(const Principal& caller, const CompareRequest& request);
+
+  // ---- Shadow runs (docs/control-api.md "Shadow runs") ----
+  //
+  // At most one per deployment and kMaxShadows at once; each runs on an engine of its own
+  // (ControlOptions::engine without its execution domains, `workers` workers, its own state
+  // store and artifact directory), with side-effect nodes stubbed. Undeploying a deployment
+  // ends its shadow.
+
+  // Starts a shadow run of a published graph revision fed by deployment `deployment` (debug;
+  // audited as Debug) and returns its report (shadow_status()). NotFound for an unknown
+  // deployment, graph or port; InvalidArgument for bad requests or an output a comparator
+  // refuses; FailedPrecondition when the deployment already has one, ResourceExhausted
+  // beyond kMaxShadows; Unimplemented without fe_recording.
+  Result<text::JsonValue> shadow_start(const Principal& caller, const ShadowRequest& request);
+  // Stops the deployment's shadow run and returns its final report (debug; audited as
+  // Debug); FailedPrecondition when none is active.
+  Result<text::JsonValue> shadow_stop(const Principal& caller, std::uint64_t deployment);
+  // The report of the deployment's active or last shadow run (read): {deployment, active,
+  // graph, revision, state, counters, outputs, recentDifferences, ...}; NotFound when it never
+  // had one.
+  Result<text::JsonValue> shadow_status(const Principal& caller, std::uint64_t deployment);
 
   // ---- Debugging (debug, audited as Debug; status: read) ----
   //

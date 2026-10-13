@@ -43,10 +43,11 @@ std::string port_name(std::string_view node, std::string_view port) {
 // emits nothing, refuses its operations.
 class SideEffectStub final : public Node {
  public:
-  SideEffectStub(SideEffect effect, bool source) noexcept : effect_(effect), source_(source) {}
+  SideEffectStub(SideEffect effect, bool source, std::string_view label)
+      : effect_(effect), source_(source), label_(label) {}
 
   Status start(LifecycleContext& ctx) override {
-    ctx.log(LogLevel::Info, "replay: side effects (" + std::string(side_effect_name(effect_)) +
+    ctx.log(LogLevel::Info, label_ + ": side effects (" + std::string(side_effect_name(effect_)) +
                                 ") disabled: inputs are consumed, nothing is emitted");
     return {};
   }
@@ -57,15 +58,16 @@ class SideEffectStub final : public Node {
     return {};
   }
   Status invoke(OperationContext& ctx) override {
-    return {StatusCode::PermissionDenied, "replay: operation '" + std::string(ctx.operation()) +
+    return {StatusCode::PermissionDenied, label_ + ": operation '" + std::string(ctx.operation()) +
                                               "' is disabled: the node declares side effects (" +
-                                              std::string(side_effect_name(effect_)) +
-                                              "); replay with side effects allowed to run it"};
+                                              std::string(side_effect_name(effect_)) + "); " +
+                                              label_ + " with side effects allowed to run it"};
   }
 
  private:
   SideEffect effect_;
   bool source_;
+  std::string label_;
 };
 
 // The data type and schema of the port a channel's packets were emitted on.
@@ -118,8 +120,10 @@ std::string type_text(std::string_view data_type, std::uint32_t schema_id,
 
 // The edge rules of flowengine/graph.h, plus host memory: replayed payloads are restored
 // into the reader's host pool.
-Status check_compatible(const RecordedChannel& channel, const RecordedType& type,
-                        const InputPortRef& target, const PortDescriptor& port) {
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): label first, then the channel.
+Status check_compatible(std::string_view label, const RecordedChannel& channel,
+                        const RecordedType& type, const InputPortRef& target,
+                        const PortDescriptor& port) {
   const bool types = type.data_type == kAnyDataType || port.data_type == kAnyDataType ||
                      type.data_type == port.data_type;
   const bool schemas =
@@ -128,14 +132,15 @@ Status check_compatible(const RecordedChannel& channel, const RecordedType& type
                                             type.schema_version == port.schema_version));
   if (!types || !schemas) {
     return invalid_argument_error(
-        "replay: channel " + std::to_string(channel.id) + " (" +
+        std::string(label) + ": channel " + std::to_string(channel.id) + " (" +
         port_name(channel.from_node, channel.from_port) + ", " +
         type_text(type.data_type, type.schema_id, type.schema_version) +
         ") is not compatible with input port '" + port_name(target.node, target.port) + "' (" +
         type_text(port.data_type, port.schema_id, port.schema_version) + ")");
   }
   if (port.memory_domain != MemoryDomain::HostHeap) {
-    return invalid_argument_error("replay: input port '" + port_name(target.node, target.port) +
+    return invalid_argument_error(std::string(label) + ": input port '" +
+                                  port_name(target.node, target.port) +
                                   "' takes another memory domain than host memory, where "
                                   "replayed payloads are restored");
   }
@@ -259,8 +264,14 @@ EdgeOptions target_options(const GraphRevision& graph, const InputPortRef& targe
 
 class Deriver {
  public:
-  Deriver(const RecordingInfo& recording, const GraphRevision& graph, const ReplayOptions& options)
-      : recording_(&recording), graph_(&graph), options_(&options), topology_(graph) {}
+  Deriver(const RecordingInfo& recording, const GraphRevision& graph, const ReplayOptions& options,
+          const DeriveSettings& settings)
+      : recording_(&recording),
+        graph_(&graph),
+        options_(&options),
+        settings_(&settings),
+        label_(settings.label),
+        topology_(graph) {}
 
   Result<ReplayInfo> derive(const NodeFactory& source) {
     std::vector<ReplayInjection> injections = options_->injections;
@@ -318,7 +329,7 @@ class Deriver {
       }
     }
     if (injections.empty()) {
-      return not_found_error("replay: the recording has no channel from a source of graph '" +
+      return not_found_error(label_ + ": the recording has no channel from a source of graph '" +
                              graph_->name() + "'; name the channels to inject");
     }
     std::sort(injections.begin(), injections.end(),
@@ -342,10 +353,10 @@ class Deriver {
   Status resolve(const ReplayInjection& injection) {
     const RecordedChannel* channel = recording_->channel(injection.channel);
     if (channel == nullptr) {
-      return not_found_error("replay: the recording has no channel " +
+      return not_found_error(label_ + ": the recording has no channel " +
                              std::to_string(injection.channel));
     }
-    const std::string where = "replay: channel " + std::to_string(channel->id) + " (" +
+    const std::string where = label_ + ": channel " + std::to_string(channel->id) + " (" +
                               port_name(channel->from_node, channel->from_port) + ")";
     if (channel->level < RecordLevel::FullPayload && !options_->allow_partial_packets) {
       return invalid_argument_error(where + " was recorded at level " +
@@ -359,7 +370,7 @@ class Deriver {
     for (const InputPortRef& target : planned.info.targets) {
       const GraphNode* node = graph_->find_node(target.node);
       FE_RETURN_IF_ERROR(
-          check_compatible(*channel, type, target,
+          check_compatible(label_, *channel, type, target,
                            node->descriptor.inputs[node->descriptor.input_index(target.port)]));
     }
     planned.info.data_type = type.data_type;
@@ -456,7 +467,7 @@ class Deriver {
         }
       }
       if (planned.info.targets.empty() && planned.info.outputs.empty()) {
-        return invalid_argument_error("replay: channel " + std::to_string(planned.info.channel) +
+        return invalid_argument_error(label_ + ": channel " + std::to_string(planned.info.channel) +
                                       " has no target left: its target nodes only feed other "
                                       "injection points");
       }
@@ -467,8 +478,8 @@ class Deriver {
   // The replay source's descriptor: one output port per injection.
   NodeDescriptor source_descriptor() {
     NodeDescriptor descriptor;
-    descriptor.type_id = std::string(kReplaySourceType);
-    descriptor.display_name = "Replay";
+    descriptor.type_id = std::string(settings_->source_type);
+    descriptor.display_name = std::string(settings_->display_name);
     descriptor.version = {1, 0, 0};
     descriptor.implementation_version = "fe_recording";
     // The controller emits through the deferred activation (one packet per activation).
@@ -504,9 +515,9 @@ class Deriver {
   }
 
   std::string source_id() const {
-    std::string id(kReplaySourceId);
+    std::string id(settings_->source_id);
     for (std::size_t n = 2; graph_->find_node(id) != nullptr; ++n) {
-      id = std::string(kReplaySourceId) + "-" + std::to_string(n);
+      id = std::string(settings_->source_id) + "-" + std::to_string(n);
     }
     return id;
   }
@@ -517,13 +528,13 @@ class Deriver {
     NodeRegistry registry;
     FE_RETURN_IF_ERROR(registry.register_node(source_descriptor(), source));
     GraphBuilder builder(graph_->name(), registry);
-    builder.add_node(info.source_node, std::string(kReplaySourceType));
+    builder.add_node(info.source_node, std::string(settings_->source_type), source_options());
     FE_RETURN_IF_ERROR(add_nodes(registry, builder, info));
     add_connections(builder, info);
     builder.set_matcher_budget(graph_->matcher_budget());
     Result<GraphRevision> built = builder.build();
     if (!built.ok()) {
-      return Status{built.status().code(), "replay: " + built.status().message()};
+      return Status{built.status().code(), label_ + ": " + built.status().message()};
     }
     return ReplayInfo{std::move(built).value(),      std::move(info.source_node),
                       std::move(info.injections),    std::move(info.removed_nodes),
@@ -552,20 +563,24 @@ class Deriver {
       if (stub) {
         info.stubbed_nodes.push_back(node.id);
       }
-      builder.add_node(node.id, node.type_id, node.options);
+      NodeOptions options = node.options;
+      if (settings_->domain != nullptr) {
+        options.domain = *settings_->domain;
+      }
+      builder.add_node(node.id, node.type_id, options);
       if (registry.contains(node.type_id)) {
         continue;
       }
       NodeFactory factory = data.factories[n];
       if (stub) {
         const bool is_source = node.descriptor.inputs.empty();
-        factory = [effect, is_source] {
-          return std::unique_ptr<Node>(new SideEffectStub(effect, is_source));
+        factory = [effect, is_source, label = label_] {
+          return std::unique_ptr<Node>(new SideEffectStub(effect, is_source, label));
         };
       }
       const Status registered = registry.register_node(node.descriptor, std::move(factory));
       if (!registered.ok()) {
-        return {registered.code(), "replay: node '" + node.id + "': " + registered.message()};
+        return {registered.code(), label_ + ": node '" + node.id + "': " + registered.message()};
       }
     }
     return {};
@@ -605,9 +620,20 @@ class Deriver {
     }
   }
 
+  // The source node's options: on the settings' domain, if any.
+  NodeOptions source_options() const {
+    NodeOptions options;
+    if (settings_->domain != nullptr) {
+      options.domain = *settings_->domain;
+    }
+    return options;
+  }
+
   const RecordingInfo* recording_;
   const GraphRevision* graph_;
   const ReplayOptions* options_;
+  const DeriveSettings* settings_;
+  std::string label_;
   Topology topology_;
   std::vector<Planned> planned_;
 };
@@ -615,8 +641,9 @@ class Deriver {
 }  // namespace
 
 Result<ReplayInfo> derive_replay_graph(const RecordingInfo& recording, const GraphRevision& graph,
-                                       const ReplayOptions& options, const NodeFactory& source) {
-  return Deriver(recording, graph, options).derive(source);
+                                       const ReplayOptions& options, const NodeFactory& source,
+                                       const DeriveSettings& settings) {
+  return Deriver(recording, graph, options, settings).derive(source);
 }
 
 }  // namespace fe::recording::detail

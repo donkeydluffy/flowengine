@@ -432,6 +432,13 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
                                     const PacketRef& held, Intervention kind, std::string_view edge,
                                     Packet* packet);
 
+  // A tap attached at run time (the shadow run of fe_recording; internal/engine_access.h),
+  // beside the engine's: wants() is asked for every edge now, under the instance lock, and
+  // the packets of the edges it wants are handed to it as to the engine's tap. One at a time
+  // (FailedPrecondition otherwise). Once detach_tap() returns it is no longer called.
+  Status attach_tap(std::shared_ptr<PacketTap> tap);
+  void detach_tap(const PacketTap* tap) noexcept;
+
   const GraphRevision& revision() const noexcept { return graph_; }
   std::vector<EdgeMetrics> edge_metrics() const;
   std::vector<InputGroupMetrics> input_group_metrics() const;
@@ -585,6 +592,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   void wire_edges(const GraphData& data);
   // Asks the engine's packet tap (if any) which edges it observes.
   void setup_taps();
+  // Edge `e` as offered to PacketTap::wants().
+  TapPoint tap_point(std::size_t e) const;
   // Source flags, Input Groups and domains of every node, once edges are wired.
   Status finish_nodes(const GraphData& data);
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): private, called with named indices.
@@ -757,6 +766,15 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // A packet the activation emitted on `port` (after it was pushed).
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): state, port, packet.
   void debug_emitted_locked(ActivationState& state, std::size_t port, const PacketRef& packet);
+  // Hands `packet`, pushed into edge `e`, to the taps that want the edge.
+  void tap_locked(std::size_t e, const PacketRef& packet) noexcept {
+    if (tap_ != nullptr && edge_tap_[e] != kNoTap) {
+      tap_->on_packet(edge_tap_[e], packet);
+    }
+    if (runtime_tap_ != nullptr && runtime_edge_tap_[e] != kNoTap) {
+      runtime_tap_->on_packet(runtime_edge_tap_[e], packet);
+    }
+  }
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): state, port, packet.
   void debug_emit_hook_locked(ActivationState& state, std::size_t port, const PacketRef& packet) {
     if (debug_ != nullptr) {
@@ -808,6 +826,10 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // when the tap wants no edge of this instance.
   PacketTap* tap_ = nullptr;
   std::vector<TapToken> edge_tap_;
+  // The tap attached at run time and its token per edge (instance lock; null = none: one
+  // test of it per pushed edge).
+  std::shared_ptr<PacketTap> runtime_tap_;
+  std::vector<TapToken> runtime_edge_tap_;
   // The attached debug session (null = none: the hooks cost one test of it), the nodes it
   // holds and whether the current graph run was tainted (instance lock).
   std::shared_ptr<DebugCore> debug_;
