@@ -203,12 +203,38 @@ Latency, overhead and jitter are reported, never gated: they depend on the machi
 `restrict`, `verdict`), `verdict`, `failures`. Latencies are in microseconds; histogram
 percentiles are at most 12.5% above the true value (`flowengine/metrics.h`).
 
+## flowengine-ipc-bench
+
+Large frames from one engine source to N process plugin nodes, over the copy path of process
+plugins (B8, FR-IPC-002) and, in builds with `FE_WITH_SHM_IPC`, through shared memory (C13,
+FR-IPC-004): the "大帧一对多" benchmark of the PRD §24.3 admission
+([shm-ipc-admission.md](shm-ipc-admission.md)). Built with the tools when process plugins are
+(`fe_ipc_bench`); it loads the example plugin (`example.checksum`, which reads every payload
+byte and forwards a packet sharing the payload) into one `flowengine-plugin-host`.
+
+Per payload size (`--payload-kib`, default `1024,4096,16384`), consumer count (`--consumers`,
+default `1,2,4`) and mode (`--modes`, default `copy,shm`): an unpaced source emits `--frames`
+(200) frames from a pool of `--pool-frames` (8) blocks, HostHeap for `copy`, SharedMemory for
+`shm`; each frame fans out to N checksum nodes, whose outputs go to one sink in the engine.
+Each configuration runs `--rounds` (3) times; the median round is printed and written to
+`--report`: source frames per second, delivered GiB/s (N × frames × size ÷ time from the first
+frame emitted to the last packet the sink took), payload copies per source frame
+(`CopyReason::Ipc`: 2N for `copy`, about 0 for `shm`; the first frame of a run is copied while
+the host attaches the pool's segment) and source-to-sink latency P50/P99 in ms. `shm` is
+skipped in builds without `FE_WITH_SHM_IPC`. Exit code 1 when a run fails, 2 for usage errors.
+
+```bash
+cmake -S . -B build-rel -G Ninja -DCMAKE_BUILD_TYPE=Release -DFE_WITH_SHM_IPC=ON
+cmake --build build-rel --target fe_ipc_bench fe_example_plugin fe_plugin_host
+./build-rel/tools/perf/flowengine-ipc-bench --label "<machine>" --report ipc-bench.json
+```
+
 ## CI
 
 | Where | What |
 |---|---|
 | `ci.yml` → every ctest run | `perf_growth_test` (growth detection on synthetic series, the sampler on the runner's platform, the report writer); `perf_soak_smoke` (15 s, loose RSS bounds) and `perf_bench_smoke` (2 × 512 KiB × 30 FPS, 2 s), labelled `perf`: exclude them with `ctest -LE perf` |
-| `ci.yml` → `perf-smoke` | Release build on ubuntu-latest: a 3-minute soak with the default criteria and the example plugin, a 4 × 1 MiB bench; reports uploaded as artifacts |
+| `ci.yml` → `perf-smoke` | Release build on ubuntu-latest: a 3-minute soak with the default criteria and the example plugin, a 4 × 1 MiB bench, a 1 MiB × {1, 2} IPC bench (copy baseline: the job builds without `FE_WITH_SHM_IPC`); reports uploaded as artifacts |
 | `soak.yml` → `soak-30min` | nightly and on demand (`mode: smoke-30min`): a 30-minute soak on ubuntu-latest |
 | `soak.yml` → `reference` | on demand only (`mode: reference`): the full bench and the 72-hour soak on a self-hosted runner |
 

@@ -47,9 +47,11 @@ struct Counters {
   std::atomic<std::uint64_t> returned{0};
   std::atomic<std::uint64_t> released{0};
   std::atomic<std::uint64_t> reclaimed{0};
+  std::atomic<std::uint64_t> withdrawn{0};
   std::atomic<std::uint64_t> attached{0};
   std::atomic<std::uint64_t> refused{0};
   std::atomic<std::uint64_t> borrowed{0};
+  std::atomic<std::uint64_t> detached{0};
 };
 
 Counters& counters() noexcept {
@@ -92,6 +94,7 @@ class OwnerLink final : public SharedPayloads {
     if (closed_) {
       return;
     }
+    retire(before);
     bool any = false;
     places.assign(message.payloads.size(), PayloadLocation{});
     for (std::size_t i = 0; i < message.payloads.size(); ++i) {
@@ -147,10 +150,15 @@ class OwnerLink final : public SharedPayloads {
       }
       const std::scoped_lock lock(mutex_);
       const auto it = segments_.find(segment);
-      if (it == segments_.end() || it->second != Attach::Pending) {
+      if (it == segments_.end() ||
+          (it->second != Attach::Pending && it->second != Attach::Withdrawn)) {
         return violation("ShmAttached for a segment not offered");
       }
-      it->second = ok ? Attach::Ready : Attach::Refused;
+      if (it->second == Attach::Withdrawn) {
+        segments_.erase(it);  // Its ShmDetach is on the way to the host already.
+      } else {
+        it->second = ok ? Attach::Ready : Attach::Refused;
+      }
       return {};
     }
     if (message.type == MessageType::ShmRelease) {
@@ -173,7 +181,8 @@ class OwnerLink final : public SharedPayloads {
   }
 
  private:
-  enum class Attach : std::uint8_t { Pending, Ready, Refused };
+  // Offered and not answered yet, attached, refused, or withdrawn before the answer came.
+  enum class Attach : std::uint8_t { Pending, Ready, Refused, Withdrawn };
 
   struct Pin {
     BufferHandle buffer;
@@ -199,6 +208,41 @@ class OwnerLink final : public SharedPayloads {
     offer.head.put(info.size);
     before.push_back(std::move(offer));
     return false;
+  }
+
+  // With mutex_ held: tells the host (in `before`) to unmap the segments it attached whose pool
+  // has ended since the last check, so a long-lived host does not keep their memory.
+  void retire(std::vector<Outgoing>& before) {
+    const std::uint64_t retired = detail::retired_segments();
+    if (retired == retired_seen_) {
+      return;
+    }
+    retired_seen_ = retired;
+    for (auto it = segments_.begin(); it != segments_.end();) {
+      detail::SharedSegmentInfo info;
+      if (detail::shared_segment(it->first, info)) {
+        ++it;
+        continue;
+      }
+      if (it->second == Attach::Withdrawn) {
+        ++it;
+        continue;
+      }
+      if (it->second == Attach::Ready || it->second == Attach::Pending) {
+        Outgoing detach;
+        detach.type = MessageType::ShmDetach;
+        detach.head.put(it->first);
+        before.push_back(std::move(detach));
+        counters().withdrawn.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (it->second == Attach::Pending) {
+        // The host's ShmAttached is still to come: it is accepted, then forgotten.
+        it->second = Attach::Withdrawn;
+        ++it;
+      } else {
+        it = segments_.erase(it);
+      }
+    }
   }
 
   Status release(ByteReader& in) {
@@ -232,6 +276,8 @@ class OwnerLink final : public SharedPayloads {
 
   std::mutex mutex_;
   bool closed_ = false;
+  // detail::retired_segments() at the last retire().
+  std::uint64_t retired_seen_ = 0;
   std::map<std::uint32_t, Attach> segments_;
   std::map<std::pair<std::uint32_t, std::uint64_t>, Pin> pins_;
 };
@@ -261,12 +307,28 @@ class Borrowed final : public detail::ExternalOwner {
   void released(std::uint64_t key) noexcept override {
     {
       const std::scoped_lock lock(mutex_);
+      unuse(static_cast<std::uint32_t>(key >> kKeyShift));
       if (!stopped_) {
         queue_.push_back(key);
       }
     }
     wake_.notify_one();
     drop();
+  }
+
+  // ShmDetach: the engine's pool of segment `id` ended. Unmapped now, or when the last
+  // buffer wrapped from it goes (none should be left: the pool outlived every lease).
+  void detach(std::uint32_t id) {
+    const std::scoped_lock lock(mutex_);
+    const auto it = mappings_.find(id);
+    if (it == mappings_.end()) {
+      return;  // Refused when it was offered: never mapped.
+    }
+    if (it->second.live == 0) {
+      mappings_.erase(it);
+    } else {
+      it->second.retired = true;
+    }
   }
 
   // Sends the queued references on `channel` until stop().
@@ -325,7 +387,7 @@ class Borrowed final : public detail::ExternalOwner {
       return false;
     }
     const std::scoped_lock lock(mutex_);
-    mappings_.emplace(id, std::move(mapped).value());
+    mappings_.emplace(id, Mapped{std::move(mapped).value()});
     if (owner_name_.empty()) {
       owner_name_ = name;
     }
@@ -339,17 +401,22 @@ class Borrowed final : public detail::ExternalOwner {
     {
       const std::scoped_lock lock(mutex_);
       const auto it = mappings_.find(place.segment);
-      const std::uint64_t size = it != mappings_.end() ? it->second.size() : 0;
+      const std::uint64_t size = it != mappings_.end() ? it->second.mapping.size() : 0;
       if (it == mappings_.end() || !keyable(place.segment, place.block) ||
           place.block > place.offset || place.offset > size || length > size - place.offset) {
         return violation("a shared payload outside of an attached segment");
       }
-      data = it->second.data() + place.offset;
+      data = it->second.mapping.data() + place.offset;
+      ++it->second.live;
     }
     retain();
     Result<BufferHandle> wrapped = detail::adopt_external(
         pool, data, static_cast<std::size_t>(length), *this, key_of(place.segment, place.block));
     if (!wrapped.ok()) {
+      {
+        const std::scoped_lock lock(mutex_);
+        unuse(place.segment);
+      }
       drop();
       return wrapped.status();
     }
@@ -371,10 +438,10 @@ class Borrowed final : public detail::ExternalOwner {
     if (it == mappings_.end()) {
       return false;
     }
-    const std::uintptr_t base = address(it->second.data());
+    const std::uintptr_t base = address(it->second.mapping.data());
     const std::uintptr_t first = address(view.data());
-    if (first < base || first - base > it->second.size() ||
-        view.length() > it->second.size() - (first - base)) {
+    const std::size_t size = it->second.mapping.size();
+    if (first < base || first - base > size || view.length() > size - (first - base)) {
       return false;
     }
     place = {PayloadPlace::ReceiverSegment, segment, key & kMaxKeyBlock, first - base};
@@ -387,12 +454,28 @@ class Borrowed final : public detail::ExternalOwner {
   }
 
  private:
+  // An attached segment: its mapping, the wrapped buffers alive in it, and whether the
+  // engine's pool ended (ShmDetach).
+  struct Mapped {
+    platform::SharedMapping mapping;
+    std::uint64_t live = 0;
+    bool retired = false;
+  };
+
+  // With mutex_ held: a buffer wrapped from segment `id` went away.
+  void unuse(std::uint32_t id) noexcept {
+    const auto it = mappings_.find(id);
+    if (it != mappings_.end() && --it->second.live == 0 && it->second.retired) {
+      mappings_.erase(it);
+    }
+  }
+
   std::atomic<std::uint64_t> refs_{1};
   std::mutex mutex_;
   std::condition_variable wake_;
   bool stopped_ = false;
   std::vector<std::uint64_t> queue_;
-  std::map<std::uint32_t, platform::SharedMapping> mappings_;
+  std::map<std::uint32_t, Mapped> mappings_;
   // A segment name of the engine (the owner whose segments are reaped when it dies).
   std::string owner_name_;
 };
@@ -436,10 +519,19 @@ class BorrowerLink final : public SharedPayloads {
   }
 
   Status control(Channel& channel, const Incoming& message) override {
+    ByteReader in = message.reader();
+    if (message.type == MessageType::ShmDetach) {
+      std::uint32_t segment = 0;
+      if (!in.get(segment) || !in.at_end()) {
+        return violation("malformed ShmDetach");
+      }
+      borrowed_->detach(segment);
+      counters().detached.fetch_add(1, std::memory_order_relaxed);
+      return {};
+    }
     if (message.type != MessageType::ShmAttach) {
       return violation(std::string("unexpected ") + message_type_name(message.type));
     }
-    ByteReader in = message.reader();
     std::uint32_t segment = 0;
     std::string name;
     std::uint64_t size = 0;
@@ -509,9 +601,11 @@ SharedPayloadCounters shared_payload_counters() noexcept {
   out.returned = all.returned.load();
   out.released = all.released.load();
   out.reclaimed = all.reclaimed.load();
+  out.withdrawn = all.withdrawn.load();
   out.attached = all.attached.load();
   out.refused = all.refused.load();
   out.borrowed = all.borrowed.load();
+  out.detached = all.detached.load();
   return out;
 }
 

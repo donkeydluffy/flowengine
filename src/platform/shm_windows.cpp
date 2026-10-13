@@ -46,7 +46,12 @@ std::string hex(std::uint64_t value) {
 
 // Names are ASCII (valid_segment_name()), so widening is a plain copy.
 std::wstring widen(const std::string& text) {
-  return std::wstring(text.begin(), text.end());
+  std::wstring wide;
+  wide.reserve(text.size());
+  for (const char c : text) {
+    wide.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+  }
+  return wide;
 }
 
 struct Owner {

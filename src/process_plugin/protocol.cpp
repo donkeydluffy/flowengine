@@ -343,8 +343,8 @@ Status corrupt(const std::string& what) {
 
 // The shared memory messages (C13), which the channel serves itself.
 bool shared_memory_message(MessageType type) noexcept {
-  return type == MessageType::ShmAttach || type == MessageType::ShmAttached ||
-         type == MessageType::ShmRelease;
+  return type == MessageType::ShmAttach || type == MessageType::ShmDetach ||
+         type == MessageType::ShmAttached || type == MessageType::ShmRelease;
 }
 
 void put_location(ByteWriter& out, const PayloadLocation& location) {
@@ -363,7 +363,7 @@ bool get_location(ByteReader& in, PayloadLocation& location) {
 
 bool known_message_type(std::uint16_t type) noexcept {
   return (type >= static_cast<std::uint16_t>(MessageType::Hello) &&
-          type <= static_cast<std::uint16_t>(MessageType::ShmAttach)) ||
+          type <= static_cast<std::uint16_t>(MessageType::ShmDetach)) ||
          (type >= static_cast<std::uint16_t>(MessageType::HelloReply) &&
           type <= static_cast<std::uint16_t>(MessageType::ShmAttached));
 }
@@ -384,6 +384,8 @@ const char* message_type_name(MessageType type) noexcept {
       return "Shutdown";
     case MessageType::ShmAttach:
       return "ShmAttach";
+    case MessageType::ShmDetach:
+      return "ShmDetach";
     case MessageType::HelloReply:
       return "HelloReply";
     case MessageType::Reply:
@@ -571,7 +573,7 @@ Status Channel::write_locked(const Outgoing& message) {
   writing_since_.store(detail::monotonic_ns());
   std::vector<PayloadLocation> places;
   Status written;
-  if (shared_ != nullptr && !message.payloads.empty()) {
+  if (shared_ != nullptr) {
     std::vector<Outgoing> before;
     shared_->plan(message, places, before);
     for (const Outgoing& first : before) {

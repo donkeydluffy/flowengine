@@ -112,8 +112,10 @@ enum class MessageType : std::uint8_t {
   Cancel = 4,
   Ping = 5,
   Shutdown = 6,
-  // Shared memory (C13), only when negotiated: the engine offers a segment of its pools.
+  // Shared memory (C13), only when negotiated: the engine offers a segment of its pools, and
+  // withdraws it when the pool ended.
   ShmAttach = 7,
+  ShmDetach = 8,
   // Host -> engine.
   HelloReply = 32,
   Reply = 33,
@@ -248,16 +250,17 @@ class SharedPayloads {
 
   // The channel took the link (Channel::share()).
   virtual void start(Channel& channel) = 0;
-  // Under the channel's send lock, before `message` is written: where each payload goes
-  // (`places` stays empty when every payload is copied) and the frames to write first.
+  // Under the channel's send lock, before every frame is written: where each payload of
+  // `message` goes (`places` stays empty when every payload is copied) and the frames to
+  // write first.
   virtual void plan(const Outgoing& message, std::vector<PayloadLocation>& places,
                     std::vector<Outgoing>& before) = 0;
   // A received payload of `length` bytes at `place` (not Inline): its buffer and its bytes.
   // DataLoss when the peer could not have sent it; another error when it cannot be taken.
   virtual Status resolve(const PayloadLocation& place, std::uint64_t length, const BufferPool& pool,
                          BufferHandle& buffer, BufferView& window) = 0;
-  // A ShmAttach, ShmAttached or ShmRelease frame, on the reader thread; may answer on
-  // `channel`. DataLoss when it breaks the protocol.
+  // A ShmAttach, ShmDetach, ShmAttached or ShmRelease frame, on the reader thread; may answer
+  // on `channel`. DataLoss when it breaks the protocol.
   virtual Status control(Channel& channel, const Incoming& message) = 0;
   // The connection lost its peer without a Shutdown: removes what the peer could not.
   virtual void peer_lost(std::int64_t timeout_ns) noexcept = 0;

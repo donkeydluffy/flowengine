@@ -48,6 +48,8 @@ bool shared_segment(std::uint32_t id, SharedSegmentInfo& info);
 // Registers a segment of a SharedMemory pool (PoolCore); returns its ID.
 std::uint32_t register_segment(const std::byte* base, std::size_t size, const std::string& name);
 void unregister_segment(std::uint32_t id) noexcept;
+// How many segments were unregistered so far: a peer that attached some may check which ended.
+std::uint64_t retired_segments() noexcept;
 
 // Told when the last reference to an adopted buffer goes. Called from the thread that
 // released it, inside noexcept destructors: must not block for long.

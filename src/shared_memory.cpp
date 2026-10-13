@@ -2,6 +2,7 @@
 // with FE_WITH_SHM_IPC only). adopt_external() is in buffer_pool.cpp, next to the pool.
 #include "internal/shared_memory.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -31,6 +32,7 @@ struct Registry {
   // By base address, and the base address by ID.
   std::map<std::uintptr_t, Segment> by_base;
   std::map<std::uint32_t, std::uintptr_t> by_id;
+  std::atomic<std::uint64_t> retired{0};
 };
 
 Registry& registry() noexcept {
@@ -61,7 +63,12 @@ void unregister_segment(std::uint32_t id) noexcept {
   if (it != all.by_id.end()) {
     all.by_base.erase(it->second);
     all.by_id.erase(it);
+    all.retired.fetch_add(1);
   }
+}
+
+std::uint64_t retired_segments() noexcept {
+  return registry().retired.load();
 }
 
 bool locate_shared(const BufferView& view, SharedLocation& location) {

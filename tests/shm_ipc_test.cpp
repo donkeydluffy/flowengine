@@ -368,6 +368,26 @@ TEST_CASE("One frame for several plugin nodes travels once and is never copied")
   CHECK(after.returned == before.returned + 1 + kConsumers);
 }
 
+TEST_CASE("The host unmaps the segments of pools that ended") {
+  fe_test::ProcessPlugins plugins;
+  auto engine = fe_test::make_engine();
+  auto forward = one_node(*engine, plugins.registry, "fe.test.forward");
+  for (int pool_round = 0; pool_round < 3; ++pool_round) {
+    const pp::SharedPayloadCounters before = counters();
+    {
+      const fe::BufferPool pool = shared_pool(2);
+      REQUIRE(run_one(*forward, frame(pool, 0)).ok());  // Attaches the segment.
+      auto result = run_one(*forward, frame(pool, 1));
+      REQUIRE(result.ok());
+      CHECK(filled(result->outputs.at("out").at(0)->payload(0), kFrame));
+    }
+    // The pool is gone: the next frame on the connection (a heartbeat at the latest) withdraws
+    // its segment, and the host unmaps it.
+    CHECK(fe_test::eventually([&] { return counters().withdrawn > before.withdrawn; }));
+    CHECK(counters().shared_sent == before.shared_sent + 1);
+  }
+}
+
 TEST_CASE("Payloads of other pools are copied as before") {
   fe::CopyStats stats;
   const fe::BufferPool heap = fe_test::make_pool(kFrame, 4);
@@ -667,6 +687,106 @@ TEST_CASE("Shared memory frames are refused where it was not negotiated") {
   auto refused = receiver.receive(limits, *receive_pool);
   CHECK(refused.status().code() == fe::StatusCode::DataLoss);
   CHECK(refused.status().message().find("ShmAttach") != std::string::npos);
+}
+
+namespace {
+
+// A host side that records the shared memory messages it gets and answers nothing by itself.
+class RecordingPeer final : public pp::SharedPayloads {
+ public:
+  void start(pp::Channel& /*channel*/) override {}
+  void plan(const pp::Outgoing& /*message*/, std::vector<pp::PayloadLocation>& /*places*/,
+            std::vector<pp::Outgoing>& /*before*/) override {}
+  fe::Status resolve(const pp::PayloadLocation& /*place*/, std::uint64_t /*length*/,
+                     const fe::BufferPool& /*pool*/, fe::BufferHandle& /*buffer*/,
+                     fe::BufferView& /*window*/) override {
+    return {fe::StatusCode::DataLoss, "not attached"};
+  }
+  fe::Status control(pp::Channel& /*channel*/, const pp::Incoming& message) override {
+    types.push_back(message.type);
+    fe::detail::ByteReader in = message.reader();
+    std::uint32_t segment = 0;
+    in.get(segment);
+    segments.push_back(segment);
+    return {};
+  }
+  void peer_lost(std::int64_t /*timeout_ns*/) noexcept override {}
+  void close() noexcept override {}
+
+  std::vector<pp::MessageType> types;
+  std::vector<std::uint32_t> segments;
+};
+
+}  // namespace
+
+TEST_CASE("A segment withdrawn before the host answered its offer is forgotten") {
+  auto listener = platform::IpcListener::create();
+  REQUIRE(listener.ok());
+  std::unique_ptr<pp::Channel> engine_side;
+  std::thread connect([&] {
+    auto stream = platform::ipc_connect(listener->name());
+    REQUIRE(stream.ok());
+    engine_side = std::make_unique<pp::Channel>(
+        std::make_unique<platform::IpcStream>(std::move(stream).value()), std::size_t{1} << 16U,
+        nullptr);
+  });
+  auto accepted = listener->accept(10 * kSecond, 0);
+  connect.join();
+  REQUIRE(accepted.ok());
+  pp::Channel host_side(std::make_unique<platform::IpcStream>(std::move(accepted).value()),
+                        std::size_t{1} << 16U, nullptr);
+  auto peer = std::make_shared<RecordingPeer>();
+  host_side.share(peer);
+  engine_side->share(pp::make_owner_link());
+  auto receive_pool = fe::detail::restore_pool("shm_withdraw_test", fe::RuntimeHooks{});
+  REQUIRE(receive_pool.ok());
+  pp::FrameLimits limits;
+  limits.max_head = std::size_t{1} << 20U;
+  limits.max_payload = std::uint64_t{8} << 20U;
+
+  {
+    // The pool's first payload: offered (ShmAttach), sent by copy.
+    const fe::BufferPool pool = shared_pool(1);
+    pp::Outgoing request;
+    request.type = pp::MessageType::Request;
+    request.call = 1;
+    request.payloads.push_back(fe::BufferView(fe_test::make_filled(pool, 4096)));
+    REQUIRE(engine_side->send(request).ok());
+    auto received = host_side.receive(limits, *receive_pool);
+    REQUIRE(received.ok());
+    CHECK(received->type == pp::MessageType::Request);
+    CHECK(filled(received->windows.empty() ? fe::BufferView(received->payloads.at(0))
+                                           : received->windows.at(0),
+                 4096));
+  }
+  // The pool ended before the host answered: the next frame withdraws the segment.
+  pp::Outgoing ping;
+  ping.type = pp::MessageType::Ping;
+  REQUIRE(engine_side->send(ping).ok());
+  auto pinged = host_side.receive(limits, *receive_pool);
+  REQUIRE(pinged.ok());
+  CHECK(pinged->type == pp::MessageType::Ping);
+  REQUIRE(peer->types.size() == 2);
+  CHECK(peer->types[0] == pp::MessageType::ShmAttach);
+  CHECK(peer->types[1] == pp::MessageType::ShmDetach);
+  CHECK(peer->segments[0] == peer->segments[1]);
+
+  // The late answer is accepted and forgotten; the connection goes on.
+  pp::Outgoing attached;
+  attached.type = pp::MessageType::ShmAttached;
+  attached.head.put(peer->segments[0]);
+  pp::put_bool(attached.head, true);
+  REQUIRE(host_side.send(attached).ok());
+  pp::Outgoing pong;
+  pong.type = pp::MessageType::Pong;
+  REQUIRE(host_side.send(pong).ok());
+  auto answer = engine_side->receive(limits, *receive_pool);
+  INFO(answer.status().to_string());
+  REQUIRE(answer.ok());
+  CHECK(answer->type == pp::MessageType::Pong);
+  // A second answer for it is a violation.
+  REQUIRE(host_side.send(attached).ok());
+  CHECK(engine_side->receive(limits, *receive_pool).status().code() == fe::StatusCode::DataLoss);
 }
 
 // ---- Resource cleanup (§24.3) ----

@@ -14,7 +14,9 @@
 // copied, preceded by ShmAttach (segment u32, name text, size u64). The host maps the segment
 // and answers ShmAttached (segment u32, ok u8); a refusal (it cannot map it) keeps that
 // segment's payloads copied on this connection. Once attached, payloads travel as
-// PayloadPlace::SenderSegment locations.
+// PayloadPlace::SenderSegment locations. When the segment's pool ends, the engine's next frame
+// on the connection (a heartbeat at the latest) is preceded by ShmDetach (segment u32), and the
+// host unmaps the segment.
 //
 // Leases: for every location it sends, the engine holds a reference to the buffer (a pin) until
 // the host gives it back with ShmRelease (count u32, then segment u32 and block u64 per
@@ -55,13 +57,17 @@ struct SharedPayloadCounters {
   std::uint64_t shared_sent = 0;
   std::uint64_t shared_sent_bytes = 0;
   std::uint64_t returned = 0;
-  // Owner: references given back, and pins dropped because their connection ended.
+  // Owner: references given back, pins dropped because their connection ended, and segments
+  // withdrawn (ShmDetach) because their pool ended.
   std::uint64_t released = 0;
   std::uint64_t reclaimed = 0;
-  // Borrower: segments attached and refused, buffers wrapped.
+  std::uint64_t withdrawn = 0;
+  // Borrower: segments attached and refused, buffers wrapped, segments unmapped because the
+  // engine's pool ended.
   std::uint64_t attached = 0;
   std::uint64_t refused = 0;
   std::uint64_t borrowed = 0;
+  std::uint64_t detached = 0;
 };
 
 SharedPayloadCounters shared_payload_counters() noexcept;
