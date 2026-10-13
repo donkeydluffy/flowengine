@@ -679,6 +679,32 @@ Status InstanceCore::load_node_restore(NodeRuntime& node, const ManifestNode& sa
   return {};
 }
 
+// Buffered data packets of a checkpoint written before Membership Epochs (manifest format 1)
+// carry epoch 0: they take the instance's epoch, so that matchers comparing epochs
+// (EpochRule::SameConfigAndMembershipEpoch) still pair them with packets emitted after the
+// restore. Packets stamped with an epoch keep it. Under that rule WindowJoin's per-epoch
+// window ends follow their packets (under the other rules its epochs carry no Membership
+// Epoch, so they stay as saved).
+void InstanceCore::adopt_membership(GroupSnapshot& group, EpochRule rule) const {
+  for (GroupSnapshot::Port& port : group.ports) {
+    for (PacketRef& packet : port.packets) {
+      if (packet->header().membership_epoch == 0 && !is_control(*packet)) {
+        auto stamped = std::make_shared<Packet>(*packet);  // header copy; payloads shared
+        stamped->header().membership_epoch = membership_epoch_;
+        packet = std::move(stamped);
+      }
+    }
+  }
+  if (rule != EpochRule::SameConfigAndMembershipEpoch) {
+    return;
+  }
+  for (auto& fired : group.fired_end) {
+    if (fired.first.second == 0) {
+      fired.first.second = membership_epoch_;
+    }
+  }
+}
+
 Status InstanceCore::load_restore(const Manifest& manifest) {
   // Validate every node before reading any record (no partial restore).
   std::vector<std::vector<const StateMigrator*>> paths;
@@ -718,6 +744,9 @@ Status InstanceCore::restore_groups() {
       const auto it =
           std::find_if(node.groups.begin(), node.groups.end(),
                        [&snapshot](const auto& group) { return group->id() == snapshot.group; });
+      if (it != node.groups.end()) {
+        adopt_membership(snapshot, (*it)->config().epoch_rule);
+      }
       Status status = it == node.groups.end()
                           ? invalid_argument_error("no Input Group '" + snapshot.group + "'")
                           : (*it)->restore(snapshot, now);

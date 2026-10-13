@@ -581,6 +581,9 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
                           std::vector<std::vector<const StateMigrator*>>& paths) const;
   Status load_node_restore(NodeRuntime& node, const ManifestNode& saved,
                            const std::vector<const StateMigrator*>& path);
+  // A restored group's data packets without a Membership Epoch (format-1 checkpoints) take
+  // the instance's.
+  void adopt_membership(GroupSnapshot& group, EpochRule rule) const;
   void join_operations() noexcept;
   void reap_operations_locked();
   // The node index of an invocable operation: NotFound, PermissionDenied otherwise.
