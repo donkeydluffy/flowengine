@@ -372,6 +372,16 @@ Status InstanceCore::cutover_refusal_locked() const {
   return {};
 }
 
+Status InstanceCore::cutover_hold() {
+  const std::scoped_lock txn_lock(txn_mutex_);
+  const std::scoped_lock lock(mutex_);
+  FE_RETURN_IF_ERROR(cutover_refusal_locked());
+  cutover_resume_ = draining_ ? WarmResume::Drained : WarmResume::Running;
+  reconfiguring_ = true;
+  cutover_active_ = true;
+  return {};
+}
+
 void InstanceCore::halt_for_cutover_locked() {
   if (!busy_ || !run_active_ || cancelled() || stopping_) {
     return;

@@ -423,6 +423,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // the run continues as it was. cutover_release() ends the hold: the run resumes as it was
   // (`resume`, the cutover failed), or stays as the cutover left it (it was stopped).
   Status cutover_refusal() const;
+  // A stop/start cutover: holds the run as cutover_checkpoint() does, without draining it.
+  Status cutover_hold();
   Result<CheckpointInfo> cutover_checkpoint(const std::string& name, std::int64_t timeout_ns,
                                             std::int64_t& halted_ns);
   void cutover_release(bool resume);
@@ -434,6 +436,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   enum class WarmResume : std::uint8_t { Running, Paused, Drained };
   Status hold_for_domain(std::int64_t deadline, WarmResume& resume);
   void release_domain(const Domain& domain, WarmResume resume);
+  // The concurrency slots of the nodes on `domain` (an instance created during the update).
+  void refresh_domain(const Domain& domain);
   bool uses_domain(const Domain* domain) const;
 
   // Debugging (instance_debug.cpp; flowengine/debug.h). attach_debug(): FailedPrecondition

@@ -784,6 +784,7 @@ Status ControlPlane::start(const Principal& caller, std::uint64_t id, RunMode mo
     const std::scoped_lock lock(deployment->mutex);
     deployment->outputs.clear();
     deployment->has_result = false;
+    deployment->consumed_inputs.clear();
     deployment->result = {};
   }
   return core_->audit(caller, AuditClass::RunStart, kAction, detail::deployment_target(id),

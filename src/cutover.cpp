@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -69,8 +70,9 @@ std::string cpu_text(const DomainMetrics& metrics) {
 }
 
 // Drops the packets of `run.inputs` that the old run's graph inputs emitted (a Warm cutover:
-// they were processed before the barrier).
-void skip_consumed_inputs(const RunProgress& old_run, RunOptions& run) {
+// they were processed before the barrier), counting them in `skipped`.
+void skip_consumed_inputs(const RunProgress& old_run, RunOptions& run,
+                          std::map<std::string, std::uint64_t>& skipped) {
   for (const SourceProgress& source : old_run.sources) {
     if (source.node.compare(0, kGraphInputPrefix.size(), kGraphInputPrefix) != 0) {
       continue;
@@ -83,7 +85,14 @@ void skip_consumed_inputs(const RunProgress& old_run, RunOptions& run) {
     const auto skip =
         static_cast<std::ptrdiff_t>(std::min<std::uint64_t>(source.emitted, packets.size()));
     packets.erase(packets.begin(), packets.begin() + skip);
+    skipped[it->first] = static_cast<std::uint64_t>(skip);
   }
+}
+
+// The run was asked to stop (or ended) while the cutover held it.
+bool stop_requested(const GraphInstance& instance) {
+  const RunState state = instance.state();
+  return state == RunState::Stopping || is_terminal(state);
 }
 
 // Waits until a run that was just started left Starting (or ended Completed).
@@ -231,8 +240,7 @@ class Cutover {
 
   void warm() {
     std::int64_t halted = 0;
-    const std::string name = options_->checkpoint_name.empty() ? std::string(kCutoverBarrier)
-                                                               : options_->checkpoint_name;
+    const std::string name(kCutoverBarrier);
     std::string location;
     Status status = step(CutoverStep::Checkpoint, [&]() -> Status {
       Result<CheckpointInfo> info =
@@ -259,13 +267,19 @@ class Cutover {
       instance.state_store = old_->state_store();
     }
     RunOptions run = options_->run;
-    skip_consumed_inputs(old_run, run);
+    skip_consumed_inputs(old_run, run, report_->skipped_inputs);
     status = instantiate(std::move(instance));
     if (status.ok()) {
       status = start_new(std::move(run));
     }
+    // A stop requested meanwhile wins: the deployment's run was asked to end.
+    if (status.ok() && stop_requested(*from_)) {
+      status = failed_precondition_error("graph '" + report_->graph +
+                                         "': cutover: the old run was stopped meanwhile");
+    }
     if (!status.ok()) {
       result_->instance.reset();
+      report_->skipped_inputs.clear();
       (void)step(CutoverStep::ResumeOld, [this] {
         old_->cutover_release(true);
         return Status();
@@ -281,15 +295,25 @@ class Cutover {
     });
   }
 
+  // The old run is held (no new run, pause, resume, drain or config transaction) until it
+  // stopped; `resume` releases it as it was.
+  void stop_start_failed(const Status& status, bool resume) {
+    result_->instance.reset();
+    result_->status = status;
+    old_->cutover_release(resume);
+  }
+
   void stop_start() {
     InstanceOptions instance = options_->instance;
     if (instance.membership_epoch == 0) {
       instance.membership_epoch = from_->membership_epoch();
     }
-    Status status = instantiate(std::move(instance));
+    Status status = old_->cutover_hold();
+    if (status.ok()) {
+      status = instantiate(std::move(instance));
+    }
     if (!status.ok()) {
-      result_->instance.reset();
-      result_->status = status;
+      stop_start_failed(status, true);
       return;
     }
     status = step(CutoverStep::StopOld, [this] {
@@ -298,8 +322,7 @@ class Cutover {
     report_->old_halted_ns = monotonic_ns();
     report_->old_last_output_ns = from_->progress().last_output_ns;
     if (!status.ok()) {
-      result_->instance.reset();
-      result_->status = status;
+      stop_start_failed(status, false);
       if (is_terminal(from_->state())) {
         restart_old();  // the stop ended the old run, but past its bound
       }
@@ -307,10 +330,11 @@ class Cutover {
     }
     status = start_new(options_->run);
     if (!status.ok()) {
-      result_->instance.reset();
+      stop_start_failed(status, false);
       restart_old();
-      result_->status = status;
+      return;
     }
+    old_->cutover_release(false);
   }
 
   void restart_old() {
@@ -546,6 +570,12 @@ Result<DomainUpdateReport> Engine::update_domain(const ExecutionDomainOptions& o
     }
     report.instances = holds.held.size();
     holds.release(domain);
+    // Instances created meanwhile computed their slots from the previous options.
+    for (const std::shared_ptr<detail::InstanceCore>& instance : core_->instances()) {
+      if (instance->uses_domain(&domain)) {
+        instance->refresh_domain(domain);
+      }
+    }
     report.held_ns = detail::monotonic_ns() - held;
   }
   report.after = domain.metrics();

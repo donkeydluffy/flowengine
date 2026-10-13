@@ -863,8 +863,6 @@ struct CutoverOptions {
   StopRequest stop_old = StopRequest::graceful(5'000'000'000, StopMode::Immediate);
   // Bound on each step that waits (checkpoint, start, stop), nanoseconds (> 0).
   std::int64_t step_timeout_ns = kDefaultCutoverTimeoutNs;
-  // Name of the checkpoint barrier (empty = "fe.cutover").
-  std::string checkpoint_name;
 };
 
 struct CutoverReport {
@@ -888,6 +886,9 @@ struct CutoverReport {
   // The old run's last graph output (0 = none): the new run's RunProgress::first_output_ns
   // minus it is the output gap.
   std::int64_t old_last_output_ns = 0;
+  // Warm: packets of CutoverOptions::run.inputs skipped per graph input (the old run had
+  // emitted them before the barrier).
+  std::map<std::string, std::uint64_t> skipped_inputs;
   // The old run's state when the cutover returned (Cancelled after a success).
   RunState old_state = RunState::Idle;
 };

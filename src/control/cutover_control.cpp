@@ -1,11 +1,15 @@
 // Revision cutover of deployments and execution domain updates of the Control API
 // (flowengine/control/control.h; docs/control-api.md "Revision cutover", "Execution domains").
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "flowengine/control/control.h"
 #include "flowengine/cpu.h"
@@ -84,6 +88,19 @@ CutoverOptions cutover_options(Deployment& deployment, const GraphInstance& from
   options.run.mode = from.progress().mode == RunMode::FiniteBatch ? RunMode::FiniteBatch
                                                                   : RunMode::ContinuousStream;
   options.run.inputs = deployment.inputs;
+  {
+    // The packets earlier cutovers' runs consumed (the old run counts from its own first).
+    const std::scoped_lock lock(deployment.mutex);
+    for (const auto& [input, consumed] : deployment.consumed_inputs) {
+      const auto it = options.run.inputs.find(input);
+      if (it != options.run.inputs.end()) {
+        std::vector<Packet>& packets = it->second;
+        packets.erase(packets.begin(),
+                      packets.begin() + static_cast<std::ptrdiff_t>(
+                                            std::min<std::uint64_t>(consumed, packets.size())));
+      }
+    }
+  }
   options.run.on_output = detail::output_counter(deployment);
   options.allow_stop_start = request.allow_stop_start;
   options.step_timeout_ns = request.timeout_ns;
@@ -156,6 +173,9 @@ Result<CutoverReport> ControlCore::cutover_deployment(const ControlPlane& plane,
       replaced = std::move(deployment.instance);
       deployment.instance = std::move(result.instance);
       deployment.graph_revision = revision;
+      for (const auto& [input, skipped] : result.report.skipped_inputs) {
+        deployment.consumed_inputs[input] += skipped;
+      }
       deployment.has_result = false;
       deployment.result = {};
     }

@@ -240,6 +240,9 @@ struct Deployment {
   // last cutover's report.
   bool cutting_over = false;
   std::optional<CutoverReport> last_cutover;
+  // Packets of `inputs` per graph input that runs before the current one consumed (Warm
+  // cutovers); a new run (start) starts over.
+  std::map<std::string, std::uint64_t> consumed_inputs;
   // Last: destroyed first, so its output callback never sees the members above gone. Calls
   // use it through current(), with the Deployment held: an instance never outlives it.
   std::shared_ptr<GraphInstance> instance;

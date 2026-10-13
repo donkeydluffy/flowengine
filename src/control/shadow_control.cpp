@@ -425,10 +425,10 @@ Result<JsonValue> ControlPlane::shadow_start(const Principal& caller,
   if (started == nullptr) {
     return fail(status);
   }
-  if ((*deployment)->current() != production &&
-      core_->end_shadow(*this, request.deployment, production.get(),
-                        "the deployment was cut over")) {
-    // A cutover replaced the instance meanwhile (and found no shadow to end yet).
+  if ((*deployment)->current() != production) {
+    // A cutover replaced the instance meanwhile: the shadow ends here, or the cutover ended it.
+    (void)core_->end_shadow(*this, request.deployment, production.get(),
+                            "the deployment was cut over");
     return fail(failed_precondition_error("deployment " + std::to_string(request.deployment) +
                                           " was cut over meanwhile"));
   }

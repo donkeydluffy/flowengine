@@ -312,6 +312,11 @@ JsonValue cutover_report_json(const CutoverReport& report) {
   out.set("newRunningNs", i64(report.new_running_ns));
   out.set("gapNs", i64(report.gap_ns));
   out.set("oldLastOutputNs", i64(report.old_last_output_ns));
+  JsonValue skipped = JsonValue::object();
+  for (const auto& [input, count] : report.skipped_inputs) {
+    skipped.set(input, u64(count));
+  }
+  out.set("skippedInputs", std::move(skipped));
   out.set("oldState", string_json(run_state_name(report.old_state)));
   return out;
 }

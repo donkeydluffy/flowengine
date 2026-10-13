@@ -614,6 +614,12 @@ void InstanceCore::release_domain(const Domain& domain, WarmResume resume) {
   resume_after_warm_locked(resume);
 }
 
+void InstanceCore::refresh_domain(const Domain& domain) {
+  const std::scoped_lock lock(mutex_);
+  refresh_slot_limits_locked(domain);
+  drain_locked();
+}
+
 bool InstanceCore::uses_domain(const Domain* domain) const {
   return std::find_if(domains_used_.begin(), domains_used_.end(), [domain](const auto& used) {
            return used.get() == domain;

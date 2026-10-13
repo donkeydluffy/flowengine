@@ -447,6 +447,9 @@ TEST_CASE("Warm cutover skips the graph input packets the old run consumed") {
     CHECK(outputs[i].sequence == i);
   }
   CHECK(sink.count('A') < kPackets);  // both instances took part
+  REQUIRE(result.report.skipped_inputs.count("in") == 1);
+  CHECK(result.report.skipped_inputs.at("in") >= sink.count('A'));
+  CHECK(result.report.skipped_inputs.at("in") + sink.count('B') == kPackets);
   CHECK(sink.count('B') > 0);
 }
 
