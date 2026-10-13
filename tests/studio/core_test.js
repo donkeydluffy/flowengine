@@ -322,5 +322,121 @@ test('Version comparison forms become replay.compare arguments', () => {
   assert.strictEqual(C.fmtDelta(0), '0');
 });
 
+test('Cutover and DomainUpdated events refresh deployments, documents and engine.info', () => {
+  assert.deepStrictEqual(plain(C.liveRefresh({ kind: 'Cutover', graph: 'scan' })), { recording: false, graph: 'scan', docs: true, info: false });
+  assert.deepStrictEqual(plain(C.liveRefresh({ kind: 'DomainUpdated', domain: 'capture' })), { recording: false, graph: '', docs: false, info: true });
+  assert.deepStrictEqual(plain(C.liveRefresh({ kind: 'Recording' })), { recording: true, graph: '', docs: false, info: false });
+  assert.deepStrictEqual(plain(C.liveRefresh(null)), { recording: false, graph: '', docs: false, info: false });
+});
+
+test('Run Plan debugging finds a graph inline in the plan, not a referenced one', () => {
+  const inline = { schemaVersion: 1, kind: 'flowengine.graph', name: 'batch', nodes: [{ id: 'a', type: 't' }], edges: [] };
+  const plan = { graphs: [{ file: 'chain.json' }, inline], phases: [{ kind: 'Main', graph: 'batch' }] };
+  assert.strictEqual(C.planGraph(plan, 'batch'), inline);
+  assert.strictEqual(C.planGraph(plan, 'chain'), null, 'a file reference is a graph document');
+  assert.strictEqual(C.planGraph(plan, 'other'), null);
+  assert.strictEqual(C.planGraph({}, 'batch'), null);
+  assert.strictEqual(C.planGraph(null, 'batch'), null);
+});
+
+test('Cutover gate names what the service would refuse', () => {
+  const ok = { canPublish: true, state: 'Running' };
+  assert.strictEqual(C.cutoverGate(ok), '');
+  assert.match(C.cutoverGate({ ...ok, canPublish: false }), /发布/);
+  assert.match(C.cutoverGate({ ...ok, state: 'Paused' }), /Paused/);
+  assert.match(C.cutoverGate({ ...ok, state: 'Completed' }), /没有进行中的运行/);
+  assert.match(C.cutoverGate({ ...ok, debugOpen: true }), /调试会话/);
+  assert.match(C.cutoverGate({ ...ok, busy: true }), /正在切换/);
+  // A membership change needs the graph's current revision.
+  assert.strictEqual(C.cutoverGate({ ...ok, membership: true, revision: 3, current: 3 }), '');
+  assert.match(C.cutoverGate({ ...ok, membership: true, revision: 2, current: 3 }), /r2.*r3/);
+  assert.strictEqual(C.cutoverGate({ ...ok, revision: 2, current: 3 }), '', 'a cutover may target any revision');
+});
+
+const report = (o) => Object.assign({
+  mode: 'Warm', graph: 'g', fromRevision: 2, toRevision: 3, membershipEpoch: 1,
+  compatibility: { compatible: true, issues: [], carried: ['acc'], migrated: [], dropped: [], fresh: [] },
+  steps: [{ step: 'Check', status: { code: 'Ok', message: '' }, startedNs: 10, endedNs: 30 },
+    { step: 'Checkpoint', status: { code: 'Ok', message: '' }, startedNs: 30, endedNs: 130 }],
+  checkpoint: { id: 4, barrierId: 9, configEpoch: 1, exactlyOnce: false }, gapNs: 5000, skippedInputs: { in: 3, other: 0 }, oldState: 'Stopped',
+}, o);
+
+test('Cutover reports read as outcome, failed step, durations and node lists', () => {
+  const v = C.cutoverView(report());
+  assert.strictEqual(v.ok, true);
+  assert.strictEqual(v.downgraded, false);
+  assert.deepStrictEqual(plain(v.steps.map(s => [s.step, s.ok, s.ns])), [['Check', true, 20], ['Checkpoint', true, 100]]);
+  assert.deepStrictEqual(plain(v.skipped), [['in', 3]]);
+  assert.deepStrictEqual(plain(v.carried), ['acc']);
+  // Refused at Check: the issues, the failed step, not ok.
+  const refused = C.cutoverView(report({
+    compatibility: { compatible: false, issues: [{ node: 'acc', message: 'state schema 2 has no migration' }], carried: [], migrated: [], dropped: [], fresh: [] },
+    steps: [{ step: 'Check', status: { code: 'FailedPrecondition', message: 'cannot restore' }, startedNs: 1, endedNs: 2 }], checkpoint: null, gapNs: 0, oldState: 'Running',
+  }));
+  assert.strictEqual(refused.ok, false);
+  assert.strictEqual(refused.compatible, false);
+  assert.strictEqual(refused.failed.step, 'Check');
+  assert.match(refused.failed.error, /FailedPrecondition: cannot restore/);
+  // A failed membership change has toRevision 0; a downgraded one mode StopStart.
+  assert.strictEqual(C.cutoverView(report({ toRevision: 0 })).ok, false);
+  assert.strictEqual(C.cutoverView(report({ mode: 'StopStart' })).downgraded, true);
+  assert.strictEqual(C.cutoverView(null), null);
+  const membership = C.cutoverView(report({ compatibility: { compatible: true, issues: [], carried: [], migrated: [], dropped: ['cams[d0].count'], fresh: ['cams[d2].count'] } }));
+  assert.deepStrictEqual(plain([membership.dropped, membership.fresh]), [['cams[d0].count'], ['cams[d2].count']]);
+});
+
+test('A refusal over state compatibility offers the stop/start retry, nothing else does', () => {
+  const err = { code: 'FailedPrecondition', message: 'cannot restore' };
+  const before = report();
+  const after = report({ compatibility: { compatible: false, issues: [{ node: 'acc', message: 'x' }] }, steps: [{ step: 'Check', status: err, startedNs: 50, endedNs: 60 }] });
+  assert.strictEqual(C.cutoverDowngradable(err, before, after), true);
+  assert.strictEqual(C.cutoverDowngradable(err, null, after), true);
+  // The report did not change: refused before the check (an open debug session).
+  assert.strictEqual(C.cutoverDowngradable(err, after, plain(after)), false);
+  assert.strictEqual(C.cutoverDowngradable({ code: 'NotFound' }, before, after), false);
+  assert.strictEqual(C.cutoverDowngradable(err, before, report()), false, 'compatible');
+  assert.strictEqual(C.cutoverDowngradable(err, before, { ...after, mode: 'StopStart' }), false, 'already downgraded');
+  assert.strictEqual(C.cutoverDowngradable(err, before, null), false);
+});
+
+test('Membership forms become deployments.membership arguments', () => {
+  const doc = { instances: [{ id: 'plain', subgraph: 's', version: 1 }, { id: 'cams', subgraph: 'chain', version: 2, items: [{ key: 'd0' }, { key: 'd1', params: { count: 5 } }] }] };
+  const tpls = C.membershipTemplates(doc);
+  assert.deepStrictEqual(plain(tpls), [{ id: 'cams', subgraph: 'chain', version: 2, items: [{ key: 'd0', params: {} }, { key: 'd1', params: { count: 5 } }] }]);
+  assert.deepStrictEqual(plain(C.membershipTemplates({ nodes: [] })), []);
+  const t = tpls[0];
+  assert.deepStrictEqual(plain(C.membershipArgs({ id: 3, remove: ['d0'], add: [{ key: ' d2 ', params: '{"count": 7}' }, { key: '', params: '' }, { key: 'd3', params: '{}' }] }, t)),
+    { id: 3, instance: 'cams', add: [{ key: 'd2', params: { count: 7 } }, { key: 'd3' }], remove: ['d0'], allowStopStart: false });
+  assert.strictEqual(C.membershipArgs({ id: 3, remove: [], add: [{ key: 'd2' }], allowStopStart: true }, t).allowStopStart, true);
+  assert.match(C.membershipArgs({ id: 3, remove: [], add: [] }, t).error, /没有/);
+  assert.match(C.membershipArgs({ id: 3, remove: ['zz'] }, t).error, /zz/);
+  assert.match(C.membershipArgs({ id: 3, add: [{ key: 'd1' }] }, t).error, /已有/);
+  assert.match(C.membershipArgs({ id: 3, add: [{ key: 'x' }, { key: 'x' }] }, t).error, /重复/);
+  assert.match(C.membershipArgs({ id: 3, add: [{ key: '', params: '{"a":1}' }] }, t).error, /key/);
+  assert.match(C.membershipArgs({ id: 3, add: [{ key: 'x', params: '{' }] }, t).error, /JSON/);
+  assert.match(C.membershipArgs({ id: 3, add: [{ key: 'x', params: '[1]' }] }, t).error, /对象/);
+  assert.match(C.membershipArgs({ id: 3 }, null).error, /模板/);
+});
+
+test('Domain update forms become domains.update arguments', () => {
+  const capture = { name: 'capture', workers: 1, placement: 'Automatic', qos: 'Default', lowLatency: false };
+  assert.deepStrictEqual(plain(C.domainUpdateArgs({ workers: '2', qos: 'High', placement: 'Restrict', onPlacementFailure: 'Fail', cpus: '6, 7,6' }, capture)),
+    { domain: { name: 'capture', workers: 2, qos: 'High', placement: 'Restrict', onPlacementFailure: 'Fail', cpus: { logicalCpus: [6, 7] } }, timeoutNs: 30e9 });
+  assert.deepStrictEqual(plain(C.domainUpdateArgs({ workers: 3, qos: 'Default', placement: 'Automatic', onPlacementFailure: 'Fail', cpus: '', timeoutS: '5' }, capture)),
+    { domain: { name: 'capture', workers: 3, qos: 'Default', placement: 'Automatic', onPlacementFailure: 'Fail' }, timeoutNs: 5e9 });
+  // lowLatency cannot change: it is sent as the domain has it.
+  assert.strictEqual(C.domainUpdateArgs({ workers: '1', qos: 'Default', placement: 'Automatic', onPlacementFailure: 'Fail' }, { ...capture, lowLatency: true }).domain.lowLatency, true);
+  // The default domain takes worker count and QoS only.
+  const def = { name: 'default', workers: 4, placement: 'Automatic', qos: 'Default' };
+  assert.deepStrictEqual(plain(C.domainUpdateArgs({ workers: '2', qos: 'Low', placement: 'Automatic' }, def)), { domain: { name: 'default', workers: 2, qos: 'Low' }, timeoutNs: 30e9 });
+  assert.match(C.domainUpdateArgs({ workers: '2', qos: 'Low', placement: 'Restrict' }, def).error, /default/);
+  assert.match(C.domainUpdateArgs({ workers: '0', qos: 'Default' }, capture).error, /Worker/);
+  assert.match(C.domainUpdateArgs({ workers: '1.5', qos: 'Default' }, capture).error, /Worker/);
+  assert.match(C.domainUpdateArgs({ workers: '1', qos: 'Turbo' }, capture).error, /QoS/);
+  assert.match(C.domainUpdateArgs({ workers: '1', qos: 'Default', placement: 'Restrict', onPlacementFailure: 'Fail', cpus: '' }, capture).error, /逻辑 CPU/);
+  assert.match(C.domainUpdateArgs({ workers: '1', qos: 'Default', placement: 'Prefer', onPlacementFailure: 'Fail', cpus: 'a' }, capture).error, /逗号/);
+  assert.match(C.domainUpdateArgs({ workers: '1', qos: 'Default', placement: 'Automatic', onPlacementFailure: 'Fail', timeoutS: '31' }, capture).error, /超时/);
+});
+
 if (failures) { console.log(`${failures} failed`); process.exit(1); }
 console.log('all passed');
