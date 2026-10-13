@@ -434,7 +434,9 @@ nodes), `steps` (`{step, status, startedNs, endedNs}` for each of `Check`, `Chec
 `location`, `barrierId`, `configEpoch`, `exactlyOnce`; null for stop/start), `oldHaltedNs`,
 `newRunningNs`, `gapNs` (the switch gap: the old run's halt to the new run's start, monotonic
 nanoseconds), `oldLastOutputNs` (the old run's last graph output; with the new run's
-`progress.firstOutputNs` it gives the output gap) and `oldState`.
+`progress.firstOutputNs` it gives the output gap), `skippedInputs` (per graph input, the
+packets the old run had consumed; later cutovers of the deployment continue after them until
+`deployments.start` starts over) and `oldState`.
 
 A shadow run of the deployment ends with a successful cutover (see [Shadow runs](#shadow-runs));
 a recording that observes the deployment holds both instances and the `Cutover` event.

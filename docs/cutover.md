@@ -28,14 +28,17 @@ far as the sources can reposition (`SourceRecovery::Offset` / `FrameRange`; a
 `NotRecoverable` source continues from wherever its device is) and the nodes'
 `RecoveryCapability` allows. Graph inputs are repositioned by the engine: the packets of
 `CutoverOptions::run.inputs` that the old run's graph inputs emitted before the barrier are
-skipped, so the old run's inputs can be passed again. A node that forms an output from data it
-buffered before the barrier (an Input Group timeout firing) between the barrier's completion
+skipped (counted in `CutoverReport::skipped_inputs`), so the old run's inputs can be passed
+again (after several cutovers, pass what the previous ones did not skip). A node that forms an
+output from data it buffered before the barrier (an Input Group timeout firing) between the barrier's completion
 and the pause may deliver it twice; the pause is applied when the barrier completes, so the
 window is the completion itself.
 
 While the cutover holds the old run, its `pause`, `resume`, `drain`, new runs and config
 transactions (Warm and Hot: they would not reach the checkpoint) are refused with
-`FailedPrecondition`; a `stop` is honoured (during `Checkpoint` it fails the cutover). A
+`FailedPrecondition`; a `stop` is honoured: requested before the new run took over, it fails
+the cutover (the new instance is destroyed, the old run ends as asked). A stop/start cutover
+holds the old instance the same way until its run stopped. A
 cutover is refused when the old run is paused (resume it first), stopping, held by a Warm
 update or another cutover, or a debug session is open on the instance (close it first: its
 breakpoints would hold the barrier).
