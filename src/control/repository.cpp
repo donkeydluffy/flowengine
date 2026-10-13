@@ -168,8 +168,7 @@ Status Repository::load_document(text::DocumentKind kind, const std::string& nam
     FE_ASSIGN_OR_RETURN(document.draft, read_text(dir / "draft.json"));
   }
   if (fs::exists(dir / "index.json", error)) {
-    FE_RETURN_IF_ERROR(
-        load_index(dir, document.revisions, document.current, document.draft_base));
+    FE_RETURN_IF_ERROR(load_index(dir, document.revisions, document.current, document.draft_base));
   }
   if (document.draft.has_value() || !document.revisions.empty()) {
     documents_[key] = std::move(document);
@@ -276,16 +275,16 @@ Status Repository::put_draft(text::DocumentKind kind, const std::string& name,
   return {};
 }
 
-Status Repository::check_draft_base(const Key& key, const Document& document,
-                                    std::uint64_t base) {
+Status Repository::check_draft_base(const Key& key, const Document& document, std::uint64_t base) {
   if (base == document.revisions.size()) {
     return {};
   }
   return failed_precondition_error(
       describe(key.first, key.second) + ": the draft predates revision " +
       std::to_string(document.revisions.size()) +
-      ", published since it was put (by a membership change); publishing it would undo that "
-      "revision: get it, apply the draft's edits to it, put the result and publish again");
+      ", published since it was put (by a membership change, or by another publish of the "
+      "draft); publishing it would undo that revision: get it, apply the draft's edits to it, "
+      "put the result and publish again");
 }
 
 Result<std::string> Repository::get_draft(text::DocumentKind kind, const std::string& name,
@@ -304,6 +303,7 @@ Result<std::string> Repository::get_draft(text::DocumentKind kind, const std::st
   return *it->second.draft;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): text, publisher; current, draft base.
 Result<std::uint64_t> Repository::append_locked(const Key& key, const std::string& canonical,
                                                 const std::string& publisher, bool make_current,
                                                 bool rebase_draft) {

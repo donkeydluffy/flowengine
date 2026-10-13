@@ -253,8 +253,9 @@ Result<MembershipReport> ControlCore::change_membership(const ControlPlane& plan
   std::string unchanged_current;
   if (status.ok()) {
     std::uint64_t current = 0;
-    Result<std::uint64_t> published = repository_.add_revision(
-        text::DocumentKind::Graph, deployment.graph, plan.canonical, caller.name, revision, current);
+    Result<std::uint64_t> published =
+        repository_.add_revision(text::DocumentKind::Graph, deployment.graph, plan.canonical,
+                                 caller.name, revision, current);
     if (published.ok()) {
       report.revision = *published;
       if (current != *published) {

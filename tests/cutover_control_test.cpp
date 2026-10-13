@@ -67,8 +67,7 @@ class TempDir {
 };
 
 // src -> pass -> count -> output "out", plus node `extra` (of `extra_type`) fed by src.
-std::string graph_document(const std::string& count_type = "c.count",
-                           const std::string& extra = {},
+std::string graph_document(const std::string& count_type = "c.count", const std::string& extra = {},
                            const std::string& extra_type = "c.drop") {
   std::string nodes = R"({"id": "src", "type": "c.src"}, {"id": "pass", "type": "c.pass"},
                          {"id": "count", "type": ")" +

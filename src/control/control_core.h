@@ -124,7 +124,7 @@ class TokenStore {
 };
 
 // Drafts and revisions of documents, optionally mirrored in a directory:
-//   <dir>/<kind>/<name>/draft.json, r<N>.json, index.json ({"current", "revisions"}).
+//   <dir>/<kind>/<name>/draft.json, r<N>.json, index.json ({"current", "draftBase", "revisions"}).
 class Repository {
  public:
   Status open(const std::string& directory);
@@ -173,6 +173,7 @@ class Repository {
   static Status check_draft_base(const Key& key, const Document& document, std::uint64_t base);
   // Appends `canonical` to the document `key` (current when `make_current`, the draft's base
   // when `rebase_draft`) and saves it.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): text, publisher; current, draft base.
   Result<std::uint64_t> append_locked(const Key& key, const std::string& canonical,
                                       const std::string& publisher, bool make_current,
                                       bool rebase_draft);
