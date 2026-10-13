@@ -145,13 +145,18 @@ bool snapshots_state(StateKind kind) noexcept;
 // `graph` (InstanceOptions::restore_from, check_cutover()), in the order a restore reports
 // them: another graph; a saved node missing from `graph` or of another type; then, in
 // `graph`'s node order, a stateful node that was not saved or a state schema version
-// without a migration path. Empty when the restore can proceed.
+// without a migration path. Empty when the restore can proceed. The nodes of a membership
+// change (InstanceOptions::membership_change) are exempt: a saved node that left need not be
+// in `graph`, a stateful node that joined need not be saved; a node listed as left that is
+// still in `graph` or was not saved, or listed as joined that is not in `graph` or was saved,
+// is an issue (the lists must name exactly the nodes that changed).
 struct RestoreIssue {
   std::string node;
   std::string message;
 };
 std::vector<RestoreIssue> restore_issues(std::string_view saved_graph,
                                          const std::vector<NodeCheckpoint>& saved,
-                                         const GraphRevision& graph);
+                                         const GraphRevision& graph,
+                                         const MembershipChange& change);
 
 }  // namespace fe::detail

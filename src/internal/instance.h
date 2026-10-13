@@ -510,6 +510,9 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Configuration setup: checks the overlays and builds every user node's configuration
   // (before Configure); `manifest` restores the runtime layer and epoch.
   Status read_restore_manifest(std::unique_ptr<Manifest>& manifest) const;
+  // Sets membership_epoch_ from InstanceOptions::membership_epoch, the restored checkpoint
+  // (null = none) and InstanceOptions::membership_change.
+  Status resolve_membership_epoch(const Manifest* manifest);
   // Creates the runtime of every node and edge (no node object yet) and the lifecycle order.
   Status build_nodes(const GraphData& data);
   void start_dedicated_domains();

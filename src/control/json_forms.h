@@ -32,6 +32,7 @@ text::JsonValue edge_metrics_json(const EdgeMetrics& edge);
 text::JsonValue progress_json(const RunProgress& progress);
 // Revision cutover and Domain update reports (docs/control-api.md).
 text::JsonValue cutover_report_json(const CutoverReport& report);
+text::JsonValue membership_report_json(const MembershipReport& report);
 text::JsonValue domain_update_json(const DomainUpdateReport& report);
 text::JsonValue deployment_json(const DeploymentInfo& info);
 text::JsonValue plan_run_json(const PlanRunInfo& info);

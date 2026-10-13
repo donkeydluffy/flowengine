@@ -131,6 +131,24 @@ struct EngineOptions {
   DebugPolicy debug;
 };
 
+// The device template items (FR-GRAPH-008/009) that left and joined a graph between a
+// checkpoint and the graph restored from it (InstanceOptions::membership_change), as the flat
+// node IDs of their expansions (text::InstanceExpansion::nodes). Only these nodes are exempt
+// from the restore rules (docs/membership.md):
+//   left    nodes of the checkpoint that the graph no longer has: their state records and
+//           buffered Input Group packets are not restored (dropped);
+//   joined  nodes of the graph that the checkpoint does not have: they start with fresh
+//           state (InitializeStateContext::restoring() is false) and, as sources, from their
+//           beginning.
+// A node listed as left must be in the checkpoint and not in the graph; one listed as joined
+// must be in the graph and not in the checkpoint (otherwise the restore is refused).
+struct MembershipChange {
+  std::vector<std::string> left;
+  std::vector<std::string> joined;
+
+  bool empty() const noexcept { return left.empty() && joined.empty(); }
+};
+
 // Per-instance options of Engine::instantiate().
 struct InstanceOptions {
   // Deployment and Run Config layers of the override chain (flowengine/config.h). Every
@@ -150,10 +168,15 @@ struct InstanceOptions {
   // Membership Epoch of the instance (PRD §6: the version of the device / partition members a
   // graph was expanded for, FR-GRAPH-008/009). Assigned when the instance is created and fixed
   // for its lifetime: a membership change instantiates a new instance. 0 = the restored
-  // checkpoint's (restore_from), else 1. It stamps every packet the instance's nodes emit, and
-  // is written into checkpoints, Finalize FreezePoints and recordings (FR-REC-006,
-  // FR-FINAL-001).
+  // checkpoint's (restore_from; its epoch + 1 with a non-empty membership_change), else 1.
+  // It stamps every packet the instance's nodes emit, and is written into checkpoints,
+  // Finalize FreezePoints and recordings (FR-REC-006, FR-FINAL-001).
   std::uint64_t membership_epoch = 0;
+  // With restore_from: the template items that left and joined since the checkpoint (see
+  // MembershipChange); empty = every node must restore as InstanceOptions::restore_from
+  // describes. A non-empty change needs a membership_epoch above the checkpoint's (0 picks
+  // the next one; a lower or equal one is InvalidArgument).
+  MembershipChange membership_change;
 };
 
 // What this platform's engines support (PRD §12.5, §21). Restrict on Android is best effort:
@@ -799,6 +822,11 @@ struct CutoverCompatibility {
   // schema version on the way (StateMigrator).
   std::vector<std::string> carried;
   std::vector<std::string> migrated;
+  // A membership change (MembershipChange): the nodes of the items that left, whose state
+  // and buffered packets are dropped, and the stateful nodes of the items that joined, which
+  // start with fresh state.
+  std::vector<std::string> dropped;
+  std::vector<std::string> fresh;
 };
 
 // Checks what a checkpoint of `from` needs from `to` (the rules of InstanceOptions::
@@ -807,6 +835,11 @@ struct CutoverCompatibility {
 // path from each node's state schema version in `from` to its version in `to`. Node IDs
 // are the flat IDs of the expanded graphs ("<instance>__<node>" for subgraph nodes).
 CutoverCompatibility check_cutover(const GraphRevision& from, const GraphRevision& to);
+// As above, for a membership change (FR-GRAPH-009): the nodes of `change` are exempt as
+// InstanceOptions::membership_change describes (reported as `dropped` and `fresh`), every
+// other node follows the rules above.
+CutoverCompatibility check_cutover(const GraphRevision& from, const GraphRevision& to,
+                                   const MembershipChange& change);
 
 enum class CutoverMode : std::uint8_t {
   // The state carries over through a checkpoint.
@@ -850,8 +883,10 @@ inline constexpr std::int64_t kDefaultCutoverTimeoutNs = 30'000'000'000;
 
 struct CutoverOptions {
   // Options of the new instance. restore_from must be empty (a Warm cutover sets it);
-  // state_store null = the old instance's store; membership_epoch 0 = the old instance's
-  // (a membership change passes the new epoch, FR-GRAPH-009).
+  // state_store null = the old instance's store; membership_epoch 0 = the old instance's.
+  // A membership change (FR-GRAPH-009, docs/membership.md) names the template items' nodes
+  // that left and joined in membership_change: check_cutover() exempts them, and
+  // membership_epoch 0 then means the old instance's + 1 (a given one must be above it).
   InstanceOptions instance;
   // The new run: FiniteBatch or ContinuousStream. In a Warm cutover the packets of
   // `run.inputs` that the old run's graph inputs emitted before the barrier are skipped, so

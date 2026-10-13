@@ -267,6 +267,19 @@ JsonValue progress_json(const RunProgress& progress) {
   return out;
 }
 
+JsonValue membership_report_json(const MembershipReport& report) {
+  JsonValue out = JsonValue::object();
+  out.set("instance", JsonValue::string(report.instance));
+  out.set("added", strings(report.added));
+  out.set("removed", strings(report.removed));
+  out.set("fromRevision", u64(report.from_revision));
+  out.set("revision", u64(report.revision));
+  out.set("previousMembershipEpoch", u64(report.previous_membership_epoch));
+  out.set("membershipEpoch", u64(report.membership_epoch));
+  out.set("cutover", cutover_report_json(report.cutover));
+  return out;
+}
+
 JsonValue cutover_report_json(const CutoverReport& report) {
   JsonValue out = JsonValue::object();
   out.set("mode", string_json(cutover_mode_name(report.mode)));
@@ -286,6 +299,8 @@ JsonValue cutover_report_json(const CutoverReport& report) {
   compatibility.set("issues", std::move(issues));
   compatibility.set("carried", strings(report.compatibility.carried));
   compatibility.set("migrated", strings(report.compatibility.migrated));
+  compatibility.set("dropped", strings(report.compatibility.dropped));
+  compatibility.set("fresh", strings(report.compatibility.fresh));
   out.set("compatibility", std::move(compatibility));
   JsonValue steps = JsonValue::array();
   for (const CutoverStepRecord& step : report.steps) {

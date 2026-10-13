@@ -77,9 +77,12 @@ event with the outcome (Info) or the failure (Warn).
 ### Membership changes
 
 `CutoverOptions::instance.membership_epoch` = 0 keeps the old instance's Membership Epoch (the
-checkpoint's). A membership change (FR-GRAPH-009) re-expands its templates into a new revision
-and passes the next epoch; the Control API's cutover takes it internally
-(`ControlCore::cutover_deployment()`).
+checkpoint's). A membership change (FR-GRAPH-009) is a cutover to a revision whose device
+template gained or lost items: `CutoverOptions::instance.membership_change` names the nodes of
+those items, which the compatibility rules above then exempt (the leaving items' nodes are
+dropped, the joining items' nodes start fresh), and the new instance gets the next Membership
+Epoch. See [membership.md](membership.md); the Control API's `deployments.membership` edits the
+item list, re-expands the graph and cuts over.
 
 ### Debug sessions, shadow runs, recordings
 
@@ -120,7 +123,8 @@ per the policy, and the Effective CPU Set stays empty there.
 - Whole-instance cutover only: the whole graph drains and pauses for the switch; the gap grows
   with the time to drain in-flight data, instantiate and warm up the new revision.
 - Removing a node, even a stateless one, cannot be done warm (the checkpoint names it);
-  downgrade to stop/start or keep the node.
+  downgrade to stop/start or keep the node. A membership change is the exception: the nodes
+  of the items that left are named in `membership_change.left`.
 - A cutover and a Domain update must not be called from a node, output or progress callback.
 - Windows/Linux/Android Effective CPU Set changes are exercised by the tests on those platforms
   only.

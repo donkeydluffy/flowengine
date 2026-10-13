@@ -728,6 +728,74 @@ TEST_CASE("Input Group packets of a format-1 checkpoint join under the Membershi
   CHECK(probe.finals.back() == expected);
 }
 
+TEST_CASE("Packets buffered before a membership change never join packets of the next epoch") {
+  StateProbe probe;
+  fe::NodeRegistry registry;
+  register_state_types(registry, probe);
+  fe::NodeDescriptor join = JoinNode::descriptor();
+  join.type_id = "s.join_epoch";
+  join.input_groups[0].defaults.epoch_rule = fe::EpochRule::SameConfigAndMembershipEpoch;
+  REQUIRE(
+      registry.register_node(join, [] { return std::unique_ptr<fe::Node>(new JoinNode()); }).ok());
+  fe::GraphBuilder builder("restore", registry);
+  builder.add_node("left", "s.left")
+      .add_node("right", "s.right")
+      .add_node("join", "s.join_epoch")
+      .add_node("sum", "s.sum")
+      .add_node("sink", "s.sink")
+      .connect({"left", "out"}, {"join", "left"})
+      .connect({"right", "out"}, {"join", "right"})
+      .connect({"join", "out"}, {"sum", "in"})
+      .connect({"sum", "out"}, {"sink", "in"});
+  const fe::GraphRevision graph = fe_test::build(builder);
+
+  // A checkpoint taken mid-run in Membership Epoch 1, with keys waiting in the join.
+  const std::shared_ptr<fe::StateStore> store = fe::make_memory_state_store();
+  fe::CheckpointInfo info;
+  {
+    auto engine = fe_test::make_engine();
+    fe::InstanceOptions options;
+    options.state_store = store;
+    auto instance = engine->instantiate(graph, options);
+    REQUIRE(instance.ok());
+    probe.sunk = 0;
+    REQUIRE((*instance)->start(batch()).ok());
+    REQUIRE(fe_test::eventually([&] { return probe.sunk.load() >= kCount / 3; }));
+    fe::CheckpointRequest request;
+    request.timeout_ns = 30 * kSecond;
+    const auto taken = (*instance)->checkpoint(request);
+    REQUIRE(taken.ok());
+    info = *taken;
+    (void)(*instance)->stop(fe::StopRequest::abort());
+    (void)fe_test::wait_result(**instance);
+  }
+  CHECK(info.membership_epoch == 1);
+  const std::uint64_t waiting = info.nodes[2].buffered_packets;
+  REQUIRE(waiting > 0);
+
+  // Restored in Membership Epoch 2 (a membership change): the waiting packets keep epoch 1,
+  // so their partners, emitted in epoch 2, never join them. Every other key joins once.
+  auto engine = fe_test::make_engine();
+  fe::InstanceOptions options;
+  options.state_store = store;
+  options.restore_from = info.location;
+  options.membership_epoch = 2;
+  auto restored = engine->instantiate(graph, options);
+  INFO(restored.status().to_string());
+  REQUIRE(restored.ok());
+  const auto result = (*restored)->run_finite_batch(batch());
+  REQUIRE(result.ok());
+  INFO(result->status.to_string());
+  REQUIRE(result->status.ok());
+  const std::scoped_lock lock(probe.mutex);
+  REQUIRE(probe.finals.size() == 1);
+  const std::vector<std::int64_t>& joined = probe.finals.back();
+  CHECK(joined.size() == kCount - waiting);
+  for (std::size_t i = 1; i < joined.size(); ++i) {
+    CHECK(joined[i] != joined[i - 1]);  // no key joined twice
+  }
+}
+
 TEST_CASE("A failing snapshot fails the checkpoint and leaves no records") {
   StateProbe probe;
   fe::NodeRegistry registry;

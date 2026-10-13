@@ -13,7 +13,9 @@
 //                configured, prepared, warmed up) with a deployment profile and a run
 //                config; runs start, pause, resume, drain and stop on it, runtime config
 //                transactions commit to it and Operations are invoked on it; a cutover
-//                switches its run to another revision of its graph (Engine::cutover()).
+//                switches its run to another revision of its graph (Engine::cutover()), and
+//                a membership change to a revision with items added to or removed from a
+//                device template.
 //   Domains      the engine's execution domains: worker count, CPU placement and QoS
 //                updated on the Warm path (Engine::update_domain()).
 //   Runs       executions of published Run Plans (Engine::start_run).
@@ -36,7 +38,7 @@
 //   configure  read, operate, configure      (+ runtime config transactions, execution
 //                                            domain updates)
 //   publish    read, operate, configure, publish (+ drafts, publish, rollback, deploy,
-//                                            revision cutover)
+//                                            revision cutover, membership changes)
 //   debug      read, debug                   (recording, version comparison, shadow runs,
 //                                            diagnostic bundle export, debug sessions,
 //                                            packet intervention, repro bundles)
@@ -48,8 +50,9 @@
 // whose descriptor requires "configure" needs a role holding that permission (admin holds
 // every tag).
 //
-// Audit (FR-SEC-007). Publish, rollback, deployments (created, cut over, removed), run
-// start and stop, config transactions and execution domain updates, Operations, debugging
+// Audit (FR-SEC-007). Publish, rollback, deployments (created, cut over, membership changed,
+// removed), run start and stop, config transactions and execution domain updates, Operations,
+// debugging
 // (recording, version comparison, shadow run start and stop, every debug session call except
 // debug.status), data export (diagnostic and repro bundles) and permission changes (tokens) are
 // recorded with the caller, its role, the target, the outcome and a detail, whether they succeed or
@@ -247,6 +250,48 @@ struct CutoverRequest {
 // Bound on a cutover's or a Domain update's steps: the call holds the caller's thread (a
 // service connection).
 inline constexpr std::int64_t kMaxCutoverTimeoutNs = kDefaultCutoverTimeoutNs;
+
+// An item (device or channel) joining a device template.
+struct MembershipItem {
+  std::string key;
+  // Item parameters: override the template's and the subgraph's defaults.
+  std::map<std::string, ParamValue> params;
+};
+
+// A membership change of a deployment (FR-GRAPH-009; docs/membership.md): items join and
+// leave a device template ("instances" entry with "items") of the graph revision the
+// deployment runs, which must be its graph's current revision. The edited document is
+// expanded again; the deployment is cut over to it with the next Membership Epoch, the
+// nodes of the leaving items dropped and those of the joining items starting fresh; once
+// the cutover succeeded, the document is published as the graph's next revision.
+struct MembershipRequest {
+  std::uint64_t deployment = 0;
+  // The template's instance ID.
+  std::string instance;
+  // Items to add (keys not in the template yet) and keys to remove; at least one, no key in
+  // both.
+  std::vector<MembershipItem> add;
+  std::vector<std::string> remove;
+  // Downgrade to stop/start when the state cannot carry over for other reasons.
+  bool allow_stop_start = false;
+  // Bound on each cutover step, 1..kMaxCutoverTimeoutNs nanoseconds.
+  std::int64_t timeout_ns = kDefaultCutoverTimeoutNs;
+};
+
+struct MembershipReport {
+  std::string instance;
+  // Item keys that joined and left.
+  std::vector<std::string> added;
+  std::vector<std::string> removed;
+  // Repository revisions: the one the deployment ran and the one published for the change.
+  std::uint64_t from_revision = 0;
+  std::uint64_t revision = 0;
+  // The old and the new instance's Membership Epoch.
+  std::uint64_t previous_membership_epoch = 0;
+  std::uint64_t membership_epoch = 0;
+  // The cutover (also DeploymentInfo::last_cutover).
+  CutoverReport cutover;
+};
 
 struct DeploymentMetrics {
   std::vector<NodeMetrics> nodes;
@@ -691,6 +736,17 @@ class ControlPlane {
   // deployment or another cutover runs. A shadow run of the deployment ends with the cutover
   // (its last report says so).
   Result<CutoverReport> cutover(const Principal& caller, const CutoverRequest& request);
+  // Adds and removes items of a device template of the deployment's graph and cuts the
+  // deployment over to the result (MembershipRequest; publish; audited as Publish). Nothing
+  // is published unless the cutover succeeds: otherwise the old run continues (or was
+  // restarted, see CutoverStep::RestartOld) and DeploymentInfo::last_cutover says why.
+  // InvalidArgument for an empty change, a key in both lists or twice, an instance that is
+  // not a template or an edited document that does not load; NotFound for an unknown
+  // deployment, instance or removed key; AlreadyExists for an added key the template has;
+  // FailedPrecondition when the deployment does not run its graph's current revision, and
+  // as cutover().
+  Result<MembershipReport> change_membership(const Principal& caller,
+                                             const MembershipRequest& request);
 
   // ---- Execution domains (configure; audited as Config) ----
 

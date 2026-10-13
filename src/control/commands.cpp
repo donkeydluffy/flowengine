@@ -560,6 +560,51 @@ Result<JsonValue> deployments_cutover(ControlPlane& plane, const Principal& call
   return detail::cutover_report_json(report);
 }
 
+// An item to add to a device template: {"key", "params"}.
+Result<MembershipItem> membership_item(const JsonValue& value) {
+  MembershipItem item;
+  for (const auto& [name, member] : value.members()) {
+    if (name == "key" && member.is_string()) {
+      item.key = member.as_string();
+    } else if (name == "params" && member.is_object()) {
+      for (const auto& [param, json] : member.members()) {
+        Result<ParamValue> parsed = text::param_value_from_json(json);
+        if (!parsed.ok()) {
+          return invalid_argument_error("deployments.membership: \"add\" item parameter '" + param +
+                                        "': " + parsed.status().message());
+        }
+        item.params.emplace(param, std::move(parsed).value());
+      }
+    } else {
+      return invalid_argument_error(
+          "deployments.membership: \"add\" items are {\"key\": "
+          "string, \"params\": object}; unexpected \"" +
+          name + "\"");
+    }
+  }
+  if (item.key.empty()) {
+    return invalid_argument_error("deployments.membership: an \"add\" item has no \"key\"");
+  }
+  return item;
+}
+
+Result<JsonValue> deployments_membership(ControlPlane& plane, const Principal& caller, Args& args) {
+  MembershipRequest request;
+  request.deployment = args.u64("id", true);
+  request.instance = args.string("instance", true);
+  const std::vector<const JsonValue*> add = args.objects("add");
+  request.remove = args.strings("remove");
+  request.allow_stop_start = args.boolean("allowStopStart", false);
+  request.timeout_ns = args.i64("timeoutNs", kMaxCutoverTimeoutNs);
+  FE_RETURN_IF_ERROR(args.finish());
+  for (const JsonValue* value : add) {
+    FE_ASSIGN_OR_RETURN(MembershipItem item, membership_item(*value));
+    request.add.push_back(std::move(item));
+  }
+  FE_ASSIGN_OR_RETURN(const MembershipReport report, plane.change_membership(caller, request));
+  return detail::membership_report_json(report);
+}
+
 // An execution domain in its deployment document form ("executionDomains" items).
 Result<ExecutionDomainOptions> domain_options(const JsonValue* domain) {
   if (domain == nullptr || !domain->is_object()) {
@@ -1161,6 +1206,10 @@ const std::vector<Command>& command_table() {
       {{"deployments.cutover", P::Publish,
         "switches the run to another revision of its graph (state carried over)"},
        deployments_cutover},
+      {{"deployments.membership", P::Publish,
+        "adds and removes items of a device template and cuts the run over (next Membership "
+        "Epoch)"},
+       deployments_membership},
       {{"domains.update", P::Configure, "changes a domain's workers, CPU placement and QoS"},
        domains_update},
       {{"runs.start", P::Operate, "starts a Run of a published Run Plan"}, runs_start},

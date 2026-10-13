@@ -30,6 +30,20 @@ std::string deployment_target(std::uint64_t id) {
   return "deployment " + std::to_string(id);
 }
 
+std::string domain_summary(const ExecutionDomainOptions& options) {
+  std::string text = "workers " + std::to_string(options.workers) + "; placement " +
+                     std::string(placement_mode_name(options.placement));
+  if (!options.cpus.logical_cpus.empty()) {
+    text += " " + format_cpu_list(options.cpus.logical_cpus);
+  }
+  text += "; qos " + std::string(thread_qos_name(options.qos));
+  return text;
+}
+
+}  // namespace
+
+namespace detail {
+
 std::string cutover_summary(const CutoverReport& report) {
   std::string text = "graph " + report.graph + " revision " + std::to_string(report.from_revision) +
                      " -> " + std::to_string(report.to_revision) + "; " +
@@ -45,23 +59,12 @@ std::string cutover_summary(const CutoverReport& report) {
   return text;
 }
 
-std::string domain_summary(const ExecutionDomainOptions& options) {
-  std::string text = "workers " + std::to_string(options.workers) + "; placement " +
-                     std::string(placement_mode_name(options.placement));
-  if (!options.cpus.logical_cpus.empty()) {
-    text += " " + format_cpu_list(options.cpus.logical_cpus);
-  }
-  text += "; qos " + std::string(thread_qos_name(options.qos));
-  return text;
-}
-
-bool valid_timeout(std::int64_t timeout_ns) {
+bool valid_cutover_timeout(std::int64_t timeout_ns) {
   return timeout_ns > 0 && timeout_ns <= kMaxCutoverTimeoutNs;
 }
 
-// Claims the deployment for a cutover and returns the instance it replaces (`revision` = the
-// repository revision it runs).
-Result<std::shared_ptr<GraphInstance>> claim(Deployment& deployment, std::uint64_t& revision) {
+Result<std::shared_ptr<GraphInstance>> claim_cutover(Deployment& deployment,
+                                                     std::uint64_t& revision) {
   const std::scoped_lock lock(deployment.mutex);
   revision = deployment.graph_revision;
   if (deployment.debug != nullptr) {
@@ -76,15 +79,16 @@ Result<std::shared_ptr<GraphInstance>> claim(Deployment& deployment, std::uint64
   return deployment.instance;
 }
 
-// The cutover options of a deployment: its profile, run config, inputs and output counting.
+void release_cutover(Deployment& deployment) {
+  const std::scoped_lock lock(deployment.mutex);
+  deployment.cutting_over = false;
+}
+
 CutoverOptions cutover_options(Deployment& deployment, const GraphInstance& from,
-                               const text::DeploymentDocument& profile,
-                               const text::RunConfigDocument& run_config,
-                               const CutoverRequest& request, std::uint64_t membership_epoch) {
+                               const CutoverDocuments& documents, const CutoverRequest& request) {
   CutoverOptions options;
-  options.instance.deployment = profile.profile;
-  options.instance.run_config = run_config.params;
-  options.instance.membership_epoch = membership_epoch;
+  options.instance.deployment = documents.profile.profile;
+  options.instance.run_config = documents.run_config.params;
   options.run.mode = from.progress().mode == RunMode::FiniteBatch ? RunMode::FiniteBatch
                                                                   : RunMode::ContinuousStream;
   options.run.inputs = deployment.inputs;
@@ -101,69 +105,31 @@ CutoverOptions cutover_options(Deployment& deployment, const GraphInstance& from
       }
     }
   }
-  options.run.on_output = detail::output_counter(deployment);
+  options.run.on_output = output_counter(deployment);
   options.allow_stop_start = request.allow_stop_start;
   options.step_timeout_ns = request.timeout_ns;
   return options;
 }
 
-}  // namespace
-
-namespace detail {
-
-Result<CutoverReport> ControlCore::cutover_deployment(const ControlPlane& plane,
-                                                      const Principal& caller,
-                                                      std::string_view action,
-                                                      const CutoverRequest& request,
-                                                      std::uint64_t membership_epoch) {
-  const std::string target = deployment_target(request.deployment);
-  std::string detail = "revision " + (request.revision == 0 ? std::string("current")
-                                                            : std::to_string(request.revision));
-  detail += request.allow_stop_start ? "; stop/start allowed" : "";
-  const auto fail = [&](const Status& status) {
-    return audit(caller, AuditClass::Publish, action, target, status, detail);
-  };
-  if (!valid_timeout(request.timeout_ns)) {
-    return fail(invalid_argument_error("cutover: the timeout must be in 1.." +
-                                       std::to_string(kMaxCutoverTimeoutNs) + " ns"));
-  }
-  Result<std::shared_ptr<Deployment>> found = find_deployment(request.deployment);
-  if (!found.ok()) {
-    return fail(found.status());
-  }
-  Deployment& deployment = **found;
-  std::uint64_t revision = 0;
-  Result<std::string> json =
-      repository_.get(text::DocumentKind::Graph, deployment.graph, request.revision, &revision);
-  if (!json.ok()) {
-    return fail(json.status());
-  }
+Status ControlCore::load_cutover_documents(const Principal& caller, std::string_view action,
+                                           const Deployment& deployment,
+                                           CutoverDocuments& documents, std::string& detail) {
   Result<text::DeploymentDocument> profile = load_profile(deployment.profile);
   if (!profile.ok()) {
-    return fail(profile.status());
+    return profile.status();
   }
-  const Status connected = connect_peers(&caller, action, *profile, detail);
-  if (!connected.ok()) {
-    return fail(connected);
-  }
-  Result<GraphRevision> graph = text::load_graph(*json, load_options());
+  FE_RETURN_IF_ERROR(connect_peers(&caller, action, *profile, detail));
   Result<text::RunConfigDocument> run_config = load_run_config(deployment.run_config);
-  for (const Status* status : {&graph.status(), &run_config.status()}) {
-    if (!status->ok()) {
-      return fail(*status);
-    }
+  if (!run_config.ok()) {
+    return run_config.status();
   }
-  std::uint64_t old_revision = 0;
-  Result<std::shared_ptr<GraphInstance>> from = claim(deployment, old_revision);
-  if (!from.ok()) {
-    return fail(from.status());
-  }
-  CutoverResult result = engine_->cutover(
-      **from, *graph,
-      cutover_options(deployment, **from, *profile, *run_config, request, membership_epoch));
-  // Repository revisions, not the engine's GraphRevision::revision() numbers.
-  result.report.from_revision = old_revision;
-  result.report.to_revision = revision;
+  documents.profile = std::move(profile).value();
+  documents.run_config = std::move(run_config).value();
+  return {};
+}
+
+std::string ControlCore::finish_cutover(const ControlPlane& plane, Deployment& deployment,
+                                        CutoverResult& result, std::uint64_t revision) {
   std::shared_ptr<GraphInstance> replaced;
   {
     const std::scoped_lock lock(deployment.mutex);
@@ -180,13 +146,61 @@ Result<CutoverReport> ControlCore::cutover_deployment(const ControlPlane& plane,
       deployment.result = {};
     }
   }
-  detail = cutover_summary(result.report);
+  std::string detail = cutover_summary(result.report);
   if (replaced != nullptr &&
-      end_shadow(plane, request.deployment, replaced.get(),
+      end_shadow(plane, deployment.id, replaced.get(),
                  "the deployment was cut over to revision " + std::to_string(revision))) {
     detail += "; shadow run ended";
   }
-  replaced.reset();  // its run ended in the cutover
+  return detail;  // `replaced` goes: its run ended in the cutover
+}
+
+Result<CutoverReport> ControlCore::cutover_deployment(const ControlPlane& plane,
+                                                      const Principal& caller,
+                                                      std::string_view action,
+                                                      const CutoverRequest& request) {
+  const std::string target = deployment_target(request.deployment);
+  std::string detail = "revision " + (request.revision == 0 ? std::string("current")
+                                                            : std::to_string(request.revision));
+  detail += request.allow_stop_start ? "; stop/start allowed" : "";
+  const auto fail = [&](const Status& status) {
+    return audit(caller, AuditClass::Publish, action, target, status, detail);
+  };
+  if (!valid_cutover_timeout(request.timeout_ns)) {
+    return fail(invalid_argument_error("cutover: the timeout must be in 1.." +
+                                       std::to_string(kMaxCutoverTimeoutNs) + " ns"));
+  }
+  Result<std::shared_ptr<Deployment>> found = find_deployment(request.deployment);
+  if (!found.ok()) {
+    return fail(found.status());
+  }
+  Deployment& deployment = **found;
+  std::uint64_t revision = 0;
+  Result<std::string> json =
+      repository_.get(text::DocumentKind::Graph, deployment.graph, request.revision, &revision);
+  if (!json.ok()) {
+    return fail(json.status());
+  }
+  CutoverDocuments documents;
+  const Status loaded = load_cutover_documents(caller, action, deployment, documents, detail);
+  if (!loaded.ok()) {
+    return fail(loaded);
+  }
+  Result<GraphRevision> graph = text::load_graph(*json, load_options());
+  if (!graph.ok()) {
+    return fail(graph.status());
+  }
+  std::uint64_t old_revision = 0;
+  Result<std::shared_ptr<GraphInstance>> from = claim_cutover(deployment, old_revision);
+  if (!from.ok()) {
+    return fail(from.status());
+  }
+  CutoverResult result =
+      engine_->cutover(**from, *graph, cutover_options(deployment, **from, documents, request));
+  // Repository revisions, not the engine's GraphRevision::revision() numbers.
+  result.report.from_revision = old_revision;
+  result.report.to_revision = revision;
+  detail = finish_cutover(plane, deployment, result, revision);
   from->reset();
   (void)audit(caller, AuditClass::Publish, action, target, result.status, detail);
   if (!result.status.ok()) {
@@ -201,7 +215,7 @@ Result<CutoverReport> ControlPlane::cutover(const Principal& caller,
                                             const CutoverRequest& request) {
   constexpr std::string_view kAction = "deployments.cutover";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Publish, kAction));
-  return core_->cutover_deployment(*this, caller, kAction, request, 0);
+  return core_->cutover_deployment(*this, caller, kAction, request);
 }
 
 Result<DomainUpdateReport> ControlPlane::update_domain(const Principal& caller,
@@ -211,7 +225,7 @@ Result<DomainUpdateReport> ControlPlane::update_domain(const Principal& caller,
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Configure, kAction));
   const std::string target = "domain " + options.name;
   std::string detail = domain_summary(options);
-  if (!valid_timeout(timeout_ns)) {
+  if (!detail::valid_cutover_timeout(timeout_ns)) {
     return core_->audit(caller, AuditClass::Config, kAction, target,
                         invalid_argument_error("domains.update: the timeout must be in 1.." +
                                                std::to_string(kMaxCutoverTimeoutNs) + " ns"),

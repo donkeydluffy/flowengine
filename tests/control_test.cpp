@@ -165,6 +165,7 @@ TEST_CASE("Every command is allowed or denied per role, and denials are audited"
       {"deployments.operation", Permission::Operate},
       {"deployments.watchOperation", Permission::Read},
       {"deployments.cutover", Permission::Publish},
+      {"deployments.membership", Permission::Publish},
       {"domains.update", Permission::Configure},
       {"runs.start", Permission::Operate},
       {"runs.cancel", Permission::Operate},
