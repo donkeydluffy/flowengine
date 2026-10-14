@@ -67,9 +67,7 @@ Result<std::shared_ptr<GraphInstance>> claim_cutover(Deployment& deployment,
                                                      std::uint64_t& revision) {
   const std::scoped_lock lock(deployment.mutex);
   revision = deployment.graph_revision;
-  if (deployment.removed) {
-    return not_found_error("no deployment " + std::to_string(deployment.id));
-  }
+  FE_RETURN_IF_ERROR(deployment.check_live_locked());
   if (deployment.debug != nullptr) {
     return failed_precondition_error("a debug session is open on deployment " +
                                      std::to_string(deployment.id) + " (close it first)");
@@ -133,6 +131,9 @@ Status ControlCore::load_cutover_documents(const Principal& caller, std::string_
 
 std::string ControlCore::finish_cutover(const ControlPlane& plane, Deployment& deployment,
                                         CutoverResult& result, std::uint64_t revision) {
+  if (result.status.ok() && revision != 0) {
+    note_revision(result.instance->revision(), revision);  // before the deployment runs it
+  }
   std::shared_ptr<GraphInstance> replaced;
   {
     const std::scoped_lock lock(deployment.mutex);
@@ -198,11 +199,12 @@ Result<CutoverReport> ControlCore::cutover_deployment(const ControlPlane& plane,
   if (!from.ok()) {
     return fail(from.status());
   }
-  CutoverResult result =
-      engine_->cutover(**from, *graph, cutover_options(deployment, **from, documents, request));
-  // Repository revisions, not the engine's GraphRevision::revision() numbers.
-  result.report.from_revision = old_revision;
-  result.report.to_revision = revision;
+  CutoverOptions options = cutover_options(deployment, **from, documents, request);
+  // The report and the Cutover event name repository revisions, not the engine's
+  // GraphRevision::revision() numbers.
+  options.from_revision = old_revision;
+  options.to_revision = revision;
+  CutoverResult result = engine_->cutover(**from, *graph, std::move(options));
   detail = finish_cutover(plane, deployment, result, revision);
   from->reset();
   (void)audit(caller, AuditClass::Publish, action, target, result.status, detail);

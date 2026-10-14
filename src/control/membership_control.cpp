@@ -246,6 +246,9 @@ Result<MembershipReport> ControlCore::change_membership(const ControlPlane& plan
   CutoverOptions options = cutover_options(deployment, **from, plan.documents, cutover);
   options.instance.membership_epoch = report.previous_membership_epoch + 1;
   options.instance.membership_change = std::move(plan.change);
+  // Repository revisions (the new one is published once the deployment runs it).
+  options.from_revision = revision;
+  options.to_revision = 0;
   CutoverResult result = engine_->cutover(**from, *graph, std::move(options));
   // Published only once the deployment runs it; current unless another revision was made
   // current meanwhile (that one stays current).
@@ -271,7 +274,6 @@ Result<MembershipReport> ControlCore::change_membership(const ControlPlane& plan
                           published.status().message());
     }
   }
-  result.report.from_revision = revision;
   result.report.to_revision = report.revision;
   detail += "; Membership Epoch " + std::to_string(report.previous_membership_epoch) +
             (result.status.ok() ? " -> " + std::to_string(result.report.membership_epoch)

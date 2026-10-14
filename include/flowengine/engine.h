@@ -898,6 +898,12 @@ struct CutoverOptions {
   StopRequest stop_old = StopRequest::graceful(5'000'000'000, StopMode::Immediate);
   // Bound on each step that waits (checkpoint, start, stop), nanoseconds (> 0).
   std::int64_t step_timeout_ns = kDefaultCutoverTimeoutNs;
+  // The revision numbers CutoverReport and the Cutover event name, for a caller that numbers
+  // revisions itself (the Control API passes its repository's); unset = the graphs'
+  // GraphRevision::revision(). A to_revision of 0 is one not numbered yet (a membership
+  // change publishes its revision after the cutover): the event names "a new revision".
+  std::optional<std::uint64_t> from_revision;
+  std::optional<std::uint64_t> to_revision;
 };
 
 struct CutoverReport {

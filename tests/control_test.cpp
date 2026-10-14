@@ -29,6 +29,7 @@
 #include "flowengine/text/json.h"
 
 #include "control/json_forms.h"
+#include "control/test_access.h"
 #include "control_support.h"
 #include "doctest/doctest.h"
 #include "test_support.h"
@@ -2082,4 +2083,58 @@ TEST_CASE("Safe mode refuses intrusive debug calls with a clear status; refusals
             action == "debug.duplicate");
   });
   CHECK(interventions == 4);
+}
+
+TEST_CASE("Calls that act on a deployment find it gone once a concurrent delete removed it") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  auto plane = fe_test::make_control(fe_test::control_options(registry));
+  fe_test::publish_control_documents(*plane);
+  const std::uint64_t fresh =
+      id_of(call(*plane, kAdmin, "deployments.create", R"({"graph": "scan"})"));
+  const std::uint64_t debugged =
+      id_of(call(*plane, kAdmin, "deployments.create", R"({"graph": "scan"})"));
+  call(*plane, kAdmin, "debug.open", R"({"deployment": )" + std::to_string(debugged) + "}");
+  // The calls below found both deployments before a delete marked them removed (the delete
+  // has not erased them from the table yet).
+  for (const std::uint64_t id : {fresh, debugged}) {
+    REQUIRE(fe::control::detail::ControlPlaneTestAccess::mark_removed(*plane, id).ok());
+  }
+  const auto gone = [](const fe::Status& status) {
+    INFO(status.to_string());
+    CHECK(status.code() == fe::StatusCode::NotFound);
+  };
+  gone(plane->start(kAdmin, fresh, fe::RunMode::ContinuousStream));
+  gone(plane->pause(kAdmin, fresh));
+  gone(plane->resume(kAdmin, fresh));
+  gone(plane->drain(kAdmin, fresh));
+  gone(plane->stop(kAdmin, fresh, fe::StopRequest{}));
+  fe::ConfigTransaction transaction;
+  transaction.set["source"].set("gain", 2.0);
+  gone(plane->commit_config(kAdmin, fresh, transaction).status());
+  fe::OperationRequest operation;
+  operation.node = "source";
+  operation.operation = "reset";
+  gone(plane->invoke_operation(kAdmin, fresh, operation).status());
+  gone(plane->debug_open(kAdmin, {fresh, 0}).status());
+  fe::BreakpointSpec breakpoint;
+  breakpoint.kind = fe::BreakpointKind::BeforeActivation;
+  breakpoint.node = "sink";
+  gone(plane->debug_add_breakpoint(kAdmin, {debugged, 0}, breakpoint).status());
+  gone(plane->debug_resume(kAdmin, {debugged, 0}, 0));
+
+  // Nothing ran, and no session was opened on the removed deployment.
+  const fe::Result<fe::control::DeploymentInfo> info = plane->deployment(kAdmin, fresh);
+  REQUIRE(info.ok());
+  CHECK(info->progress.state == fe::RunState::Idle);
+  const fe::Result<fe::control::DebugSessionInfo> session = plane->debug_status(kAdmin, {fresh, 0});
+  REQUIRE(session.ok());
+  CHECK_FALSE(session->open);
+  const fe::Result<std::vector<fe::control::AuditRecord>> records = plane->audit(kAdmin, 0, 10'000);
+  REQUIRE(records.ok());
+  const auto started = std::find_if(
+      records->begin(), records->end(),
+      [](const fe::control::AuditRecord& record) { return record.action == "deployments.start"; });
+  REQUIRE(started != records->end());
+  CHECK(started->outcome == fe::StatusCode::NotFound);
 }

@@ -13,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -33,6 +34,7 @@
 #include "flowengine/text/documents.h"
 #include "flowengine/text/json.h"
 
+#include "control/control_core.h"
 #include "control/json_forms.h"
 
 #ifdef FE_CONTROL_RECORDING
@@ -759,5 +761,57 @@ Result<ReproRunResult> run_repro_bundle(const std::string& directory, const Node
                 "repro bundles need recording support (FE_WITH_RECORDING=OFF)");
 #endif
 }
+
+#ifdef FE_CONTROL_RECORDING
+namespace detail {
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the recording, then the graph.
+Result<std::uint64_t> ControlCore::recorded_revision(const std::string& recording,
+                                                     const std::string& graph) const {
+  FE_ASSIGN_OR_RETURN(const std::unique_ptr<rec::RecordingReader> reader,
+                      rec::RecordingReader::open(recording));
+  const rec::RecordingInfo& info = reader->info();
+  const std::string advice = ": name its \"revision\"";
+  // A recording names the engine's GraphRevision numbers, which only this process's
+  // deployments map to repository revisions.
+  if (info.metadata_value(kSessionMetadataKey) != session_) {
+    return failed_precondition_error(
+        "repro bundle: the recording was not made by this control plane (before a restart, or "
+        "elsewhere), so the repository revision of graph '" +
+        graph + "' it ran is unknown" + advice);
+  }
+  std::set<std::uint64_t> revisions;
+  {
+    const std::scoped_lock lock(mutex_);
+    for (const rec::RecordedGraph& recorded : info.graphs) {
+      if (recorded.name != graph) {
+        continue;
+      }
+      const auto it = repository_revisions_.find(recorded.revision);
+      if (it == repository_revisions_.end() || it->second.first != graph) {
+        std::string message = "repro bundle: the recording holds a graph '" + graph;
+        message += "' no deployment ran (a Run Plan's)";
+        message += advice;
+        return failed_precondition_error(message);
+      }
+      revisions.insert(it->second.second);
+    }
+  }
+  if (revisions.empty()) {
+    return not_found_error("repro bundle: the recording holds no graph '" + graph + "'");
+  }
+  if (revisions.size() > 1) {
+    std::string listed;
+    for (const std::uint64_t revision : revisions) {
+      listed += (listed.empty() ? "" : ", ") + std::to_string(revision);
+    }
+    return invalid_argument_error("repro bundle: the recording holds revisions " + listed +
+                                  " of graph '" + graph + "'" + advice);
+  }
+  return *revisions.begin();
+}
+
+}  // namespace detail
+#endif  // FE_CONTROL_RECORDING
 
 }  // namespace fe::control

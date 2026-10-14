@@ -525,3 +525,71 @@ TEST_CASE("debug.repro carries the Deployment and Run Config layers the caller n
             .status()
             .code() == StatusCode::NotFound);
 }
+
+TEST_CASE("debug.repro takes the graph revision the recording was made with by default") {
+  fe::NodeRegistry registry;
+  const fe::BufferPool pool = fe_test::make_pool(64, 64);
+  register_types(registry, pool);
+  fe_test::ScratchDir dir;
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.recording_root = dir.path() + "/recordings";
+  auto plane = fe_test::make_control(options);
+  using fe::text::DocumentKind;
+  const auto publish = [&](fe::control::ControlPlane& target, const std::string& json) {
+    REQUIRE(target.put_draft(fe_test::kAdmin, DocumentKind::Graph, "chain", json).ok());
+    const fe::Result<std::uint64_t> published =
+        target.publish(fe_test::kAdmin, DocumentKind::Graph, "chain");
+    REQUIRE(published.ok());
+    return *published;
+  };
+  const auto call = [&](fe::control::ControlPlane& target, const std::string& command,
+                        const std::string& args) {
+    fe::Result<JsonValue> parsed = fe::text::parse_json(args);
+    REQUIRE(parsed.ok());
+    return fe::control::dispatch(target, fe_test::kAdmin, command, *parsed);
+  };
+  const auto threshold = [&](const std::string& bundle) {
+    const JsonValue graph = read_json(dir.path() + "/recordings/" + bundle + "/graph.json");
+    return graph.find("nodes")->items()[0].find("config")->find("threshold")->as_int();
+  };
+  REQUIRE(publish(*plane, kGraph) == 1);
+  REQUIRE(call(*plane, "recording.start", R"({"directory": "run", "level": "payload"})").ok());
+  const fe::Result<JsonValue> created = call(*plane, "deployments.create", R"({"graph": "chain"})");
+  REQUIRE(created.ok());
+  const std::uint64_t id = created->find("id")->as_uint();
+  REQUIRE(call(*plane, "deployments.start",
+               R"({"id": )" + std::to_string(id) + R"(, "mode": "FiniteBatch"})")
+              .ok());
+  REQUIRE(fe_test::eventually([&] {
+    const fe::Result<fe::control::DeploymentInfo> deployment =
+        plane->deployment(fe_test::kAdmin, id);
+    return deployment.ok() && deployment->progress.state == fe::RunState::Failed;
+  }));
+  REQUIRE(call(*plane, "recording.stop", "{}").ok());
+
+  // Republished after the recording: revision 2 changes the node's threshold.
+  std::string changed = kGraph;
+  const std::string option = R"("threshold": 3)";
+  changed.replace(changed.find(option), option.size(), R"("threshold": 4)");
+  REQUIRE(publish(*plane, changed) == 2);
+  const std::string request = R"({"recording": "run", "packetId": 103, "directory": )";
+  fe::Result<JsonValue> bundle = call(*plane, "debug.repro", request + R"("recorded"})");
+  INFO(bundle.status().to_string());
+  REQUIRE(bundle.ok());
+  CHECK(threshold("recorded") == 3);
+  // A revision named explicitly is used as named.
+  bundle = call(*plane, "debug.repro", request + R"("named", "revision": 2})");
+  REQUIRE(bundle.ok());
+  CHECK(threshold("named") == 4);
+
+  // Another control plane (a restart) cannot tell which revision the recording ran: its
+  // graph revision numbers are the recording process's.
+  auto restarted = fe_test::make_control(options);
+  publish(*restarted, kGraph);
+  const fe::Result<JsonValue> refused = call(*restarted, "debug.repro", request + R"("unknown"})");
+  INFO(refused.status().to_string());
+  CHECK(refused.status().code() == StatusCode::FailedPrecondition);
+  CHECK(refused.status().message().find("\"revision\"") != std::string::npos);
+  CHECK(call(*restarted, "debug.repro", request + R"("explicit", "revision": 1})").ok());
+  CHECK(threshold("explicit") == 3);
+}

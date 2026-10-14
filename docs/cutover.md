@@ -72,7 +72,10 @@ report, the checkpoint, the new instance's Membership Epoch, `old_halted_ns` (th
 completion; for stop/start the old run's end), `new_running_ns` and `gap_ns` (their
 difference: the time no instance dispatched), and `old_last_output_ns`, which with the new
 run's `RunProgress::first_output_ns` gives the output gap. The engine publishes a `Cutover`
-event with the outcome (Info) or the failure (Warn).
+event with the outcome (Info) or the failure (Warn). The report's and the event's revisions
+are the graphs' `GraphRevision::revision()` numbers unless `CutoverOptions::from_revision` /
+`to_revision` name others (the Control API passes its repository revisions; a `to_revision`
+of 0, not numbered yet, reads "a new revision" in the event).
 
 ### Membership changes
 

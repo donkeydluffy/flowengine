@@ -226,6 +226,52 @@ TEST_CASE("Control API cutover: the deployment switches revision, audited, outpu
   REQUIRE(f.plane->stop(kAdmin, f.deployment, fe::StopRequest::immediate()).ok());
 }
 
+TEST_CASE("Control API cutover: the Cutover event names the repository revisions of the report") {
+  // Publishing and deploying loaded graphs: the engine's GraphRevision numbers of the two
+  // revisions are above 1 and 2.
+  Fixture f;
+  const std::uint64_t second = publish(*f.plane, graph_document("c.count", "tap"));
+  f.start_and_wait(5);
+  fe::SubscribeOptions subscribe;
+  subscribe.kinds = fe::event_kind_bit(fe::EventKind::Cutover);
+  const std::unique_ptr<fe::EventSubscription> events =
+      f.plane->subscribe(kAdmin, subscribe).value();
+  const auto next_event = [&] {
+    fe::Result<fe::Event> event = events->poll(30'000'000'000);
+    INFO(event.status().to_string());
+    REQUIRE(event.ok());
+    return std::move(event).value();
+  };
+
+  fe::control::CutoverRequest request;
+  request.deployment = f.deployment;
+  const fe::Result<fe::CutoverReport> report = f.plane->cutover(kAdmin, request);
+  INFO(report.status().to_string());
+  REQUIRE(report.ok());
+  REQUIRE(report->from_revision == f.first);
+  REQUIRE(report->to_revision == second);
+  const std::string switched =
+      " cutover from revision " + std::to_string(f.first) + " to " + std::to_string(second) + ":";
+  fe::Event event = next_event();
+  INFO(event.message);
+  CHECK(event.graph == "counting");
+  CHECK(event.message.find(switched) != std::string::npos);
+
+  // A failed cutover too (back to the first revision would drop node "tap").
+  request.revision = f.first;
+  CHECK(f.plane->cutover(kAdmin, request).status().code() == fe::StatusCode::FailedPrecondition);
+  const fe::Result<fe::control::DeploymentInfo> info = f.plane->deployment(kAdmin, f.deployment);
+  REQUIRE(info.ok());
+  REQUIRE(info->last_cutover.has_value());
+  CHECK(info->last_cutover->from_revision == second);
+  CHECK(info->last_cutover->to_revision == f.first);
+  event = next_event();
+  INFO(event.message);
+  CHECK(event.message.find(" cutover from revision " + std::to_string(second) + " to " +
+                           std::to_string(f.first) + " failed") != std::string::npos);
+  REQUIRE(f.plane->stop(kAdmin, f.deployment, fe::StopRequest::immediate()).ok());
+}
+
 TEST_CASE("Control API cutover: refused while a debug session is open; incompatible state") {
   Fixture f;
   const std::uint64_t incompatible = publish(*f.plane, graph_document("c.pass"));
