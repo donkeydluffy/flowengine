@@ -416,8 +416,7 @@
             const phases = plan.phases || [];
             const phase = phases.find(x => x.kind === r.currentPhase) || phases.find(x => x.kind === 'Main') || phases[0];
             // A graph inline in the Run Plan has no graph document: the editor reads it from the plan.
-            const inline = phase && C.planGraph(plan, phase.graph);
-            go('graph', phase ? phase.graph : '', Object.assign({ mode: 'debug', run: String(r.id) }, inline ? { plan: r.plan, planRev: String(r.planRevision) } : {}));
+            go('graph', phase ? phase.graph : '', C.runGraphQuery(plan, r, phase ? phase.graph : ''));
           } }),
           btn('打开 Run Plan', { icon: 'plan', on: () => go('runplan', r.plan) })),
         h('div', { class: 'sect' }, h('div', { class: 'phstrip' }, order.map(k => {

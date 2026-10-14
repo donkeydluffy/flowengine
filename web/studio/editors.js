@@ -194,6 +194,8 @@
       // The revision the canvas shows (0: a draft that differs from every revision).
       revision: () => (loaded.readonly ? Number(loaded.rev) : info && !info.hasDraft && info.current ? info.current : 0),
       deployedRevision: () => { const d = ed.dbgT && ed.dbgT.deployment ? S.deployments.get(ed.dbgT.deployment) : null; return d ? d.graphRevision : 0; },
+      // The stop a Run's debugger followed to this graph (C.runGraphQuery).
+      stop: Number(S.query.stop) || 0,
     });
     function debugTarget(t) {
       ed.dbgT = t;
@@ -887,16 +889,23 @@
     replace(el, h('div', { class: 'dp' }, left, right));
     const ro = !can('publish');
     let info = S.info;
-    const hist = new Map();  // domain -> utilization samples (one per poll).
+    const hist = new Map();  // domain -> utilization per poll interval (C.intervalUtilization).
+    const last = new Map();  // domain -> its previous sample {busyNs, workers, atMs}.
+    const SPARK = 60;        // Samples kept: 2 minutes at one poll per 2 s.
     let timer = 0;
     const poll = async () => {
       try {
         info = await call('engine.info', {}, null);
         S.info = info;
+        const atMs = performance.now();
         for (const d of info.domains) {
+          const cur = { busyNs: d.busyNs, workers: d.workers, atMs };
+          const v = C.intervalUtilization(last.get(d.name), cur);
+          last.set(d.name, cur);
+          if (v === null) continue;
           const list = hist.get(d.name) || [];
-          list.push(d.utilization);
-          if (list.length > 60) list.shift();
+          list.push(v);
+          if (list.length > SPARK) list.shift();
           hist.set(d.name, list);
         }
         drawDomains(); drawTopo(); drawSide();
@@ -1020,8 +1029,16 @@
     function drawSide() {
       const d = info.domains.find(x => x.name === st.dom);
       if (!d) { replace(right, empty('没有 Domain。')); return; }
+      // Utilization per 2 s interval on a fixed 0..100 % scale over a fixed window (SPARK
+      // samples), newest at the right; the box is stretched to the panel's width (the stroke
+      // does not scale).
       const u = hist.get(d.name) || [];
-      const spark = s('svg', { viewBox: '0 0 120 24', class: 'spark', 'aria-label': '利用率' }, s('path', { d: u.map((v, i) => `${i ? 'L' : 'M'}${i * 2} ${24 - v * 22}`).join('') || 'M0 24' }));
+      const peak = u.length ? Math.max(...u) : 0;
+      const now = u.length ? u[u.length - 1] : null;
+      const spark = s('svg', { viewBox: '0 0 120 24', preserveAspectRatio: 'none', class: 'spark', role: 'img',
+        'aria-label': u.length ? `利用率，最近 ${u.length} 个样本，峰值 ${(peak * 100).toFixed(1)}%` : '利用率：还没有样本' },
+      s('path', { class: 'grid', d: 'M0 0H120M0 12H120' }), s('path', { class: 'base', d: 'M0 24H120' }),
+      s('path', { class: 'area', d: C.sparkPath(u, SPARK, 120, 24, true) }), s('path', { class: 'line', d: C.sparkPath(u, SPARK, 120, 24) }));
       replace(right, h('header', null, h('h2', { class: 'mono' }, d.name), h('p', { class: 'muted' }, 'Execution Domain 检查器（FR-WEB-052）')),
         h('div', { class: 'ibody' },
           kv([['放置', `${d.placement} → ${d.cpu.effectivePlacement}`], ['QoS', `${d.qos} → ${d.cpu.effectiveQos}`], ['Worker', String(d.workers)],
@@ -1029,8 +1046,10 @@
             ['迁移', String(d.cpu.migrations)], ['降级', String(d.cpu.degradations)], ['亲和失败', String(d.cpu.affinityFailures)],
             ['Activations', C.fmtCount(d.activations)], ['排队 / 运行', `${d.queued} / ${d.running}`],
             ['最大排队时延', C.fmtNs(d.maxQueueLatencyNs)], ['最大执行时延', C.fmtNs(d.maxExecLatencyNs)]]),
-          h('div', { class: 'blk' }, h('div', { class: 'h' }, h('h3', null, '利用率'), h('span', { class: 'grow' }), h('span', { class: 'mono' }, `${(d.utilization * 100).toFixed(1)}%`)), spark,
-            h('p', { class: 'muted' }, '每 2 s 采样一次，保留最近 2 分钟。')),
+          h('div', { class: 'blk' }, h('div', { class: 'h' }, h('h3', null, '利用率'), h('span', { class: 'grow' }),
+            h('span', { class: 'mono', title: '最近 2 s 的忙碌时间 / (2 s × Worker 数)' }, now === null ? '—' : `${(now * 100).toFixed(1)}%`)),
+            h('div', { class: 'sparkbox' }, spark, h('div', { class: 'sparkax mono' }, h('span', null, '100%'), h('span', null, '50%'), h('span', null, '0'))),
+            h('p', { class: 'muted' }, `每 2 s 一个区间（忙碌时间 / 区间 × Worker 数），保留最近 2 分钟${u.length ? `；峰值 ${(peak * 100).toFixed(1)}%` : ''}。Domain 创建以来平均 ${(d.utilization * 100).toFixed(1)}%（表格中的利用率）。`)),
           triState(d)));
     }
     function drawProfile() {

@@ -26,6 +26,9 @@
   const targetName = t => (t.deployment ? `部署 #${t.deployment}` : `Run #${t.run}`);
   // Targets whose intrusive-debugging notice was confirmed while the page lives.
   const acked = new Set();
+  // Run stops ('<run>:<stop>') the debugger has shown: the canvas follows a stop to its graph
+  // only the first time, so going to another graph by hand is not undone by the next poll.
+  const seen = new Set();
 
   // Whether the target's current run is debug-tainted (session, deployment progress or Run).
   function tainted(t, session) {
@@ -50,7 +53,8 @@
     s.breakpoints.map(b => [b.id, b.kind, b.node, b.edge, b.packetId, b.phase, b.condition]), s.stops.map(x => [x.id, x.point, x.node, x.edge])]]);
   const headerText = v => `#${v.packetId} · frame ${v.frame} · stream ${v.streamKey}`;
 
-  // ctx: name (graph), doc(), canvas, sel(), select(sel), redraw(), drawer(tab), revision().
+  // ctx: name (graph), doc(), canvas, sel(), select(sel), redraw(), drawer(tab), revision(),
+  // stop (a stop to select first, from the route).
   class Debugger {
     constructor(ctx) {
       this.ctx = ctx;
@@ -58,7 +62,8 @@
       this.session = null;
       this.error = '';       // debug.status failure (server message)
       this.openError = '';   // debug.open failure, e.g. --no-debug (server message)
-      this.stopId = 0;       // the selected stop
+      this.stopId = ctx.stop || 0;  // the selected stop
+      this.centerOn = ctx.stop || 0;  // a stop to center once it is listed
       this.insp = null;      // the last debug.inspect result
       this.inspOf = '';      // 'stop:<id>' or 'node:<id>'
       this.opts = { maxBytes: 256, sample: false, maxPackets: 16 };
@@ -77,14 +82,14 @@
 
     setTarget(t) {
       if (targetKey(t) === targetKey(this.t)) return;
+      if (this.t) { this.stopId = 0; this.centerOn = 0; }  // The route's stop is of the first target.
       this.t = t;
-      this.session = null; this.error = ''; this.openError = ''; this.stopId = 0; this.insp = null; this.inspOf = ''; this.act = ''; this.payload = null;
+      this.session = null; this.error = ''; this.openError = ''; this.insp = null; this.inspOf = ''; this.act = ''; this.payload = null;
       this.refresh();
     }
     dispose() { this.gone = true; clearTimeout(this.timer); }
     stop() {
-      const stops = this.session && this.session.open ? this.session.stops : [];
-      return stops.find(x => x.id === this.stopId) || stops[0] || null;
+      return this.session && this.session.open ? C.pickStop(this.session.stops, this.stopId, this.ctx.name) : null;
     }
     gate() {
       return C.debugGate({ canDebug: can('debug'), session: this.session, stop: this.stop(), run: !!(this.t && this.t.run) });
@@ -111,12 +116,35 @@
       }
       const st = this.stop();
       this.stopId = st ? st.id : 0;
+      // A new Run stop in another phase's graph (and none on this canvas): show that graph.
+      // The new view selects the stop; this one is left.
+      if (st && t.run && !seen.has(`${t.run}:${st.id}`)) {
+        seen.add(`${t.run}:${st.id}`);
+        if (C.stopGraph(st, this.ctx.name, true) && await this.follow(st)) return;
+      }
       this.marks();
+      if (st && st.id === this.centerOn && st.node && !C.stopGraph(st, this.ctx.name, !!t.run)) { this.centerOn = 0; this.ctx.canvas.center(st.node); }
       // A new stop is inspected once (debug.inspect is audited: never polled).
       if (st && this.inspOf !== `stop:${st.id}` && can('debug')) await this.inspect(null, true);
       else if (!st && this.inspOf.startsWith('stop:')) { this.insp = null; this.inspOf = ''; }
       if (!poll || before !== shape(this.session, this.error, tainted(t, this.session))) this.ctx.redraw(poll);
       if (this.session && this.session.open && !this.gone) this.timer = setTimeout(() => this.refresh(true), 2000);
+    }
+    // Opens the graph of a Run stop in debug mode (read-only from the plan when it is inline in
+    // it, as the run view's 调试 does). False when the Run or its plan cannot be read.
+    async follow(st) {
+      const t = this.t;
+      try {
+        const run = S.runs.get(t.run) || await call('runs.get', { id: t.run }, null);
+        const plan = (await call('documents.get', { kind: 'runplan', name: run.plan, revision: run.planRevision }, null)).document;
+        if (this.gone || targetKey(t) !== targetKey(this.t)) return true;
+        toast(`停止点 #${st.id} 在 Graph ${st.graph}（阶段 ${st.phase || '—'}）：画布切换到该 Graph`);
+        App.go('graph', st.graph, C.runGraphQuery(plan, run, st.graph, st.id));
+        return true;
+      } catch (e) {
+        toast(`无法打开停止点 #${st.id} 所在的 Graph ${st.graph} — ${e.message}`, 'warn');
+        return false;
+      }
     }
     liveTick() {
       let fresh = false;
@@ -292,13 +320,14 @@
       const g = this.gate();
       const rows = s.stops.map(x => h('div', { class: `dbg-stop${st && x.id === st.id ? ' sel' : ''}`, onclick: () => {
         this.stopId = x.id;
-        if (x.node && (!x.graph || x.graph === this.ctx.name)) this.ctx.canvas.center(x.node);
+        if (C.stopGraph(x, this.ctx.name, !!this.t.run)) { this.follow(x); return; }
+        if (x.node) this.ctx.canvas.center(x.node);
         this.inspect(null, true).then(() => this.ctx.redraw());
       } },
         h('span', { class: 'dot warn' }), h('span', { class: 'mono' }, `#${x.id}`),
         h('span', null, POINT_ZH[x.point] || x.point),
         h('span', { class: 'mono' }, x.node || x.phase || ''),
-        x.graph && x.graph !== this.ctx.name ? h('span', { class: 'chip' }, `Graph ${x.graph}`) : null,
+        x.graph && x.graph !== this.ctx.name ? h('span', { class: 'chip', title: '另一个阶段的 Graph：点击切换画布' }, `Graph ${x.graph}`) : null,
         x.packet ? h('span', { class: 'muted mono' }, `#${x.packet.packetId}`) : null,
         x.step ? h('span', { class: 'chip' }, `单步 ${x.step}`) : x.breakpoint ? h('span', { class: 'muted' }, `断点 ${x.breakpoint}`) : null));
       const stepBtn = ([k, label]) => btn(label, { cls: 'sm', icon: k === 'Packet' ? 'stepf' : null, perm: 'debug', disabled: !!g.step[k], title: g.step[k] || null, on: () => this.step(k) });
@@ -341,6 +370,7 @@
         needNode || f.kind === 'PacketId' ? h('label', { class: 'field' }, h('span', { class: 'lbl' }, '节点'), select(needNode ? nodes.slice(1) : nodes, f.node, { onchange: upd('node'), 'aria-label': '断点节点' })) : null,
         f.kind === 'Edge' || f.kind === 'PacketId' ? h('label', { class: 'field full' }, h('span', { class: 'lbl' }, '边'), select(f.kind === 'Edge' ? edges.slice(1) : edges, f.edge, { onchange: upd('edge'), 'aria-label': '断点边' })) : null,
         f.kind === 'PacketId' ? h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'Packet ID'), h('input', { class: 'inp num', inputmode: 'numeric', value: f.packetId, oninput: upd('packetId'), 'aria-label': 'Packet ID' })) : null,
+        f.kind === 'PacketId' ? h('p', { class: 'muted note full' }, 'Packet ID 由产生 Packet 的节点设置（Header packet_id，0 表示未设置），引擎不分配；参考节点（如 fe.ref.counter_source）产生的 Packet ID 都是 0。要停在某一帧，用 Edge 断点加条件 frame == N。') : null,
         f.kind === 'Phase' ? h('label', { class: 'field' }, h('span', { class: 'lbl' }, '阶段'), select([['', '（任意）'], ...PHASES], f.phase, { onchange: upd('phase'), 'aria-label': '阶段' })) : null,
         f.kind !== 'Phase' ? h('label', { class: 'field full' }, h('span', { class: 'lbl' }, '条件（可选）'),
           h('input', { class: 'inp mono', value: f.condition, placeholder: 'frame >= 100 && meta.label == "left"', oninput: upd('condition'), 'aria-label': '断点条件', spellcheck: 'false' })) : null);
