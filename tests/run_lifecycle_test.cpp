@@ -600,7 +600,9 @@ TEST_CASE("phase timeout fails the attempt with DeadlineExceeded and is retried"
     return fe_test::block_until_cancelled(ctx);
   });
   fe::PhaseOptions main;
-  main.timeout_ns = 30 * kMs;
+  // The timeout runs from the graph start: each attempt must activate its node within it
+  // (runs == 2), which took over 40 ms in loaded parallel runs.
+  main.timeout_ns = 250 * kMs;
   main.max_retries = 1;
   SUBCASE("SingleShot") {
     main.mode = fe::RunMode::SingleShot;
@@ -754,7 +756,7 @@ TEST_CASE("a cancel or stop that arrives as a retry is announced ends the phase 
   main.retry_delay_ns = std::int64_t{60} * 1000 * kMs;  // never waited for in full
   std::string type = "t.hang";
   SUBCASE("cancel after a timeout already marked the attempt") {
-    main.timeout_ns = 20 * kMs;
+    main.timeout_ns = 250 * kMs;  // long enough for the node to start (runs == 1)
   }
   SUBCASE("stop_phase() of a failed FiniteBatch attempt") {
     stop_instead = true;

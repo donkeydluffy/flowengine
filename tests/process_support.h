@@ -15,10 +15,19 @@
 
 namespace fe_test {
 
+// How long a test waits for a plugin host it started to connect (and, through
+// process_options(), to finish the handshake). Wider than the product default (10 s): macOS
+// checks every newly linked executable on its first launch (Gatekeeper/XProtect in
+// syspolicyd, one at a time, with an online lookup), and after a build a full parallel ctest
+// queues ~100 of those checks, delaying the host's exec by seconds before main(). Tests
+// observe that queue, not the product.
+constexpr std::int64_t kHostStartTimeoutNs = 60'000'000'000;
+
 // Options for tests: quick heartbeats, the host built with the tests.
 inline fe::ProcessPluginOptions process_options(fe::CopyStats* stats = nullptr) {
   fe::ProcessPluginOptions options;
   options.host_executable = FE_PLUGIN_HOST_PATH;
+  options.start_timeout_ns = kHostStartTimeoutNs;
   options.heartbeat_interval_ns = 50'000'000;
   options.heartbeat_timeout_ns = 10'000'000'000;
   options.restart_backoff_ns = 1'000'000;

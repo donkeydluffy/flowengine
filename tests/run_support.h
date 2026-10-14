@@ -34,9 +34,16 @@ class ScratchDir {
   ScratchDir() {
     static std::atomic<int> counter{0};
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    path_ = std::filesystem::temp_directory_path() /
-            ("fe-run-test-" + std::to_string(stamp) + "-" + std::to_string(counter.fetch_add(1)));
-    std::filesystem::create_directories(path_);
+    // Test processes run in parallel and the counter starts at 0 in each, so two of them can
+    // pick the same name at the same clock tick. create_directory() makes the directory only
+    // if it does not exist yet: a name that is taken is skipped, never shared (sharing let one
+    // test's destructor delete another's files).
+    std::error_code error;
+    do {
+      path_ = std::filesystem::temp_directory_path() /
+              ("fe-run-test-" + std::to_string(stamp) + "-" + std::to_string(counter.fetch_add(1)));
+    } while (!std::filesystem::create_directory(path_, error) && !error);
+    REQUIRE_MESSAGE(!error, "cannot create " << path_.string() << ": " << error.message());
   }
   ScratchDir(const ScratchDir&) = delete;
   ScratchDir& operator=(const ScratchDir&) = delete;
