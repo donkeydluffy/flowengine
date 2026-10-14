@@ -765,6 +765,7 @@ Result<ReproRunResult> run_repro_bundle(const std::string& directory, const Node
 #ifdef FE_CONTROL_RECORDING
 namespace detail {
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the recording, then the graph.
 Result<std::uint64_t> ControlCore::recorded_revision(const std::string& recording,
                                                      const std::string& graph) const {
   FE_ASSIGN_OR_RETURN(const std::unique_ptr<rec::RecordingReader> reader,
@@ -788,8 +789,10 @@ Result<std::uint64_t> ControlCore::recorded_revision(const std::string& recordin
       }
       const auto it = repository_revisions_.find(recorded.revision);
       if (it == repository_revisions_.end() || it->second.first != graph) {
-        return failed_precondition_error("repro bundle: the recording holds a graph '" + graph +
-                                         "' no deployment ran (a Run Plan's)" + advice);
+        std::string message = "repro bundle: the recording holds a graph '" + graph;
+        message += "' no deployment ran (a Run Plan's)";
+        message += advice;
+        return failed_precondition_error(message);
       }
       revisions.insert(it->second.second);
     }
