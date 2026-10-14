@@ -32,6 +32,7 @@
 #include "flowengine/text/validation.h"
 
 #include "control/control_core.h"
+#include "control/test_access.h"
 #include "internal/engine_access.h"
 #include "internal/event_bus.h"
 
@@ -790,19 +791,35 @@ Status ControlPlane::start(const Principal& caller, std::uint64_t id, RunMode mo
   options.mode = mode;
   options.inputs = deployment->inputs;
   options.on_output = detail::output_counter(*deployment);
+  std::shared_ptr<GraphInstance> instance;
+  Status status;
   {
     // A run that ended uncollected is discarded by start().
     const std::scoped_lock lock(deployment->mutex);
-    deployment->outputs.clear();
-    deployment->has_result = false;
-    deployment->consumed_inputs.clear();
-    deployment->result = {};
+    status = deployment->check_live_locked();
+    if (status.ok()) {
+      deployment->outputs.clear();
+      deployment->has_result = false;
+      deployment->consumed_inputs.clear();
+      deployment->result = {};
+      instance = deployment->instance;
+    }
   }
-  return core_->audit(caller, AuditClass::RunStart, kAction, detail::deployment_target(id),
-                      deployment->current()->start(std::move(options)), detail);
+  if (status.ok()) {
+    status = instance->start(std::move(options));
+  }
+  return core_->audit(caller, AuditClass::RunStart, kAction, detail::deployment_target(id), status,
+                      detail);
 }
 
 namespace {
+
+// The instance of deployment `id` a call acts on (NotFound once deleted).
+Result<std::shared_ptr<GraphInstance>> live_instance(const detail::ControlCore& core,
+                                                     std::uint64_t id) {
+  FE_ASSIGN_OR_RETURN(const std::shared_ptr<Deployment> deployment, core.find_deployment(id));
+  return deployment->live_instance();
+}
 
 // Runs `control` on deployment `id`'s instance and audits it.
 template <typename Control>
@@ -810,8 +827,8 @@ Status control_deployment(detail::ControlCore& core, const Principal& caller, st
                           AuditClass audit_class, std::string_view action, const Control& control,
                           std::string detail = {}) {
   FE_RETURN_IF_ERROR(core.authorize(caller, Permission::Operate, action));
-  Result<std::shared_ptr<Deployment>> found = core.find_deployment(id);
-  const Status status = found.ok() ? control(*(*found)->current()) : found.status();
+  Result<std::shared_ptr<GraphInstance>> instance = live_instance(core, id);
+  const Status status = instance.ok() ? control(**instance) : instance.status();
   return core.audit(caller, audit_class, action, detail::deployment_target(id), status,
                     std::move(detail));
 }
@@ -846,9 +863,9 @@ Result<ConfigCommit> ControlPlane::commit_config(const Principal& caller, std::u
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Configure, kAction));
   transaction.caller = caller.name;
   std::string detail = detail::transaction_summary(transaction);
-  Result<std::shared_ptr<Deployment>> found = core_->find_deployment(id);
-  Result<ConfigCommit> commit = found.ok() ? (*found)->current()->commit_config(transaction)
-                                           : Result<ConfigCommit>(found.status());
+  Result<std::shared_ptr<GraphInstance>> instance = live_instance(*core_, id);
+  Result<ConfigCommit> commit = instance.ok() ? (*instance)->commit_config(transaction)
+                                              : Result<ConfigCommit>(instance.status());
   if (commit.ok()) {
     detail += "; committed epoch " + std::to_string(commit->epoch);
   }
@@ -871,13 +888,12 @@ Result<OperationRecord> ControlPlane::invoke_operation(const Principal& caller, 
   constexpr std::string_view kAction = "deployments.operation";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Operate, kAction));
   std::string detail = request.node + "." + request.operation;
-  Result<std::shared_ptr<Deployment>> found = core_->find_deployment(id);
-  Result<OperationRecord> record = found.status();
-  if (found.ok()) {
+  Result<std::shared_ptr<GraphInstance>> instance = live_instance(*core_, id);
+  Result<OperationRecord> record = instance.status();
+  if (instance.ok()) {
     request.caller = caller.name;
-    const std::shared_ptr<GraphInstance> instance = (*found)->current();
-    request.permissions = detail::operation_permissions(caller, *instance, request);
-    record = instance->invoke_operation(request);
+    request.permissions = detail::operation_permissions(caller, **instance, request);
+    record = (*instance)->invoke_operation(request);
   }
   if (record.ok()) {
     detail += " #" + std::to_string(record->id) + " (" + record->param_summary +
@@ -1110,6 +1126,14 @@ Result<std::vector<AuditRecord>> ControlPlane::audit(const Principal& caller, st
                                                      std::size_t limit) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Admin, "audit.list"));
   return core_->audit_.after(after, limit);
+}
+
+Status detail::ControlPlaneTestAccess::mark_removed(ControlPlane& plane, std::uint64_t id) {
+  FE_ASSIGN_OR_RETURN(const std::shared_ptr<Deployment> deployment,
+                      plane.core_->find_deployment(id));
+  const std::scoped_lock lock(deployment->mutex);
+  deployment->removed = true;
+  return {};
 }
 
 }  // namespace fe::control

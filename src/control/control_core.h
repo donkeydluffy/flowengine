@@ -281,6 +281,17 @@ struct Deployment {
     const std::scoped_lock lock(mutex);
     return instance;
   }
+  // NotFound once deleted: a call that found the deployment just before a concurrent
+  // deployments.delete must not act on it. Requires `mutex`.
+  Status check_live_locked() const {
+    return removed ? not_found_error("no deployment " + std::to_string(id)) : Status();
+  }
+  // The instance a call acts on (check_live_locked()).
+  Result<std::shared_ptr<GraphInstance>> live_instance() {
+    const std::scoped_lock lock(mutex);
+    FE_RETURN_IF_ERROR(check_live_locked());
+    return instance;
+  }
 };
 
 // Counts the packets a run of the deployment hands to each graph output (RunOptions::on_output;

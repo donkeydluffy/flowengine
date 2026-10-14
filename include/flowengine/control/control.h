@@ -648,6 +648,7 @@ Status check_remote_peer_pattern(const std::string& pattern);
 
 namespace detail {
 class ControlCore;
+struct ControlPlaneTestAccess;
 }  // namespace detail
 
 class ControlPlane {
@@ -902,6 +903,9 @@ class ControlPlane {
                                          std::size_t limit = 100);
 
  private:
+  // White-box tests only (src/control/test_access.h).
+  friend struct detail::ControlPlaneTestAccess;
+
   explicit ControlPlane(std::unique_ptr<detail::ControlCore> core) noexcept;
 
   std::unique_ptr<detail::ControlCore> core_;

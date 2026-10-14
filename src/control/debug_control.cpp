@@ -70,6 +70,9 @@ Result<std::shared_ptr<DebugSession>> session_of(const detail::ControlCore& core
   std::shared_ptr<DebugSession> session;
   {
     const std::scoped_lock lock(*slot.mutex);
+    if (slot.deployment != nullptr) {
+      FE_RETURN_IF_ERROR(slot.deployment->check_live_locked());
+    }
     session = *slot.session;
   }
   if (session == nullptr) {
@@ -188,10 +191,15 @@ Result<DebugSessionInfo> ControlPlane::debug_open(const Principal& caller,
   std::shared_ptr<DebugSession> session;
   if (slot.ok()) {
     const std::scoped_lock lock(*slot->mutex);
-    if (slot->deployment != nullptr && slot->deployment->cutting_over) {
-      status = failed_precondition_error("deployment " + std::to_string(target.deployment) +
-                                         " is being cut over");
-    } else if (*slot->session == nullptr) {
+    if (slot->deployment != nullptr) {
+      // Not on a deployment deleted meanwhile, nor one being cut over.
+      status = slot->deployment->check_live_locked();
+      if (status.ok() && slot->deployment->cutting_over) {
+        status = failed_precondition_error("deployment " + std::to_string(target.deployment) +
+                                           " is being cut over");
+      }
+    }
+    if (status.ok() && *slot->session == nullptr) {
       Result<std::unique_ptr<DebugSession>> opened =
           slot->deployment != nullptr ? slot->deployment->instance->open_debug_session()
                                       : slot->run->run->open_debug_session();
