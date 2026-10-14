@@ -1298,6 +1298,8 @@ Status ControlPlane::start_recording(const Principal& caller, const RecordingReq
   }
   policy->directory = root.empty() ? request.directory : root + "/" + request.directory;
   JsonValue canonical = policy_json(*policy);
+  // Names this plane as the recording's maker (debug.repro maps its graph revisions).
+  policy->user_metadata.emplace_back(std::string(detail::kSessionMetadataKey), core_->session_);
   recording::RecorderOptions recorder_options;
   // LogRing already forwards every record to the configured sink.
   recorder_options.forward_log_sink = &core_->null_sink_;
@@ -1595,8 +1597,16 @@ Result<ReproBundleInfo> ControlPlane::debug_repro(const Principal& caller,
   if (!graph_name.ok()) {
     return fail(graph_name.status());
   }
+  // By default the revision the recording was made with, not the current one.
+  Result<std::uint64_t> revision = request.revision != 0
+                                       ? Result<std::uint64_t>(request.revision)
+                                       : core_->recorded_revision(where->path, *graph_name);
+  if (!revision.ok()) {
+    return fail(revision.status());
+  }
+  summary += "; graph " + *graph_name + "@" + std::to_string(*revision);
   Result<std::string> json =
-      core_->repository_.get(text::DocumentKind::Graph, *graph_name, request.revision);
+      core_->repository_.get(text::DocumentKind::Graph, *graph_name, *revision);
   Result<GraphRevision> graph = json.ok() ? text::load_graph(*json, core_->load_options())
                                           : Result<GraphRevision>(json.status());
   if (!graph.ok()) {

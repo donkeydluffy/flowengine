@@ -131,6 +131,9 @@ Status ControlCore::load_cutover_documents(const Principal& caller, std::string_
 
 std::string ControlCore::finish_cutover(const ControlPlane& plane, Deployment& deployment,
                                         CutoverResult& result, std::uint64_t revision) {
+  if (result.status.ok() && revision != 0) {
+    note_revision(result.instance->revision(), revision);  // before the deployment runs it
+  }
   std::shared_ptr<GraphInstance> replaced;
   {
     const std::scoped_lock lock(deployment.mutex);

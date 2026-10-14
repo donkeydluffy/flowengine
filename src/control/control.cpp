@@ -2,6 +2,7 @@
 #include "flowengine/control/control.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -283,6 +284,16 @@ Status ControlCore::authorize(const Principal& caller, Permission permission,
                           "' lacks the '" + std::string(permission_name(permission)) +
                           "' permission");
   return audit(caller, AuditClass::Access, action, {}, denied);
+}
+
+std::string new_session_id() {
+  static std::atomic<std::uint64_t> planes{0};
+  return std::to_string(wall_ns()) + "-" + std::to_string(planes.fetch_add(1) + 1);
+}
+
+void ControlCore::note_revision(const GraphRevision& graph, std::uint64_t revision) {
+  const std::scoped_lock lock(mutex_);
+  repository_revisions_[graph.revision()] = {graph.name(), revision};
 }
 
 Result<std::shared_ptr<Deployment>> ControlCore::find_deployment(std::uint64_t id) const {
@@ -695,6 +706,7 @@ Result<std::uint64_t> ControlPlane::deploy(const Principal& caller, const Deploy
   if (!instance.ok()) {
     return fail(instance.status());
   }
+  core_->note_revision(*graph, deployment->graph_revision);
   deployment->graph = request.graph;
   deployment->profile = request.profile;
   deployment->run_config = request.run_config;

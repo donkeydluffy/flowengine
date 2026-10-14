@@ -552,7 +552,9 @@ struct ReproBundleRequest {
   // is empty) that does not exist yet.
   std::string directory;
   // The graph the recording was made with: a repository graph (empty = the only graph the
-  // recording holds) and its published revision (0 = current).
+  // recording holds) and its published revision (0 = the one a deployment of this control
+  // plane ran while recording; FailedPrecondition for a recording made by another process,
+  // InvalidArgument when it holds several revisions of the graph).
   std::string graph;
   std::uint64_t revision = 0;
   // The deployment profile and run config documents (current revisions; empty = none) the

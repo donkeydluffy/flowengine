@@ -26,6 +26,7 @@
 #include "flowengine/control/control.h"
 #include "flowengine/debug.h"
 #include "flowengine/engine.h"
+#include "flowengine/graph.h"
 #include "flowengine/log.h"
 #include "flowengine/packet.h"
 #include "flowengine/packet_tap.h"
@@ -44,6 +45,12 @@ namespace fe::control::detail {
 
 // Wall clock (system_clock since the epoch), nanoseconds.
 std::int64_t wall_ns() noexcept;
+
+// The recording metadata key that names the control plane which started a recording
+// (ControlCore::session_).
+inline constexpr std::string_view kSessionMetadataKey = "control.session";
+// A new value for ControlCore::session_, unique per control plane and process run.
+std::string new_session_id();
 
 // Short document kind names, also the repository's directory names: "graph", "runplan",
 // "deployment", "runconfig". parse_kind() also accepts the documents' "kind" values.
@@ -408,6 +415,22 @@ class ControlCore {
   std::map<std::uint64_t, std::shared_ptr<Deployment>> deployments_;
   std::map<std::uint64_t, std::shared_ptr<PlanRunEntry>> runs_;
   std::uint64_t next_deployment_ = 1;
+
+  // The repository graph revisions deployments ran (deploy, cutover, membership change), by
+  // the engine's GraphRevision::revision() number, which is what a recording names: graph
+  // name and repository revision (mutex_). Only the numbers of this process's recordings
+  // map; recordings this plane started carry session_ (kSessionMetadataKey).
+  void note_revision(const GraphRevision& graph, std::uint64_t revision);
+  std::map<std::uint64_t, std::pair<std::string, std::uint64_t>> repository_revisions_;
+  const std::string session_ = new_session_id();
+#ifdef FE_CONTROL_RECORDING
+  // The repository revision of graph `graph` that recording `recording` was made with
+  // (repro.cpp): FailedPrecondition when this plane did not start the recording or did not
+  // deploy the recorded revision (a Run Plan's graph), InvalidArgument when it holds several
+  // revisions of the graph, NotFound when none.
+  Result<std::uint64_t> recorded_revision(const std::string& recording,
+                                          const std::string& graph) const;
+#endif
 
   // Shadow runs by deployment ID (active or last); ended with their deployment. Lock order:
   // shadow_mutex_ -> mutex_ (shadow_start checks the deployment still exists).
