@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -926,13 +927,15 @@ Result<Target> resolve_recording(detail::ControlCore& core, const std::string& r
 Result<std::uint32_t> kind_mask(const std::vector<std::string>& kinds) {
   std::uint32_t mask = 0;
   for (const std::string& kind : kinds) {
-    const auto* found = std::find(kTimelineKindNames.begin(), kTimelineKindNames.end(), kind);
-    if (found == kTimelineKindNames.end()) {
+    const auto index = static_cast<std::size_t>(
+        std::distance(kTimelineKindNames.begin(),
+                      std::find(kTimelineKindNames.begin(), kTimelineKindNames.end(), kind)));
+    if (index == kTimelineKindNames.size()) {
       return invalid_argument_error("unknown timeline kind '" + kind +
                                     "' (packet, barrier, error, config, phase, operation, "
                                     "event, marker, debug)");
     }
-    mask |= 1U << static_cast<unsigned>(found - kTimelineKindNames.begin());
+    mask |= 1U << static_cast<unsigned>(index);
   }
   return mask == 0 ? (1U << kTimelineKindCount) - 1U : mask;
 }

@@ -79,7 +79,9 @@ class RemoteHost {
       const std::size_t at = out.find("listening on ");
       const std::size_t end = at != std::string::npos ? out.find('\n', at) : std::string::npos;
       if (end != std::string::npos) {
-        return out.substr(at + 13, end - at - 13);
+        // Windows text-mode stdout ends the line with "\r\n".
+        const std::size_t stop = end > at && out[end - 1] == '\r' ? end - 1 : end;
+        return out.substr(at + 13, stop - at - 13);
       }
     }
     return {};

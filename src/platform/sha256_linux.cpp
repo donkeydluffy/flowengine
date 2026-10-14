@@ -113,8 +113,8 @@ Result<std::unique_ptr<Sha256>> Sha256::create() {
   }
   sockaddr_alg address{};
   address.salg_family = AF_ALG;
-  std::memcpy(address.salg_type, "hash", sizeof("hash"));
-  std::memcpy(address.salg_name, "sha256", sizeof("sha256"));
+  std::memcpy(static_cast<void*>(address.salg_type), "hash", sizeof("hash"));
+  std::memcpy(static_cast<void*>(address.salg_name), "sha256", sizeof("sha256"));
   // The socket API takes the generic address type.
   if (::bind(socket.get(),
              reinterpret_cast<const sockaddr*>(&address),  // NOLINT(*-reinterpret-cast)

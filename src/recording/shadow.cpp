@@ -794,8 +794,8 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
   }
 
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): output, production, then shadow.
-  void take_pair_locked(std::size_t o, std::deque<Held>::iterator left,
-                        std::deque<Held>::iterator right, std::vector<Pair>& pairs) {
+  void take_pair_locked(std::size_t o, const std::deque<Held>::iterator& left,
+                        const std::deque<Held>::iterator& right, std::vector<Pair>& pairs) {
     OutputState& output = outputs_[o];
     pairs.push_back(Pair{o, left->packet, right->packet});
     held_bytes_ -= left->bytes;

@@ -220,7 +220,7 @@ rec::ShadowReport finish(rec::ShadowRun& shadow) {
   return std::move(report).value();
 }
 
-const rec::ShadowOutputReport& output(const rec::ShadowReport& report, const std::string& name) {
+const rec::ShadowOutputReport& output(const rec::ShadowReport& report, const char* name) {
   for (const rec::ShadowOutputReport& candidate : report.outputs) {
     if (candidate.name == name) {
       return candidate;

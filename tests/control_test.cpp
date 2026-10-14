@@ -293,8 +293,11 @@ TEST_CASE("Every audit event class lands in the audit log") {
        target + R"(, "node": "source", "operation": "calibrate"})");
   call(p, kAdmin, "deployments.stop", target + R"(, "mode": "Immediate"})");
   // Debug (recording, when built in), Export, Permission.
-  const fe::Result<JsonValue> recording = fe::control::dispatch(
-      p, kAdmin, "recording.start", parse(R"({"directory": ")" + dir.file("rec") + R"("})"));
+  // Built as JSON, not spliced into text: a Windows path has backslashes.
+  JsonValue directory = JsonValue::object();
+  directory.set("directory", JsonValue::string(dir.file("rec")));
+  const fe::Result<JsonValue> recording =
+      fe::control::dispatch(p, kAdmin, "recording.start", directory);
   if (recording.ok()) {
     call(p, kAdmin, "recording.stop");
   } else {
