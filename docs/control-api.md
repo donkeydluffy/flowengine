@@ -202,6 +202,11 @@ Notes:
 - Publishing loads the draft through the builders and stores its canonical form; a Run
   Plan's graph references (`{"file": "x.json"}`) resolve to the current revision of graph
   `x` and are stored inline, so a published revision never changes.
+- A draft is based on the revisions that exist when it is put (or last published). A
+  [membership change](#membership-changes) publishes a revision without touching the draft;
+  `documents.publish` then refuses the older draft with `409 FailedPrecondition`, as
+  publishing it would undo the change: get the current revision, apply the draft's edits, put
+  the result and publish it. The base is kept in the repository (`index.json`, `draftBase`).
 - A deployment instantiates a published graph (Configure → Prepare → InitializeState →
   Warmup) with the deployment profile's and run config's parameter layers; its runs get the
   run config's `Main` input packets. Graph outputs are counted (`outputs`), not collected.
@@ -426,6 +431,8 @@ downgraded to stop/start (`mode` `StopStart`; the old run stops gracefully withi
 instance starts with fresh state and sources start over). Also `409` while a debug session is
 open on the deployment (`debug.close` first; `debug.open` is refused during a cutover), while
 another cutover of it runs, or when it has no active run or its run is paused or stopping.
+`deployments.delete` is refused with `409 FailedPrecondition` while a cutover or membership
+change of the deployment runs; a cutover of a deleted deployment is `404 NotFound`.
 
 The report (also `lastCutover` of `deployments.get`, whether the cutover succeeded or not) has
 `mode`, `graph`, `fromRevision`, `toRevision` (repository revisions), `membershipEpoch`,
@@ -462,7 +469,12 @@ the nodes of the removed items are dropped with their state and buffered packets
 added items start fresh, the other items carry their state over, and every other node follows
 the [cutover](#revision-cutover) rules. Only once the cutover succeeded is the document
 published as the graph's next revision (by the caller), so a refused or failed change leaves
-the deployment, its run and the repository as they were. Errors: `400 InvalidArgument` for an
+the deployment, its run and the repository as they were. The revision becomes current unless
+another one was made current (published or rolled back to) during the change: that one stays
+current, the deployment runs the change's revision, the audit detail says it was not made
+current, and the next membership change is refused until the deployment is cut over to the
+current revision. A draft put before the change is not published over it (see the notes on
+`documents.publish` above). Errors: `400 InvalidArgument` for an
 empty change, a key named twice, an instance without `items`, or an edited document that does
 not load; `404 NotFound` for an unknown deployment, instance or removed key (or a graph output
 naming a removed item); `409 AlreadyExists` for an added key the template has; `409

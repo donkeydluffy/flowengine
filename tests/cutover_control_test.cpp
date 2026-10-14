@@ -66,16 +66,16 @@ class TempDir {
   fs::path path_;
 };
 
-// src -> pass -> count -> output "out", plus `extra` nodes (JSON) fed by src.
-std::string graph_document(const std::string& count_type = "c.count",
-                           const std::string& extra = {}) {
+// src -> pass -> count -> output "out", plus node `extra` (of `extra_type`) fed by src.
+std::string graph_document(const std::string& count_type = "c.count", const std::string& extra = {},
+                           const std::string& extra_type = "c.drop") {
   std::string nodes = R"({"id": "src", "type": "c.src"}, {"id": "pass", "type": "c.pass"},
                          {"id": "count", "type": ")" +
                       count_type + R"("})";
   std::string edges =
       R"({"from": "src.out", "to": "pass.in"}, {"from": "pass.out", "to": "count.in"})";
   if (!extra.empty()) {
-    nodes += R"(, {"id": ")" + extra + R"(", "type": "c.drop"})";
+    nodes += R"(, {"id": ")" + extra + R"(", "type": ")" + extra_type + R"("})";
     edges += R"(, {"from": "src.out", "to": ")" + extra + R"(.in"})";
   }
   return R"({"schemaVersion": 1, "kind": "flowengine.graph", "name": "counting",
@@ -109,6 +109,8 @@ void wait_until(const std::function<bool()>& done) {
 }
 
 struct Fixture {
+  // Holds "c.gate" nodes in start() (destroyed open, after the plane).
+  fe_test::Hold gate;
   fe::NodeRegistry registry;
   std::unique_ptr<fe::control::ControlPlane> plane;
   std::uint64_t first = 0;
@@ -116,6 +118,21 @@ struct Fixture {
 
   explicit Fixture(fe::control::ControlOptions options = {}, bool deploy_now = true) {
     fe_test::register_cutover_types(registry);
+    fe_test::NodeHooks held;
+    held.start = [this](fe::LifecycleContext& /*ctx*/) {
+      gate.pass();
+      return fe::Status();
+    };
+    fe_test::add_type(registry, fe_test::describe("c.gate", {"in"}, {}), held);
+    fe_test::NodeHooks slow;
+    slow.process = [](fe::ProcessContext& ctx) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));  // rate, not synchronization
+      fe::Packet out;
+      out.header().sequence = ctx.input(0)->header().sequence;
+      const fe::Status status = ctx.emit(0, std::move(out));
+      return status.code() == fe::StatusCode::Cancelled ? fe::Status() : status;
+    };
+    fe_test::add_type(registry, fe_test::describe("c.slow", {"in"}, {"out"}), slow);
     options.registry = &registry;
     plane = fe_test::make_control(std::move(options));
     first = publish(*plane, graph_document());
@@ -253,6 +270,97 @@ TEST_CASE("Control API cutover: refused while a debug session is open; incompati
   request.timeout_ns = 0;
   CHECK(f.plane->cutover(kAdmin, request).status().code() == fe::StatusCode::InvalidArgument);
   REQUIRE(f.plane->stop(kAdmin, f.deployment, fe::StopRequest::immediate()).ok());
+}
+
+TEST_CASE("Control API cutover: a deployment being cut over cannot be deleted") {
+  Fixture f;
+  const std::uint64_t second = publish(*f.plane, graph_document("c.count", "held", "c.gate"));
+  f.start_and_wait(5);
+  fe::control::CutoverRequest request;
+  request.deployment = f.deployment;
+  request.revision = second;
+  fe::Result<fe::CutoverReport> report = fe::internal_error("not run");
+  std::thread cutover([&] { report = f.plane->cutover(kAdmin, request); });
+  const bool held = f.gate.wait_entered();  // the new instance's Start step
+  const fe::Status deleted = held ? f.plane->undeploy(kAdmin, f.deployment) : fe::Status();
+  f.gate.open();
+  cutover.join();
+  REQUIRE(held);
+  INFO(report.status().to_string());
+  CHECK(report.ok());
+  // The cutover completed into a deployment that still exists.
+  INFO(deleted.to_string());
+  CHECK(deleted.code() == fe::StatusCode::FailedPrecondition);
+  const fe::Result<fe::control::DeploymentInfo> info = f.plane->deployment(kAdmin, f.deployment);
+  REQUIRE(info.ok());
+  CHECK(info->graph_revision == second);
+  CHECK(info->progress.state == fe::RunState::Running);
+  const auto audits = f.audit("deployments.delete");
+  REQUIRE(audits.size() == 1);
+  CHECK(audits[0].outcome == fe::StatusCode::FailedPrecondition);
+
+  // Once it ended, the deployment is deleted, and a later cutover finds it gone.
+  CHECK(f.plane->undeploy(kAdmin, f.deployment).ok());
+  CHECK(f.plane->cutover(kAdmin, request).status().code() == fe::StatusCode::NotFound);
+  CHECK(f.plane->undeploy(kAdmin, f.deployment).code() == fe::StatusCode::NotFound);
+}
+
+TEST_CASE("Control API cutovers continue the deployment's input packets where the last ended") {
+  Fixture f({}, /*deploy_now=*/false);
+  constexpr std::uint64_t kPackets = 3000;
+  const std::string graph = R"({"schemaVersion": 1, "kind": "flowengine.graph", "name": "fed",
+      "nodes": [{"id": "slow", "type": "c.slow"}],
+      "inputs": [{"name": "in", "to": "slow.in", "options": {"maxPackets": 2}}],
+      "outputs": [{"name": "out", "from": "slow.out"}]})";
+  std::string packets;
+  for (std::uint64_t i = 0; i < kPackets; ++i) {
+    packets += (i == 0 ? "" : ", ") + std::string(R"({"header": {"sequence": )") +
+               std::to_string(i) + "}}";
+  }
+  const std::string run_config =
+      R"({"schemaVersion": 1, "kind": "flowengine.runconfig", "inputs": {"Main": {"in": [)" +
+      packets + "]}}}";
+  REQUIRE(f.plane->put_draft(kAdmin, DocumentKind::Graph, "fed", graph).ok());
+  REQUIRE(f.plane->publish(kAdmin, DocumentKind::Graph, "fed").ok());
+  REQUIRE(f.plane->put_draft(kAdmin, DocumentKind::RunConfig, "feed", run_config).ok());
+  REQUIRE(f.plane->publish(kAdmin, DocumentKind::RunConfig, "feed").ok());
+  fe::control::DeployRequest deploy;
+  deploy.graph = "fed";
+  deploy.run_config = "feed";
+  const fe::Result<std::uint64_t> id = f.plane->deploy(kAdmin, deploy);
+  INFO(id.status().to_string());
+  REQUIRE(id.ok());
+  REQUIRE(f.plane->start(kAdmin, *id, fe::RunMode::FiniteBatch).ok());
+
+  // Two Warm cutovers while the inputs are being consumed: the second run starts after what
+  // the first consumed, the third after what both did.
+  std::uint64_t skipped = 0;
+  for (int i = 0; i < 2; ++i) {
+    const std::uint64_t seen = outputs(*f.plane, *id);
+    wait_until([&] { return outputs(*f.plane, *id) >= seen + 50; });
+    fe::control::CutoverRequest request;
+    request.deployment = *id;
+    const fe::Result<fe::CutoverReport> report = f.plane->cutover(kAdmin, request);
+    INFO(report.status().to_string());
+    REQUIRE(report.ok());
+    CHECK(report->mode == fe::CutoverMode::Warm);
+    const auto it = report->skipped_inputs.find("in");
+    REQUIRE(it != report->skipped_inputs.end());
+    CHECK(it->second > 0);  // what this cutover's old run consumed
+    skipped += it->second;
+  }
+  CHECK(skipped < kPackets);  // the last run had packets left
+  const auto done = [&] {
+    const fe::Result<fe::control::DeploymentInfo> info = f.plane->deployment(kAdmin, *id);
+    REQUIRE(info.ok());
+    return fe::is_terminal(info->progress.state);
+  };
+  wait_until(done);
+  const fe::Result<fe::control::DeploymentInfo> info = f.plane->deployment(kAdmin, *id);
+  REQUIRE(info.ok());
+  CHECK(info->progress.state == fe::RunState::Completed);
+  // Every packet went through once: none repeated by a later run, none skipped.
+  CHECK(outputs(*f.plane, *id) == kPackets);
 }
 
 TEST_CASE("Control API domain update: workers change, audited as Config") {

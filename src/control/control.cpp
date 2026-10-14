@@ -600,7 +600,8 @@ Result<std::uint64_t> ControlPlane::publish(const Principal& caller, text::Docum
   constexpr std::string_view kAction = "documents.publish";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Publish, kAction));
   const std::string target = detail::target_of(kind, name);
-  Result<std::string> draft = core_->repository_.get(kind, name, kDraft);
+  std::uint64_t base = 0;
+  Result<std::string> draft = core_->repository_.get_draft(kind, name, base);
   Result<std::string> canonical =
       draft.ok() ? core_->canonical(kind, *draft) : Result<std::string>(draft.status());
   // A profile's remote peers serve node types the graphs it deploys use: connected before the
@@ -615,7 +616,7 @@ Result<std::uint64_t> ControlPlane::publish(const Principal& caller, text::Docum
     }
   }
   Result<std::uint64_t> revision =
-      canonical.ok() ? core_->repository_.add_revision(kind, name, *canonical, caller.name)
+      canonical.ok() ? core_->repository_.publish_draft(kind, name, *canonical, caller.name, base)
                      : Result<std::uint64_t>(canonical.status());
   if (!revision.ok()) {
     return core_->audit(caller, AuditClass::Publish, kAction, target, revision.status(),
@@ -711,19 +712,26 @@ Result<std::uint64_t> ControlPlane::deploy(const Principal& caller, const Deploy
 Status ControlPlane::undeploy(const Principal& caller, std::uint64_t id) {
   constexpr std::string_view kAction = "deployments.delete";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Publish, kAction));
-  std::shared_ptr<Deployment> removed;
-  Status status;
-  {
-    const std::scoped_lock lock(core_->mutex_);
-    const auto it = core_->deployments_.find(id);
-    if (it == core_->deployments_.end()) {
+  Result<std::shared_ptr<Deployment>> found = core_->find_deployment(id);
+  std::shared_ptr<Deployment> removed = found.ok() ? *found : nullptr;
+  Status status = found.status();
+  if (removed != nullptr) {
+    // Not while a cutover runs: it would complete into the removed deployment.
+    const std::scoped_lock lock(removed->mutex);
+    if (removed->removed) {
       status = not_found_error("no deployment " + std::to_string(id));
+    } else if (removed->cutting_over) {
+      status = failed_precondition_error("deployment " + std::to_string(id) +
+                                         " is being cut over (delete it once that ended)");
     } else {
-      removed = std::move(it->second);
-      core_->deployments_.erase(it);
+      removed->removed = true;
     }
   }
-  if (removed != nullptr) {
+  if (status.ok()) {
+    {
+      const std::scoped_lock lock(core_->mutex_);
+      core_->deployments_.erase(id);
+    }
     core_->drop_shadow(id);
   }
   // The instance is destroyed (its run aborted) once no other call uses it.

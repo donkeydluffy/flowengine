@@ -124,17 +124,21 @@ Status Repository::open(const std::string& directory) {
 
 namespace {
 
-// Reads index.json and the revision files it lists into `revisions` / `current`.
+// Reads index.json and the revision files it lists into `revisions` / `current` /
+// `draft_base` (an index written before drafts had a base: the draft is based on every
+// revision).
 template <typename Revision>
-Status load_index(const fs::path& dir, std::vector<Revision>& revisions, std::uint64_t& current) {
+Status load_index(const fs::path& dir, std::vector<Revision>& revisions, std::uint64_t& current,
+                  std::uint64_t& draft_base) {
   const fs::path path = dir / "index.json";
   FE_ASSIGN_OR_RETURN(const std::string index_text, read_text(path));
   const Result<text::JsonValue> index = text::parse_json(index_text);
   const text::JsonValue* listed = index.ok() ? index->find("revisions") : nullptr;
   const text::JsonValue* current_value = index.ok() ? index->find("current") : nullptr;
+  const text::JsonValue* base_value = index.ok() ? index->find("draftBase") : nullptr;
   Status corrupt(StatusCode::DataLoss, "corrupt repository index '" + path.string() + "'");
   if (listed == nullptr || !listed->is_array() || current_value == nullptr ||
-      !current_value->is_integer()) {
+      !current_value->is_integer() || (base_value != nullptr && !base_value->is_integer())) {
     return corrupt;
   }
   for (const text::JsonValue& item : listed->items()) {
@@ -149,7 +153,8 @@ Status load_index(const fs::path& dir, std::vector<Revision>& revisions, std::ui
     revisions.push_back(std::move(revision));
   }
   current = current_value->as_uint();
-  return current <= revisions.size() ? Status() : corrupt;
+  draft_base = base_value != nullptr ? base_value->as_uint() : revisions.size();
+  return current <= revisions.size() && draft_base <= revisions.size() ? Status() : corrupt;
 }
 
 }  // namespace
@@ -163,7 +168,7 @@ Status Repository::load_document(text::DocumentKind kind, const std::string& nam
     FE_ASSIGN_OR_RETURN(document.draft, read_text(dir / "draft.json"));
   }
   if (fs::exists(dir / "index.json", error)) {
-    FE_RETURN_IF_ERROR(load_index(dir, document.revisions, document.current));
+    FE_RETURN_IF_ERROR(load_index(dir, document.revisions, document.current, document.draft_base));
   }
   if (document.draft.has_value() || !document.revisions.empty()) {
     documents_[key] = std::move(document);
@@ -177,6 +182,7 @@ Status Repository::save_index_locked(const Key& key, const Document& document) c
   }
   text::JsonValue index = text::JsonValue::object();
   index.set("current", text::JsonValue::unsigned_integer(document.current));
+  index.set("draftBase", text::JsonValue::unsigned_integer(document.draft_base));
   text::JsonValue revisions = text::JsonValue::array();
   for (const Revision& revision : document.revisions) {
     text::JsonValue item = text::JsonValue::object();
@@ -249,6 +255,10 @@ Status Repository::put_draft(text::DocumentKind kind, const std::string& name,
               describe(kind, other.second) + " differs from '" + name + "' only in case"};
     }
   }
+  const auto it = documents_.find(key);
+  Document updated = it != documents_.end() ? it->second : Document();
+  updated.draft = json;
+  updated.draft_base = updated.revisions.size();
   if (!directory_.empty()) {
     const fs::path dir = document_directory(key);
     std::error_code error;
@@ -257,20 +267,49 @@ Status Repository::put_draft(text::DocumentKind kind, const std::string& name,
       return {StatusCode::Unavailable, "cannot create '" + dir.string() + "': " + error.message()};
     }
     FE_RETURN_IF_ERROR(write_text(dir / "draft.json", json));
+    if (!updated.revisions.empty()) {
+      FE_RETURN_IF_ERROR(save_index_locked(key, updated));
+    }
   }
-  documents_[key].draft = json;
+  documents_[key] = std::move(updated);
   return {};
 }
 
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): kind, name, text, publisher.
-Result<std::uint64_t> Repository::add_revision(text::DocumentKind kind, const std::string& name,
-                                               const std::string& canonical,
-                                               const std::string& publisher) {
+Status Repository::check_draft_base(const Key& key, const Document& document, std::uint64_t base) {
+  if (base == document.revisions.size()) {
+    return {};
+  }
+  return failed_precondition_error(
+      describe(key.first, key.second) + ": the draft predates revision " +
+      std::to_string(document.revisions.size()) +
+      ", published since it was put (by a membership change, or by another publish of the "
+      "draft); publishing it would undo that revision: get it, apply the draft's edits to it, "
+      "put the result and publish again");
+}
+
+Result<std::string> Repository::get_draft(text::DocumentKind kind, const std::string& name,
+                                          std::uint64_t& base) const {
   const std::scoped_lock lock(mutex_);
   const Key key{kind, name};
   const auto it = documents_.find(key);
   if (it == documents_.end()) {
     return not_found_error("no " + describe(kind, name));
+  }
+  if (!it->second.draft.has_value()) {
+    return not_found_error(describe(kind, name) + " has no draft");
+  }
+  base = it->second.draft_base;
+  FE_RETURN_IF_ERROR(check_draft_base(key, it->second, base));
+  return *it->second.draft;
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): text, publisher; current, draft base.
+Result<std::uint64_t> Repository::append_locked(const Key& key, const std::string& canonical,
+                                                const std::string& publisher, bool make_current,
+                                                bool rebase_draft) {
+  const auto it = documents_.find(key);
+  if (it == documents_.end()) {
+    return not_found_error("no " + describe(key.first, key.second));
   }
   Document updated = it->second;
   Revision revision;
@@ -279,15 +318,52 @@ Result<std::uint64_t> Repository::add_revision(text::DocumentKind kind, const st
   revision.info.publisher = publisher;
   revision.text = canonical;
   updated.revisions.push_back(std::move(revision));
-  updated.current = updated.revisions.size();
+  const std::uint64_t added = updated.revisions.size();
+  if (make_current) {
+    updated.current = added;
+  }
+  if (rebase_draft) {
+    updated.draft_base = added;
+  }
   if (!directory_.empty()) {
     const fs::path file =
-        fs::path(document_directory(key)) / ("r" + std::to_string(updated.current) + ".json");
+        fs::path(document_directory(key)) / ("r" + std::to_string(added) + ".json");
     FE_RETURN_IF_ERROR(write_text(file, canonical));
     FE_RETURN_IF_ERROR(save_index_locked(key, updated));
   }
   it->second = std::move(updated);
-  return it->second.current;
+  return added;
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): kind, name, text, publisher.
+Result<std::uint64_t> Repository::publish_draft(text::DocumentKind kind, const std::string& name,
+                                                const std::string& canonical,
+                                                const std::string& publisher, std::uint64_t base) {
+  const std::scoped_lock lock(mutex_);
+  const Key key{kind, name};
+  const auto it = documents_.find(key);
+  if (it == documents_.end()) {
+    return not_found_error("no " + describe(kind, name));
+  }
+  FE_RETURN_IF_ERROR(check_draft_base(key, it->second, base));
+  return append_locked(key, canonical, publisher, /*make_current=*/true, /*rebase_draft=*/true);
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): kind, name, text, publisher.
+Result<std::uint64_t> Repository::add_revision(text::DocumentKind kind, const std::string& name,
+                                               const std::string& canonical,
+                                               const std::string& publisher, std::uint64_t edited,
+                                               std::uint64_t& current) {
+  const std::scoped_lock lock(mutex_);
+  const Key key{kind, name};
+  const auto it = documents_.find(key);
+  const bool make_current = it != documents_.end() && it->second.current == edited;
+  Result<std::uint64_t> added =
+      append_locked(key, canonical, publisher, make_current, /*rebase_draft=*/false);
+  if (it != documents_.end()) {
+    current = it->second.current;
+  }
+  return added;
 }
 
 Status Repository::set_current(text::DocumentKind kind, const std::string& name,

@@ -17,7 +17,7 @@ Graph-segment switching is not in milestone C; the whole instance pauses for the
 | Edit | the revision the deployment runs, which must be its graph's current revision, gets the items added (at the end of `items`, with their `params`) and removed (by key) | refused (`NotFound`, `AlreadyExists`, `InvalidArgument`), nothing changed |
 | Expand | the edited document is loaded as `documents.publish` would (its subgraphs are the ones the revision inlines); the flat node IDs of the removed items (old expansion) and the added items (new expansion) form the `MembershipChange` | refused with the loader's error (a graph output or edge naming a removed item, a bad parameter), nothing changed |
 | Cutover | `Engine::cutover()` with `instance.membership_change` and Membership Epoch = the old instance's + 1, the deployment's profile, run config and inputs ([cutover.md](cutover.md)) | the old run continues (Warm) or was restarted (stop/start); nothing is published |
-| Publish | the edited document becomes the graph's next revision (published by the caller); the deployment runs it | see below |
+| Publish | the edited document becomes the graph's next revision (published by the caller) and its current one, unless another revision was made current during the change; the deployment runs it | see below |
 
 Nothing is published before the cutover succeeded, so a refused or failed change leaves no
 revision behind. If publishing then fails (the repository directory cannot be written), the
@@ -25,8 +25,15 @@ deployment keeps the new instance, the call fails naming the reason, and the dep
 `graphRevision` is 0 until it is cut over to a published revision; a membership change
 refuses it meanwhile.
 
-The graph's draft is not touched: publishing an older draft afterwards and cutting over to it
-undoes the change. Other deployments of the same graph keep the revision they run; the next
+A revision published (or rolled back to) while the change runs stays current: the change's
+revision is published after it but not made current, the deployment runs it, the audit detail
+says so, and the next membership change of the deployment is refused until it is cut over to
+the current revision.
+
+The graph's draft is not touched, and a draft put before the change cannot undo it:
+`documents.publish` refuses it with `409 FailedPrecondition` (it predates the change's
+revision). Get the current revision, apply the draft's edits to it, put the result and
+publish that. Other deployments of the same graph keep the revision they run; the next
 membership change of one of them is refused until it runs the current revision.
 
 ## Compatibility

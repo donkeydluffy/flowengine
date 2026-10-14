@@ -124,7 +124,7 @@ class TokenStore {
 };
 
 // Drafts and revisions of documents, optionally mirrored in a directory:
-//   <dir>/<kind>/<name>/draft.json, r<N>.json, index.json ({"current", "revisions"}).
+//   <dir>/<kind>/<name>/draft.json, r<N>.json, index.json ({"current", "draftBase", "revisions"}).
 class Repository {
  public:
   Status open(const std::string& directory);
@@ -133,10 +133,25 @@ class Repository {
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): kind, name, revision.
   Result<std::string> get(text::DocumentKind kind, const std::string& name, std::uint64_t revision,
                           std::uint64_t* resolved = nullptr) const;
+  // A draft is based on the revisions that exist when it is put (or published).
   Status put_draft(text::DocumentKind kind, const std::string& name, const std::string& json);
-  // Stores `canonical` as the next revision and makes it current.
+  // The draft and its base (the number of revisions it was put after); FailedPrecondition when
+  // a revision was added since (by a membership change): publishing the draft would undo it.
+  Result<std::string> get_draft(text::DocumentKind kind, const std::string& name,
+                                std::uint64_t& base) const;
+  // Publishes the draft read with `base` (get_draft()) as `canonical`: the next revision,
+  // made current, which the draft is then based on. FailedPrecondition as for get_draft().
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): kind, name, text, publisher.
+  Result<std::uint64_t> publish_draft(text::DocumentKind kind, const std::string& name,
+                                      const std::string& canonical, const std::string& publisher,
+                                      std::uint64_t base);
+  // Stores `canonical`, an edit of revision `edited` that is not the draft, as the next
+  // revision; it is made current only while `edited` still is (a revision published or rolled
+  // back to meanwhile stays current). `current` receives the current revision afterwards.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): kind, name, text, publisher.
   Result<std::uint64_t> add_revision(text::DocumentKind kind, const std::string& name,
-                                     const std::string& canonical, const std::string& publisher);
+                                     const std::string& canonical, const std::string& publisher,
+                                     std::uint64_t edited, std::uint64_t& current);
   Status set_current(text::DocumentKind kind, const std::string& name, std::uint64_t revision);
 
  private:
@@ -146,11 +161,22 @@ class Repository {
   };
   struct Document {
     std::optional<std::string> draft;
+    // The number of revisions the draft was put (or last published) after; index.json's
+    // "draftBase".
+    std::uint64_t draft_base = 0;
     std::vector<Revision> revisions;
     std::uint64_t current = 0;
   };
   using Key = std::pair<text::DocumentKind, std::string>;
 
+  // FailedPrecondition when `document`'s draft read with `base` predates a revision.
+  static Status check_draft_base(const Key& key, const Document& document, std::uint64_t base);
+  // Appends `canonical` to the document `key` (current when `make_current`, the draft's base
+  // when `rebase_draft`) and saves it.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): text, publisher; current, draft base.
+  Result<std::uint64_t> append_locked(const Key& key, const std::string& canonical,
+                                      const std::string& publisher, bool make_current,
+                                      bool rebase_draft);
   Status load_document(text::DocumentKind kind, const std::string& name);
   Status save_index_locked(const Key& key, const Document& document) const;
   std::string document_directory(const Key& key) const;
@@ -240,6 +266,8 @@ struct Deployment {
   // last cutover's report.
   bool cutting_over = false;
   std::optional<CutoverReport> last_cutover;
+  // Deleted (deployments.delete; refused while cutting_over): no cutover may start.
+  bool removed = false;
   // Packets of `inputs` per graph input that runs before the current one consumed (Warm
   // cutovers); a new run (start) starts over.
   std::map<std::string, std::uint64_t> consumed_inputs;
@@ -286,7 +314,8 @@ std::string cutover_summary(const CutoverReport& report);
 bool valid_cutover_timeout(std::int64_t timeout_ns);
 // Marks the deployment as being cut over and returns the instance it replaces (`revision` =
 // the repository revision it runs); FailedPrecondition while a debug session is open on it
-// or another cutover runs. release_cutover() undoes it when no cutover ran.
+// or another cutover runs, NotFound once it was deleted. release_cutover() undoes it when no
+// cutover ran.
 Result<std::shared_ptr<GraphInstance>> claim_cutover(Deployment& deployment,
                                                      std::uint64_t& revision);
 void release_cutover(Deployment& deployment);

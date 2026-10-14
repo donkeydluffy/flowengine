@@ -48,7 +48,7 @@ JsonValue parse(const std::string& json) {
 }
 
 // "m.probe": consumes its input; start() fails while parameter "fail" is true (a device
-// that does not answer).
+// that does not answer) and waits for `gate` while parameter "hold" is true.
 class DeviceProbe final : public fe::Node {
  public:
   static fe::NodeDescriptor descriptor() {
@@ -57,21 +57,32 @@ class DeviceProbe final : public fe::Node {
     fail.id = "fail";
     fail.type = fe::ParamType::Bool;
     fail.default_value = false;
-    d.params = {fail};
+    fe::ParamSpec hold = fail;
+    hold.id = "hold";
+    d.params = {fail, hold};
     return d;
   }
+  explicit DeviceProbe(fe_test::Hold& gate) : gate_(gate) {}
+
   fe::Status configure(const fe::NodeConfig& config) override {
     const bool* fail = config.values.get<bool>("fail");
     fail_ = fail != nullptr && *fail;
+    const bool* hold = config.values.get<bool>("hold");
+    hold_ = hold != nullptr && *hold;
     return {};
   }
   fe::Status start(fe::LifecycleContext& /*ctx*/) override {
+    if (hold_) {
+      gate_.pass();
+    }
     return fail_ ? fe::Status(fe::StatusCode::Unavailable, "device does not answer") : fe::Status();
   }
   fe::Status process(fe::ProcessContext& /*ctx*/) override { return {}; }
 
  private:
+  fe_test::Hold& gate_;
   bool fail_ = false;
+  bool hold_ = false;
 };
 
 // Graph "devices": template "cams" of subgraph "chain" (src -> count -> output "out", and a
@@ -84,7 +95,8 @@ std::string devices_document(const std::string& items) {
                 {"id": "probe", "type": "m.probe"}],
       "edges": [{"from": "src.out", "to": "count.in"}, {"from": "src.out", "to": "probe.in"}],
       "outputs": [{"name": "out", "from": "count.out"}],
-      "params": [{"name": "fail", "targets": ["probe.fail"], "default": false}]}],
+      "params": [{"name": "fail", "targets": ["probe.fail"], "default": false},
+                 {"name": "hold", "targets": ["probe.hold"], "default": false}]}],
     "nodes": [],
     "instances": [{"id": "cams", "subgraph": "chain", "version": 1, "items": )" +
          items + R"(}],
@@ -123,21 +135,25 @@ class TempDir {
 };
 
 struct Fixture {
+  // Holds item probes with "hold" in start() (destroyed open, after the plane).
+  fe_test::Hold gate;
   fe::NodeRegistry registry;
   std::unique_ptr<fe::control::ControlPlane> plane;
   std::uint64_t first = 0;
   std::uint64_t deployment = 0;
 
-  explicit Fixture(bool deploy_now = true) {
+  explicit Fixture(bool deploy_now = true, fe::control::ControlOptions options = {},
+                   bool publish_now = true) {
     fe_test::register_cutover_types(registry);
     REQUIRE(registry
                 .register_node(DeviceProbe::descriptor(),
-                               [] { return std::make_unique<DeviceProbe>(); })
+                               [this] { return std::make_unique<DeviceProbe>(gate); })
                 .ok());
-    fe::control::ControlOptions options;
     options.registry = &registry;
     plane = fe_test::make_control(std::move(options));
-    first = publish(devices_document(R"([{"key": "d0"}])"));
+    if (publish_now) {
+      first = publish(devices_document(R"([{"key": "d0"}])"));
+    }
     if (deploy_now) {
       deploy();
     }
@@ -183,16 +199,19 @@ struct Fixture {
     }
     return 0;
   }
-  std::size_t revisions() const {
+  fe::control::DocumentInfo document() const {
     const auto documents = plane->list_documents(kAdmin);
     REQUIRE(documents.ok());
     for (const fe::control::DocumentInfo& document : *documents) {
       if (document.kind == DocumentKind::Graph && document.name == "devices") {
-        return document.revisions.size();
+        return document;
       }
     }
-    return 0;
+    return {};
   }
+  std::size_t revisions() const { return document().revisions.size(); }
+  // The item keys of the current revision.
+  std::vector<std::string> current_keys() const;
   std::vector<fe::control::AuditRecord> audit() const {
     std::vector<fe::control::AuditRecord> out;
     const auto records = plane->audit(kAdmin, 0, 10'000);
@@ -215,6 +234,12 @@ std::vector<std::string> item_keys(const JsonValue& document) {
     keys.push_back(item.find("key")->as_string());
   }
   return keys;
+}
+
+std::vector<std::string> Fixture::current_keys() const {
+  const auto json = plane->get_document(kAdmin, DocumentKind::Graph, "devices", 0);
+  REQUIRE(json.ok());
+  return item_keys(parse(*json));
 }
 
 }  // namespace
@@ -392,6 +417,104 @@ TEST_CASE("Control API membership: concurrent changes of one deployment are seri
   REQUIRE(document.ok());
   CHECK(item_keys(parse(*document)).size() == static_cast<std::size_t>(1 + succeeded));
   REQUIRE(f.plane->stop(kAdmin, f.deployment, fe::StopRequest::immediate()).ok());
+}
+
+TEST_CASE("Control API membership: a revision published during the change stays current") {
+  Fixture f;
+  f.start();
+  wait_until([&] { return f.outputs() >= 5; });
+  fe::control::MembershipRequest join = f.request();
+  join.add.push_back({"d1", {{"hold", true}}});  // its probe holds the cutover's Start step
+  fe::Result<fe::control::MembershipReport> joined = fe::internal_error("not run");
+  std::thread change([&] { joined = f.plane->change_membership(kAdmin, join); });
+  const bool held = f.gate.wait_entered();
+  // Another user publishes the graph meanwhile.
+  fe::Result<std::uint64_t> published = fe::internal_error("not run");
+  if (held) {
+    const fe::Status put = f.plane->put_draft(kAdmin, DocumentKind::Graph, "devices",
+                                              devices_document(R"([{"key": "d0"}, {"key": "x"}])"));
+    published = put.ok() ? f.plane->publish(kAdmin, DocumentKind::Graph, "devices")
+                         : fe::Result<std::uint64_t>(put);
+  }
+  f.gate.open();
+  change.join();
+  REQUIRE(held);
+  INFO(published.status().to_string());
+  REQUIRE(published.ok());
+  INFO(joined.status().to_string());
+  REQUIRE(joined.ok());
+
+  // The change is published (the deployment runs it), but the user's revision stays current.
+  CHECK(joined->revision == *published + 1);
+  CHECK(f.info().graph_revision == joined->revision);
+  CHECK(f.info().progress.membership_epoch == 2);
+  CHECK(f.document().current == *published);
+  CHECK(f.current_keys() == std::vector<std::string>{"d0", "x"});
+  const auto edited =
+      f.plane->get_document(kAdmin, DocumentKind::Graph, "devices", joined->revision);
+  REQUIRE(edited.ok());
+  CHECK(item_keys(parse(*edited)) == std::vector<std::string>{"d0", "d1"});
+  const auto audits = f.audit();
+  REQUIRE(audits.size() == 1);
+  CHECK(audits[0].detail.find("not made current") != std::string::npos);
+  // The next change needs the deployment on the current revision.
+  fe::control::MembershipRequest leave = f.request();
+  leave.remove = {"d1"};
+  const fe::Result<fe::control::MembershipReport> refused =
+      f.plane->change_membership(kAdmin, leave);
+  CHECK(refused.status().code() == fe::StatusCode::FailedPrecondition);
+  CHECK(refused.status().message().find("current revision " + std::to_string(*published)) !=
+        std::string::npos);
+  REQUIRE(f.plane->stop(kAdmin, f.deployment, fe::StopRequest::immediate()).ok());
+}
+
+TEST_CASE("Control API membership: a draft put before the change does not undo it") {
+  Fixture f;
+  f.start();
+  wait_until([&] { return f.outputs() >= 5; });
+  // The draft (put to publish revision 1) predates the change.
+  fe::control::MembershipRequest join = f.request();
+  join.add.push_back({"d1", {}});
+  const fe::Result<fe::control::MembershipReport> joined = f.plane->change_membership(kAdmin, join);
+  INFO(joined.status().to_string());
+  REQUIRE(joined.ok());
+  const fe::Result<std::uint64_t> stale = f.plane->publish(kAdmin, DocumentKind::Graph, "devices");
+  CHECK(stale.status().code() == fe::StatusCode::FailedPrecondition);
+  CHECK(stale.status().message().find("revision " + std::to_string(joined->revision)) !=
+        std::string::npos);
+  CHECK(f.revisions() == 2);
+  CHECK(f.document().current == joined->revision);
+  CHECK(f.current_keys() == std::vector<std::string>{"d0", "d1"});
+  // A draft put after the change publishes, and so does publishing it again.
+  CHECK(f.publish(devices_document(R"([{"key": "d0"}, {"key": "d1"}, {"key": "d2"}])")) == 3);
+  const fe::Result<std::uint64_t> again = f.plane->publish(kAdmin, DocumentKind::Graph, "devices");
+  CHECK(again.ok());
+  REQUIRE(f.plane->stop(kAdmin, f.deployment, fe::StopRequest::immediate()).ok());
+}
+
+TEST_CASE("A draft that predates a membership change is still refused after a restart") {
+  TempDir dir("fe-membership-draft");
+  fe::control::ControlOptions options;
+  options.repository_directory = dir.file("repo");
+  std::uint64_t changed = 0;
+  {
+    Fixture f(/*deploy_now=*/true, options);
+    f.start();
+    wait_until([&] { return f.outputs() >= 5; });
+    fe::control::MembershipRequest join = f.request();
+    join.add.push_back({"d1", {}});
+    const fe::Result<fe::control::MembershipReport> joined =
+        f.plane->change_membership(kAdmin, join);
+    INFO(joined.status().to_string());
+    REQUIRE(joined.ok());
+    changed = joined->revision;
+    REQUIRE(f.plane->stop(kAdmin, f.deployment, fe::StopRequest::immediate()).ok());
+  }
+  const Fixture g(/*deploy_now=*/false, options, /*publish_now=*/false);
+  const fe::Result<std::uint64_t> stale = g.plane->publish(kAdmin, DocumentKind::Graph, "devices");
+  CHECK(stale.status().code() == fe::StatusCode::FailedPrecondition);
+  CHECK(g.document().current == changed);
+  CHECK(g.revisions() == 2);
 }
 
 #ifdef FE_TEST_RECORDING
