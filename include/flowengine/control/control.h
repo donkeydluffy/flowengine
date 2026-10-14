@@ -555,6 +555,11 @@ struct ReproBundleRequest {
   // recording holds) and its published revision (0 = current).
   std::string graph;
   std::uint64_t revision = 0;
+  // The deployment profile and run config documents (current revisions; empty = none) the
+  // recorded instance ran with: their parameter layers fill repro.deployment and
+  // repro.run_config, as `flowengine repro create --deployment --run-config` does.
+  std::string profile;
+  std::string run_config;
   ReproRequest repro;
 };
 

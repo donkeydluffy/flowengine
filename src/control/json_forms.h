@@ -55,8 +55,11 @@ text::JsonValue status_json(const Status& status);
 text::JsonValue repro_bundle_json(const ReproBundleInfo& info);
 
 // `value` with every string (keys included) passed through `plane.redact()`, and the
-// values of members whose key names a credential ("token", "password", "secret", "apiKey";
-// any case) replaced by "[REDACTED]" whatever their type, unless they are SecretRef objects.
+// values of members whose key names a credential replaced by "[REDACTED]" whatever their
+// type, unless they are SecretRef objects. Keys are split into words (at '_', '-', '.' and
+// camelCase; any case): a word containing "password" or "secret", a last word ending in
+// "token" ("accessToken", "authtoken"; not "max_tokens" or "tokenCount"), or an API key
+// ("apiKey", "x-api-key").
 text::JsonValue redact_json(const ControlPlane& plane, const text::JsonValue& value);
 // The same rules with `redact` (null = no string replacement) in place of plane.redact().
 text::JsonValue redact_json(const text::JsonValue& value,

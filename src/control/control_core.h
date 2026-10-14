@@ -8,6 +8,7 @@
 // with no control plane lock held.
 #pragma once
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -427,12 +429,32 @@ class ControlCore {
   bool end_shadow(const ControlPlane& plane, std::uint64_t id, const GraphInstance* production,
                   const std::string& reason);
 
+#ifdef FE_CONTROL_RECORDING
+  // Releases a recording that stopped by itself (recording_control.cpp): the recorder's
+  // on_stopped() names its generation, the reaper thread (started with the first recording,
+  // joined by stop_reaper()) finishes it if it is still the held one. Declared before the
+  // recorder, which may call on_stopped() until it is destroyed.
+  void start_reaper_locked();
+  void stop_reaper();
+  void reap_recordings();
+  std::mutex reaper_mutex_;
+  std::condition_variable reaper_cv_;
+  std::uint64_t reaper_pending_ = 0;  // a generation to release (0 = none)
+  bool reaper_exit_ = false;
+  std::thread reaper_;
+#endif
+
   // The active (or last) recording.
   mutable std::mutex recording_mutex_;
 #ifdef FE_CONTROL_RECORDING
   std::unique_ptr<recording::Recorder> recorder_;
+  // Counts the recorders created (recording_mutex_).
+  std::uint64_t recording_generation_ = 0;
 #endif
   bool recording_active_ = false;
+  // The last recording stopped by itself and was released; recording.stop still returns its
+  // final state, once.
+  bool recording_released_ = false;
   // Name and canonical policy of the active recording.
   std::string recording_name_;
   text::JsonValue recording_policy_;

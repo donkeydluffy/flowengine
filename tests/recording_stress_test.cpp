@@ -387,6 +387,97 @@ TEST_CASE("disk full: stop, drop the oldest segment, or degrade") {
   }
 }
 
+namespace {
+
+// Local files that fill up after `capacity` bytes, naming the file in the error as local
+// storage does ("cannot write recording file '<path>': ...").
+class NamingFullStorage final : public rec::RecordingStorage {
+ public:
+  explicit NamingFullStorage(std::uint64_t capacity) : capacity_(capacity) {}
+  fe::Status create_directory(const std::string& path) override {
+    return inner_->create_directory(path);
+  }
+  fe::Result<std::unique_ptr<rec::RecordingFile>> create(const std::string& path) override {
+    FE_ASSIGN_OR_RETURN(std::unique_ptr<rec::RecordingFile> file, inner_->create(path));
+    return std::unique_ptr<rec::RecordingFile>(new File(std::move(file), *this, path));
+  }
+  fe::Status remove(const std::string& path) override { return inner_->remove(path); }
+
+ private:
+  class File final : public rec::RecordingFile {
+   public:
+    File(std::unique_ptr<rec::RecordingFile> inner, NamingFullStorage& storage, std::string path)
+        : inner_(std::move(inner)), storage_(storage), path_(std::move(path)) {}
+    fe::Status write(const std::uint8_t* data, std::size_t size) override {
+      if (storage_.used_.fetch_add(size) + size > storage_.capacity_) {
+        return fe::resource_exhausted_error("cannot write recording file '" + path_ +
+                                            "': No space left on device");
+      }
+      return inner_->write(data, size);
+    }
+    fe::Status flush() override { return inner_->flush(); }
+    fe::Status close() override { return inner_->close(); }
+
+   private:
+    std::unique_ptr<rec::RecordingFile> inner_;
+    NamingFullStorage& storage_;
+    std::string path_;
+  };
+
+  std::shared_ptr<rec::RecordingStorage> inner_ = rec::local_storage();
+  const std::uint64_t capacity_;
+  std::atomic<std::uint64_t> used_{0};
+};
+
+}  // namespace
+
+TEST_CASE("recorder events name the recording by RecorderOptions::name, not its directory") {
+  fe::NodeRegistry registry;
+  const fe::BufferPool pool = fe_test::make_pool(kPayload, 256);
+  const fe::GraphRevision graph = source_graph(registry, pool, 120);
+  fe_test::ScratchDir dir;
+  rec::RecordingPolicy policy = payload_policy(dir.path() + "/data/recordings/field-7");
+  policy.limits.queue_records = 100000;
+  policy.limits.queue_bytes = std::size_t{64} << 20U;
+  rec::RecorderOptions options;
+  options.storage = std::make_shared<NamingFullStorage>(std::uint64_t{256} << 10U);
+  options.name = "field-7";
+  auto recorder = fe_test::make_recorder(policy, options);
+  std::vector<fe::Event> events;
+  {
+    fe::EngineOptions engine_options;
+    engine_options.hooks.packet_tap = recorder->tap();
+    const auto engine = fe_test::make_engine(std::move(engine_options));
+    fe::SubscribeOptions only;
+    only.kinds = fe::event_kind_bit(fe::EventKind::Recording) |
+                 fe::event_kind_bit(fe::EventKind::DiskPressure);
+    auto subscription = engine->subscribe(only).value();
+    REQUIRE(recorder->attach(*engine).ok());
+    run_batch(*engine, graph);
+    REQUIRE(fe_test::eventually([&] {
+      for (fe::Event& event : drain(*subscription)) {
+        events.push_back(std::move(event));
+      }
+      return std::any_of(events.begin(), events.end(), [](const fe::Event& event) {
+        return event.kind == fe::EventKind::DiskPressure;
+      });
+    }));
+  }
+  (void)recorder->stop();
+  REQUIRE(!events.empty());
+  CHECK(events.front().message == "recording to 'field-7'");
+  bool named_file = false;
+  for (const fe::Event& event : events) {
+    INFO(event.message);
+    CHECK(event.message.find(dir.path()) == std::string::npos);
+    CHECK(event.error.message().find(dir.path()) == std::string::npos);
+    named_file = named_file || event.error.message().find("'field-7/segment-") != std::string::npos;
+  }
+  CHECK(named_file);
+  // The recorder's own view keeps the directory.
+  CHECK(recorder->directory() == policy.directory);
+}
+
 TEST_CASE("retention keeps the newest segments") {
   fe::NodeRegistry registry;
   const fe::BufferPool pool = fe_test::make_pool(kPayload, 256);

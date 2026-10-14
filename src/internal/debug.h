@@ -188,7 +188,8 @@ class DebugCore : public std::enable_shared_from_this<DebugCore> {
   std::uint64_t match_push(std::string_view edge, std::string_view consumer, const Packet& packet);
   // Some AfterActivation breakpoint names `node`.
   bool wants_after(std::string_view node) const;
-  // Records a stop (assigning its id) and wakes wait_stop(); the caller publishes it.
+  // Records a stop (assigning its id), marks the session tainted and wakes wait_stop(); the
+  // caller publishes it.
   std::uint64_t open_stop(DebugStop stop, std::weak_ptr<InstanceCore> instance, std::size_t node,
                           StopCapture capture);
   // Forgets a stop (resumed or released by its instance).

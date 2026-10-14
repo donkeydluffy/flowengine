@@ -127,6 +127,8 @@ struct Notice {
   LogLevel severity = LogLevel::Info;
   std::string message;
   Status error;
+  // The recording stopped by itself: RecorderOptions::on_stopped follows the notice.
+  bool stopped = false;
 };
 
 std::size_t metadata_bytes(const Metadata& metadata) noexcept {
@@ -344,6 +346,8 @@ class RecorderCore final : public PacketTap, public LogSink {
   double fill_locked() const noexcept;
   std::uint32_t channel_for_locked(std::uint32_t point, const TapPoint& site);
 
+  // `text` with the directory replaced by RecorderOptions::name.
+  std::string named(std::string text) const;
   void publish(std::vector<Notice>& notices);
   void pump_events();
   void handle_event(const Event& event);
@@ -892,15 +896,35 @@ void RecorderCore::write(const LogRecord& record) noexcept {
 
 // ---- Events, triggers ----
 
+std::string RecorderCore::named(std::string text) const {
+  const std::string& directory = policy_.directory;
+  const std::string& name = options_.name;
+  if (name.empty() || directory.empty() || name == directory) {
+    return text;
+  }
+  for (std::size_t at = text.find(directory); at != std::string::npos;
+       at = text.find(directory, at + name.size())) {
+    text.replace(at, directory.size(), name);
+  }
+  return text;
+}
+
 void RecorderCore::publish(std::vector<Notice>& notices) {
   if (notices.empty()) {
     return;
+  }
+  for (Notice& notice : notices) {
+    notice.message = named(std::move(notice.message));
+    if (!notice.error.ok()) {
+      notice.error = Status(notice.error.code(), named(notice.error.message()));
+    }
   }
   std::shared_ptr<fe::detail::EventBus> bus;
   {
     const std::scoped_lock lock(mutex_);
     bus = bus_;
   }
+  bool stopped = false;
   LogSink& log =
       options_.forward_log_sink != nullptr ? *options_.forward_log_sink : default_log_sink();
   for (const Notice& notice : notices) {
@@ -921,8 +945,12 @@ void RecorderCore::publish(std::vector<Notice>& notices) {
       event.error = notice.error;
       bus->publish(std::move(event));
     }
+    stopped = stopped || notice.stopped;
   }
   notices.clear();
+  if (stopped && options_.on_stopped) {
+    options_.on_stopped();
+  }
 }
 
 void RecorderCore::trigger_locked(std::string reason, std::int64_t now,
@@ -1199,7 +1227,8 @@ void RecorderCore::stop_locked(const Status& reason, EventKind kind, std::vector
   }
   stats_.ring_bytes = 0;
   stats_.ring_packets = 0;
-  notices.push_back({kind, LogLevel::Error, "recording stopped: " + reason.to_string(), reason});
+  notices.push_back(
+      {kind, LogLevel::Error, "recording stopped: " + reason.to_string(), reason, true});
   writer_cv_.notify_all();
 }
 

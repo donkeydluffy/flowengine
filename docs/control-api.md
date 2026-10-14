@@ -191,7 +191,7 @@ prints this list from the binary.
 | `debug.replace` | debug | `deployment` or `run`, `stop`, `packet` | `{}` |
 | `debug.drop` | debug | `deployment` or `run`, `stop` | `{}` |
 | `debug.duplicate` | debug | `deployment` or `run`, `stop` | `{}` |
-| `debug.repro` | debug | `directory`, `packetId` and/or `sequence`; `recording`, `graph`, `revision`, `node`, `history`, `lookahead`, `allowPartialPackets`, `expectCode`, `expectMessage` | `{directory, node, type, packet, port, entrySequence, inputs, expected}` |
+| `debug.repro` | debug | `directory`, `packetId` and/or `sequence`; `recording`, `graph`, `revision`, `profile`, `runConfig`, `node`, `history`, `lookahead`, `allowPartialPackets`, `expectCode`, `expectMessage` | `{directory, node, type, packet, port, entrySequence, inputs, expected}` |
 | `tokens.list` | admin | — | `[{name, role}]` |
 | `tokens.create` | admin | `name`, `role` | `{name, role, token}` (the token is shown once) |
 | `tokens.revoke` | admin | `name` | `{}` |
@@ -230,10 +230,16 @@ Notes:
   and `recording.status` and `recordings.list` work as usual.
 - A recording covers the deployments and Runs created after `recording.start`: start the
   recording, then deploy (or start a Run Plan).
+- `Recording` and `DiskPressure` events of a recording (and the `recording.start` refusal
+  while one is active) name it by its `directory` argument, never by its path under the data
+  directory: `recording to 'run-1'`, `cannot write recording file 'run-1/segment-000002.ferec'`.
+  `recording.status` still returns the full `directory`.
 - A recording that stopped by itself (writer queue overflow, disk full or a write error under
   the `StopRecording` policies) is no longer `active` in `recording.status`,
-  `recordings.list` and `snapshot`. `recording.stop` still ends it and returns its final
-  state; `recording.start` ends it and starts the new recording.
+  `recordings.list` and `snapshot`. The control plane releases it as soon as it stops (its
+  files are closed; `recording.timeline` and `debug.repro` treat it as a finished
+  recording). `recording.stop` still returns its final state, once;
+  `recording.start` starts the new recording.
 - Config transactions use optimistic concurrency: read `progress.configEpoch` from
   `deployments.get`, then commit with `expectedEpoch`; a stale epoch is `409 EpochConflict`.
 
@@ -636,14 +642,19 @@ with every string redacted as in diagnostic bundles:
 
 ```bash
 POST /v1/debug.repro {"recording": "night-run", "packetId": 4211, "directory": "repro-4211",
-                      "graph": "inspection", "revision": 0, "node": "detector",
+                      "graph": "inspection", "revision": 0, "profile": "line-3",
+                      "runConfig": "night", "node": "detector",
                       "history": 1024, "lookahead": 16, "allowPartialPackets": false,
                       "expectCode": "Internal", "expectMessage": "process failed: ..."}
 ```
 
 `recording` (default: the last recording; the active one is refused with
 `409 FailedPrecondition` until it is stopped), `graph` (default: the only graph the
-recording holds; `revision` 0 = the current published one), `node`, `sequence` (instead of
+recording holds; `revision` 0 = the current published one), `profile` and `runConfig` (the
+deployment profile and run config documents the recorded instance ran with, current
+revisions: the node's entries of their parameter layers go into the bundle's `deployment` and
+`runConfig`, as `flowengine repro create --deployment --run-config` does; without them the
+bundle has the Graph layer only), `node`, `sequence` (instead of
 or besides `packetId`), `history`, `lookahead`, `allowPartialPackets` and the expectation
 are optional (`history` ≤ 65536, `lookahead` ≤ 4096). The result names the bundle `directory`, the `node` and its `type`, the
 problem `packet` header, its `port` and `entrySequence`, the packets per input port
@@ -697,8 +708,11 @@ JSON document:
 
 Redaction (FR-SEC-004): documents hold only SecretRefs; every value the secret resolver
 returned and every token are replaced by `[REDACTED]` wherever they appear (log messages,
-event messages, audit details, any string of the bundle); members whose name contains
-`token`, `password` or `secret` are replaced as well, whatever their type (a number, a
+event messages, audit details, any string of the bundle); members whose name names a
+credential are replaced as well (the name split into words at `_`, `-`, `.` and camelCase,
+any case: a word containing `password` or `secret`, a last word ending in `token` such as
+`accessToken`, or an API key such as `apiKey` or `x-api-key`; counts such as `max_tokens` or
+`tokenCount` are kept), whatever their type (a number, a
 boolean, an object, an array or `null` becomes `"[REDACTED]"`), except SecretRef objects. Log records are redacted before they
 reach the configured log sink. Values shorter than four characters are not treated as
 secrets (they would mangle unrelated text).

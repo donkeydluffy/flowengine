@@ -300,6 +300,16 @@ struct RecorderOptions {
   std::function<std::int64_t()> clock;
   // Where log_sink() forwards every record; null = default_log_sink().
   LogSink* forward_log_sink = nullptr;
+  // How the recorder's events and log records name the recording: every occurrence of
+  // RecordingPolicy::directory in their messages and errors (the storage's errors name its
+  // files) is replaced by it. Empty = the directory (nothing is replaced). The Control API
+  // sets the recording's name, so its events never show the data directory.
+  std::string name;
+  // Called once when the recording stops by itself (RecorderStats::stop_reason), after its
+  // stop event was published, from the thread that stopped it: the writer, the event pump or
+  // a graph thread inside the packet tap. It must not block, nor call the recorder or the
+  // engine; hand Recorder::stop() to another thread to release the recording.
+  std::function<void()> on_stopped;
 };
 
 enum class RecorderState : std::uint8_t {
