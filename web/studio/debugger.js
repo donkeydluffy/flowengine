@@ -26,9 +26,11 @@
   const targetName = t => (t.deployment ? `部署 #${t.deployment}` : `Run #${t.run}`);
   // Targets whose intrusive-debugging notice was confirmed while the page lives.
   const acked = new Set();
-  // Run stops ('<run>:<stop>') the debugger has shown: the canvas follows a stop to its graph
-  // only the first time, so going to another graph by hand is not undone by the next poll.
+  // Run stops the debugger has shown: the canvas follows a stop to its graph only the first
+  // time, so going to another graph by hand is not undone by the next poll. Keyed with the
+  // stop's time: a session opened again on the Run numbers its stops from 1 again.
   const seen = new Set();
+  const seenKey = (t, st) => `${t.run}:${st.id}:${st.timeNs}`;
 
   // Whether the target's current run is debug-tainted (session, deployment progress or Run).
   function tainted(t, session) {
@@ -118,8 +120,8 @@
       this.stopId = st ? st.id : 0;
       // A new Run stop in another phase's graph (and none on this canvas): show that graph.
       // The new view selects the stop; this one is left.
-      if (st && t.run && !seen.has(`${t.run}:${st.id}`)) {
-        seen.add(`${t.run}:${st.id}`);
+      if (st && t.run && !seen.has(seenKey(t, st))) {
+        seen.add(seenKey(t, st));
         if (C.stopGraph(st, this.ctx.name, true) && await this.follow(st)) return;
       }
       this.marks();
