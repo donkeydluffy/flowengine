@@ -44,20 +44,27 @@ Result<std::string> read_text(const fs::path& path) {
   return content.str();
 }
 
+// `path` relative to the repository directory `root`, quoted: errors a Control API call
+// returns name a repository file this way, never by its path under the data directory.
+std::string in_repository(const fs::path& path, const fs::path& root) {
+  return "'" + path.lexically_relative(root).string() + "' in the repository";
+}
+
 // Writes through a temporary file and a rename, so a reader never sees half a file.
-Status write_text(const fs::path& path, const std::string& content) {
+Status write_text(const fs::path& path, const std::string& content, const fs::path& root) {
   const fs::path temporary = path.string() + ".tmp";
   {
     std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
     if (!out || !out.write(content.data(), static_cast<std::streamsize>(content.size())) ||
         !out.flush()) {
-      return {StatusCode::Unavailable, "cannot write '" + temporary.string() + "'"};
+      return {StatusCode::Unavailable, "cannot write " + in_repository(temporary, root)};
     }
   }
   std::error_code error;
   fs::rename(temporary, path, error);
   if (error) {
-    return {StatusCode::Unavailable, "cannot replace '" + path.string() + "': " + error.message()};
+    return {StatusCode::Unavailable,
+            "cannot replace " + in_repository(path, root) + ": " + error.message()};
   }
   return {};
 }
@@ -192,7 +199,8 @@ Status Repository::save_index_locked(const Key& key, const Document& document) c
     revisions.push_back(std::move(item));
   }
   index.set("revisions", std::move(revisions));
-  return write_text(fs::path(document_directory(key)) / "index.json", text::write_json(index));
+  return write_text(fs::path(document_directory(key)) / "index.json", text::write_json(index),
+                    directory_);
 }
 
 std::vector<DocumentInfo> Repository::list() const {
@@ -264,9 +272,10 @@ Status Repository::put_draft(text::DocumentKind kind, const std::string& name,
     std::error_code error;
     fs::create_directories(dir, error);
     if (error) {
-      return {StatusCode::Unavailable, "cannot create '" + dir.string() + "': " + error.message()};
+      return {StatusCode::Unavailable,
+              "cannot create " + in_repository(dir, directory_) + ": " + error.message()};
     }
-    FE_RETURN_IF_ERROR(write_text(dir / "draft.json", json));
+    FE_RETURN_IF_ERROR(write_text(dir / "draft.json", json, directory_));
     if (!updated.revisions.empty()) {
       FE_RETURN_IF_ERROR(save_index_locked(key, updated));
     }
@@ -328,7 +337,7 @@ Result<std::uint64_t> Repository::append_locked(const Key& key, const std::strin
   if (!directory_.empty()) {
     const fs::path file =
         fs::path(document_directory(key)) / ("r" + std::to_string(added) + ".json");
-    FE_RETURN_IF_ERROR(write_text(file, canonical));
+    FE_RETURN_IF_ERROR(write_text(file, canonical, directory_));
     FE_RETURN_IF_ERROR(save_index_locked(key, updated));
   }
   it->second = std::move(updated);

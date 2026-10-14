@@ -441,8 +441,11 @@ TEST_CASE("debug.repro writes a redacted bundle under the recording root, audite
   CHECK(bundle->find("expected")->find("code")->as_string() == "InvalidArgument");
   const std::string path = dir.path() + "/recordings/bundle";
   CHECK(run_bundle(path, registry).reproduced);
-  CHECK(call(debugger, "debug.repro", request + R"("bundle"})").status().code() ==
-        StatusCode::AlreadyExists);
+  const fe::Status exists = call(debugger, "debug.repro", request + R"("bundle"})").status();
+  CHECK(exists.code() == StatusCode::AlreadyExists);
+  // Named under the recording root, never by its path under the data directory.
+  CHECK(exists.message().find("'bundle'") != std::string::npos);
+  CHECK(exists.message().find(dir.path()) == std::string::npos);
   CHECK(run_bundle(path, registry).reproduced);  // the first bundle is untouched
   CHECK(read_text(path + "/graph.json").find(kSecretToken) == std::string::npos);
 

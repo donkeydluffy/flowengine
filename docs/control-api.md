@@ -169,7 +169,7 @@ prints this list from the binary.
 | `runs.wait` | read | `id`, `timeoutNs` (≤ 30 s) | `{runId, outcome, status, debugTainted, phases}` (`504` while it runs) |
 | `recording.start` | debug | `directory` (service: a name under `<data-dir>/recordings`), `level` (`header`, `metadata`, `payload`), `policy` (optional, see [Recording policy](#recording-policy)) | `{}` |
 | `recording.stop` | debug | — | the recording's final state |
-| `recording.status` | read | — | `{active, name, directory, policy, packetsRecorded, ..., stopReason}` (the policy in its canonical form); `active` is false once the recording stopped by itself, `stopReason` says why |
+| `recording.status` | read | — | `{active, name, directory, policy, packetsRecorded, ..., stopReason}` (the policy in its canonical form; `directory` is the recording's directory under the recording root, the `directory` argument of `recording.start`); `active` is false once the recording stopped by itself, `stopReason` says why |
 | `recording.validate` | read | `policy`, `level` | the policy's canonical form, or the error `recording.start` would return; creates nothing |
 | `recordings.list` | read | — | `[{name, active, segments, bytes}]`: the recordings under the recording root |
 | `recording.timeline` | read | `recording` (a name; absent = the active or last one), `kinds`, `after`, `limit` (1..1000, default 200), `fromTimeNs`, `toTimeNs`, `buckets` (≤ 2000) | `{recording, entries, next, complete, scanned, overview}` (see [Recording timeline](#recording-timeline)) |
@@ -233,7 +233,13 @@ Notes:
 - `Recording` and `DiskPressure` events of a recording (and the `recording.start` refusal
   while one is active) name it by its `directory` argument, never by its path under the data
   directory: `recording to 'run-1'`, `cannot write recording file 'run-1/segment-000002.ferec'`.
-  `recording.status` still returns the full `directory`.
+  So do the Control API's results and errors: `recording.status` and `recording.stop`
+  (`directory`, `stopReason`), the `recording` of `snapshot` and `diagnostics.export`, and
+  the errors of `recording.start`, `recording.timeline`, `replay.compare` and `debug.repro`
+  (`recording 'run-1/segment-000001.ferec': no segment header`, `repro bundle: 'b' exists`).
+  Repository write errors name the file under the repository
+  (`cannot write 'graph/scan/draft.json.tmp' in the repository`). The in-process
+  `ControlPlane::recording()` keeps the path in `RecordingInfo::directory`.
 - A recording that stopped by itself (writer queue overflow, disk full or a write error under
   the `StopRecording` policies) is no longer `active` in `recording.status`,
   `recordings.list` and `snapshot`. The control plane releases it as soon as it stops (its
