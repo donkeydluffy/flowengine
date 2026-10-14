@@ -109,7 +109,13 @@
     try { S.recording = await Api.call('recording.status'); } catch (_) { /* the next resync */ }
     liveChanged();
   }
+  // engine.info after a DomainUpdated event: the domains' workers, placement and CPU sets.
+  async function refreshInfo() {
+    try { S.info = await Api.call('engine.info'); } catch (_) { /* the next resync */ }
+    liveChanged();
+  }
   App.refreshDocs = refreshDocs;
+  App.refreshInfo = refreshInfo;
   App.refreshDeployment = refreshDeployment;
 
   let liveTimer = 0;
@@ -153,10 +159,20 @@
       pending.add('r' + ev.planRunId);
       setTimeout(() => { pending.delete('r' + ev.planRunId); refreshRun(ev.planRunId); }, 300);
     }
-    if (C.recordingEvent(ev) && !pending.has('rec')) {
-      pending.add('rec');
-      setTimeout(() => { pending.delete('rec'); refreshRecording(); }, 300);
+    const want = C.liveRefresh(ev);
+    const later = (key, fn) => {
+      if (pending.has(key)) return;
+      pending.add(key);
+      setTimeout(() => { pending.delete(key); fn(); }, 300);
+    };
+    if (want.recording) later('rec', refreshRecording);
+    // A cutover (another client's too) changed the revision, run and lastCutover of the
+    // graph's deployment; a membership change also published a revision.
+    if (want.graph) {
+      for (const d of S.deployments.values()) if (d.graph === want.graph) later('d' + d.id, () => refreshDeployment(d.id));
     }
+    if (want.docs) later('docs', () => refreshDocs().then(liveChanged));
+    if (want.info) later('info', refreshInfo);
     liveChanged();
   }
   function onSnapshot(snap) {

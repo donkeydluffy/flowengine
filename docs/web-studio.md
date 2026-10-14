@@ -73,6 +73,11 @@ client or the CLI, or one that stopped by itself, shows at once in every view: t
 tab's REC badge, the 录制 view's list (录制中 / 最近一次) and the workspace's 录制 line. Record
 mode's panel still polls for its counters.
 
+A `Cutover` event (it names the graph) makes Studio read the graph's deployments and the
+document list again (a membership change published a revision), and a `DomainUpdated` event
+reads `engine.info` again, so a cutover, membership change or domain update made by another
+client or the CLI shows without a reload.
+
 Metrics are aggregated, not streamed: only the deployment being viewed is polled
 (`deployments.metrics` and `deployments.get`, once a second), counters become per-second rates
 in the browser, and at most 120 samples per node or edge are kept. The browser keeps the last
@@ -85,9 +90,9 @@ in the browser, and at most 120 samples per node or edge are kept. The browser k
 | 工作空间 | documents by kind (revisions, drafts, rollback, new), deployments, Run Plan runs, endpoint and capabilities, node types (FR-WEB-001/002) |
 | Run Plan | phase flow (Prepare → Main → Finalize, Cleanup lane), phase policies (timeout, retries, skip conditions, freeze, cleanup trigger), Phase Bindings with a live type check against the producing phase's declarations, raw JSON (FR-WEB-010..012) |
 | 图编辑 | canvas with node library (`engine.info` node types), port-to-port wiring, Input Group brackets and editor, parameters, domains, edge queue options, validation drawer, revision picker; monitor mode with node state and latency and edge rate, queue, back-pressure and drops; node inspector with parameter provenance, config transactions, Operations and events; process, network, serialization and trust boundaries from the compile report (FR-WEB-020..023, 050, 051, FR-PLUGIN-003) |
-| 部署与 CPU | engine domains, CPU topology (package, NUMA, core, SMT, P/E, allowed), Requested / Resolved / Effective with reasons, Domain inspector, Deployment Profile editor (FR-WEB-030..032, 052) |
+| 部署与 CPU | engine domains, live domain updates (`domains.update`), CPU topology (package, NUMA, core, SMT, P/E, allowed), Requested / Resolved / Effective with reasons, Domain inspector, Deployment Profile editor (FR-WEB-030..032, 052) |
 | 发布 | Draft (semantic diff) → Validate → Publish → Deploy → Start for graphs, and Publish → Start for Run Plans; rollback (FR-WEB-040) |
-| 运行 | start, pause, resume, drain, stop, delete; Run Plan stop-phase and cancel; progress, node and edge status, alerts, events (FR-WEB-041/042) |
+| 运行 | start, pause, resume, drain, stop, delete; revision cutover and membership changes with the last cutover's report; Run Plan stop-phase and cancel; progress, node and edge status, alerts, events (FR-WEB-041/042) |
 | 录制 | recordings under the service's recording root (`recordings.list`) and the timeline of the chosen one (FR-WEB-061) |
 | 版本对比 | `replay.compare` of a recording into a base and up to 8 candidate revisions; shadow runs of a deployment (FR-WEB-062) |
 | 权限与审计 | role matrix; for admins, tokens (create, shown once; revoke) and the audit log |
@@ -102,8 +107,9 @@ dims non-matching nodes and Enter centers the first match.
 
 - Node positions are not stored: documents have no layout members, so the layout is computed
   on load (dragged positions last until the page is reloaded).
-- The engine's execution domains are fixed when the service starts (`--profile`); profile
-  documents' `executionDomains` are edited, validated and published for the next start.
+- The engine's execution domains are created when the service starts (`--profile`) and
+  changed one at a time with 在线调整 Domain; profile documents' `executionDomains` are
+  edited, validated and published for the next start.
 - The Control API has no manual phase retry (phases retry per `maxRetries`), no Artifact or
   plugin management and no per-node log stream; the Studio shows what the API offers.
 
@@ -219,3 +225,32 @@ differences, the last differences), polled every 2 s while it is active; it star
 a published revision with comparators, pairing and resource bounds, and stops it, each after a
 confirmation stating the cost (about twice the shadowed segment's CPU and memory) and that
 production is neither modified nor tainted.
+
+## Cutover, membership and domain updates
+
+The 运行 view of a deployment has 版本切换与成员变更 under the run controls (`publish`
+permission; the buttons are disabled and name the permission otherwise):
+
+- **切换版本** (`deployments.cutover`): a revision of the deployment's graph and whether an
+  incompatible revision may be downgraded to stop/start. The Control API has no dry run, so
+  before the confirmation Studio reads `debug.status` (an open debug session refuses the
+  cutover: Studio says so and sends nothing), `shadow.status` (a shadow run ends with the
+  cutover) and the semantic diff of the two revisions. A refusal because the revisions cannot
+  restore each other's state leaves the run as it was; Studio then shows the issues from the
+  deployment's `lastCutover` and offers 以停止/启动方式切换 (`allowStopStart`, after a second
+  confirmation that state is lost and sources start over).
+- **成员变更** (`deployments.membership`): the device templates (instances with `items`) of
+  the revision the deployment runs; items to remove are ticked, items to add are a key and
+  parameters as a JSON object. It is disabled while the deployment does not run its graph's
+  current revision. A refusal over compatibility offers the stop/start retry as above.
+- **最近一次切换**: the deployment's `lastCutover`: outcome, mode, revisions, Membership
+  Epoch, switch gap, checkpoint, skipped inputs, the stateful nodes carried, migrated, dropped
+  (left) and fresh (joined), the compatibility issues and each step with its duration.
+
+部署与 CPU has 在线调整 Domain (`domains.update`, `configure` permission) for the selected
+domain. The update replaces the domain as a whole, so the form starts from its current worker
+count, placement, requested CPUs and QoS (the failure policy is not reported by `engine.info`
+and starts at `Fail`); `lowLatency` is sent unchanged, and the `default` domain takes worker
+count and QoS only. After a confirmation that the domain's runs pause while the workers
+restart, the result shows the domain before and after, the instances held and for how long;
+a refusal (macOS cannot bind CPUs) shows the service's message and changes nothing.

@@ -8,7 +8,7 @@
 'use strict';
 
 (function (root) {
-  const { h, s, clear, replace, icon, pill, toast, select, field, kv } = root.FEDom;
+  const { h, s, clear, replace, icon, pill, toast, select, confirmDialog, field, kv } = root.FEDom;
   const C = root.FECore;
   const App = root.FEApp;
   const { S, btn, call, can, gate, go, docInfo, docsOf, empty, report } = App;
@@ -29,6 +29,13 @@
     if (info && info.hasDraft) return { doc: (await call('documents.get', { kind, name, revision: 'draft' }, '读取草稿')).document, rev: 'draft' };
     if (info && info.current) return { doc: (await call('documents.get', { kind, name, revision: 0 }, '读取文档')).document, rev: 'draft' };
     return { doc: App.TEMPLATES[kind](name), rev: 'draft' };
+  }
+  // A graph inline in a Run Plan revision (no graph document of its own), read-only.
+  async function loadPlanGraph(plan, revision, name) {
+    const doc = (await call('documents.get', { kind: 'runplan', name: plan, revision }, '读取 Run Plan')).document;
+    const g = C.planGraph(doc, name);
+    if (!g) toast(`Run Plan ${plan} r${revision} 没有内联的 Graph ${name}`, 'warn');
+    return { doc: g ? JSON.parse(JSON.stringify(g)) : App.TEMPLATES.graph(name), readonly: true, rev: 0, plan: `${plan} r${revision}` };
   }
   // A number input bound to obj[key] (absent when empty).
   function numIn(obj, key, onChange, attrs) {
@@ -124,7 +131,8 @@
       return;
     }
     const info = docInfo('graph', name);
-    const loaded = await loadDoc('graph', name, S.query.rev ? Number(S.query.rev) : 0);
+    const loaded = S.query.plan ? await loadPlanGraph(S.query.plan, Number(S.query.planRev) || 0, name)
+      : await loadDoc('graph', name, S.query.rev ? Number(S.query.rev) : 0);
     const qmode = ['record', 'debug'].includes(S.query.mode) ? S.query.mode : S.query.dep ? 'monitor' : 'edit';
     const ed = { name, doc: loaded.doc, rev: loaded.rev, dirty: false, diag: null, sel: null, mode: qmode, dep: S.query.dep ? Number(S.query.dep) : null,
       report: null, profile: '',
@@ -227,7 +235,8 @@
     // saved draft, else the current revision. `profile` adds its declared bandwidth.
     async function loadReport() {
       const now = docInfo('graph', name);
-      const revision = loaded.readonly ? loaded.rev : now && now.hasDraft ? 'draft' : now && now.current ? 0 : null;
+      // A graph inline in a Run Plan has no graph document to report on.
+      const revision = loaded.plan ? null : loaded.readonly ? loaded.rev : now && now.hasDraft ? 'draft' : now && now.current ? 0 : null;
       let graph = null;
       if (revision !== null) {
         try {
@@ -307,6 +316,7 @@
           },
         }, icon(ic), h('span', null, label))));
       const graphOpts = docsOf('graph').map(d => [d.name, d.name]);
+      if (!graphOpts.some(([n]) => n === name)) graphOpts.unshift([name, name]);
       const graphSel = select(graphOpts, name, { 'aria-label': 'Graph', class: 'inp bare-sel' });
       graphSel.addEventListener('change', () => go('graph', graphSel.value));
       // Debug targets: deployments of this graph and Run Plan runs still in progress.
@@ -319,8 +329,9 @@
         const [k, id] = dbgSel.value.split(':');
         debugTarget(!k ? null : k === 'dep' ? { deployment: Number(id) } : { run: Number(id) });
       });
-      replace(gbar, graphSel, revSel,
-        loaded.readonly ? h('span', { class: 'chip' }, icon('lock'), '只读版本') : ed.dirty ? h('span', { class: 'chip add' }, '未保存') : null,
+      replace(gbar, graphSel, loaded.plan ? null : revSel,
+        loaded.plan ? h('span', { class: 'chip' }, icon('lock'), `Run Plan ${loaded.plan} 的内联 Graph`)
+          : loaded.readonly ? h('span', { class: 'chip' }, icon('lock'), '只读版本') : ed.dirty ? h('span', { class: 'chip add' }, '未保存') : null,
         h('div', { class: 'grow' }),
         ed.mode === 'monitor' ? depSel : null,
         ed.mode === 'debug' ? dbgSel : null,
@@ -332,13 +343,13 @@
           drawBar();
           loadReport();
         } }),
-        btn('校验', { on: async () => {
+        btn('校验', { disabled: !!loaded.plan, title: loaded.plan ? '内联在 Run Plan 中的 Graph 随 Run Plan 校验' : null, on: async () => {
           if (ed.dirty) toast('校验的是已保存的草稿；先保存草稿以校验当前修改', 'warn');
           ed.diag = await App.validate('graph', name);
           drawDrawer('diag');
           loadReport();
         } }),
-        btn('发布…', { cls: 'primary', icon: 'pub', on: () => go('publish', name) }));
+        btn('发布…', { cls: 'primary', icon: 'pub', disabled: !!loaded.plan, title: loaded.plan ? '内联在 Run Plan 中的 Graph 随 Run Plan 发布' : null, on: () => go('publish', name) }));
       canvas.readonly = readonly();
     }
 
@@ -888,7 +899,10 @@
           if (list.length > 60) list.shift();
           hist.set(d.name, list);
         }
-        drawTopo(); drawSide();
+        drawDomains(); drawTopo(); drawSide();
+        // Another client's domains.update (a DomainUpdated event): the form starts over.
+        const d = info.domains.find(x => x.name === st.dom);
+        if (st.upd && d && st.updKey !== domainKey(d) && !updHost.contains(document.activeElement)) { st.upd = null; drawUpdate(); }
       } catch (_) { /* offline: keep the last values */ }
       timer = setTimeout(poll, 2000);
     };
@@ -897,17 +911,19 @@
     const profileHost = h('div');
     const topoHost = h('div');
     const domHost = h('div');
+    const updHost = h('div');
     replace(left,
       h('div', { class: 'phead' }, h('div', null, h('h1', null, '部署与 CPU'),
         h('div', { class: 'meta' }, h('span', null, `拓扑来源 ${info.topology.source}`), h('span', null, `${info.topology.cpus.length} 个逻辑 CPU`)))),
       h('div', { class: 'sect first' }, h('header', null, h('h2', null, 'Execution Domain（引擎）')), domHost),
+      h('div', { class: 'sect' }, h('header', null, h('h2', null, '在线调整 Domain'), h('span', { class: 'muted' }, 'domains.update：排空并暂停使用该 Domain 的运行，按新配置重启 Worker 后恢复')), updHost),
       h('div', { class: 'sect' }, h('header', null, h('h2', null, 'CPU 拓扑（FR-WEB-031）')), topoHost),
       h('div', { class: 'sect' }, h('header', null, h('h2', null, 'Deployment Profile（FR-WEB-030）')), profileHost));
 
     function drawDomains() {
       replace(domHost, h('div', { class: 'tscroll' }, h('table', { class: 't' },
         h('thead', null, h('tr', null, ['Domain', '放置', 'QoS', 'Worker', '利用率', '排队', '运行', '降级', ''].map((x, i) => h('th', { class: i >= 3 && i <= 6 ? 'r' : '' }, x)))),
-        h('tbody', null, info.domains.map(d => h('tr', { class: `click${st.dom === d.name ? ' sel' : ''}`, onclick: () => { st.dom = d.name; drawDomains(); drawTopo(); drawSide(); } },
+        h('tbody', null, info.domains.map(d => h('tr', { class: `click${st.dom === d.name ? ' sel' : ''}`, onclick: () => { st.dom = d.name; st.upd = null; st.updResult = null; drawDomains(); drawTopo(); drawSide(); drawUpdate(); } },
           h('td', { class: 'mono' }, d.name), h('td', null, d.placement), h('td', null, d.qos), h('td', { class: 'r mono' }, String(d.workers)),
           h('td', { class: 'r mono' }, `${(d.utilization * 100).toFixed(0)}%`), h('td', { class: 'r mono' }, String(d.queued)), h('td', { class: 'r mono' }, String(d.running)),
           h('td', null, d.cpu.reasons.length ? h('span', { class: 'ico-warn' }, icon('warn')) : h('span', { class: 'muted' }, '—')),
@@ -938,6 +954,60 @@
       h('div', { class: 'legend static' }, h('span', null, h('i', { class: 'lp-k req' }), '请求'), h('span', null, h('i', { class: 'lp-k eff' }), '生效'),
         h('span', null, h('i', { class: 'lp-k miss' }), '解析但未生效'), h('span', null, h('i', { class: 'lp-k excl' }), '进程不可用')),
       t.notes.length ? h('p', { class: 'muted' }, t.notes.join('；')) : null);
+    }
+    // What the update form starts from: the domain's current settings.
+    const domainKey = d => JSON.stringify([d.workers, d.placement, d.qos, d.cpu.requested]);
+    function drawUpdate() {
+      const d = info.domains.find(x => x.name === st.dom);
+      if (!d) { replace(updHost, empty('没有 Domain。')); return; }
+      if (!st.upd) {
+        st.upd = { workers: String(d.workers), placement: d.placement, qos: d.qos, onPlacementFailure: 'Fail', cpus: d.placement === 'Automatic' ? '' : d.cpu.requested.join(','), timeoutS: '30' };
+        st.updKey = domainKey(d);
+      }
+      const f = st.upd;
+      const isDefault = d.name === 'default';
+      const set = k => e => { f[k] = e.target.value; };
+      const sel = (k, list, label, disabled) => h('label', { class: 'field' }, h('span', { class: 'lbl' }, label),
+        select(list, f[k], { onchange: set(k), 'aria-label': label, disabled: disabled || null }));
+      const txt = (k, label, attrs) => h('label', { class: 'field' }, h('span', { class: 'lbl' }, label),
+        h('input', Object.assign({ class: 'inp mono', value: f[k], oninput: set(k), 'aria-label': label }, attrs || {})));
+      const res = st.updResult;
+      replace(updHost,
+        h('div', { class: 'fields' },
+          txt('workers', 'Worker', { inputmode: 'numeric' }), sel('qos', C.QOS, 'QoS'),
+          sel('placement', C.PLACEMENTS, '放置', isDefault), txt('cpus', '逻辑 CPU', { placeholder: '如 0,1,2', disabled: isDefault || null }),
+          sel('onPlacementFailure', C.PLACEMENT_FAILURE, '失败策略', isDefault), txt('timeoutS', '超时（秒，≤ 30）', { inputmode: 'numeric' })),
+        h('p', { class: 'muted' }, isDefault ? 'default Domain 只能调整 Worker 数与 QoS。' : '整个 Domain 按表单替换（未填的字段取默认值）；低时延不能在线修改。macOS / iOS 不能绑定 CPU：Restrict / Prefer 在“失败策略 Fail”下会被拒绝且不做任何改变。'),
+        h('div', { class: 'inline' },
+          btn(`调整 ${d.name}`, { cls: 'primary', perm: 'configure', on: async () => {
+            const args = C.domainUpdateArgs(f, d);
+            if (args.error) { toast(args.error, 'warn'); return; }
+            const ok = await confirmDialog({ title: `在线调整 Domain ${d.name}`, ok: '调整',
+              warn: '使用该 Domain 的每个运行都会被排空并暂停，直到 Worker 按新配置重启；暂停期间不处理数据。',
+              lines: [`Worker ${d.workers} → ${args.domain.workers} · 放置 ${d.placement} → ${args.domain.placement || d.placement} · QoS ${d.qos} → ${args.domain.qos}`,
+                '运行没有在超时内排空则失败（DeadlineExceeded），什么也不改变。操作记入审计日志。'] });
+            if (!ok) return;
+            try {
+              st.updResult = { ok: await call('domains.update', args, null) };
+              st.upd = null;  // The form starts again from the new settings; a refusal keeps the edits.
+              toast(`Domain ${d.name} 已调整`);
+            } catch (e) {
+              st.updResult = { error: `${e.code || ''}: ${e.message}` };
+              report(e, '调整 Domain');
+            }
+            await App.refreshInfo();
+            info = S.info;
+            drawDomains(); drawTopo(); drawSide(); drawUpdate();
+          } }),
+          btn('重置表单', { on: () => { st.upd = null; drawUpdate(); } })),
+        res && res.error ? h('p', { class: 'warnline' }, h('span', { class: 'ico-crit' }, icon('crit')), h('span', null, res.error)) : null,
+        res && res.ok ? h('div', { class: 'tscroll' }, h('table', { class: 't' },
+          h('thead', null, h('tr', null, ['', 'Worker', '放置', 'QoS', 'Requested', 'Effective'].map(x => h('th', null, x)))),
+          h('tbody', null, [['调整前', res.ok.before], ['调整后', res.ok.after]].map(([k, m]) => h('tr', null, h('td', null, k), h('td', { class: 'mono' }, String(m.workers)),
+            h('td', null, `${m.placement} → ${m.cpu.effectivePlacement}`), h('td', null, m.qos),
+            h('td', { class: 'mono' }, m.cpu.requested.join(',') || '—'), h('td', { class: 'mono' }, m.cpu.effective.join(',') || '—'))))),
+        h('p', { class: 'muted' }, `暂停了 ${res.ok.instances} 个 Graph 实例 ${C.fmtNs(res.ok.heldNs)}`), res.ok.after.cpu.reasons.map(r => h('p', { class: 'warnline' }, h('span', { class: 'ico-warn' }, icon('warn')), r))) : null);
+      if (!can('configure')) lockAll(updHost, '需要「配置」权限');
     }
     function triState(d) {
       const chips = (list, other) => list.length ? h('div', { class: 'chips' }, list.map(c => h('span', { class: `chip mono${other && !other.includes(c) ? ' x' : ''}` }, String(c)))) : h('span', { class: 'muted' }, '全部 / 未限制');
@@ -992,11 +1062,11 @@
           h('thead', null, h('tr', null, ['名称', 'Worker', '放置', '逻辑 CPU', '核类型', 'NUMA', 'QoS', '失败策略', '低时延', ''].map(x => h('th', null, x)))),
           h('tbody', null, rows))),
         h('label', { class: 'field' }, h('span', { class: 'lbl' }, '参数覆盖 params（{节点: {参数: 值}}）'), jsonIn(doc, 'params', upd, 4)),
-        h('p', { class: 'warnline' }, h('span', { class: 'ico-warn' }, icon('info')), '引擎的 Execution Domain 在服务启动时由 --profile 固定；这里的 executionDomains 被校验并发布，作为下次启动服务时的配置，参数覆盖在部署时生效。'),
+        h('p', { class: 'warnline' }, h('span', { class: 'ico-warn' }, icon('info')), '引擎的 Execution Domain 在服务启动时由 --profile 创建，之后只能用上面的“在线调整”修改；这里的 executionDomains 被校验并发布，作为下次启动服务时的配置，参数覆盖在部署时生效。'),
         App.diagnostics(st.diag));
       if (ro) lockAll(profileHost, '需要「发布」权限');
     }
-    drawDomains(); drawTopo(); drawSide(); drawProfile();
+    drawDomains(); drawTopo(); drawSide(); drawUpdate(); drawProfile();
     poll();
   };
 })(window);

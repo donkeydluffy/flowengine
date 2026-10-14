@@ -4,7 +4,7 @@
 'use strict';
 
 (function (root) {
-  const { h, clear, replace, icon, pill, toast, select, kv } = root.FEDom;
+  const { h, clear, replace, icon, pill, toast, select, confirmDialog, kv } = root.FEDom;
   const C = root.FECore;
   const App = root.FEApp;
   const { S, btn, call, can, go, docInfo, docsOf, empty, pager } = App;
@@ -105,6 +105,187 @@
     draw();
   };
 
+  /* ---------- revision cutover and membership changes (deployments.cutover / .membership) ---------- */
+
+  // A cutover report (deployments.cutover, lastCutover, a membership change's `cutover`).
+  function cutoverReport(r, title) {
+    const v = C.cutoverView(r);
+    if (!v) return null;
+    const list = (label, items, cls) => items.length ? [h('dt', null, label), h('dd', null, h('div', { class: 'chips' }, items.map(x => h('span', { class: `chip mono ${cls || ''}` }, x))))] : null;
+    const outcome = h('span', { class: `pill ${!v.ok ? 'st-crit' : v.downgraded ? 'st-warn' : 'st-good'}` }, h('i', { class: 'dot' }),
+      !v.ok ? '未切换' : v.downgraded ? '已切换 · 停止/启动' : '已切换');
+    const lists = [list('保留状态', v.carried), list('迁移状态', v.migrated), list('丢弃（离开）', v.dropped, 'x'), list('新建（加入）', v.fresh, 'add')].filter(Boolean);
+    return h('div', { class: 'blk' },
+      h('div', { class: 'h' }, h('h3', null, title), h('span', { class: 'grow' }), outcome),
+      kv([['版本', h('span', { class: 'mono' }, `${r.graph} r${v.from} → ${v.to ? `r${v.to}` : '（未发布）'}`)],
+        ['方式', !v.ok ? `${v.mode}（未完成，原运行继续）` : v.downgraded ? 'StopStart：状态未保留，源从头开始' : `${v.mode}：从检查点恢复状态`],
+        v.epoch ? ['Membership Epoch', String(v.epoch)] : null,
+        v.ok ? ['切换间隔', C.fmtNs(v.gapNs)] : null,
+        !v.ok && v.oldState ? ['原运行', pill(v.oldState)] : null,
+        v.checkpoint ? ['检查点', h('span', { class: 'mono' }, `#${v.checkpoint.id} · barrier ${v.checkpoint.barrierId} · epoch ${v.checkpoint.configEpoch}${v.checkpoint.exactlyOnce ? ' · exactly-once' : ''}`)] : null,
+        v.skipped.length ? ['已消费输入', h('span', { class: 'mono' }, v.skipped.map(([k, n]) => `${k} ${n}`).join(' · '))] : null]),
+      lists.length ? h('dl', { class: 'kv' }, lists) : null,
+      v.issues.length ? h('div', null, h('p', { class: 'warnline' }, h('span', { class: 'ico-warn' }, icon('warn')),
+        h('span', null, v.downgraded ? '新版本不能恢复运行中版本的状态，已降级为停止/启动：' : '新版本不能恢复运行中版本的状态：')),
+      h('table', { class: 't diag' }, h('tbody', null, v.issues.map(i => h('tr', null, h('td', { class: 'mono' }, i.node || '—'), h('td', null, i.message)))))) : null,
+      v.steps.length ? h('table', { class: 't' }, h('tbody', null, v.steps.map(x => h('tr', null, h('td', { class: 'mono' }, x.step),
+        h('td', null, x.ok ? h('span', { class: 'ico-good' }, 'Ok') : h('span', { class: 'ico-crit' }, x.error)), h('td', { class: 'r mono muted' }, C.fmtNs(x.ns)))))) : null);
+  }
+
+  // Asks the service what would refuse a cutover before the user confirms one: an open debug
+  // session (debug.status) and a shadow run that the cutover ends (shadow.status).
+  async function cutoverContext(d) {
+    const [dbg, shadow] = await Promise.all([
+      call('debug.status', { deployment: d.id }, null).catch(() => null),
+      call('shadow.status', { deployment: d.id }, null).catch(() => null)]);
+    return { debugOpen: !!(dbg && dbg.open), shadowActive: !!(shadow && shadow.active) };
+  }
+
+  const cutState = { dep: 0 };
+  const memState = { dep: 0 };
+  const freshCut = id => ({ dep: id, rev: -1, target: '', allow: false, busy: false, result: null, error: '', offer: null });
+  const freshMem = id => ({ dep: id, key: '', doc: null, loadError: '', template: '', remove: new Set(), add: [{ key: '', params: '' }], allow: false, busy: false, result: null, error: '', offer: null });
+
+  // Shown under the run controls of a deployment; `redraw` redraws the run view.
+  function cutoverSection(d, redraw) {
+    if (cutState.dep !== d.id) Object.assign(cutState, freshCut(d.id));
+    if (memState.dep !== d.id) Object.assign(memState, freshMem(d.id));
+    const info = docInfo('graph', d.graph);
+    const p = d.progress;
+    const revs = info ? info.revisions.map(r => r.revision) : [];
+    const current = info ? info.current : 0;
+    // The target starts at the current revision, again whenever the deployment's changes.
+    if (cutState.rev !== d.graphRevision || !revs.includes(Number(cutState.target))) {
+      cutState.rev = d.graphRevision;
+      cutState.target = String(current || d.graphRevision);
+    }
+    const gateCut = C.cutoverGate({ canPublish: can('publish'), busy: cutState.busy, state: p.state });
+    const revSel = select(revs.map(r => [String(r), `r${r}${r === current ? '（当前）' : ''}${r === d.graphRevision ? '（运行中）' : ''}`]), cutState.target,
+      { 'aria-label': '切换到版本', onchange: e => { cutState.target = e.target.value; } });
+
+    // Runs a cutover or membership change; on a refusal over state compatibility it offers
+    // the stop/start retry (st.offer holds the arguments).
+    const attempt = async (st, command, args, what) => {
+      const before = d.lastCutover;
+      st.busy = true; st.error = ''; st.offer = null; redraw();
+      try {
+        st.result = await call(command, args, null);
+        toast(`${what}：完成`);
+      } catch (e) {
+        st.result = null;
+        st.error = `${e.code || ''}: ${e.message}`;
+        App.report(e, what);
+        await App.refreshDeployment(d.id);
+        const after = S.deployments.get(d.id);
+        if (!args.allowStopStart && C.cutoverDowngradable(e, before, after && after.lastCutover)) st.offer = Object.assign({}, args, { allowStopStart: true });
+      } finally { st.busy = false; }
+      await Promise.all([App.refreshDeployment(d.id), App.refreshDocs()]);
+      redraw();
+    };
+    const confirmStopStart = () => confirmDialog({ title: `以停止/启动方式切换部署 #${d.id}`, ok: '停止并启动', danger: true,
+      warn: '状态不会保留：原运行在 5 s 内优雅停止，新版本以全新状态启动，源从头开始。',
+      lines: ['只有在接受丢失运行中状态时才这样做。操作记入审计日志。'] });
+
+    const doCutover = async () => {
+      const target = Number(cutState.target);
+      const ctx = await cutoverContext(d);
+      const why = C.cutoverGate({ canPublish: can('publish'), state: p.state, debugOpen: ctx.debugOpen });
+      if (why) { cutState.error = why; redraw(); return; }
+      let diff = null;
+      if (target !== d.graphRevision) diff = await call('documents.diff', { kind: 'graph', name: d.graph, from: d.graphRevision, to: target }, null).catch(() => null);
+      const lines = [];
+      if (target === d.graphRevision) lines.push(`目标与运行中的版本相同（r${target}）：重新实例化同一版本并从检查点恢复。`);
+      else if (diff) lines.push(diff.identical ? `r${d.graphRevision} 与 r${target} 语义相同。` : `语义变化 ${diff.entries.length} 处：${diff.entries.slice(0, 6).map(x => `${x.change === 'Added' ? '+' : x.change === 'Removed' ? '−' : '~'}${x.path}`).join('，')}${diff.entries.length > 6 ? ' …' : ''}`);
+      if (ctx.shadowActive) lines.push('部署上的影子运行会随切换成功而结束。');
+      lines.push(cutState.allow ? '若两个版本不能互相恢复状态，将降级为停止/启动（状态不保留）。' : '若两个版本不能互相恢复状态，切换被拒绝，原运行不受影响。');
+      const ok = await confirmDialog({ title: `把部署 #${d.id} 从 r${d.graphRevision} 切换到 r${target}`, ok: '切换',
+        warn: '运行在检查点屏障处排空并暂停，新版本从检查点恢复后启动，原运行停止；任何一步失败原运行从暂停处继续。', lines });
+      if (!ok) return;
+      await attempt(cutState, 'deployments.cutover', { id: d.id, revision: target, allowStopStart: cutState.allow }, '版本切换');
+    };
+
+    const cutPanel = h('div', { class: 'panel pad blk' },
+      h('h3', null, '切换版本（Warm Cutover）'),
+      h('div', { class: 'inline wrap' }, revSel,
+        h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: cutState.allow, onchange: e => { cutState.allow = e.target.checked; } }), '不兼容时允许停止/启动'),
+        btn(cutState.busy ? '切换中…' : '切换…', { cls: 'primary', icon: 'retry', perm: 'publish', disabled: !!gateCut, title: gateCut || null, on: doCutover })),
+      h('p', { class: 'muted' }, '需要「发布」权限；调试会话打开时被拒绝；成功的切换会结束影子运行。没有预检接口：不兼容时服务拒绝切换并列出原因，原运行不受影响。'),
+      cutState.error ? h('p', { class: 'warnline' }, h('span', { class: 'ico-crit' }, icon('crit')), h('span', { class: 'wrap' }, cutState.error)) : null,
+      cutState.offer ? h('div', { class: 'inline' }, btn('以停止/启动方式切换…', { cls: 'danger', perm: 'publish', on: async () => {
+        if (!(await confirmStopStart())) return;
+        await attempt(cutState, 'deployments.cutover', cutState.offer, '版本切换（停止/启动）');
+      } })) : null);
+
+    return h('div', { class: 'sect' }, h('header', null, h('h2', null, '版本切换与成员变更'), h('span', { class: 'muted' }, 'deployments.cutover · deployments.membership')),
+      h('div', { class: 'two' }, cutPanel, membershipPanel(d, current, redraw, attempt, confirmStopStart)),
+      d.lastCutover ? h('div', { class: 'panel pad sect' }, cutoverReport(d.lastCutover, '最近一次切换（lastCutover）')) : null);
+  }
+
+  function membershipPanel(d, current, redraw, attempt, confirmStopStart) {
+    const st = memState;
+    const key = `${d.graph}:${d.graphRevision}`;
+    if (st.key !== key) {
+      st.key = key; st.doc = null; st.loadError = '';
+      if (d.graphRevision) {
+        call('documents.get', { kind: 'graph', name: d.graph, revision: d.graphRevision }, null)
+          .then(r => { if (st.key === key) { st.doc = r.document; redraw(); } })
+          .catch(e => { if (st.key === key) { st.loadError = `${e.code}: ${e.message}`; redraw(); } });
+      }
+    }
+    const head = h('h3', null, '成员变更（设备模板）');
+    if (st.loadError) return h('div', { class: 'panel pad blk' }, head, h('p', { class: 'warnline' }, h('span', { class: 'ico-crit' }, icon('crit')), st.loadError));
+    if (!d.graphRevision) return h('div', { class: 'panel pad blk' }, head, empty('部署运行的实例没有对应的已发布版本：先切换到一个已发布版本。'));
+    if (!st.doc) return h('div', { class: 'panel pad blk' }, head, empty('读取 Graph…'));
+    const templates = C.membershipTemplates(st.doc);
+    if (!templates.length) return h('div', { class: 'panel pad blk' }, head, empty(`r${d.graphRevision} 没有带 items 的设备模板实例。`));
+    if (!templates.some(t => t.id === st.template)) { st.template = templates[0].id; st.remove = new Set(); }
+    const tpl = templates.find(t => t.id === st.template);
+    const why = C.cutoverGate({ canPublish: can('publish'), busy: st.busy, state: d.progress.state, membership: true, revision: d.graphRevision, current });
+    const tplSel = select(templates.map(t => [t.id, `${t.id} · ${t.subgraph} v${t.version} · ${t.items.length} 个成员`]), st.template,
+      { 'aria-label': '设备模板', onchange: e => { st.template = e.target.value; st.remove = new Set(); redraw(); } });
+    const items = tpl.items.map(x => h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: st.remove.has(x.key), 'aria-label': `移除 ${x.key}`,
+      onchange: e => { if (e.target.checked) st.remove.add(x.key); else st.remove.delete(x.key); } }),
+    h('span', { class: 'mono' }, x.key), Object.keys(x.params).length ? h('span', { class: 'muted mono' }, ` ${JSON.stringify(x.params)}`) : null));
+    const rows = st.add.map((row, i) => h('div', { class: 'inline' },
+      h('input', { class: 'inp mono', value: row.key, placeholder: 'key', 'aria-label': `新成员 ${i + 1} key`, oninput: e => { row.key = e.target.value; } }),
+      h('input', { class: 'inp mono', value: row.params, placeholder: '参数 JSON，如 {"count": 5}', 'aria-label': `新成员 ${i + 1} 参数`, oninput: e => { row.params = e.target.value; } }),
+      btn('', { cls: 'sm icon ghost', icon: 'x', title: '移除此行', on: () => { st.add.splice(i, 1); if (!st.add.length) st.add.push({ key: '', params: '' }); redraw(); } })));
+    const doChange = async () => {
+      const args = C.membershipArgs({ id: d.id, remove: [...st.remove], add: st.add, allowStopStart: st.allow }, tpl);
+      if (args.error) { toast(args.error, 'warn'); return; }
+      const ctx = await cutoverContext(d);
+      const again = C.cutoverGate({ canPublish: can('publish'), state: d.progress.state, debugOpen: ctx.debugOpen, membership: true, revision: d.graphRevision, current });
+      if (again) { st.error = again; redraw(); return; }
+      const lines = [];
+      if (args.add.length) lines.push(`加入：${args.add.map(x => x.key).join('、')}（新建状态，源从头开始）`);
+      if (args.remove.length) lines.push(`移除：${args.remove.join('、')}（节点连同状态与缓冲的 Packet 一起丢弃）`);
+      lines.push(`成功后编辑后的文档发布为 ${d.graph} 的新版本，Membership Epoch ${d.progress.membershipEpoch} → ${d.progress.membershipEpoch + 1}；被拒绝或失败则什么也不发布。`);
+      if (ctx.shadowActive) lines.push('部署上的影子运行会随切换成功而结束。');
+      const ok = await confirmDialog({ title: `变更部署 #${d.id} 的模板 ${tpl.id}`, ok: '变更成员',
+        warn: '整个实例在检查点屏障处暂停后切换到新的成员集合；其他成员保留状态。', lines });
+      if (!ok) return;
+      await attempt(st, 'deployments.membership', args, '成员变更');
+      if (st.result) { st.remove = new Set(); st.add = [{ key: '', params: '' }]; redraw(); }
+    };
+    const r = st.result;
+    return h('div', { class: 'panel pad blk' }, head,
+      h('div', { class: 'inline wrap' }, tplSel, h('span', { class: 'muted' }, `Membership Epoch ${d.progress.membershipEpoch}`)),
+      h('div', { class: 'lbl' }, '勾选要移除的成员'), h('div', { class: 'chips' }, items),
+      h('div', { class: 'lbl' }, '加入的成员'), rows,
+      h('div', { class: 'inline wrap' },
+        btn('添加一行', { cls: 'sm', icon: 'plus', on: () => { st.add.push({ key: '', params: '' }); redraw(); } }),
+        h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: st.allow, onchange: e => { st.allow = e.target.checked; } }), '不兼容时允许停止/启动'),
+        btn(st.busy ? '变更中…' : '变更成员…', { cls: 'primary', icon: 'pkg', perm: 'publish', disabled: !!why, title: why || null, on: doChange })),
+      st.error ? h('p', { class: 'warnline' }, h('span', { class: 'ico-crit' }, icon('crit')), h('span', { class: 'wrap' }, st.error)) : null,
+      st.offer ? h('div', { class: 'inline' }, btn('以停止/启动方式变更…', { cls: 'danger', perm: 'publish', on: async () => {
+        if (!(await confirmStopStart())) return;
+        await attempt(st, 'deployments.membership', st.offer, '成员变更（停止/启动）');
+      } })) : null,
+      r ? kv([['结果', `模板 ${r.instance}：加入 ${r.added.join('、') || '—'}；移除 ${r.removed.join('、') || '—'}`],
+        ['版本', h('span', { class: 'mono' }, `r${r.fromRevision} → r${r.revision}（已发布）`)],
+        ['Membership Epoch', `${r.previousMembershipEpoch} → ${r.membershipEpoch}`]]) : null);
+  }
+
   /* ---------- run (FR-WEB-041/042/050) ---------- */
 
   const runState = { nodePage: 0, edgePage: 0, evPage: 0, evKind: '', nodeQ: '' };
@@ -195,6 +376,7 @@
         p.debugTainted ? h('div', { class: 'banner taint', role: 'status' }, icon('warn'),
           h('span', null, h('b', null, '运行已进入调试污染状态'), '：断点命中、单步或 Packet 修改改变了实时行为，这次运行的输出不可作为正式结果；下一次运行清除标记。')) : null,
         controls(d),
+        cutoverSection(d, () => drawMain()),
         h('div', { class: 'sect three' },
           h('div', { class: 'panel pad' }, kv([['运行时间', C.fmtNs(p.elapsedNs)], ['Activations', C.fmtCount(p.activations)],
             ['Source Packet', C.fmtCount(p.sourcePackets)], ['Sink Packet', C.fmtCount(p.sinkPackets)],
@@ -233,7 +415,9 @@
             const plan = (await call('documents.get', { kind: 'runplan', name: r.plan, revision: r.planRevision }, '读取 Run Plan')).document;
             const phases = plan.phases || [];
             const phase = phases.find(x => x.kind === r.currentPhase) || phases.find(x => x.kind === 'Main') || phases[0];
-            go('graph', phase ? phase.graph : '', { mode: 'debug', run: String(r.id) });
+            // A graph inline in the Run Plan has no graph document: the editor reads it from the plan.
+            const inline = phase && C.planGraph(plan, phase.graph);
+            go('graph', phase ? phase.graph : '', Object.assign({ mode: 'debug', run: String(r.id) }, inline ? { plan: r.plan, planRev: String(r.planRevision) } : {}));
           } }),
           btn('打开 Run Plan', { icon: 'plan', on: () => go('runplan', r.plan) })),
         h('div', { class: 'sect' }, h('div', { class: 'phstrip' }, order.map(k => {
@@ -247,7 +431,7 @@
 
     function drawMain(force) {
       // Live refreshes wait while the user is typing in a filter.
-      if (!force && mainHost.contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName)) return;
+      if (!force && mainHost.contains(document.activeElement) && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) return;
       if (depId != null) {
         const d = S.deployments.get(depId);
         replace(mainHost, d ? drawDeployment(d) : empty(`部署 #${depId} 不存在（服务重启后部署需要重新创建）。`));

@@ -59,6 +59,129 @@
   const recordingEvent = ev => !!ev && (ev.kind === 'Recording' || (ev.kind === 'DiskPressure' && ev.component === 'recording'));
   // What the views show of a recording.status beyond its counters: active or not, and which.
   const recordingKey = rec => rec ? `${!!rec.active}:${rec.name || ''}` : '';
+  // What an event makes Studio read again beyond the event list: recording.status, the
+  // deployments of a graph and the document list after a Cutover (it names the graph, not
+  // the deployment; a membership change also published a revision), engine.info after a
+  // DomainUpdated (workers and CPU sets changed).
+  const liveRefresh = ev => ({
+    recording: recordingEvent(ev),
+    graph: ev && ev.kind === 'Cutover' ? ev.graph || '' : '',
+    docs: !!ev && ev.kind === 'Cutover',
+    info: !!ev && ev.kind === 'DomainUpdated',
+  });
+
+  // A graph a Run Plan document carries inline (graphs[] holds whole graph documents, or
+  // {file} references to graph documents of the repository): the graph `name`, or null.
+  function planGraph(plan, name) {
+    const g = ((plan && plan.graphs) || []).find(e => e && !e.file && e.name === name && Array.isArray(e.nodes));
+    return g || null;
+  }
+
+  /* ---------- cutover, membership and domain updates ---------- */
+
+  // Why deployments.cutover / deployments.membership would be refused before asking ('' =
+  // try it): the permission, the run's state (no active run, paused or stopping), an open debug
+  // session, a cutover already under way; for a membership change also a deployment that
+  // does not run its graph's current revision. The service still decides.
+  const CUTOVER_STATES = ['Running', 'Starting', 'Draining'];
+  function cutoverGate(o) {
+    if (!o.canPublish) return '需要「发布」权限';
+    if (o.busy) return '正在切换';
+    if (!CUTOVER_STATES.includes(o.state)) return `部署没有进行中的运行（当前 ${o.state || '—'}）：暂停、停止中或已结束的运行不能切换`;
+    if (o.debugOpen) return '部署上有打开的调试会话：先在调试器中关闭会话';
+    if (o.membership && o.revision !== o.current) return `部署运行 r${o.revision}，不是当前版本 r${o.current || '—'}：先切换到当前版本`;
+    return '';
+  }
+  // A cutover report (deployments.cutover, lastCutover, a membership change's `cutover`) as
+  // what the views show: outcome, the step that failed, step durations and the lists.
+  function cutoverView(r) {
+    if (!r) return null;
+    const c = r.compatibility || {};
+    const steps = (r.steps || []).map(s => ({ step: s.step, ok: !s.status || s.status.code === 'Ok',
+      error: s.status && s.status.code !== 'Ok' ? `${s.status.code}: ${s.status.message}` : '',
+      ns: s.endedNs && s.startedNs ? s.endedNs - s.startedNs : 0 }));
+    const failed = steps.find(s => !s.ok) || null;
+    // A failed step that was undone (ResumeOld, RestartOld) leaves the old run going.
+    return {
+      ok: !failed && r.toRevision > 0, downgraded: r.mode === 'StopStart', mode: r.mode, from: r.fromRevision, to: r.toRevision,
+      epoch: r.membershipEpoch, compatible: c.compatible !== false, issues: c.issues || [],
+      carried: c.carried || [], migrated: c.migrated || [], dropped: c.dropped || [], fresh: c.fresh || [],
+      steps, failed, gapNs: r.gapNs || 0, skipped: Object.entries(r.skippedInputs || {}).filter(([, n]) => n > 0),
+      oldState: r.oldState || '', checkpoint: r.checkpoint || null,
+    };
+  }
+  // Whether a refused cutover / membership change can be retried as a stop/start: the call
+  // failed with FailedPrecondition and the deployment's lastCutover, read after it (and not
+  // the one from before it), says the revisions cannot restore each other's state.
+  function cutoverDowngradable(err, before, after) {
+    if (!err || err.code !== 'FailedPrecondition' || !after) return false;
+    if (before && JSON.stringify(before) === JSON.stringify(after)) return false;
+    const c = after.compatibility || {};
+    return c.compatible === false && (c.issues || []).length > 0 && after.mode !== 'StopStart';
+  }
+  // The device templates of a graph document: instances with an item list.
+  function membershipTemplates(doc) {
+    return ((doc && doc.instances) || []).filter(i => i && Array.isArray(i.items))
+      .map(i => ({ id: i.id, subgraph: i.subgraph, version: i.version, items: i.items.map(x => ({ key: x.key, params: x.params || {} })) }));
+  }
+  // deployments.membership arguments from the form, or {error}: `template` the template's
+  // items, `remove` the keys to remove, `add` rows of {key, params (JSON text)}.
+  function membershipArgs(f, template) {
+    if (!template) return { error: '选择设备模板' };
+    const have = new Set(template.items.map(x => x.key));
+    const remove = [...new Set(f.remove || [])];
+    for (const k of remove) if (!have.has(k)) return { error: `模板 ${template.id} 没有成员 ${k}` };
+    const add = [];
+    const seen = new Set();
+    for (const row of f.add || []) {
+      const key = String(row.key || '').trim();
+      const text = String(row.params || '').trim();
+      if (!key && !text) continue;
+      if (!key) return { error: '新成员需要 key' };
+      if (seen.has(key)) return { error: `新成员 ${key} 重复` };
+      if (have.has(key)) return { error: `模板 ${template.id} 已有成员 ${key}` };
+      seen.add(key);
+      const item = { key };
+      if (text) {
+        let params;
+        try { params = JSON.parse(text); } catch (e) { return { error: `${key} 的参数不是 JSON：${e.message}` }; }
+        if (!params || typeof params !== 'object' || Array.isArray(params)) return { error: `${key} 的参数必须是 JSON 对象` };
+        if (Object.keys(params).length) item.params = params;
+      }
+      add.push(item);
+    }
+    if (!add.length && !remove.length) return { error: '没有要加入或移除的成员' };
+    return { id: f.id, instance: template.id, add, remove, allowStopStart: !!f.allowStopStart };
+  }
+  // domains.update arguments from the form, or {error}. The domain is replaced as a whole
+  // (fields left out take their defaults), so the form starts from the domain's current
+  // values; lowLatency cannot change and is sent as it is; the default domain takes worker
+  // count and QoS only.
+  const PLACEMENTS = ['Automatic', 'Prefer', 'Restrict'];
+  const QOS = ['Default', 'Background', 'Low', 'High'];
+  const PLACEMENT_FAILURE = ['Fail', 'DegradeToPrefer', 'IgnoreWithWarning'];
+  function domainUpdateArgs(f, domain) {
+    const workers = String(f.workers == null ? '' : f.workers).trim();
+    if (!/^[1-9][0-9]*$/.test(workers) || Number(workers) > 1024) return { error: 'Worker 数须为 1–1024 的整数' };
+    if (!QOS.includes(f.qos)) return { error: `未知 QoS ${f.qos}` };
+    const out = { name: domain.name, workers: Number(workers), qos: f.qos };
+    if (domain.lowLatency) out.lowLatency = true;
+    if (domain.name !== 'default') {
+      if (!PLACEMENTS.includes(f.placement)) return { error: `未知放置方式 ${f.placement}` };
+      if (!PLACEMENT_FAILURE.includes(f.onPlacementFailure)) return { error: `未知失败策略 ${f.onPlacementFailure}` };
+      out.placement = f.placement;
+      out.onPlacementFailure = f.onPlacementFailure;
+      const text = String(f.cpus || '').trim();
+      if (text) {
+        const cpus = text.split(',').map(x => x.trim()).filter(Boolean);
+        if (!cpus.every(x => /^[0-9]+$/.test(x))) return { error: '逻辑 CPU 写成逗号分隔的编号，如 0,1,2' };
+        out.cpus = { logicalCpus: [...new Set(cpus.map(Number))] };
+      } else if (f.placement !== 'Automatic') return { error: `${f.placement} 放置需要逻辑 CPU` };
+    } else if (f.placement && f.placement !== domain.placement) return { error: 'default Domain 只能调整 Worker 数与 QoS' };
+    const seconds = Number(f.timeoutS || 30);
+    if (!(seconds > 0 && seconds <= 30)) return { error: '超时须在 0–30 秒之间' };
+    return { domain: out, timeoutNs: Math.round(seconds * 1e9) };
+  }
 
   /* ---------- graph documents ---------- */
 
@@ -443,7 +566,7 @@
     else if (!s.intrusive) base = '服务处于生产安全模式（--safe-mode）：断点、单步与 Packet 修改被禁用，只能只读检查节点';
     const st = o.stop;
     const noStop = base || (st ? '' : '没有停住的节点');
-    const phaseStop = st && st.point === 'Phase';
+    const phaseStop = st && st.point === 'PhaseStart';
     const edgePush = !noStop && st.point !== 'EdgePush' ? `只能作用于停在边里的 Packet（Edge / Packet ID 断点）；当前停止点 ${st.point}` : '';
     return {
       breakpoint: base,
@@ -554,7 +677,8 @@
   }
 
   root.FECore = {
-    SseParser, EventSync, recordingEvent, recordingKey, splitRef, edgeKey, groupOf, groups, collapse, layout, cull, Rates, page, fmtNs, fmtRate, fmtBytes, fmtCount,
+    SseParser, EventSync, recordingEvent, recordingKey, liveRefresh, planGraph, cutoverGate, cutoverView, cutoverDowngradable, membershipTemplates, membershipArgs,
+    PLACEMENTS, QOS, PLACEMENT_FAILURE, domainUpdateArgs, splitRef, edgeKey, groupOf, groups, collapse, layout, cull, Rates, page, fmtNs, fmtRate, fmtBytes, fmtCount,
     TL_KINDS, tlClassify, tlFromEvent, tlWanted, tlZoom, tlPan, tlClamp, tlTicks, tlWallMs, tlNearest, tlOffset,
     hexPage, hexWords, parseHex, BREAK_KINDS, breakArgs, debugMarks, debugGate, debugPacket, comparatorRule, compareArgs, fmtMetrics, fmtDelta,
   };
