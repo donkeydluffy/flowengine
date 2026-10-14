@@ -46,6 +46,14 @@ atomic is added.
 | `PacketId` (`packetId`, optional `edge` / `node`) | a data packet with that header `packet_id` was pushed into an edge (any edge, that edge, or an edge into that node) — it follows the packet downstream | the edge's consumer |
 | `Phase` (optional `phase`) | a Run Plan phase is about to start its graph run (Run sessions) | the Run's driver |
 
+Packet IDs are producer-defined: `PacketHeader::packet_id` is whatever the node (or plugin,
+remote peer, `debug.inject` caller) that produced the packet set, and 0 means unset. The
+engine never assigns one (at emit it fills in only an unset Config Epoch and Membership
+Epoch), and the reference sources leave it 0 (`fe.ref.counter_source` numbers its packets in
+`sequence`; `fe.ref.add` emits new packets without one). A `PacketId` breakpoint takes an ID other than 0, so it only hits packets whose
+producer sets IDs; to stop at a frame of a source that does not, use an `Edge` breakpoint with
+a condition (`frame == 100`).
+
 Flush and checkpoint snapshot activations and control packets (watermarks, End-of-Stream,
 barriers) never hit. A breakpoint keeps a hit count; a hit on a node that is already held
 only counts.

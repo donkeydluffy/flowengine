@@ -256,6 +256,51 @@ test('Debug sessions mark breakpoints and held nodes and edges of this graph', (
   assert.strictEqual(C.debugMarks(null).stopNodes.size, 0);
 });
 
+test('The debugger follows a Run stop to the graph it is in', () => {
+  const stops = [{ id: 6, graph: 'other', node: 'z' }, { id: 5, graph: 'g', node: 'b' }, { id: 7, graph: 'other', node: 'y' }];
+  // The selected stop while it exists; else the first stop on the canvas; else the first one.
+  assert.strictEqual(C.pickStop(stops, 7, 'g').id, 7);
+  assert.strictEqual(C.pickStop(stops, 9, 'g').id, 5);
+  assert.strictEqual(C.pickStop(stops, 0, 'g').id, 5);
+  assert.strictEqual(C.pickStop(stops, 0, 'third').id, 6);
+  assert.strictEqual(C.pickStop([{ id: 3, node: 'n' }], 0, 'g').id, 3);  // No graph: on the canvas.
+  assert.strictEqual(C.pickStop([], 1, 'g'), null);
+  assert.strictEqual(C.pickStop(null, 1, 'g'), null);
+  // Only a Run stop in another graph moves the canvas.
+  assert.strictEqual(C.stopGraph(stops[0], 'g', true), 'other');
+  assert.strictEqual(C.stopGraph(stops[1], 'g', true), '');
+  assert.strictEqual(C.stopGraph(stops[0], 'g', false), '');
+  assert.strictEqual(C.stopGraph({ id: 1, graph: '' }, 'g', true), '');
+  assert.strictEqual(C.stopGraph(null, 'g', true), '');
+  // The route: an inline graph opens from the plan revision, a {file} graph as its document.
+  const plan = { graphs: [{ name: 'prep', nodes: [] }, { file: 'batch.json' }] };
+  const run = { id: 4, plan: 'p', planRevision: 3 };
+  assert.deepStrictEqual(plain(C.runGraphQuery(plan, run, 'prep', 9)), { mode: 'debug', run: '4', plan: 'p', planRev: '3', stop: '9' });
+  assert.deepStrictEqual(plain(C.runGraphQuery(plan, run, 'batch')), { mode: 'debug', run: '4' });
+  assert.deepStrictEqual(plain(C.runGraphQuery(null, run, 'prep', 0)), { mode: 'debug', run: '4' });
+});
+
+test('Sparklines keep a fixed scale and window with the newest sample at the right', () => {
+  assert.strictEqual(C.sparkPath([], 60, 120, 24), '');
+  assert.strictEqual(C.sparkPath(null, 60, 120, 24), '');
+  // One sample: a flat segment one sample wide at the right edge.
+  assert.strictEqual(C.sparkPath([0.5], 5, 120, 24), 'M90 12L120 12');
+  assert.strictEqual(C.sparkPath([0, 1], 5, 120, 24), 'M90 24L120 0');
+  // Values are clamped to 0..1 (a percentage is never autoscaled).
+  assert.strictEqual(C.sparkPath([-1, 2, 'x'], 3, 100, 10), 'M0 10L50 0L100 10');
+  // A full window spans the box; older samples than the window are left out.
+  assert.strictEqual(C.sparkPath([1, 0, 0, 0], 3, 100, 10), 'M0 10L50 10L100 10');
+  // Utilization per interval from the busy-time counter, not the lifetime average.
+  assert.strictEqual(C.intervalUtilization({ busyNs: 1e9, workers: 2, atMs: 0 }, { busyNs: 2e9, workers: 2, atMs: 2000 }), 0.25);
+  assert.strictEqual(C.intervalUtilization({ busyNs: 0, workers: 1, atMs: 0 }, { busyNs: 9e9, workers: 1, atMs: 2000 }), 1);
+  assert.strictEqual(C.intervalUtilization(null, { busyNs: 1, workers: 1, atMs: 1 }), null);
+  assert.strictEqual(C.intervalUtilization({ busyNs: 5e9, workers: 1, atMs: 0 }, { busyNs: 1e9, workers: 1, atMs: 2000 }), null);
+  assert.strictEqual(C.intervalUtilization({ busyNs: 0, workers: 1, atMs: 5 }, { busyNs: 1, workers: 1, atMs: 5 }), null);
+  assert.strictEqual(C.intervalUtilization({ busyNs: 0, workers: 0, atMs: 0 }, { busyNs: 1, workers: 0, atMs: 5 }), null);
+  // The area closes down to the baseline.
+  assert.strictEqual(C.sparkPath([0.5], 5, 120, 24, true), 'M90 12L120 12L120 24L90 24Z');
+});
+
 test('Debugger actions are gated by permission, safe mode and the stop point', () => {
   const open = { open: true, intrusive: true };
   const edgeStop = { id: 1, point: 'EdgePush', node: 'b' };

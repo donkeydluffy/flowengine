@@ -90,7 +90,7 @@ in the browser, and at most 120 samples per node or edge are kept. The browser k
 | 工作空间 | documents by kind (revisions, drafts, rollback, new), deployments, Run Plan runs, endpoint and capabilities, node types (FR-WEB-001/002) |
 | Run Plan | phase flow (Prepare → Main → Finalize, Cleanup lane), phase policies (timeout, retries, skip conditions, freeze, cleanup trigger), Phase Bindings with a live type check against the producing phase's declarations, raw JSON (FR-WEB-010..012) |
 | 图编辑 | canvas with node library (`engine.info` node types), port-to-port wiring, Input Group brackets and editor, parameters, domains, edge queue options, validation drawer, revision picker; monitor mode with node state and latency and edge rate, queue, back-pressure and drops; node inspector with parameter provenance, config transactions, Operations and events; process, network, serialization and trust boundaries from the compile report (FR-WEB-020..023, 050, 051, FR-PLUGIN-003) |
-| 部署与 CPU | engine domains, live domain updates (`domains.update`), CPU topology (package, NUMA, core, SMT, P/E, allowed), Requested / Resolved / Effective with reasons, Domain inspector, Deployment Profile editor (FR-WEB-030..032, 052) |
+| 部署与 CPU | engine domains, live domain updates (`domains.update`), CPU topology (package, NUMA, core, SMT, P/E, allowed), Requested / Resolved / Effective with reasons, Domain inspector (its sparkline plots utilization per 2 s poll from `busyNs`; the table's `utilization` is the average since the domain was created), Deployment Profile editor (FR-WEB-030..032, 052) |
 | 发布 | Draft (semantic diff) → Validate → Publish → Deploy → Start for graphs, and Publish → Start for Run Plans; rollback (FR-WEB-040) |
 | 运行 | start, pause, resume, drain, stop, delete; revision cutover and membership changes with the last cutover's report; Run Plan stop-phase and cancel; progress, node and edge status, alerts, events (FR-WEB-041/042) |
 | 录制 | recordings under the service's recording root (`recordings.list`) and the timeline of the chosen one (FR-WEB-061) |
@@ -177,11 +177,18 @@ and resumes every stop.
   middle; an empty mark adds a node-before (`BeforeActivation`) or `Edge` breakpoint, a filled
   one selects the node or edge, whose breakpoints the panel lists with their hits and a remove
   button. The panel's form adds every kind: node before / after, Edge, Packet ID (optionally
-  scoped to an edge or node), Phase (Run targets), each with an optional condition
-  (`frame >= 100 && meta.label == "left"`). The canvas is the graph document shown; when the
-  deployment runs another revision the panel says so and links to it.
+  scoped to an edge or node; the form notes that IDs are set by the producing node and the
+  reference sources leave them 0, [debugging.md](debugging.md#breakpoints)), Phase (Run
+  targets), each with an optional condition (`frame >= 100 && meta.label == "left"`). The
+  canvas is the graph document shown; when the deployment runs another revision the panel
+  says so and links to it. A Run's breakpoints name node and edge IDs of the plan's graphs,
+  so the canvas marks those of the graph it shows.
 - **Stops and steps.** Stops are listed (point, node, packet, the breakpoint or step that made
-  them); the held node is outlined and labelled 已停住 and the held edge drawn dashed. 继续
+  them); the held node is outlined and labelled 已停住 and the held edge drawn dashed. A Run
+  stop in another phase's graph carries a Graph chip: when no stop is on the canvas the editor
+  switches to that graph once per stop (read-only from the Run Plan revision when the graph is
+  inline in it, as the run view's 调试 opens it) with the stop selected, and clicking such a
+  stop switches too. 继续
   resumes the selected stop (`debug.resume` with its `stop`), 全部继续 every stop; 单 Packet,
   单 MatchBundle, 单次激活 and 单阶段 are `debug.step` `Packet`, `Bundle`, `Activation` and
   `Phase` (Phase only for Run targets and Phase stops).

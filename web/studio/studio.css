@@ -626,8 +626,14 @@ textarea.bad { border-color: var(--crit); }
 .lp-k.eff { border: 1px solid var(--ink); }
 .lp-k.miss { background: repeating-linear-gradient(135deg, oklch(0.8 0.15 80 / 0.4) 0 3px, transparent 3px 6px); }
 .lp-k.excl { opacity: 0.45; }
-.spark { width: 100%; height: 40px; }
-.spark path { fill: none; stroke: var(--c1); stroke-width: 1.2; vector-effect: non-scaling-stroke; }
+.sparkbox { display: grid; grid-template-columns: 1fr auto; gap: 6px; margin: 4px 0; }
+.spark { display: block; width: 100%; height: 48px; overflow: visible; }
+.spark path { fill: none; vector-effect: non-scaling-stroke; }
+.spark .grid { stroke: var(--line); stroke-width: 1; }
+.spark .base { stroke: var(--line-2); stroke-width: 1; }
+.spark .area { fill: color-mix(in oklch, var(--c1) 22%, transparent); }
+.spark .line { stroke: var(--c1); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.sparkax { display: flex; flex-direction: column; justify-content: space-between; font-size: 10px; line-height: 1; color: var(--ink-3); text-align: right; }
 
 /* publish */
 .steps.n4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }

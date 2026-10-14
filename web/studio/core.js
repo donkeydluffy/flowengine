@@ -555,6 +555,51 @@
     }
     return { nodes, edges, stopNodes, stopEdges };
   }
+  // The stop the debugger shows: the one selected (`id`) while it exists, else the first stop
+  // on the canvas graph `graph`, else the first stop (of another graph of a Run), else null.
+  function pickStop(stops, id, graph) {
+    const list = stops || [];
+    return list.find(x => x.id === id) || list.find(x => !x.graph || x.graph === graph) || list[0] || null;
+  }
+  // The graph a Run stop is in when the canvas shows another one ('' = the canvas shows it).
+  // A deployment runs one graph: its stops are always on the canvas.
+  function stopGraph(stop, graph, isRun) {
+    return isRun && stop && stop.graph && stop.graph !== graph ? stop.graph : '';
+  }
+  // The editor query that debugs `graph` of Run Plan run `run` ({id, plan, planRevision};
+  // `plan` its plan document): a graph inline in the plan opens read-only from that plan
+  // revision, a {file} graph as its graph document. `stop` selects that stop.
+  function runGraphQuery(plan, run, graph, stop) {
+    const q = { mode: 'debug', run: String(run.id) };
+    if (planGraph(plan, graph)) { q.plan = run.plan; q.planRev = String(run.planRevision); }
+    if (stop) q.stop = String(stop);
+    return q;
+  }
+  // A domain's utilization between two engine.info samples ({busyNs, workers, atMs}): the busy
+  // time added over wall time x workers, 0..1. The service's `utilization` averages over the
+  // domain's whole life and barely moves, so a sparkline plots this instead. null without a
+  // previous sample, a positive interval, or when the counter went back (domain recreated).
+  function intervalUtilization(prev, cur) {
+    if (!prev || !cur) return null;
+    const busy = Number(cur.busyNs) - Number(prev.busyNs), ms = cur.atMs - prev.atMs, workers = Number(cur.workers);
+    if (!(ms > 0) || !(workers > 0) || !(busy >= 0)) return null;
+    return Math.min(1, busy / (ms * 1e6 * workers));
+  }
+  // The SVG path of a sparkline of `values` (0..1, clamped) in a w x h box: a fixed 0..1 scale
+  // (a percentage is never autoscaled) and a fixed window of `capacity` samples with the
+  // newest at the right edge, so the line grows leftwards as samples arrive. One sample is a
+  // flat segment one sample wide. `area` closes the path down to the baseline for a fill.
+  function sparkPath(values, capacity, w, h, area) {
+    const n = Math.min((values || []).length, capacity);
+    if (!n) return '';
+    const vs = values.slice(-n).map(v => Math.max(0, Math.min(1, Number(v) || 0)));
+    const dx = w / Math.max(1, capacity - 1);
+    const y = v => +(h - v * h).toFixed(2);
+    const pts = vs.map((v, i) => [+(w - (n - 1 - i) * dx).toFixed(2), y(v)]);
+    if (n === 1) pts.unshift([+(w - dx).toFixed(2), pts[0][1]]);
+    const line = pts.map(([x, yy], i) => `${i ? 'L' : 'M'}${x} ${yy}`).join('');
+    return area ? `${line}L${w} ${h}L${pts[0][0]} ${h}Z` : line;
+  }
   // Why each debugger action is unavailable ('' = available), from what the server said: the
   // caller's permissions, the session (intrusive is false in safe mode) and the stop's point.
   // `run`: the target is a Run Plan run (Phase breakpoints and steps).
@@ -680,6 +725,6 @@
     SseParser, EventSync, recordingEvent, recordingKey, liveRefresh, planGraph, cutoverGate, cutoverView, cutoverDowngradable, membershipTemplates, membershipArgs,
     PLACEMENTS, QOS, PLACEMENT_FAILURE, domainUpdateArgs, splitRef, edgeKey, groupOf, groups, collapse, layout, cull, Rates, page, fmtNs, fmtRate, fmtBytes, fmtCount,
     TL_KINDS, tlClassify, tlFromEvent, tlWanted, tlZoom, tlPan, tlClamp, tlTicks, tlWallMs, tlNearest, tlOffset,
-    hexPage, hexWords, parseHex, BREAK_KINDS, breakArgs, debugMarks, debugGate, debugPacket, comparatorRule, compareArgs, fmtMetrics, fmtDelta,
+    hexPage, hexWords, parseHex, BREAK_KINDS, breakArgs, debugMarks, pickStop, stopGraph, runGraphQuery, intervalUtilization, sparkPath, debugGate, debugPacket, comparatorRule, compareArgs, fmtMetrics, fmtDelta,
   };
 })(typeof window !== 'undefined' ? window : globalThis);
