@@ -37,6 +37,8 @@ text::JsonValue domain_update_json(const DomainUpdateReport& report);
 text::JsonValue deployment_json(const DeploymentInfo& info);
 text::JsonValue plan_run_json(const PlanRunInfo& info);
 text::JsonValue plan_run_result_json(const PlanRunResult& result);
+// `directory` is the recording's directory under the recording root (its name, as
+// recording.start took it), never its path under the data directory; nor is the stopReason's.
 text::JsonValue recording_json(const RecordingInfo& info);
 text::JsonValue document_info_json(const DocumentInfo& info);
 text::JsonValue operation_record_json(const OperationRecord& record);
@@ -71,5 +73,12 @@ text::JsonValue redact_json(const text::JsonValue& value,
 // "payloads": [{"hex": "<hex digits>"}]} (each member optional), at most
 // kMaxDebugPacketBytes of payload. InvalidArgument naming the member at fault.
 Result<Packet> packet_from_json(const text::JsonValue& value);
+
+// `text` with every occurrence of `path` replaced by `name`: how Control API responses name a
+// directory under the data directory (a recording or a repro bundle under the recording
+// root), as recording::RecorderOptions::name does in the recorder's events. Unchanged when
+// `path` is empty or is `name`.
+std::string name_path(std::string text, const std::string& path, const std::string& name);
+Status name_path(const Status& status, const std::string& path, const std::string& name);
 
 }  // namespace fe::control::detail

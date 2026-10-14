@@ -1296,7 +1296,8 @@ Status ControlPlane::start_recording(const Principal& caller, const RecordingReq
   if (!policy.ok()) {
     return core_->audit(caller, AuditClass::Debug, kAction, target, policy.status(), detail);
   }
-  policy->directory = root.empty() ? request.directory : root + "/" + request.directory;
+  const std::string directory = root.empty() ? request.directory : root + "/" + request.directory;
+  policy->directory = directory;
   JsonValue canonical = policy_json(*policy);
   recording::RecorderOptions recorder_options;
   // LogRing already forwards every record to the configured sink.
@@ -1316,7 +1317,10 @@ Status ControlPlane::start_recording(const Principal& caller, const RecordingReq
   core_->start_reaper_locked();
   Result<std::unique_ptr<recording::Recorder>> recorder =
       recording::Recorder::create(std::move(policy).value(), recorder_options);
-  Status status = recorder.ok() ? (*recorder)->attach(*core_->engine_) : recorder.status();
+  // The storage's errors name its files: by the recording's name, as its events do.
+  Status status =
+      detail::name_path(recorder.ok() ? (*recorder)->attach(*core_->engine_) : recorder.status(),
+                        directory, request.directory);
   if (status.ok()) {
     core_->recorder_ = std::move(recorder).value();
     core_->recording_active_ = true;
@@ -1433,18 +1437,28 @@ Result<JsonValue> ControlPlane::recording_timeline(const Principal& caller,
   }
   FE_ASSIGN_OR_RETURN(const std::uint32_t mask, kind_mask(query.kinds));
   FE_ASSIGN_OR_RETURN(const Target target, resolve_recording(*core_, query.recording));
-  FE_ASSIGN_OR_RETURN(const std::unique_ptr<recording::RecordingReader> reader,
-                      recording::RecordingReader::open(target.path));
-  const recording::RecordingInfo& info = reader->info();
+  // The reader's errors name the recording, never its path under the data directory.
+  const auto named = [&target](const Status& status) {
+    return detail::name_path(status, target.path, target.name);
+  };
+  Result<std::unique_ptr<recording::RecordingReader>> reader =
+      recording::RecordingReader::open(target.path);
+  if (!reader.ok()) {
+    return named(reader.status());
+  }
+  const recording::RecordingInfo& info = (*reader)->info();
 
   const bool active = target.path == target.active_directory;
-  FE_ASSIGN_OR_RETURN(Page page, read_page(*this, *reader, query, mask));
+  Result<Page> page = read_page(*this, **reader, query, mask);
+  if (!page.ok()) {
+    return named(page.status());
+  }
   JsonValue out = JsonValue::object();
-  out.set("recording", header_json(*this, target.name, *reader, active));
-  out.set("entries", std::move(page.entries));
-  out.set("next", page.complete ? JsonValue::null() : JsonValue::unsigned_integer(page.last));
-  out.set("complete", JsonValue::boolean(page.complete));
-  out.set("scanned", JsonValue::unsigned_integer(page.scanned));
+  out.set("recording", header_json(*this, target.name, **reader, active));
+  out.set("entries", std::move(page->entries));
+  out.set("next", page->complete ? JsonValue::null() : JsonValue::unsigned_integer(page->last));
+  out.set("complete", JsonValue::boolean(page->complete));
+  out.set("scanned", JsonValue::unsigned_integer(page->scanned));
   out.set("overview", query.buckets > 0
                           ? overview_json(info, query.from_time_ns, query.to_time_ns, query.buckets)
                           : JsonValue::null());
@@ -1516,15 +1530,19 @@ Result<JsonValue> ControlPlane::compare_revisions(const Principal& caller,
   if (!where.ok()) {
     return fail(where.status());
   }
+  // The reader's errors name the recording, never its path under the data directory.
+  const auto named = [&where](const Status& status) {
+    return detail::name_path(status, where->path, where->name);
+  };
   Result<std::unique_ptr<recording::RecordingReader>> reader =
       recording::RecordingReader::open(where->path);
   if (!reader.ok()) {
-    return fail(reader.status());
+    return fail(named(reader.status()));
   }
   Result<recording::RevisionComparison> comparison =
       recording::compare_revisions(**reader, *base, candidates, *options);
   if (!comparison.ok()) {
-    return fail(comparison.status());
+    return fail(named(comparison.status()));
   }
   detail += comparison->pass ? "; pass" : "; differs";
   (void)core_->audit(caller, AuditClass::Debug, kAction, target, {}, detail);
@@ -1591,9 +1609,15 @@ Result<ReproBundleInfo> ControlPlane::debug_repro(const Principal& caller,
         "repro bundle: history is at most " + std::to_string(kMaxReproHistory) +
         " and lookahead at most " + std::to_string(kMaxReproLookahead) + " packets per port"));
   }
+  const std::string directory = root.empty() ? request.directory : root + "/" + request.directory;
+  // Errors name the recording and the bundle, never their paths under the data directory.
+  const auto named = [&where, &directory, &request](const Status& status) {
+    return detail::name_path(detail::name_path(status, where->path, where->name), directory,
+                             request.directory);
+  };
   Result<std::string> graph_name = repro_graph_name(where->path, request.graph);
   if (!graph_name.ok()) {
-    return fail(graph_name.status());
+    return fail(named(graph_name.status()));
   }
   Result<std::string> json =
       core_->repository_.get(text::DocumentKind::Graph, *graph_name, request.revision);
@@ -1619,12 +1643,11 @@ Result<ReproBundleInfo> ControlPlane::debug_repro(const Principal& caller,
     repro.run_config = run_config->params;
     summary += "; run config " + request.run_config;
   }
-  const std::string directory = root.empty() ? request.directory : root + "/" + request.directory;
   Result<ReproBundleInfo> info =
       create_repro_bundle(where->path, *graph, repro, directory,
                           [this](std::string_view text) { return redact(text); });
   if (!info.ok()) {
-    return fail(info.status());
+    return fail(named(info.status()));
   }
   info->directory = request.directory;
   summary += "; node " + info->node + ", " + "entry " + std::to_string(info->entry_sequence);

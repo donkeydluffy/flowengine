@@ -390,6 +390,30 @@ TEST_CASE("The diagnostic bundle carries every section and no secret in plain te
        R"({"id": )" + std::to_string(id) + R"(, "mode": "Immediate"})");
 }
 
+TEST_CASE("Repository write errors name the file under the repository, not the data directory") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  TempDir dir("fe-control-repo-errors");
+  const std::string data = dir.file("data");
+  const fs::path repository = fs::path(data) / "repository";
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.repository_directory = repository.string();
+  auto plane = fe_test::make_control(std::move(options));
+  fe_test::publish_control_documents(*plane);
+  // Directories where the repository writes its files.
+  fs::create_directories(repository / "graph" / "scan" / "draft.json.tmp");
+  fs::create_directories(repository / "graph" / "counting" / "r2.json.tmp");
+  REQUIRE(plane->put_draft(kAdmin, DocumentKind::Graph, "counting", fe_test::kCountingGraph).ok());
+  for (const fe::Status& status :
+       {plane->put_draft(kAdmin, DocumentKind::Graph, "scan", fe_test::kControlGraph),
+        plane->publish(kAdmin, DocumentKind::Graph, "counting").status()}) {
+    INFO(status.to_string());
+    CHECK(status.code() == fe::StatusCode::Unavailable);
+    CHECK(status.message().find(".json.tmp") != std::string::npos);
+    CHECK(status.message().find(data) == std::string::npos);
+  }
+}
+
 TEST_CASE("The repository keeps drafts and revisions across restarts") {
   fe::NodeRegistry registry;
   fe_test::register_control_types(registry);
@@ -896,6 +920,138 @@ TEST_CASE("Recordings stay under the recording root") {
   REQUIRE(started.ok());
   CHECK(fs::exists(dir.file("recordings/session-1")));
   REQUIRE(plane->stop_recording(kAdmin).ok());
+}
+
+// The status of `command` called with `args` (an error expected).
+fe::Status refusal(fe::control::ControlPlane& plane, const std::string& command,
+                   const JsonValue& args) {
+  const fe::Result<JsonValue> result = fe::control::dispatch(plane, kAdmin, command, args);
+  INFO(command << ": " << result.status().to_string());
+  CHECK_FALSE(result.ok());
+  return result.status();
+}
+
+JsonValue recording_args(const std::string& name) {
+  JsonValue args = JsonValue::object();
+  args.set("recording", JsonValue::string(name));
+  return args;
+}
+
+TEST_CASE("Recording errors name the recording, never its path under the data directory") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  TempDir dir("fe-control-recording-errors");
+  const std::string data = dir.file("data");
+  const fs::path root = fs::path(data) / "recordings";
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.recording_root = root.string();
+  options.audit_log = dir.file("audit.jsonl");
+  auto plane = fe_test::make_control(std::move(options));
+  fe_test::publish_control_documents(*plane);
+  // A recording whose segment has no header.
+  fs::create_directories(root / "broken");
+  std::ofstream(root / "broken" / "segment-000001.ferec").close();
+  const fe::Status timeline = refusal(*plane, "recording.timeline", recording_args("broken"));
+  if (timeline.code() == fe::StatusCode::Unimplemented) {
+    return;  // Built without fe_recording.
+  }
+  CHECK(timeline.code() == fe::StatusCode::DataLoss);
+  CHECK(timeline.message().find("segment-000001.ferec") != std::string::npos);
+  CHECK(timeline.message().find("broken") != std::string::npos);
+  CHECK(timeline.message().find(data) == std::string::npos);
+
+  // A recording that does not exist, through every command that reads one.
+  JsonValue revision = JsonValue::object();
+  revision.set("graph", JsonValue::string("scan"));
+  revision.set("revision", JsonValue::unsigned_integer(1));
+  JsonValue compare = recording_args("nope");
+  compare.set("base", revision);
+  JsonValue candidates = JsonValue::array();
+  candidates.push_back(revision);
+  compare.set("candidates", std::move(candidates));
+  JsonValue repro = recording_args("nope");
+  repro.set("packetId", JsonValue::unsigned_integer(1));
+  repro.set("directory", JsonValue::string("bundle"));
+  JsonValue broken_repro = repro;
+  broken_repro.set("recording", JsonValue::string("broken"));
+  for (const auto& request : {std::pair{"recording.timeline", recording_args("nope")},
+                              std::pair{"replay.compare", compare}, std::pair{"debug.repro", repro},
+                              std::pair{"debug.repro", broken_repro}}) {
+    const std::string command = request.first;
+    const fe::Status status = refusal(*plane, command, request.second);
+    INFO(command << ": " << status.to_string());
+    CHECK(status.code() != fe::StatusCode::InvalidArgument);  // it reached the recording
+    CHECK(status.message().find(data) == std::string::npos);
+  }
+
+  // recording.start into a directory that already holds a segment.
+  fs::create_directories(root / "taken");
+  std::ofstream(root / "taken" / "segment-000001.ferec") << "x";
+  const fe::Status taken = plane->start_recording(kAdmin, {"taken", "metadata", {}});
+  INFO(taken.to_string());
+  CHECK(taken.code() == fe::StatusCode::AlreadyExists);
+  CHECK(taken.message().find("taken") != std::string::npos);
+  CHECK(taken.message().find(data) == std::string::npos);
+
+  // Nor do the audit records of these calls.
+  std::ifstream audit(dir.file("audit.jsonl"));
+  const std::string records((std::istreambuf_iterator<char>(audit)),
+                            std::istreambuf_iterator<char>());
+  CHECK(records.find("replay.compare") != std::string::npos);
+  CHECK(records.find("debug.repro") != std::string::npos);
+  std::string escaped = fe::text::write_json(JsonValue::string(data));  // as in JSON lines
+  escaped = escaped.substr(1, escaped.size() - 2);
+  CHECK(records.find(escaped) == std::string::npos);
+}
+
+TEST_CASE("recording.status names the recording's directory under the recording root") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  TempDir dir("fe-control-recording-status-paths");
+  const std::string data = dir.file("data");
+  const fs::path root = fs::path(data) / "recordings";
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.recording_root = root.string();
+  auto plane = fe_test::make_control(std::move(options));
+  fe_test::publish_control_documents(*plane);
+  std::string escaped = fe::text::write_json(JsonValue::string(data));  // as in JSON text
+  escaped = escaped.substr(1, escaped.size() - 2);
+  const auto named = [&](const JsonValue& recording) {
+    INFO(fe::text::write_json(recording));
+    CHECK(recording.find("directory")->as_string() == "full");
+    CHECK(fe::text::write_json(recording).find(escaped) == std::string::npos);
+  };
+  // The second segment cannot be created: the writer fails once the first one is full.
+  fs::create_directories(root / "full" / "segment-000002.ferec");
+  const fe::Result<JsonValue> started =
+      fe::control::dispatch(*plane, kAdmin, "recording.start", parse(R"({"directory": "full",
+       "policy": {"points": [{"kind": "Run", "level": "Timeline"}],
+                  "limits": {"segmentBytes": 4096, "chunkBytes": 1, "chunkIntervalNs": 1}}})"));
+  if (started.status().code() == fe::StatusCode::Unimplemented) {
+    return;  // Built without fe_recording.
+  }
+  REQUIRE(started.ok());
+  named(call(*plane, kAdmin, "recording.status"));
+  // Runs until the writer reaches the second segment and the recording stops by itself.
+  bool stopped = false;
+  for (int i = 0; i < 200 && !stopped; ++i) {
+    const fe::Result<std::uint64_t> run = plane->start_run(kAdmin, {"batch", 0, {}, {}, {}});
+    REQUIRE(run.ok());
+    REQUIRE(plane->wait_run(kAdmin, *run, 30 * kSecond).ok());
+    stopped = !call(*plane, kAdmin, "recording.status").find("active")->as_bool();
+  }
+  REQUIRE(stopped);
+  const JsonValue status = call(*plane, kAdmin, "recording.status");
+  const JsonValue* reason = status.find("stopReason");
+  INFO(fe::text::write_json(*reason));
+  CHECK(reason->find("code")->as_string() != "Ok");
+  CHECK(reason->find("message")->as_string().find("segment-000002.ferec") != std::string::npos);
+  named(status);
+  named(*call(*plane, kAdmin, "snapshot").find("recording"));
+  named(*call(*plane, kAdmin, "diagnostics.export").find("recording"));
+  named(call(*plane, kAdmin, "recording.stop"));
+  // The in-process API keeps the path the recording is written to.
+  CHECK(fs::path(plane->recording(kAdmin)->directory) == root / "full");
 }
 
 // A policy as Web Studio sends it: an edge point, the timeline, filters, a trigger window

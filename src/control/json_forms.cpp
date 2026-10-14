@@ -451,13 +451,14 @@ JsonValue recording_json(const RecordingInfo& info) {
   JsonValue out = JsonValue::object();
   out.set("active", JsonValue::boolean(info.active));
   out.set("name", JsonValue::string(info.name));
-  out.set("directory", JsonValue::string(info.directory));
+  // The recording is written to <recording root>/<name> (just `name` without a root).
+  out.set("directory", JsonValue::string(info.name));
   out.set("policy", info.policy);
   out.set("packetsRecorded", u64(info.packets_recorded));
   out.set("packetsDropped", u64(info.packets_dropped));
   out.set("timelineRecorded", u64(info.timeline_recorded));
   out.set("bytesWritten", u64(info.bytes_written));
-  out.set("stopReason", status_to_json(info.stop_reason));
+  out.set("stopReason", status_to_json(name_path(info.stop_reason, info.directory, info.name)));
   return out;
 }
 
@@ -990,6 +991,24 @@ Result<Packet> packet_from_json(const JsonValue& value) {
   }
   FE_RETURN_IF_ERROR(add_payloads(payloads, packet));
   return packet;
+}
+
+std::string name_path(std::string text, const std::string& path, const std::string& name) {
+  if (path.empty() || path == name) {
+    return text;
+  }
+  for (std::size_t at = text.find(path); at != std::string::npos;
+       at = text.find(path, at + name.size())) {
+    text.replace(at, path.size(), name);
+  }
+  return text;
+}
+
+Status name_path(const Status& status, const std::string& path, const std::string& name) {
+  if (status.ok()) {
+    return status;
+  }
+  return {status.code(), name_path(status.message(), path, name)};
 }
 
 }  // namespace fe::control::detail
