@@ -125,7 +125,7 @@ if(TARGET fe_process_plugins)
   # The protocol over each transport and against version 1 peers (internal headers).
   fe_add_process_plugin_test(process_transport_test)
   target_include_directories(process_transport_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
-  target_link_libraries(process_transport_test PRIVATE fe_net)
+  target_link_libraries(process_transport_test PRIVATE fe_proxy_nodes fe_net)
 
   # Zero-copy shared memory transfer (C13, FE_WITH_SHM_IPC): pools, leases, crashes of either
   # side, version coexistence and cleanup. fe_shm_helper is the process the tests kill.
@@ -271,11 +271,15 @@ if(TARGET fe_cli)
   set(fe_examples ${PROJECT_SOURCE_DIR}/examples/basic_graph)
   set(fe_cli_dir ${CMAKE_CURRENT_SOURCE_DIR}/cli)
 
-  # fe_add_cli_test(<name> <exit code> <args> [EXPECT <regexes>] [REJECT <regexes>])
+  # fe_add_cli_test(<name> <exit code> <args> [EXPECT <regexes>] [REJECT <regexes>]
+  #                 [CLEAN <paths>]): CLEAN paths are removed before each run.
   function(fe_add_cli_test name code args)
-    cmake_parse_arguments(CLI "" "EXPECT;REJECT;JSON" "" ${ARGN})
+    cmake_parse_arguments(CLI "" "EXPECT;REJECT;JSON;CLEAN" "" ${ARGN})
     set(command ${CMAKE_COMMAND} -DCLI=$<TARGET_FILE:fe_cli> "-DARGS=${args}"
                 -DEXPECT_CODE=${code} -DWORKDIR=${fe_cli_dir})
+    if(DEFINED CLI_CLEAN)
+      list(APPEND command "-DCLEAN=${CLI_CLEAN}")
+    endif()
     if(DEFINED CLI_EXPECT)
       list(APPEND command "-DEXPECT_OUTPUT=${CLI_EXPECT}")
     endif()
@@ -433,16 +437,13 @@ if(TARGET fe_cli)
 
   if(TARGET fe_recording)
     set(fe_cli_recording ${CMAKE_CURRENT_BINARY_DIR}/cli_recording)
-    # A recorder never overwrites a recording: start from an empty directory.
-    add_test(NAME cli_recording_clean
-             COMMAND ${CMAKE_COMMAND} -E rm -rf ${fe_cli_recording} ${fe_cli_recording}-x
-                     ${fe_cli_recording}-repro)
-    set_tests_properties(cli_recording_clean PROPERTIES FIXTURES_SETUP cli_recording_clean)
+    # A recorder never overwrites a recording (nor repro create a bundle): each run, repeats
+    # included (ctest --repeat), starts from an empty directory.
     fe_add_cli_test(run_record 0
                     "run|${fe_examples}/basic_plan.json|${basic_inputs}|--record|${fe_cli_recording}|--record-level|payload"
-                    EXPECT "outcome: Succeeded|recording: .*\\(30 packets, [0-9]+ timeline entries, 0 dropped")
-    set_tests_properties(cli_run_record PROPERTIES FIXTURES_SETUP cli_recording
-                                                   FIXTURES_REQUIRED cli_recording_clean)
+                    EXPECT "outcome: Succeeded|recording: .*\\(30 packets, [0-9]+ timeline entries, 0 dropped"
+                    CLEAN "${fe_cli_recording}")
+    set_tests_properties(cli_run_record PROPERTIES FIXTURES_SETUP cli_recording)
     fe_add_cli_test(recording_info 0 "recording|info|${fe_cli_recording}"
                     EXPECT "format: 1\\.4|membership: basic_graph@[0-9]+ Main epoch 1|segments: 1 \\(1 complete\\)|fe\\.engine\\.version = |basic_graph@[0-9]+: 5 nodes|fe\\.ref\\.counter_source 1\\.0\\.0|plan: basic_plan@|Run FullPayload basic_graph@[0-9]+ Main edge source\\.out->fanout\\.in|index: [0-9]+ chunks|packets_recorded = 30")
     fe_add_cli_test(recording_info_json 0 "recording|info|${fe_cli_recording}|--format|json"
@@ -485,7 +486,8 @@ if(TARGET fe_cli)
     # then the bundle in the Node Test Harness (no failure was recorded: success reproduces).
     fe_add_cli_test(repro_create 0
                     "repro|create|${fe_cli_recording}|${fe_examples}/basic_graph.json|--out|${fe_cli_recording}-repro|--frame|2|--node|add"
-                    EXPECT "node: add \\(fe\\.ref\\.add\\)|problem packet: 0 \\(sequence 2\\) on port [ab]|inputs: a [0-9]+, b [0-9]+|expected: Ok")
+                    EXPECT "node: add \\(fe\\.ref\\.add\\)|problem packet: 0 \\(sequence 2\\) on port [ab]|inputs: a [0-9]+, b [0-9]+|expected: Ok"
+                    CLEAN "${fe_cli_recording}-repro")
     set_tests_properties(cli_repro_create PROPERTIES FIXTURES_REQUIRED cli_recording
                                                      FIXTURES_SETUP cli_repro)
     fe_add_cli_test(repro_run 0 "repro|run|${fe_cli_recording}-repro"
