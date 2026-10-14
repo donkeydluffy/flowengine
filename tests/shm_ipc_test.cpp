@@ -685,7 +685,7 @@ TEST_CASE("The plugin host does not offer shared memory to an engine that does n
   spawn.args = {"--connect", listener->name()};
   auto child = platform::ChildProcess::spawn(spawn);
   REQUIRE(child.ok());
-  auto stream = listener->accept(10 * kSecond, child->pid());
+  auto stream = listener->accept(fe_test::kHostStartTimeoutNs, child->pid());
   REQUIRE(stream.ok());
   pp::Channel channel(std::make_unique<platform::IpcStream>(std::move(stream).value()),
                       std::size_t{1} << 16U, nullptr);

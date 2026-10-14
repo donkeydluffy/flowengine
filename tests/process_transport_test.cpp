@@ -375,7 +375,7 @@ TEST_CASE("The plugin host answers each engine protocol version it speaks") {
     spawn.args = {"--connect", listener->name()};
     auto child = platform::ChildProcess::spawn(spawn);
     REQUIRE(child.ok());
-    auto stream = listener->accept(10 * kSecond, child->pid());
+    auto stream = listener->accept(fe_test::kHostStartTimeoutNs, child->pid());
     REQUIRE(stream.ok());
     const platform::TransportKind kind = stream->kind();
     pp::Channel channel(std::make_unique<platform::IpcStream>(std::move(stream).value()),

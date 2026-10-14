@@ -119,6 +119,9 @@ int run_engine(const std::string& host, const std::string& plugin) {
   fe::ProcessPluginLoader loader(registry);
   fe::ProcessPluginOptions options;
   options.host_executable = host;
+  // As fe_test::kHostStartTimeoutNs (tests/process_support.h): a freshly built host can wait
+  // for the system's first-launch check.
+  options.start_timeout_ns = 60'000'000'000;
   auto loaded = loader.load(plugin, options);
   if (!loaded.ok()) {
     return fail(loaded.status());

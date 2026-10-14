@@ -893,8 +893,10 @@ TEST_CASE("Edge breakpoints ignore packets the edge's policy dropped") {
 
 TEST_CASE("a session opened after Run::cancel() never holds a phase") {
   fe::NodeRegistry registry;
+  auto entered = std::make_shared<fe_test::Gate>();
   auto release = std::make_shared<fe_test::Gate>();
-  fe_test::add_step_type(registry, "t.prep", [release](fe::ProcessContext&) {
+  fe_test::add_step_type(registry, "t.prep", [entered, release](fe::ProcessContext&) {
+    entered->open();
     release->wait();
     return fe::Status();
   });
@@ -906,9 +908,12 @@ TEST_CASE("a session opened after Run::cancel() never holds a phase") {
   const auto engine = fe_test::make_engine();
   fe::Result<std::unique_ptr<fe::Run>> run = engine->start_run(plan, {});
   REQUIRE(run.ok());
-  REQUIRE(fe_test::eventually([&] { return (*run)->current_phase() == fe::PhaseKind::Prepare; }));
+  // Inside the Prepare node: Prepare is current from Preparing on, and a cancel before the
+  // node runs ends Prepare and the (unblocked) Cleanup before the session can open.
+  entered->wait();
   (*run)->cancel();
   fe::Result<std::unique_ptr<fe::DebugSession>> opened = (*run)->open_debug_session();
+  INFO(opened.status().to_string());
   REQUIRE(opened.ok());
   fe::BreakpointSpec phase;
   phase.kind = BreakpointKind::Phase;
