@@ -140,8 +140,8 @@ class Cutover {
 
   void run() {
     report_->graph = from_->revision().name();
-    report_->from_revision = from_->revision().revision();
-    report_->to_revision = to_->revision();
+    report_->from_revision = options_->from_revision.value_or(from_->revision().revision());
+    report_->to_revision = options_->to_revision.value_or(to_->revision());
     result_->status = check();
     if (result_->status.ok()) {
       if (report_->mode == CutoverMode::Warm) {
@@ -382,7 +382,8 @@ class Cutover {
     event.message = "graph '" + report_->graph + "' " +
                     std::string(cutover_mode_name(report_->mode)) + " cutover from revision " +
                     std::to_string(report_->from_revision) + " to " +
-                    std::to_string(report_->to_revision);
+                    (report_->to_revision == 0 ? std::string("a new revision")
+                                               : std::to_string(report_->to_revision));
     if (result_->status.ok()) {
       event.message +=
           ": switch gap " + std::to_string(report_->gap_ns) + " ns; steps " + steps_text();

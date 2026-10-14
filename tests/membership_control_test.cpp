@@ -253,9 +253,20 @@ TEST_CASE("Control API membership: a device joins, then leaves, each in a new ep
   join.add.push_back({"d1", {}});
   CHECK(f.plane->change_membership(fe_test::as(Role::Configure), join).status().code() ==
         fe::StatusCode::PermissionDenied);
+  fe::SubscribeOptions subscribe;
+  subscribe.kinds = fe::event_kind_bit(fe::EventKind::Cutover);
+  const std::unique_ptr<fe::EventSubscription> events =
+      f.plane->subscribe(kAdmin, subscribe).value();
   const fe::Result<fe::control::MembershipReport> joined = f.plane->change_membership(kAdmin, join);
   INFO(joined.status().to_string());
   REQUIRE(joined.ok());
+  // The Cutover event names the repository revision it left; the new one is published after.
+  const fe::Result<fe::Event> event = events->poll(30'000'000'000);
+  REQUIRE(event.ok());
+  INFO(event->message);
+  CHECK(event->message.find(" cutover from revision " + std::to_string(f.first) +
+                            " to a new revision: ") != std::string::npos);
+  CHECK(event->message.find("Membership Epoch 1 -> 2") != std::string::npos);
   CHECK(joined->instance == "cams");
   CHECK(joined->added == std::vector<std::string>{"d1"});
   CHECK(joined->removed.empty());

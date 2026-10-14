@@ -456,7 +456,9 @@ A shadow run of the deployment ends with a successful cutover (see [Shadow runs]
 a recording that observes the deployment holds both instances and the `Cutover` event.
 `deployments.cutover` needs `publish` and is audited as `Publish` (target `deployment <id>`;
 the detail names the revisions, the mode, the steps and the gap, and whether a shadow run
-ended). Engine events: `Cutover` (Warn when downgraded or failed).
+ended). Engine events: `Cutover` (Warn when downgraded or failed); its message names the
+same repository revisions as the report ("cutover from revision 1 to 2"), not the engine's
+`GraphRevision` numbers. The event has no revision fields of its own.
 
 ## Membership changes
 
@@ -492,7 +494,9 @@ whose `compatibility` lists the nodes `dropped` and the stateful nodes started `
 also the deployment's `lastCutover` (with `toRevision` 0 when the change failed).
 `deployments.membership` needs `publish` and is audited as `Publish` (target `deployment
 <id>`; the detail names the template, the keys, the Membership Epochs and the cutover summary).
-The engine's `Cutover` event names the epochs.
+The engine's `Cutover` event names the epochs and the revision the deployment left; it is
+published before the new revision is, so it names that one "a new revision"
+("cutover from revision 3 to a new revision").
 
 ## Execution domains
 

@@ -196,11 +196,12 @@ Result<CutoverReport> ControlCore::cutover_deployment(const ControlPlane& plane,
   if (!from.ok()) {
     return fail(from.status());
   }
-  CutoverResult result =
-      engine_->cutover(**from, *graph, cutover_options(deployment, **from, documents, request));
-  // Repository revisions, not the engine's GraphRevision::revision() numbers.
-  result.report.from_revision = old_revision;
-  result.report.to_revision = revision;
+  CutoverOptions options = cutover_options(deployment, **from, documents, request);
+  // The report and the Cutover event name repository revisions, not the engine's
+  // GraphRevision::revision() numbers.
+  options.from_revision = old_revision;
+  options.to_revision = revision;
+  CutoverResult result = engine_->cutover(**from, *graph, std::move(options));
   detail = finish_cutover(plane, deployment, result, revision);
   from->reset();
   (void)audit(caller, AuditClass::Publish, action, target, result.status, detail);
