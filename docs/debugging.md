@@ -49,8 +49,8 @@ atomic is added.
 Packet IDs are producer-defined: `PacketHeader::packet_id` is whatever the node (or plugin,
 remote peer, `debug.inject` caller) that produced the packet set, and 0 means unset. The
 engine never assigns one (at emit it fills in only an unset Config Epoch and Membership
-Epoch), and the reference nodes leave it 0 (`fe.ref.counter_source` numbers its packets in
-`sequence`). A `PacketId` breakpoint takes an ID other than 0, so it only hits packets whose
+Epoch), and the reference sources leave it 0 (`fe.ref.counter_source` numbers its packets in
+`sequence`; `fe.ref.add` emits new packets without one). A `PacketId` breakpoint takes an ID other than 0, so it only hits packets whose
 producer sets IDs; to stop at a frame of a source that does not, use an `Edge` breakpoint with
 a condition (`frame == 100`).
 

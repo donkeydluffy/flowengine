@@ -372,7 +372,7 @@
         needNode || f.kind === 'PacketId' ? h('label', { class: 'field' }, h('span', { class: 'lbl' }, '节点'), select(needNode ? nodes.slice(1) : nodes, f.node, { onchange: upd('node'), 'aria-label': '断点节点' })) : null,
         f.kind === 'Edge' || f.kind === 'PacketId' ? h('label', { class: 'field full' }, h('span', { class: 'lbl' }, '边'), select(f.kind === 'Edge' ? edges.slice(1) : edges, f.edge, { onchange: upd('edge'), 'aria-label': '断点边' })) : null,
         f.kind === 'PacketId' ? h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'Packet ID'), h('input', { class: 'inp num', inputmode: 'numeric', value: f.packetId, oninput: upd('packetId'), 'aria-label': 'Packet ID' })) : null,
-        f.kind === 'PacketId' ? h('p', { class: 'muted note full' }, 'Packet ID 由产生 Packet 的节点设置（Header packet_id，0 表示未设置），引擎不分配；参考节点（如 fe.ref.counter_source）产生的 Packet ID 都是 0。要停在某一帧，用 Edge 断点加条件 frame == N。') : null,
+        f.kind === 'PacketId' ? h('p', { class: 'muted note full' }, 'Packet ID 由产生 Packet 的节点设置（Header packet_id，0 表示未设置），引擎不分配；参考 Source（如 fe.ref.counter_source）产生的 Packet ID 都是 0。要停在某一帧，用 Edge 断点加条件 frame == N。') : null,
         f.kind === 'Phase' ? h('label', { class: 'field' }, h('span', { class: 'lbl' }, '阶段'), select([['', '（任意）'], ...PHASES], f.phase, { onchange: upd('phase'), 'aria-label': '阶段' })) : null,
         f.kind !== 'Phase' ? h('label', { class: 'field full' }, h('span', { class: 'lbl' }, '条件（可选）'),
           h('input', { class: 'inp mono', value: f.condition, placeholder: 'frame >= 100 && meta.label == "left"', oninput: upd('condition'), 'aria-label': '断点条件', spellcheck: 'false' })) : null);
