@@ -1872,6 +1872,8 @@ TEST_CASE("Debug sessions over the Control API: break, wait, inspect redacted, r
   CHECK(view.find("metadata")->find("note")->as_string().find("[REDACTED]") != std::string::npos);
   const JsonValue& payload = view.find("payloads")->items().at(0);
   CHECK(payload.find("readable")->as_bool());
+  REQUIRE(payload.find("numaNode") != nullptr);
+  CHECK(payload.find("numaNode")->as_int() >= -1);  // -1 when unknown (FR-DATA-012)
   CHECK(payload.find("hex")->as_string().rfind(hex_of("<<"), 0) == 0);  // the rest is redacted
 
   const JsonValue deployment =

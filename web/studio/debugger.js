@@ -450,7 +450,7 @@
         meta.length ? h('table', { class: 't dbg-meta' }, h('tbody', null, meta.map(([k, x]) => h('tr', null, h('td', { class: 'mono' }, k), h('td', { class: 'mono wrap' }, JSON.stringify(x))))))
           : h('p', { class: 'muted' }, '无 Metadata'),
         v.payloads.map(p => h('div', { class: 'dbg-pl' },
-          h('span', { class: 'mono' }, `Payload ${p.index}`), h('span', { class: 'muted' }, `${C.fmtBytes(p.length)} · ${p.domain}${p.shape.length ? ` · [${p.shape.join('×')}]` : ''}`),
+          h('span', { class: 'mono' }, `Payload ${p.index}`), h('span', { class: 'muted' }, `${C.fmtBytes(p.length)} · ${p.domain}${p.numaNode >= 0 ? ` · NUMA ${p.numaNode}` : ''}${p.shape.length ? ` · [${p.shape.join('×')}]` : ''}`),
           h('span', { class: 'grow' }),
           p.readable ? btn('查看字节', { cls: 'sm', on: () => { this.payload = { title: `${title} · ${headerText(v)} · Payload ${p.index}`, p }; this.view = { page: 0, words: '' }; this.ctx.drawer('payload'); } })
             : h('span', { class: 'muted', title: '只读取主机可访问的内存域（HostHeap、HostPinned、SharedMemory、MappedFile）' }, '不可读'))));
@@ -579,7 +579,7 @@
       const words = select(WORDS, v.words, { 'aria-label': '解读方式', disabled: !contiguous || null, title: contiguous ? '按小端序解读当前页的字节（Packet 不携带元素类型）' : '采样的字节不连续，不能按多字节数值解读',
         onchange: e => { v.words = e.target.value; this.ctx.drawer('payload'); } });
       const head = h('div', { class: 'pv-h' }, h('b', null, title), h('span', { class: 'grow' }),
-        h('span', { class: 'muted mono' }, `${C.fmtBytes(p.length)} · ${p.domain}${p.elementSize ? ` · 元素 ${p.elementSize} B` : ''}${p.shape.length ? ` · [${p.shape.join('×')}]` : ''}${p.plane ? ` · plane ${p.plane}` : ''}`),
+        h('span', { class: 'muted mono' }, `${C.fmtBytes(p.length)} · ${p.domain}${p.numaNode >= 0 ? ` · NUMA ${p.numaNode}` : ''}${p.elementSize ? ` · 元素 ${p.elementSize} B` : ''}${p.shape.length ? ` · [${p.shape.join('×')}]` : ''}${p.plane ? ` · plane ${p.plane}` : ''}`),
         words, App.pager(pg, null, n => { v.page = n; this.ctx.drawer('payload'); }));
       let body;
       if (v.words && contiguous) {
