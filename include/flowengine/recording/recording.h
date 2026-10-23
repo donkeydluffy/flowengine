@@ -67,6 +67,9 @@ namespace detail {
 class RecorderCore;
 }  // namespace detail
 
+// flowengine/recording/reader.h.
+struct RecordedGraphSource;
+
 // What a recording point records (FR-REC-002).
 enum class RecordLevel : std::uint8_t {
   HeaderOnly = 0,
@@ -390,6 +393,9 @@ class Recorder {
   Status attach(Engine& engine);
   // Records a Run Plan's name, revision and phase graphs (consistency metadata).
   Status describe(const RunPlan& plan);
+  // Records where a graph revision came from (format 1.5; once per distinct source).
+  // FailedPrecondition once stopped.
+  Status describe_source(const RecordedGraphSource& source);
 
   // Anomaly trigger (FR-REC-004): marks the recording at this time with `reason` and, in
   // Triggered mode, writes the pre-window and records the post-window. FailedPrecondition

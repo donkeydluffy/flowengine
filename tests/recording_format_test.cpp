@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -313,4 +314,85 @@ TEST_CASE("Membership records and FreezePoint epochs (format 1.3); 1.2 recording
   CHECK(read[0].artifact.freeze->config_epoch == 2);
   CHECK(read[0].artifact.freeze->snapshot_location == "a/b");
   CHECK(read[0].artifact.freeze->participants == std::vector<std::string>{"map"});
+}
+
+TEST_CASE(
+    "Source records (format 1.5) round-trip, and a reader that does not know them skips "
+    "them") {
+  rec::RecordedGraphSource source;
+  source.graph = "rig";
+  source.graph_revision = 12;
+  source.source_revision = 3;
+  source.membership_epoch = 4;
+  rec::RecordedMembership membership;
+  membership.graph = "rig";
+  membership.graph_revision = 12;
+  membership.membership_epoch = 4;
+  // `minor`: the file header's minor version; `source_op`: the op the Source record is written
+  // with (none: a 1.4 writer wrote none).
+  const auto file_of = [&](std::uint8_t minor, std::optional<std::uint8_t> source_op) {
+    std::vector<std::uint8_t> file = fmt::file_header();
+    file[10] = minor;
+    fmt::append_record(file, fmt::Op::Metadata, fmt::encode_metadata({{"fe.platform", "test"}}));
+    if (source_op.has_value()) {
+      fmt::append_record(file, static_cast<fmt::Op>(*source_op), fmt::encode_source(source));
+    }
+    fmt::append_record(file, fmt::Op::Membership, fmt::encode_membership(membership));
+    fmt::ByteWriter entries;
+    fmt::encode_trigger(entries, 1, 100, {"after", 0, 1});
+    rec::ChunkInfo chunk;
+    chunk.first_sequence = 1;
+    chunk.last_sequence = 1;
+    chunk.min_time_ns = 100;
+    chunk.max_time_ns = 100;
+    chunk.entries = 1;
+    chunk.raw_bytes = entries.bytes().size();
+    fmt::ByteWriter body;
+    fmt::encode_chunk_header(body, chunk);
+    body.put_raw(entries.bytes().data(), entries.bytes().size());
+    fmt::append_record(file, fmt::Op::Chunk, body.bytes());
+    return file;
+  };
+  // What every reader reads of these files besides the Source record.
+  const auto check_rest = [](const rec::RecordingReader& reader) {
+    CHECK(reader.info().metadata_value("fe.platform") == "test");
+    REQUIRE(reader.info().memberships.size() == 1);
+    CHECK(reader.info().memberships[0].membership_epoch == 4);
+  };
+
+  fe_test::ScratchDir dir;
+  const std::string current = dir.path() + "/current.ferec";
+  fe_test::write_file(current, as_string(file_of(5, static_cast<std::uint8_t>(fmt::Op::Source))));
+  const auto reader = fe_test::open_recording(current);
+  CHECK(reader->info().format_minor == rec::kFormatMinor);
+  REQUIRE(reader->info().sources.size() == 1);
+  const rec::RecordedGraphSource& got = reader->info().sources[0];
+  CHECK(got.graph == "rig");
+  CHECK(got.graph_revision == 12);
+  CHECK(got.source_revision == 3);
+  CHECK(got.membership_epoch == 4);
+  check_rest(*reader);
+  auto read = fe_test::read_entries(*reader);
+  REQUIRE(read.size() == 1);
+  CHECK(read[0].trigger.reason == "after");
+
+  // A 1.4 reader does not know op 11: the same record under an op this reader does not know
+  // either is skipped the way a 1.4 reader skips a Source record, and the rest stays readable.
+  const std::string unknown = dir.path() + "/unknown.ferec";
+  fe_test::write_file(unknown, as_string(file_of(5, std::uint8_t{250})));
+  const auto old_reader = fe_test::open_recording(unknown);
+  CHECK(old_reader->info().sources.empty());
+  check_rest(*old_reader);
+  read = fe_test::read_entries(*old_reader);
+  REQUIRE(read.size() == 1);
+  CHECK(read[0].trigger.reason == "after");
+
+  // A 1.4 recording has no Source record.
+  const std::string old = dir.path() + "/old.ferec";
+  fe_test::write_file(old, as_string(file_of(4, std::nullopt)));
+  const auto reader_of_old = fe_test::open_recording(old);
+  CHECK(reader_of_old->info().format_minor == 4);
+  CHECK(reader_of_old->info().sources.empty());
+  check_rest(*reader_of_old);
+  CHECK(fe_test::read_entries(*reader_of_old).size() == 1);
 }

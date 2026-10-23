@@ -1,4 +1,4 @@
-# Recording container format 1.4
+# Recording container format 1.5
 
 Recordings written by `fe::recording::Recorder` (`include/flowengine/recording/`) and read by
 `fe::recording::RecordingReader`. The layout borrows MCAP's ideas (chunks of entries, a
@@ -9,7 +9,7 @@ summary) without depending on it. Implementation: `src/recording/format.{h,cpp}`
 
 A recording is a directory of segment files named `segment-NNNNNN.ferec`, numbered from 1 in
 write order. Every segment is self-describing (it starts with the metadata and every graph,
-plan and channel known so far), so retention and the `DropOldestSegment` disk-full policy can
+plan, channel, membership and graph source known so far), so retention and the `DropOldestSegment` disk-full policy can
 delete old segments without making the rest unreadable. A reader opens the directory (all
 segments in name order) or a single segment file.
 
@@ -21,12 +21,14 @@ All integers are little-endian. Strings are `u64 length` + bytes (UTF-8, not ter
 File header (16 bytes)   magic 89 46 45 52 45 43 0D 0A ("\x89FEREC\r\n"), u16 major, u16 minor,
                          u32 flags (bit 0 = little-endian, always set)
 Metadata record          first record of every segment
-Graph / Plan / Channel / Membership   header records known when the segment was opened
+Graph / Plan / Channel / Membership / Source   header records known when the segment was
+                                              opened
 ClockSync record
-{ Chunk | Graph | Plan | Channel | Membership }*   in write order; header records appear
-                                                   before the first chunk that refers to them
+{ Chunk | Graph | Plan | Channel | Membership | Source }*   in write order; header records
+                                                   appear before the first chunk that refers
+                                                   to them
 --- summary (closed segments only) ---
-Graph* Plan* Channel* Membership*   every header record of the recording so far
+Graph* Plan* Channel* Membership* Source*   every header record of the recording so far
 ClockSync, Statistics, Index
 Footer                   u64 summary offset, magic
 ```
@@ -55,6 +57,7 @@ Every top-level record is
 | 8 | Statistics | u32 n, n x (key string, u64 value): recorder counters at segment close |
 | 9 | Footer | u64 summary offset, magic (8 bytes); always the last 32 bytes of a closed segment |
 | 10 | Membership (1.3) | graph, u64 graph revision, u64 plan run id, u8 phase (0xFF none), u64 Membership Epoch, i64 record time when the recorder first saw the instance |
+| 11 | Source (1.5) | graph, u64 graph revision, u64 source revision, u64 Membership Epoch of the instance that ran it |
 
 Readers skip records with an unknown op.
 
@@ -121,6 +124,18 @@ instance's Graph and Membership records, its packets on channels of their own, a
 Debug-tainted runs are marked by Debug entries (1.1, above), packet interventions by
 Intervention entries (1.2).
 
+Graph revisions in a recording are the engine's `GraphRevision::revision()` numbers, which are
+only meaningful in the process that made it. A Source record (1.5, `Recorder::
+describe_source()`) says where one came from: the revision of the document it was loaded from,
+and the Membership Epoch of the instance that ran it, one per distinct source. The SDK writes
+none by itself; the control plane writes one for each graph revision a deployment runs while
+it records (deploy, cutover, membership change: the repository revision), and adds metadata
+`control.session` (the control plane, one per process run) and `control.repository` (the
+repository the source revisions belong to, kept in its `repository.json`;
+[control-api.md](control-api.md#minimal-repro-bundles)). A Run Plan's graphs, including a Main
+graph expanded from a Prepare device list ([membership.md](membership.md)), have no Source
+record: no deployment ran them.
+
 ## Crash tolerance
 
 The writer appends and flushes chunk by chunk. A segment without a valid footer (a crash, a
@@ -142,6 +157,7 @@ trailing fields, which older readers skip.
 | 1.2 | Intervention entries (type 8) |
 | 1.3 | Membership records (op 10); Membership Epoch after an Artifact entry's freeze point |
 | 1.4 | Timeline entries of event kinds 13 `Cutover` and 14 `DomainUpdated` (revision cutovers and execution domain updates; the layout is unchanged, readers of 1.3 and older decode them as an unknown kind) |
+| 1.5 | Source records (op 11): the source revision and Membership Epoch of a graph revision; readers of 1.4 and older skip them |
 
 ## Repro bundles
 
@@ -152,7 +168,7 @@ A minimal repro bundle (FR-DEBUG-007; [debugging.md](debugging.md#minimal-repro-
 |---|---|
 | `repro.json` | the Node Test Harness script (below) |
 | `graph.json` | a graph document (`flowengine.graph`) named `<graph>-repro` holding the node alone with its options (Graph-layer configuration); each input port is bound to a graph input and each output port to a graph output named after the port. Strings are redacted |
-| `recording/` | a recording subset in this format: one segment with the source's consistency metadata (plus `fe.repro.source` = the source's `fe.recording.id` and `fe.repro.node`), its graph and plan records, the channels into the node, and the kept packet entries in recording order, renumbered from 1 at their recorded level and record times (`recording::write_recording_subset()`) |
+| `recording/` | a recording subset in this format: one segment with the source's consistency metadata (plus `fe.repro.source` = the source's `fe.recording.id` and `fe.repro.node`), its graph, plan, membership and source records, the channels into the node, and the kept packet entries in recording order, renumbered from 1 at their recorded level and record times (`recording::write_recording_subset()`) |
 
 `repro.json`:
 

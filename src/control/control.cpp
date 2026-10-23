@@ -38,6 +38,7 @@
 #include "internal/event_bus.h"
 
 #ifdef FE_CONTROL_RECORDING
+#include "flowengine/recording/reader.h"
 #include "flowengine/recording/recording.h"
 #endif
 
@@ -291,9 +292,23 @@ std::string new_session_id() {
   return std::to_string(wall_ns()) + "-" + std::to_string(planes.fetch_add(1) + 1);
 }
 
-void ControlCore::note_revision(const GraphRevision& graph, std::uint64_t revision) {
-  const std::scoped_lock lock(mutex_);
-  repository_revisions_[graph.revision()] = {graph.name(), revision};
+void ControlCore::note_revision(const GraphInstance& instance, std::uint64_t revision) {
+  const GraphRevision& graph = instance.revision();
+  {
+    const std::scoped_lock lock(mutex_);
+    repository_revisions_[graph.revision()] = {graph.name(), revision};
+  }
+#ifdef FE_CONTROL_RECORDING
+  recording::RecordedGraphSource source;
+  source.graph = graph.name();
+  source.graph_revision = graph.revision();
+  source.source_revision = revision;
+  source.membership_epoch = instance.membership_epoch();
+  const std::scoped_lock lock(recording_mutex_);
+  if (recording_active_ && recorder_ != nullptr) {
+    (void)recorder_->describe_source(source);  // FailedPrecondition once it stopped
+  }
+#endif
 }
 
 Result<std::shared_ptr<Deployment>> ControlCore::find_deployment(std::uint64_t id) const {
@@ -706,7 +721,7 @@ Result<std::uint64_t> ControlPlane::deploy(const Principal& caller, const Deploy
   if (!instance.ok()) {
     return fail(instance.status());
   }
-  core_->note_revision(*graph, deployment->graph_revision);
+  core_->note_revision(**instance, deployment->graph_revision);
   deployment->graph = request.graph;
   deployment->profile = request.profile;
   deployment->run_config = request.run_config;

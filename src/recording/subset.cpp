@@ -79,7 +79,7 @@ detail::StringPairs subset_metadata(const RecordingInfo& info,
   return metadata;
 }
 
-// The source's graph, plan and membership records.
+// The source's graph, plan, membership and graph source records.
 Status write_descriptions(SegmentWriter& writer, const RecordingInfo& info) {
   for (const RecordedGraph& graph : info.graphs) {
     FE_RETURN_IF_ERROR(writer.add_graph(graph));
@@ -89,6 +89,9 @@ Status write_descriptions(SegmentWriter& writer, const RecordingInfo& info) {
   }
   for (const RecordedMembership& membership : info.memberships) {
     FE_RETURN_IF_ERROR(writer.add_membership(membership));
+  }
+  for (const RecordedGraphSource& source : info.sources) {
+    FE_RETURN_IF_ERROR(writer.add_source(source));
   }
   return {};
 }

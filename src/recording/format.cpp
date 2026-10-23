@@ -436,6 +436,20 @@ bool decode_membership(ByteReader& in, RecordedMembership& membership) {
          in.get(membership.membership_epoch) && in.get(membership.time_ns);
 }
 
+std::vector<std::uint8_t> encode_source(const RecordedGraphSource& source) {
+  ByteWriter out;
+  out.put_text(source.graph);
+  out.put(source.graph_revision);
+  out.put(source.source_revision);
+  out.put(source.membership_epoch);
+  return finish(out);
+}
+
+bool decode_source(ByteReader& in, RecordedGraphSource& source) {
+  return in.get_text(source.graph) && in.get(source.graph_revision) &&
+         in.get(source.source_revision) && in.get(source.membership_epoch);
+}
+
 std::vector<std::uint8_t> encode_clock(const ClockSync& clock) {
   ByteWriter out;
   out.put(clock.steady_ns);

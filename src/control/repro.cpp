@@ -772,12 +772,16 @@ Result<std::uint64_t> ControlCore::recorded_revision(const std::string& recordin
                       rec::RecordingReader::open(recording));
   const rec::RecordingInfo& info = reader->info();
   const std::string advice = ": name its \"revision\"";
-  // A recording names the engine's GraphRevision numbers, which only this process's
-  // deployments map to repository revisions.
-  if (info.metadata_value(kSessionMetadataKey) != session_) {
+  // A recording names the engine's GraphRevision numbers. Its Source records (format 1.5) map
+  // them to revisions of the repository it was made against; only this process's
+  // deployments map those of an older recording.
+  const std::string repository = info.metadata_value(kRepositoryMetadataKey);
+  const bool same_repository = !repository.empty() && repository == repository_.id();
+  const bool same_session = info.metadata_value(kSessionMetadataKey) == session_;
+  if (!same_repository && !same_session) {
     return failed_precondition_error(
-        "repro bundle: the recording was not made by this control plane (before a restart, or "
-        "elsewhere), so the repository revision of graph '" +
+        "repro bundle: the recording was not made against this repository (elsewhere, or "
+        "before a restart in format 1.4 or older), so the repository revision of graph '" +
         graph + "' it ran is unknown" + advice);
   }
   std::set<std::uint64_t> revisions;
@@ -787,14 +791,25 @@ Result<std::uint64_t> ControlCore::recorded_revision(const std::string& recordin
       if (recorded.name != graph) {
         continue;
       }
+      std::optional<std::uint64_t> revision;
+      for (const rec::RecordedGraphSource& source : info.sources) {
+        if (same_repository && source.graph == graph &&
+            source.graph_revision == recorded.revision) {
+          revision = source.source_revision;
+        }
+      }
       const auto it = repository_revisions_.find(recorded.revision);
-      if (it == repository_revisions_.end() || it->second.first != graph) {
+      if (!revision.has_value() && same_session && it != repository_revisions_.end() &&
+          it->second.first == graph) {
+        revision = it->second.second;
+      }
+      if (!revision.has_value()) {
         std::string message = "repro bundle: the recording holds a graph '" + graph;
         message += "' no deployment ran (a Run Plan's)";
         message += advice;
         return failed_precondition_error(message);
       }
-      revisions.insert(it->second.second);
+      revisions.insert(*revision);
     }
   }
   if (revisions.empty()) {

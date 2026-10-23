@@ -74,12 +74,13 @@ enum class ItemType : std::uint8_t {
   Plan,
   Channel,
   Membership,
+  Source,
 };
 
 // Header records: written between chunks and repeated in every segment.
 bool is_header(ItemType type) noexcept {
   return type == ItemType::Graph || type == ItemType::Plan || type == ItemType::Channel ||
-         type == ItemType::Membership;
+         type == ItemType::Membership || type == ItemType::Source;
 }
 
 // A queued (or ring) record. Packet records hold what their level needs: a header copy
@@ -110,6 +111,7 @@ struct Item {
   std::shared_ptr<const RecordedPlan> plan;
   std::shared_ptr<const RecordedChannel> channel_info;
   std::shared_ptr<const RecordedMembership> membership;
+  std::shared_ptr<const RecordedGraphSource> source;
 };
 
 struct ChannelState {
@@ -315,6 +317,7 @@ class RecorderCore final : public PacketTap, public LogSink {
   void write(const LogRecord& record) noexcept override;
   Status attach(Engine& engine);
   Status describe(const RunPlan& plan);
+  Status describe_source(const RecordedGraphSource& source);
   Status trigger(std::string reason);
   Status stop();
   RecorderStats stats() const;
@@ -397,6 +400,8 @@ class RecorderCore final : public PacketTap, public LogSink {
   // Graph instances whose Membership Epoch was recorded: graph, revision, Run, phase (0xFF
   // none) and epoch.
   std::set<std::tuple<std::string, std::uint64_t, std::uint64_t, int, std::uint64_t>> memberships_;
+  // Graph sources recorded: graph, revision, source revision and Membership Epoch.
+  std::set<std::tuple<std::string, std::uint64_t, std::uint64_t, std::uint64_t>> sources_;
   std::deque<Item> queue_;
   std::size_t queue_bytes_ = 0;
   std::size_t queue_packets_ = 0;
@@ -1215,6 +1220,23 @@ Status RecorderCore::describe(const RunPlan& plan) {
   return {};
 }
 
+Status RecorderCore::describe_source(const RecordedGraphSource& source) {
+  const std::scoped_lock lock(mutex_);
+  if (state_ != RecorderState::Recording) {
+    return failed_precondition_error("the recording is stopped");
+  }
+  if (sources_
+          .emplace(source.graph, source.graph_revision, source.source_revision,
+                   source.membership_epoch)
+          .second) {
+    Item item;
+    item.type = ItemType::Source;
+    item.source = std::make_shared<const RecordedGraphSource>(source);
+    enqueue_exempt_locked(std::move(item));
+  }
+  return {};
+}
+
 void RecorderCore::stop_locked(const Status& reason, EventKind kind, std::vector<Notice>& notices) {
   if (state_ != RecorderState::Recording) {
     return;
@@ -1296,7 +1318,8 @@ Status RecorderCore::process(const Item& item, WriteFailure& failure) {
     case ItemType::Graph:
     case ItemType::Plan:
     case ItemType::Channel:
-    case ItemType::Membership: {
+    case ItemType::Membership:
+    case ItemType::Source: {
       // Header records go between chunks. They are kept even when the chunk was dropped
       // (Degrade), so later segments and summaries still describe every channel.
       Status flushed = writer_->flush_chunk(failure);
@@ -1310,6 +1333,8 @@ Status RecorderCore::process(const Item& item, WriteFailure& failure) {
         status = writer_->add_plan(*item.plan);
       } else if (item.type == ItemType::Membership) {
         status = writer_->add_membership(*item.membership);
+      } else if (item.type == ItemType::Source) {
+        status = writer_->add_source(*item.source);
       } else {
         status = writer_->add_channel(*item.channel_info);
       }
@@ -1681,6 +1706,10 @@ Status Recorder::attach(Engine& engine) {
 
 Status Recorder::describe(const RunPlan& plan) {
   return core_->describe(plan);
+}
+
+Status Recorder::describe_source(const RecordedGraphSource& source) {
+  return core_->describe_source(source);
 }
 
 Status Recorder::trigger(std::string reason) {

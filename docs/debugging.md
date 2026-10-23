@@ -215,7 +215,10 @@ flowengine repro run repro-4211                                      # exit 0: r
   `run_config`). Every string of `graph.json` and `repro.json` passes the Control API
   redaction (credential-named members replaced, known secrets removed); sensitive parameters
   are SecretRefs and are resolved again when the bundle runs.
-- Through the Control API: `debug.repro` ([control-api.md](control-api.md#minimal-repro-bundles)).
+- Through the Control API: `debug.repro` ([control-api.md](control-api.md#minimal-repro-bundles)),
+  which loads the graph at the repository revision the recording was made with by default:
+  a 1.5 recording names it in its Source records, so this also works after the service
+  restarts over the same data directory.
 
 ## Debug-tainted runs
 

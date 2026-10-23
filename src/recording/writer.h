@@ -72,6 +72,7 @@ class SegmentWriter {
   Status add_plan(const RecordedPlan& plan);
   Status add_channel(const RecordedChannel& channel);
   Status add_membership(const RecordedMembership& membership);
+  Status add_source(const RecordedGraphSource& source);
 
   // The open chunk: the caller encodes entries into chunk() and reports each with
   // note_entry(); `channel` is the packet channel (0 for other entries).
