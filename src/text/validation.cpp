@@ -140,6 +140,20 @@ class Checker {
       return std::nullopt;
     }
     check_queue_budget(graph, *built);
+    for (const GraphTransfer& transfer : built->transfers()) {
+      std::string path = member_path(graph.path, "edges");
+      for (const detail::EdgeSpec& edge : graph.edges) {
+        if (edge.from.node == transfer.from.node && edge.from.port == transfer.from.port &&
+            edge.to.node == transfer.to.node && edge.to.port == transfer.to.port) {
+          path = edge.path;
+        }
+      }
+      add(Severity::Info, "graph.memory-transfer", path,
+          "edge '" + transfer.edge + "': memory domains differ (" +
+              std::string(memory_domain_name(transfer.from_domain)) + " -> " +
+              std::string(memory_domain_name(transfer.to_domain)) + "); transfer node '" +
+              transfer.node + "' is inserted and copies the payloads");
+    }
     return std::move(built).value();
   }
 
