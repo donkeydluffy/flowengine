@@ -305,7 +305,7 @@ void ControlCore::note_revision(const GraphInstance& instance, std::uint64_t rev
   source.source_revision = revision;
   source.membership_epoch = instance.membership_epoch();
   const std::scoped_lock lock(recording_mutex_);
-  if (recording_active_) {
+  if (recording_active_ && recorder_ != nullptr) {
     (void)recorder_->describe_source(source);  // FailedPrecondition once it stopped
   }
 #endif
