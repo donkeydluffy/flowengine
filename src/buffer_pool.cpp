@@ -16,6 +16,7 @@
 
 #include "internal/fixed_text.h"
 #include "internal/pool_core.h"
+#include "platform/numa.h"
 #ifdef FE_WITH_SHM_IPC
 #include "internal/shared_memory.h"
 #include "platform/shm.h"
@@ -213,18 +214,23 @@ BufferBlock* PoolCore::allocate_block(std::uint32_t class_index) noexcept {
   }
   const std::size_t bytes = allocation_size(block_size);
   void* memory = allocator_->allocate(bytes, alignment_);
-  const std::scoped_lock lock(mutex_);
   if (memory == nullptr) {
+    const std::scoped_lock lock(mutex_);
     --classes_[class_index].allocated;
     return nullptr;
   }
-  allocated_bytes_ += bytes;
   auto* block = new (memory) BufferBlock();
   block->size_class = class_index;
   block->capacity = block_size;
   block->data = static_cast<std::byte*>(memory) + header_size_;
   block->pool = this;
   block->id = next_block_id_.fetch_add(1, std::memory_order_relaxed);
+  // First touch of the first payload page (FR-DATA-012): a page never written has no node
+  // yet. Queried once per block, outside the lock; a reused block costs nothing.
+  *static_cast<volatile std::byte*>(block->data) = std::byte{0};
+  block->numa_node = platform::memory_numa_node(block->data);
+  const std::scoped_lock lock(mutex_);
+  allocated_bytes_ += bytes;
   return block;
 }
 
@@ -551,6 +557,7 @@ BufferTrackingReport PoolCore::tracking_report() const {
     entry.capacity = block->capacity;
     entry.use_count = block->refs.load(std::memory_order_relaxed);
     entry.held_ns = now - block->acquired_at_ns;
+    entry.numa_node = block->numa_node;
     report.outstanding.push_back(entry);
   }
   return report;

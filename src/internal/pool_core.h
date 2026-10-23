@@ -34,6 +34,8 @@ struct BufferBlock {
   std::byte* data = nullptr;
   PoolCore* pool = nullptr;
   std::uint64_t id = 0;
+  // NUMA node of the first payload page, read once when the block is allocated (-1 unknown).
+  std::int32_t numa_node = -1;
   BufferBlock* next_free = nullptr;
   // Debug tracking: intrusive list of in-use blocks and acquisition time.
   BufferBlock* live_prev = nullptr;

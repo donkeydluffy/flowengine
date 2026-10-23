@@ -223,6 +223,8 @@ TEST_CASE("A SharedMemory pool keeps payloads in segments that end with the pool
     CHECK(pool.memory_domain() == fe::MemoryDomain::SharedMemory);
     const fe::BufferHandle buffer = fe_test::make_filled(pool, 4096);
     CHECK(buffer.memory_domain() == fe::MemoryDomain::SharedMemory);
+    // A segment's pages are placed by whichever process touches them first: not reported.
+    CHECK(buffer.numa_node() == -1);
     fe::detail::SharedLocation where;
     REQUIRE(fe::detail::locate_shared(fe::BufferView(buffer), where));
     CHECK(where.block == where.offset);
@@ -308,6 +310,7 @@ TEST_CASE("A borrowed buffer is shared: exclusive access is refused, copy-on-wri
     fe::BufferHandle buffer = std::move(borrowed).value();
     CHECK(buffer.memory_domain() == fe::MemoryDomain::SharedMemory);
     CHECK(buffer.buffer_id() == 77);
+    CHECK(buffer.numa_node() == -1);
     CHECK(buffer.data() == peer.data());
     CHECK(buffer.unique());
     // Not counted as a pooled block.
