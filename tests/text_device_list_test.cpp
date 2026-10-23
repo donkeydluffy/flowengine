@@ -45,6 +45,10 @@ fe::ParamSpec param(std::string id, fe::ParamType type) {
 // "d.cam" emits one packet naming its node, device and exposure, "d.merge" forwards packets.
 struct Fixture {
   std::vector<std::pair<std::string, Params>> devices;
+  // Lists of Prepare attempts other than the first (by attempt number), else `devices`.
+  std::map<std::uint32_t, std::vector<std::pair<std::string, Params>>> retry_devices;
+  // Activations of "d.cam" that fail before the others succeed.
+  std::shared_ptr<int> cam_failures = std::make_shared<int>(0);
   std::shared_ptr<int> rollbacks = std::make_shared<int>(0);
   fe::NodeRegistry registry;
   fe_test::ScratchDir dir;
@@ -58,7 +62,8 @@ struct Fixture {
         ++*count;
         return fe::Status();
       }));
-      for (const auto& [key, params] : devices) {
+      const auto retry = retry_devices.find(phase.attempt());
+      for (const auto& [key, params] : retry != retry_devices.end() ? retry->second : devices) {
         FE_RETURN_IF_ERROR(phase.add_device(key, params));
       }
       return fe::Status();
@@ -66,7 +71,11 @@ struct Fixture {
     fe::NodeDescriptor cam = fe_test::describe("d.cam", {}, {"out"});
     cam.params = {param("device", fe::ParamType::String), param("exposure", fe::ParamType::Int)};
     fe_test::NodeHooks cam_hooks;
-    cam_hooks.process = [](fe::ProcessContext& ctx) {
+    cam_hooks.process = [failures = cam_failures](fe::ProcessContext& ctx) {
+      if (*failures > 0) {
+        --*failures;
+        return fe::Status(fe::StatusCode::Unavailable, "camera not ready");
+      }
       fe::Packet packet;
       const fe::ParamSet& values = ctx.config().values;
       (void)packet.metadata().set_string("node", std::string(ctx.instance_id()));
@@ -186,6 +195,69 @@ TEST_CASE("a Prepare device list expands Main's device template") {
   // The published plan is not changed by the Run.
   CHECK(plan->phase(PhaseKind::Main)->graph.find_node("cams__doc0__cap") != nullptr);
   CHECK(plan->phase(PhaseKind::Main)->graph.find_node("cams__d1__cap") == nullptr);
+}
+
+TEST_CASE("a template whose subgraph the loader resolved expands too") {
+  // The Control API resolves published subgraphs: the graph does not define "camera" inline.
+  Fixture f;
+  f.devices = {{"d1", Params{{"device", std::string("/dev/a")}}}};
+  std::string rig = kRigGraph;
+  const std::size_t begin = rig.find(R"("subgraphs": [)");
+  const std::size_t end = rig.find(R"("nodes": [{"id": "merge")");
+  REQUIRE(begin != std::string::npos);
+  REQUIRE(end != std::string::npos);
+  const std::size_t open = rig.find('[', begin) + 1;
+  const std::string subgraph = rig.substr(open, end - open);
+  const std::string definition = subgraph.substr(0, subgraph.rfind(']'));
+  rig.erase(begin, end - begin);
+  fe::text::LoadOptions options = f.load();
+  options.resolve_subgraph = [definition](std::string_view name,
+                                          std::uint64_t version) -> fe::Result<std::string> {
+    if (name == "camera" && version == 1) {
+      return definition;
+    }
+    return fe::not_found_error("no subgraph " + std::string(name));
+  };
+  const fe::Result<fe::RunPlan> plan =
+      fe::text::load_run_plan(plan_document(kTemplated, true, rig), options);
+  REQUIRE_MESSAGE(plan.ok(), plan.status().to_string());
+  const fe::PlanRunResult result = fe_test::run_to_end(*f.engine, *plan);
+  INFO(result.status.to_string());
+  REQUIRE(result.outcome == RunOutcome::Succeeded);
+  CHECK(frames(result) == std::vector<std::string>{"cams__d1__cap /dev/a 10 epoch 1"});
+}
+
+TEST_CASE("retries keep the device list of the Prepare attempt that committed") {
+  Fixture f;
+  SUBCASE("a Main retry runs the expanded graph again") {
+    f.devices = {{"d1", Params{}}};
+    *f.cam_failures = 1;
+    const fe::Result<fe::RunPlan> plan =
+        f.plan(plan_document(R"({"deviceTemplate": "cams", "maxRetries": 1})"));
+    REQUIRE_MESSAGE(plan.ok(), plan.status().to_string());
+    const fe::PlanRunResult result = fe_test::run_to_end(*f.engine, *plan);
+    INFO(result.status.to_string());
+    REQUIRE(result.outcome == RunOutcome::Succeeded);
+    CHECK(result.phase(PhaseKind::Main)->attempts == 2);
+    CHECK(frames(result) == std::vector<std::string>{"cams__d1__cap none 10 epoch 1"});
+  }
+  SUBCASE("a Prepare retry with a valid list after an invalid one") {
+    f.devices = {{"bad key", Params{}}};
+    f.retry_devices[2] = {{"d2", Params{}}};
+    const std::string json = plan_document(kTemplated);
+    const std::string prepare = R"({"kind": "Prepare", "graph": "prep"})";
+    std::string retried = json;
+    retried.replace(retried.find(prepare), prepare.size(),
+                    R"({"kind": "Prepare", "graph": "prep", "options": {"maxRetries": 1}})");
+    const fe::Result<fe::RunPlan> plan = f.plan(retried);
+    REQUIRE_MESSAGE(plan.ok(), plan.status().to_string());
+    const fe::PlanRunResult result = fe_test::run_to_end(*f.engine, *plan);
+    INFO(result.status.to_string());
+    REQUIRE(result.outcome == RunOutcome::Succeeded);
+    CHECK(result.phase(PhaseKind::Prepare)->attempts == 2);
+    CHECK(*f.rollbacks == 1);
+    CHECK(frames(result) == std::vector<std::string>{"cams__d2__cap none 10 epoch 1"});
+  }
 }
 
 TEST_CASE("without a Prepare device list Main runs the template's own items") {
