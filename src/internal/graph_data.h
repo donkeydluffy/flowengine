@@ -22,6 +22,9 @@ struct GraphData {
   std::vector<GraphEdge> edges;
   std::vector<GraphPortBinding> inputs;
   std::vector<GraphPortBinding> outputs;
+  // Transfer nodes inserted on edges between memory domains (their nodes and edges are in
+  // `nodes` and `edges`).
+  std::vector<GraphTransfer> transfers;
   std::vector<std::size_t> topological_order;
   MatcherBudget matcher_budget;
   // The canonical text document a graph with subgraph instances was loaded from (fe_text,

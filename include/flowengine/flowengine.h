@@ -13,6 +13,7 @@
 #include "flowengine/graph.h"              // IWYU pragma: export
 #include "flowengine/hooks.h"              // IWYU pragma: export
 #include "flowengine/log.h"                // IWYU pragma: export
+#include "flowengine/memory_transfer.h"    // IWYU pragma: export
 #include "flowengine/metrics.h"            // IWYU pragma: export
 #include "flowengine/node.h"               // IWYU pragma: export
 #include "flowengine/node_registry.h"      // IWYU pragma: export

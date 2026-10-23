@@ -22,9 +22,9 @@
 namespace fe {
 
 // Where buffer memory lives (FR-DATA-010). Moving data between incompatible domains is an
-// explicit, visible transfer (FR-DATA-011). Pools in this release allocate HostHeap, and
-// SharedMemory in builds with the optional FE_WITH_SHM_IPC extension (shared with process
-// plugin hosts without a copy; docs/shm-ipc-admission.md).
+// explicit, visible transfer (FR-DATA-011, flowengine/memory_transfer.h). Pools in this release
+// allocate HostHeap, and SharedMemory in builds with the optional FE_WITH_SHM_IPC extension (shared
+// with process plugin hosts without a copy; docs/shm-ipc-admission.md).
 enum class MemoryDomain : std::uint8_t {
   HostHeap = 0,
   HostPinned = 1,

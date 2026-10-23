@@ -28,6 +28,7 @@
 #include "internal/graph_io_nodes.h"
 #include "internal/input_group.h"
 #include "internal/input_group_config.h"
+#include "internal/memory_transfer.h"
 #include "internal/phase_services.h"
 
 namespace fe::detail {
@@ -585,6 +586,9 @@ std::vector<NodeMetrics> InstanceCore::node_metrics() const {
     m.in_flight = node->in_flight;
     m.latency = node->latency.summary();
     m.timestamp_ns = now;
+    const TransferCounts transfers = transfer_counts(node->node.get());
+    m.conversions = transfers.conversions;
+    m.conversion_bytes = transfers.bytes;
     metrics.push_back(std::move(m));
   }
   return metrics;
