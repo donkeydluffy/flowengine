@@ -249,6 +249,7 @@
         } catch (_) { ed.report = null; }  // An unreadable report draws no boundaries.
       }
       canvas.setBoundaries(graph ? graph.boundaries : null);
+      canvas.setTransfers(graph ? graph.memoryDomainTransitions : null);
       legend.hidden = !(graph && graph.boundaries.length);
       if (!ed.sel || ed.sel.kind !== 'group') drawInspector();
     }
@@ -430,6 +431,7 @@
             ['当前发布', info && info.current ? `r${info.current}` : '—'], ['输入绑定', String((ed.doc.inputs || []).length)], ['图输出', String((ed.doc.outputs || []).length)]]),
           ed.mode === 'monitor' ? monitorSummary() : h('p', { class: 'muted' }, '选择节点查看参数与 Input Group；选择边查看队列策略。'),
           boundariesBlock(),
+          transfersBlock(),
           h('div', { class: 'sub blk' }, h('div', { class: 'h' }, h('h3', null, '图输出'), h('span', { class: 'grow' })),
             (ed.doc.outputs || []).length ? h('div', { class: 'chips' }, ed.doc.outputs.map(o => h('span', { class: 'chip mono' }, `${o.name} ← ${o.from}`))) : h('p', { class: 'muted' }, '无')))];
     }
@@ -451,6 +453,22 @@
                 h('div', { class: 'd mono' }, b.location),
                 b.hosting !== 'plugin' ? h('div', { class: 'd' }, `带宽：${b.bandwidth}`) : null)),
         h('p', { class: 'muted note' }, '基于已保存的版本；未保存的修改不在报告中。'));
+    }
+    // Memory domain conversions of the compile report (FR-DATA-011): transfer nodes the compiler
+    // inserted on edges between domains (not in the document, read-only) and those it names.
+    function transfersBlock() {
+      const graph = ed.report && ed.report.graphs ? ed.report.graphs[0] : null;
+      const list = graph ? graph.memoryDomainTransitions || [] : [];
+      if (!list.length) return null;
+      return h('div', { class: 'sub blk bnds' }, h('div', { class: 'h' }, h('h3', null, '内存域转换'), h('span', { class: 'grow' })),
+        list.map(t => h('div', { class: 'bnd-row', onclick: () => {
+          if (t.inserted) canvas.cb.select({ kind: 'edge', id: t.edge });
+          else { canvas.center(t.node); canvas.cb.select({ kind: 'node', id: t.node }); }
+        } },
+        h('div', { class: 'top1' }, h('span', { class: 'mono' }, t.node), h('span', { class: 'chip' }, t.inserted ? '自动插入 · 只读' : '图中节点'), h('span', { class: 'grow' }),
+          h('span', { class: 'muted mono' }, `${t.from} → ${t.to}`)),
+        t.inserted ? h('div', { class: 'd mono' }, `边 ${t.edge}`) : null)),
+        h('p', { class: 'muted note' }, '自动插入的 fe.transfer 节点由编译生成，不在文档中；每次转换复制一次 Payload。'));
     }
     function monitorSummary() {
       const m = monitor.data;
