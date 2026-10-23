@@ -150,6 +150,26 @@ TEST_CASE("The converter registry keeps one converter per domain pair") {
             .code() == fe::StatusCode::NotFound);
 }
 
+// HostHeap -> ExternalDevice: no pool allocates the target domain.
+class DeviceUpload final : public fe::MemoryDomainConverter {
+ public:
+  fe::MemoryDomain from() const noexcept override { return fe::MemoryDomain::HostHeap; }
+  fe::MemoryDomain to() const noexcept override { return fe::MemoryDomain::ExternalDevice; }
+  fe::Result<fe::BufferHandle> convert(const fe::BufferHandle& /*source*/,
+                                       const fe::BufferPool& /*target*/) const override {
+    return fe::internal_error("unreachable");
+  }
+};
+
+TEST_CASE("A converter into a domain no pool allocates is refused") {
+  fe::MemoryDomainConverterRegistry registry;
+  const fe::Status status = registry.register_converter(std::make_shared<DeviceUpload>());
+  CHECK(status.code() == fe::StatusCode::InvalidArgument);
+  CHECK(status.message() ==
+        "memory domain converter HostHeap -> ExternalDevice: no buffer pool allocates "
+        "ExternalDevice in this build");
+}
+
 TEST_CASE("The built-in converters are those of the build") {
   const auto pairs = fe::MemoryDomainConverterRegistry::global().pairs();
 #ifdef FE_WITH_SHM_IPC
@@ -234,6 +254,20 @@ TEST_CASE("GraphBuilder inserts a transfer node on an edge between memory domain
   CHECK(rebuilt.edges()[0].id == graph.edges()[0].id);
   CHECK(rebuilt.edges()[0].options.max_packets == 3);
   CHECK(rebuilt.edges()[1].id == graph.edges()[1].id);
+
+  // Edges cannot name an inserted node: it is not part of the graph as connected.
+  fe::GraphBuilder tapped("g", registry);
+  tapped.add_node("a", "t.source")
+      .add_node("b", "t.sink")
+      .add_node("c", "t.sink")
+      .connect({"a", "out"}, {"b", "in"})
+      .connect({"fe-transfer-a-out-b-in", "out"}, {"c", "in"});
+  const fe::Status unknown = tapped.build().status();
+  CHECK(unknown.code() == fe::StatusCode::NotFound);
+  CHECK(unknown.message() ==
+        "graph 'g': edge 'fe-transfer-a-out-b-in.out->c.in': unknown node "
+        "'fe-transfer-a-out-b-in'");
+  CHECK(tapped.check().size() == 1);
 
   // The same edge twice is still a duplicate.
   fe::GraphBuilder twice("g", registry);

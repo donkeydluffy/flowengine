@@ -235,6 +235,12 @@ class Validator {
     if (!in.ok()) {
       return fail(GraphCheck::PortRef, in.status());
     }
+    if (inserted(from.node) || inserted(to.node)) {
+      // Not part of the graph as connected (saving and rebuilding would drop the edge).
+      return fail(GraphCheck::PortRef,
+                  not_found_error(where + "unknown node '" +
+                                  (inserted(from.node) ? from.node : to.node) + "'"));
+    }
     const Status compatible = check_compatible(**out, **in);
     if (!compatible.ok()) {
       return fail(GraphCheck::PortType, prefixed(compatible, where));
@@ -454,6 +460,12 @@ class Validator {
     return true;
   }
 
+  // A transfer node inserted on an earlier edge.
+  bool inserted(std::string_view id) const noexcept {
+    return std::any_of(data_->transfers.begin(), data_->transfers.end(),
+                       [id](const GraphTransfer& transfer) { return transfer.node == id; });
+  }
+
   std::size_t find(std::string_view id) const noexcept {
     for (std::size_t i = 0; i < data_->nodes.size(); ++i) {
       if (data_->nodes[i].id == id) {
@@ -530,6 +542,9 @@ class Validator {
         .set("to", ParamValue{std::string(memory_domain_name(ports.in.memory_domain))});
     if (!add_node(std::move(node), detail::transfer_factory(std::move(converter)), index)) {
       return false;
+    }
+    if (find(node_id) == kMissing) {
+      return skip(ends.to.node);  // rejected (and recorded) while collecting every problem
     }
     const InputPortRef into{node_id, "in"};
     const OutputPortRef out_of{node_id, "out"};

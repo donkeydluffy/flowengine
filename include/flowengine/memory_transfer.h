@@ -53,8 +53,9 @@ class MemoryDomainConverter {
   virtual MemoryDomain to() const noexcept = 0;
 
   // Returns a buffer acquired from `target` (a pool of to()) holding the source.size()
-  // bytes of `source`. The transfer node counts the conversion (CopyReason::Transfer);
-  // the converter must not.
+  // bytes of `source` (the whole buffer, also when a payload views part of it, so the
+  // node's block_size must cover the source buffers). The transfer node counts the conversion
+  // (CopyReason::Transfer); the converter must not.
   virtual Result<BufferHandle> convert(const BufferHandle& source,
                                        const BufferPool& target) const = 0;
 };
@@ -74,8 +75,9 @@ class MemoryDomainConverterRegistry {
   // Process-wide registry, holding the built-in converters of this build.
   static MemoryDomainConverterRegistry& global();
 
-  // InvalidArgument for a null converter or one whose from() equals to(), AlreadyExists
-  // when the pair has a converter.
+  // InvalidArgument for a null converter, one whose from() equals to(), or one whose to()
+  // no BufferPool of this build allocates (HostHeap, and SharedMemory with FE_WITH_SHM_IPC);
+  // AlreadyExists when the pair has a converter.
   Status register_converter(std::shared_ptr<const MemoryDomainConverter> converter);
   // NotFound when the pair has no converter.
   Status unregister_converter(MemoryDomain from, MemoryDomain to);

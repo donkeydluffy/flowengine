@@ -24,6 +24,7 @@
 
 #include "internal/immortal.h"
 #include "internal/memory_transfer.h"
+#include "internal/pool_core.h"
 
 namespace fe {
 namespace {
@@ -221,6 +222,12 @@ Status MemoryDomainConverterRegistry::register_converter(
   if (from == to) {
     return invalid_argument_error("memory domain converter " + pair_text(from, to) +
                                   " does not change the domain");
+  }
+  if (!detail::pool_domain_supported(to)) {
+    // A transfer node acquires the converted buffers from a pool of the target domain.
+    return invalid_argument_error("memory domain converter " + pair_text(from, to) +
+                                  ": no buffer pool allocates " + domain_text(to) +
+                                  " in this build");
   }
   const std::scoped_lock lock(mutex_);
   for (const auto& existing : converters_) {
