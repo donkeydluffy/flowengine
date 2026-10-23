@@ -195,6 +195,7 @@ if(TARGET fe_text)
   fe_add_text_test(text_documents_test)
   fe_add_text_test(text_validation_test)
   fe_add_text_test(text_subgraph_test)
+  fe_add_text_test(text_device_list_test)
 endif()
 
 # fe_control tests (Control API: permissions, audit, diagnostics, repository, run control).
