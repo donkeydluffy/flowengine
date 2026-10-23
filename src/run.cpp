@@ -159,8 +159,7 @@ RunCore::~RunCore() {
   join();
 }
 
-InstanceOptions RunCore::instance_options(PhaseKind kind) const {
-  const GraphRevision& graph = plan_.phase(kind)->graph;
+InstanceOptions RunCore::instance_options(const GraphRevision& graph) const {
   InstanceOptions options;
   options.deployment.name = request_.deployment.name;
   for (const auto& entry : request_.deployment.params) {
@@ -174,6 +173,28 @@ InstanceOptions RunCore::instance_options(PhaseKind kind) const {
     }
   }
   return options;
+}
+
+Result<GraphRevision> RunCore::phase_graph(
+    PhaseKind kind, const std::shared_ptr<const PreparedRunContext>& prepared) {
+  const PhasePlan& phase = *plan_.phase(kind);
+  const std::string& name = phase.options.device_template;
+  if (name.empty() || prepared == nullptr || prepared->devices.empty()) {
+    return phase.graph;
+  }
+  // Prepare's commit check expands it; retries of Main reuse that expansion.
+  if (expanded_.has_value() && expanded_for_ == prepared) {
+    return *expanded_;
+  }
+  Result<GraphRevision> graph =
+      RunPlanAccess::data(plan_).device_template_expander(phase.graph, name, *prepared);
+  if (!graph.ok()) {
+    return Status(graph.status().code(), "Prepare device list for device template '" + name +
+                                             "': " + graph.status().message());
+  }
+  expanded_ = *graph;
+  expanded_for_ = prepared;
+  return graph;
 }
 
 void RunCore::start() {
@@ -701,15 +722,23 @@ RunCore::Entry RunCore::take_entry(PhaseKind kind, std::uint32_t attempt) {
     deployed_.reset();
     entry.services = std::move(deployed.services);
     entry.instance = std::move(deployed.instance);
+    entry.graph = std::move(deployed.graph);
     entry.packets = std::move(deployed.inputs);
     entry.versions = std::move(deployed.versions);
     return entry;
   }
-  Result<Inputs> inputs = resolve_inputs(kind, attempt, nullptr, prepared());
+  std::shared_ptr<const PreparedRunContext> context = prepared();
+  Result<Inputs> inputs = resolve_inputs(kind, attempt, nullptr, context);
   if (!inputs.ok()) {
     entry.error = inputs.status();
     return entry;
   }
+  Result<GraphRevision> graph = phase_graph(kind, context);
+  if (!graph.ok()) {
+    entry.error = graph.status();
+    return entry;
+  }
+  entry.graph = std::move(graph).value();
   entry.services = std::make_shared<PhaseServices>(std::move(inputs->setup));
   entry.packets = std::move(inputs->packets);
   entry.versions = std::move(inputs->versions);
@@ -746,8 +775,14 @@ void RunCore::enter(PhaseKind kind, std::uint32_t attempt, const Entry& entry) {
   event.attempt = attempt;
   event.trigger = attempt == 1 ? "plan" : "retry";
   event.inputs.push_back("plan " + plan_.name() + "@" + std::to_string(plan_.revision()));
-  event.inputs.push_back("graph " + phase.graph.name() + "@" +
-                         std::to_string(phase.graph.revision()));
+  const GraphRevision& graph = entry.graph.has_value() ? *entry.graph : phase.graph;
+  event.inputs.push_back("graph " + graph.name() + "@" + std::to_string(graph.revision()));
+  if (graph.revision() != phase.graph.revision()) {
+    const std::shared_ptr<const PreparedRunContext> context = prepared();
+    event.inputs.push_back("devices " + phase.options.device_template + " (" +
+                           std::to_string(context != nullptr ? context->devices.size() : 0) +
+                           " from Prepare)");
+  }
   event.inputs.insert(event.inputs.end(), entry.versions.begin(), entry.versions.end());
   emit(std::move(event));
 }
@@ -765,9 +800,11 @@ RunCore::Attempt RunCore::run_attempt(PhaseKind kind, std::uint32_t attempt) {
   }
   const std::shared_ptr<PhaseServices>& services = entry.services;
   std::shared_ptr<InstanceCore>& instance = entry.instance;
+  // Set whenever entry.error is OK.
+  const GraphRevision& revision = entry.graph.has_value() ? *entry.graph : phase.graph;
   if (instance == nullptr) {
     Result<std::shared_ptr<InstanceCore>> created =
-        engine_->instantiate(phase.graph, services, instance_options(kind));
+        engine_->instantiate(revision, services, instance_options(revision));
     if (!created.ok()) {
       if (engine_->shutting_down()) {
         services->request_cancel(CancelReason::Shutdown);
@@ -1168,9 +1205,13 @@ Status RunCore::deploy_next(PhaseKind next, const PhaseResult& candidate,
     // own when it is entered; it is not Prepare's failure.
     return {};
   }
+  Result<GraphRevision> graph = phase_graph(next, prepared);
+  if (!graph.ok()) {
+    return {graph.status().code(), what + graph.status().message()};
+  }
   auto services = std::make_shared<PhaseServices>(std::move(inputs->setup));
   Result<std::shared_ptr<InstanceCore>> created =
-      engine_->instantiate(plan_.phase(next)->graph, services, instance_options(next));
+      engine_->instantiate(*graph, services, instance_options(*graph));
   if (!created.ok()) {
     services->close();
     rollback(next, 1, *services);
@@ -1180,6 +1221,7 @@ Status RunCore::deploy_next(PhaseKind next, const PhaseResult& candidate,
   deployed.kind = next;
   deployed.services = std::move(services);
   deployed.instance = std::move(created).value();
+  deployed.graph = std::move(graph).value();
   deployed.inputs = std::move(inputs->packets);
   deployed.versions = std::move(inputs->versions);
   deployed_ = std::move(deployed);

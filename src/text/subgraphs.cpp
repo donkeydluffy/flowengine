@@ -17,6 +17,8 @@
 #include "flowengine/graph.h"
 #include "flowengine/node.h"
 #include "flowengine/node_registry.h"
+#include "flowengine/phase_context.h"
+#include "flowengine/run_plan.h"
 #include "flowengine/status.h"
 #include "flowengine/text/documents.h"
 #include "flowengine/text/json.h"
@@ -664,7 +666,14 @@ Result<GraphRevision> build_source_graph(GraphSpec& source, const NodeRegistry& 
   if (!errors.ok()) {
     return errors.status();
   }
-  return fe::detail::GraphAccess::with_document(graph, write_json(document, {0}));
+  std::vector<std::string> templates;
+  for (const InstanceSpec& instance : source.instances) {
+    if (instance.templated) {
+      templates.push_back(instance.id);
+    }
+  }
+  return fe::detail::GraphAccess::with_document(graph, write_json(document, {0}),
+                                                std::move(templates));
 }
 
 }  // namespace detail
@@ -721,6 +730,68 @@ Result<GraphExpansion> expand_graph(std::string_view json, const LoadOptions& op
     out.instances.push_back(std::move(instance.info));
   }
   return out;
+}
+
+namespace {
+
+// The template's items for the devices of `prepared`, in order: {"key", "params"}.
+JsonValue device_items(const PreparedRunContext& prepared) {
+  JsonValue::Array items;
+  for (const std::string& device : prepared.devices) {
+    JsonValue item = JsonValue::object();
+    item.set("key", JsonValue::string(device));
+    const auto params = prepared.device_params.find(device);
+    if (params != prepared.device_params.end() && !params->second.empty()) {
+      JsonValue values = JsonValue::object();
+      for (const auto& [name, value] : params->second) {
+        values.set(name, param_value_to_json(value));
+      }
+      item.set("params", std::move(values));
+    }
+    items.push_back(std::move(item));
+  }
+  return JsonValue::array(std::move(items));
+}
+
+}  // namespace
+
+DeviceTemplateExpander device_template_expander(const LoadOptions& options) {
+  // The document of a loaded graph inlines every subgraph it uses: only the registry and the
+  // JSON limits are needed (and nothing that refers to the caller is kept).
+  LoadOptions load;
+  load.registry = options.registry;
+  load.json = options.json;
+  return [load](const GraphRevision& graph, const std::string& instance,
+                const PreparedRunContext& prepared) -> Result<GraphRevision> {
+    const std::string& source = fe::detail::GraphAccess::data(graph).document;
+    if (source.empty()) {
+      return failed_precondition_error("graph '" + graph.name() +
+                                       "' was not loaded from a document with device templates");
+    }
+    FE_ASSIGN_OR_RETURN(JsonValue document, parse_json(source, load.json));
+    const JsonValue* instances = document.find("instances");
+    JsonValue::Array edited;
+    bool found = false;
+    if (instances != nullptr && instances->is_array()) {
+      for (const JsonValue& entry : instances->items()) {
+        const JsonValue* id = entry.find("id");
+        JsonValue copy = entry;
+        if (id != nullptr && id->is_string() && id->as_string() == instance &&
+            entry.find("items") != nullptr) {
+          // Only the items change: Prepare cannot add nodes, edges or node types.
+          copy.set("items", device_items(prepared));
+          found = true;
+        }
+        edited.push_back(std::move(copy));
+      }
+    }
+    if (!found) {
+      return not_found_error("graph '" + graph.name() + "' has no device template '" + instance +
+                             "'");
+    }
+    document.set("instances", JsonValue::array(std::move(edited)));
+    return load_graph(document, load);
+  };
 }
 
 }  // namespace fe::text

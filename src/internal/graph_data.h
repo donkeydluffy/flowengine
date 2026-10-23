@@ -29,6 +29,8 @@ struct GraphData {
   // otherwise. GraphBuilder(revision) does not copy it: a graph derived from a revision is
   // flat.
   std::string document;
+  // The device templates (instance IDs of instances with "items") of `document`.
+  std::vector<std::string> device_templates;
 };
 
 struct GraphAccess {
@@ -36,10 +38,13 @@ struct GraphAccess {
     return GraphRevision(std::move(data));
   }
   static const GraphData& data(const GraphRevision& revision) noexcept { return *revision.data_; }
-  // The same revision (same revision number) with GraphData::document set.
-  static GraphRevision with_document(const GraphRevision& revision, std::string document) {
+  // The same revision (same revision number) with GraphData::document and device_templates
+  // set.
+  static GraphRevision with_document(const GraphRevision& revision, std::string document,
+                                     std::vector<std::string> device_templates) {
     auto data = std::make_shared<GraphData>(*revision.data_);
     data->document = std::move(document);
+    data->device_templates = std::move(device_templates);
     return GraphRevision(std::move(data));
   }
 };

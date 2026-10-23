@@ -49,6 +49,21 @@
 // deleted and registered rollback actions run (reverse order). Prepare is an ordinary
 // graph: its nodes get the normal lifecycle and no nested Prepare is started.
 //
+// Device lists (FR-PREP-005): a Main phase whose graph has a device template (a subgraph
+// instance with "items", flowengine/text/documents.h) may name it in
+// PhaseOptions::device_template. When Prepare committed a non-empty device inventory
+// (PhaseContext::add_device), Main runs the published graph with that template expanded once
+// per listed device instead of its own items: each device is an item key, with the
+// parameters given with it; nothing else of the graph changes, so Prepare never adds node
+// types, edges or other executable content. The list is expanded and validated as loading the
+// graph would (item keys, duplicates, undeclared or mistyped parameters, edges naming an item
+// that is no longer listed) during Prepare's commit check: an invalid list fails the Prepare
+// attempt, which is rolled back. Without devices (or without Prepare) Main runs its graph's own
+// items. The expanded graph is a fresh instance (Membership Epoch 1, as every phase instance);
+// deployment and run config entries apply to the nodes it has (a node of a device the list
+// leaves out is not configured; one of a device only Prepare lists cannot be named, as start_run
+// checks entries against the published graphs).
+//
 // Finalize freeze (FR-FINAL-001/002/003, PhaseOptions::freeze on Main): once Main's graph
 // run drained (sources ended or stop_phase(), every node flushed) and before its nodes
 // are stopped, the engine establishes the Finalize Barrier and freezes the participants
@@ -190,6 +205,9 @@ struct PhaseOptions {
   // Main phase only: freeze the stateful nodes for Finalize once the graph run drained
   // (see "Finalize freeze" above). A graph run that did not complete is not frozen.
   bool freeze = false;
+  // Main phase only: the device template (instance ID) of the graph that Prepare's device
+  // list expands (see "Device lists" above); empty = the graph runs as published.
+  std::string device_template;
 };
 
 enum class BindingKind : std::uint8_t {
@@ -240,6 +258,14 @@ struct PhasePlan {
   bool repeatable = true;
 };
 
+// Expands device template `instance` of `graph` with the devices of `prepared`
+// (PreparedRunContext::devices as item keys, PreparedRunContext::device_params as their
+// parameters) in place of the template's items, validated as loading the graph would.
+// text::device_template_expander() implements it for graphs loaded from documents. Called on
+// a Run's driver thread; must be thread-safe.
+using DeviceTemplateExpander = std::function<Result<GraphRevision>(
+    const GraphRevision& graph, const std::string& instance, const PreparedRunContext& prepared)>;
+
 namespace detail {
 struct RunPlanData;
 struct RunPlanAccess;
@@ -266,14 +292,16 @@ class RunPlan {
 
 // Builds a RunPlan. build() validates the plan as a whole and reports the first problem:
 //   InvalidArgument  empty name, no phase other than Cleanup, bad options or declarations
-//                    (e.g. freeze on a phase other than Main),
+//                    (e.g. freeze or device_template on a phase other than Main),
+//                    a device_template without an expander,
 //                    a condition or binding whose producer does not run before the
 //                    consumer, a contract that differs from the producer's declaration, a
 //                    required binding to an optional declaration, a required binding into
 //                    Cleanup, incompatible packet ports, or a packet binding from a
 //                    ContinuousStream phase (use an artifact for stream results)
 //   NotFound         a condition or binding names a phase the plan omits, an undeclared
-//                    value / artifact, or an unknown graph output / input
+//                    value / artifact, an unknown graph output / input, or a
+//                    device_template Main's graph does not have
 //   AlreadyExists    a phase set twice, a duplicate declaration, or two bindings with the
 //                    same consumer target
 class RunPlanBuilder {
@@ -282,6 +310,9 @@ class RunPlanBuilder {
 
   RunPlanBuilder& set_phase(PhaseKind kind, GraphRevision graph, PhaseOptions options = {});
   RunPlanBuilder& add_binding(PhaseBinding binding);
+  // Required when Main names a device template (PhaseOptions::device_template);
+  // text::load_run_plan() sets it.
+  RunPlanBuilder& set_device_template_expander(DeviceTemplateExpander expander);
 
   Result<RunPlan> build() const;
 
@@ -291,6 +322,7 @@ class RunPlanBuilder {
   // A phase set more than once (reported by build()).
   std::optional<PhaseKind> duplicate_;
   std::vector<PhaseBinding> bindings_;
+  DeviceTemplateExpander device_template_expander_;
 };
 
 // ---- Audit (FR-RUN-005) ----

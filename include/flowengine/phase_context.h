@@ -14,6 +14,7 @@
 
 #include "flowengine/artifact.h"
 #include "flowengine/buffer_view.h"
+#include "flowengine/config.h"
 #include "flowengine/packet.h"
 #include "flowengine/status.h"
 
@@ -38,8 +39,12 @@ using ContextValues = std::map<std::string, MetadataValue, std::less<>>;
 struct PreparedRunContext {
   std::uint64_t run_id = 0;
   std::uint64_t plan_revision = 0;
-  // Device inventory, in the order added.
+  // Device inventory, in the order added. With PhaseOptions::device_template on Main, it is
+  // the device list the template is expanded with (FR-PREP-005).
   std::vector<std::string> devices;
+  // Item parameters given with PhaseContext::add_device(), by device (devices added without
+  // parameters are absent).
+  std::map<std::string, std::map<std::string, ParamValue>, std::less<>> device_params;
   ContextValues resource_bindings;
   ContextValues resolved_params;
   ContextValues clock_mapping;
@@ -128,7 +133,11 @@ class PhaseContext {
 
   // ---- PreparedRunContext content (Prepare phase only, else FailedPrecondition) ----
 
-  Status add_device(std::string device);
+  // Adds `device` to the device inventory. When the Main phase names a device template
+  // (PhaseOptions::device_template), the inventory replaces the template's items: `device` is
+  // an item key and `params` its item parameters (subgraph parameters of the template). The
+  // list is checked when Prepare commits (flowengine/run_plan.h, "Device lists").
+  Status add_device(std::string device, std::map<std::string, ParamValue> params = {});
   Status set_prepared(PreparedSection section, std::string_view key, MetadataValue value);
   Status set_output_location(std::string location);
 

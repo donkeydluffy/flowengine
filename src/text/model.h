@@ -247,8 +247,10 @@ Result<std::map<std::string, GraphRevision, std::less<>>> build_plan_graphs(
 // Plan-level problems with the path they concern: a phase naming an unknown graph, phase
 // problems ("$.phases"), else each binding RunPlanBuilder rejects on its own, else a
 // problem of the bindings together ("$.bindings"). Empty when the plan builds.
+// `expander` is the plan's DeviceTemplateExpander.
 std::vector<std::pair<std::string, Status>> plan_issues(
-    const PlanSpec& plan, const std::map<std::string, GraphRevision, std::less<>>& graphs);
+    const PlanSpec& plan, const std::map<std::string, GraphRevision, std::less<>>& graphs,
+    const DeviceTemplateExpander& expander);
 // Builds every graph and the plan; errors carry the path of the element concerned.
 Result<RunPlan> build_plan(PlanSpec& plan, const NodeRegistry& registry,
                            const SubgraphResolver& resolve, const JsonParseOptions& json);

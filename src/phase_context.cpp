@@ -225,9 +225,12 @@ Status PhaseServices::register_rollback(std::string description, RollbackAction 
   return {};
 }
 
-Status PhaseServices::add_device(std::string device) {
+Status PhaseServices::add_device(std::string device, std::map<std::string, ParamValue> params) {
   const std::scoped_lock lock(mutex_);
   FE_RETURN_IF_ERROR(prepare_only_locked());
+  if (!params.empty()) {
+    device_params_[device] = std::move(params);
+  }
   devices_.push_back(std::move(device));
   return {};
 }
@@ -402,6 +405,7 @@ std::shared_ptr<const PreparedRunContext> PhaseServices::build_prepared(
   prepared->artifacts = staged.artifacts;
   const std::scoped_lock lock(mutex_);
   prepared->devices = devices_;
+  prepared->device_params = device_params_;
   const auto section = [this](PreparedSection kind) {
     const auto it = sections_.find(kind);
     return it != sections_.end() ? it->second : ContextValues{};
@@ -536,8 +540,9 @@ Status PhaseContext::register_rollback(std::string description, RollbackAction a
              : no_phase();
 }
 
-Status PhaseContext::add_device(std::string device) {
-  return services_ != nullptr ? services_->add_device(std::move(device)) : no_phase();
+Status PhaseContext::add_device(std::string device, std::map<std::string, ParamValue> params) {
+  return services_ != nullptr ? services_->add_device(std::move(device), std::move(params))
+                              : no_phase();
 }
 
 Status PhaseContext::set_prepared(PreparedSection section, std::string_view key,
