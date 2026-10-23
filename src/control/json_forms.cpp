@@ -270,6 +270,8 @@ JsonValue node_metrics_json(const NodeMetrics& node) {
   out.set("inFlight", u64(node.in_flight));
   out.set("latency", latency_json(node.latency));
   out.set("timestampNs", i64(node.timestamp_ns));
+  out.set("conversions", u64(node.conversions));
+  out.set("conversionBytes", u64(node.conversion_bytes));
   return out;
 }
 

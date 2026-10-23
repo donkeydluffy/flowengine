@@ -126,8 +126,9 @@ struct PortDescriptor {
   // the IDs must match, and so must the versions when both are non-zero.
   std::uint32_t schema_id = 0;
   std::uint32_t schema_version = 0;
-  // Both ends of an edge must use the same memory domain (FR-DATA-011: conversions are
-  // explicit Transfer nodes).
+  // Both ends of an edge must use the same memory domain (FR-DATA-011): conversions are
+  // fe.transfer nodes, inserted by GraphBuilder when a converter is registered for the pair
+  // (flowengine/memory_transfer.h).
   MemoryDomain memory_domain = MemoryDomain::HostHeap;
   TrafficClass traffic_class = TrafficClass::Data;
   // Inputs only: a required input must be connected. In the implicit Input Group of a node

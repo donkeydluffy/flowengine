@@ -78,6 +78,10 @@ fe_add_test(packet_tap_test)
 fe_add_internal_test(debug_test)
 fe_add_test(debug_intervention_test)
 fe_add_test(node_test_harness_test)
+fe_add_test(memory_transfer_test)
+if(FE_WITH_SHM_IPC)
+  target_compile_definitions(memory_transfer_test PRIVATE FE_WITH_SHM_IPC=1)
+endif()
 
 if(TARGET fe_reference_nodes)
   fe_add_test(reference_nodes_test fe_reference_nodes)
@@ -196,6 +200,7 @@ if(TARGET fe_text)
   fe_add_text_test(text_validation_test)
   fe_add_text_test(text_subgraph_test)
   fe_add_text_test(text_device_list_test)
+  fe_add_text_test(text_transfer_test)
 endif()
 
 # fe_control tests (Control API: permissions, audit, diagnostics, repository, run control).

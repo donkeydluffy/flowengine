@@ -99,6 +99,7 @@ add_library(fe_core
   src/instance_run.cpp
   src/instance_state.cpp
   src/log.cpp
+  src/memory_transfer.cpp
   src/metrics.cpp
   src/node.cpp
   src/node_registry.cpp

@@ -14,6 +14,7 @@
 #include "flowengine/config.h"
 #include "flowengine/engine.h"
 #include "flowengine/graph.h"
+#include "flowengine/memory_transfer.h"
 #include "flowengine/node.h"
 #include "flowengine/node_registry.h"
 #include "flowengine/run_plan.h"
@@ -68,6 +69,7 @@ class GraphReporter {
       boundary(node, report);
     }
     copies(report);
+    transfers(report);
     budgets(report);
     for (const GraphNode& node : graph_->nodes()) {
       bottleneck(node, report);
@@ -242,6 +244,31 @@ class GraphReporter {
     }
     for (const GraphPortBinding& output : graph_->outputs()) {
       queue("output:" + output.name, output.options);
+    }
+  }
+
+  // The fe.transfer nodes: inserted on an edge between memory domains, or named by the graph.
+  void transfers(GraphReport& report) const {
+    for (const GraphNode& node : graph_->nodes()) {
+      if (node.type_id != kTransferNodeType) {
+        continue;
+      }
+      ReportTransfer t;
+      t.node = node.id;
+      t.from = node.descriptor.inputs[0].memory_domain;
+      t.to = node.descriptor.outputs[0].memory_domain;
+      for (const GraphTransfer& inserted : graph_->transfers()) {
+        if (inserted.node == node.id) {
+          t.edge = inserted.edge;
+          t.inserted = true;
+        }
+      }
+      report.copies.push_back({"memory-domain", t.inserted ? t.edge : node.id + ".in",
+                               "payloads are converted " + std::string(memory_domain_name(t.from)) +
+                                   " -> " + std::string(memory_domain_name(t.to)) + " by " +
+                                   (t.inserted ? "inserted node '" : "node '") + node.id +
+                                   "' (CopyReason::Transfer)"});
+      report.transfers.push_back(std::move(t));
     }
   }
 
@@ -453,9 +480,18 @@ void format_graph(const GraphReport& g, std::string& out) {
   for (const ReportCopy& c : g.copies) {
     out += "    " + c.kind + " " + printable(c.where) + ": " + printable(c.detail) + "\n";
   }
-  out +=
-      "  memory-domain transitions: none (ports of an edge share one memory domain; "
-      "conversions are explicit nodes)\n";
+  if (g.transfers.empty()) {
+    out +=
+        "  memory-domain transitions: none (ports of an edge share one memory domain; "
+        "conversions are explicit nodes)\n";
+  } else {
+    out += "  memory-domain transitions:\n";
+    for (const ReportTransfer& t : g.transfers) {
+      out += "    " + printable(t.node) + ": " + std::string(memory_domain_name(t.from)) + " -> " +
+             std::string(memory_domain_name(t.to)) +
+             (t.inserted ? ", inserted on edge " + printable(t.edge) : std::string()) + "\n";
+    }
+  }
   out += "  queue budget: " + std::to_string(g.queue_packets) + " packets, " +
          bytes_text(g.queue_bytes) + ", " + std::to_string(g.staged_packets) +
          " staged packets; spill " + std::to_string(g.spill_packets) + " packets, " +
@@ -592,7 +628,17 @@ JsonValue graph_json(const GraphReport& g) {
     copies.push_back(std::move(item));
   }
   out.set("copies", std::move(copies));
-  out.set("memoryDomainTransitions", JsonValue::array());
+  JsonValue transfers = JsonValue::array();
+  for (const ReportTransfer& t : g.transfers) {
+    JsonValue item = JsonValue::object();
+    item.set("node", str(t.node));
+    item.set("edge", str(t.edge));
+    item.set("from", str(memory_domain_name(t.from)));
+    item.set("to", str(memory_domain_name(t.to)));
+    item.set("inserted", JsonValue::boolean(t.inserted));
+    transfers.push_back(std::move(item));
+  }
+  out.set("memoryDomainTransitions", std::move(transfers));
   JsonValue queues = JsonValue::object();
   queues.set("packets", num(g.queue_packets));
   queues.set("bytes", num(g.queue_bytes));

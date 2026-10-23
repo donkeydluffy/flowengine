@@ -20,6 +20,9 @@
 //                        or IgnoreWithWarning; reported, never silently ignored, PRD §21.1),
 //                        platform.qos-unsupported (warning), platform.gpu-queue (info:
 //                        GpuQueueBound runs as InstanceSerial in this release)
+//   memory domains       graph.memory-transfer (info: an edge between memory domains runs
+//                        through an inserted fe.transfer node, FR-DATA-011); an edge between
+//                        domains with no converter is graph.port-type
 //   cycles               graph.cycle
 //   state and artifacts  plan.binding (artifact type / schema version / storage contracts
 //                        between phases); state schema versions and migrators of node types
@@ -151,12 +154,24 @@ struct ReportPlacement {
 struct ReportCopy {
   // "fan-out" (shared, zero copy; a writing consumer copies on write), "spill" (serialized
   // to disk and copied back), "coalesce" (the merge function may copy), "memory-domain"
-  // (a transition between memory domains), "serialization" (packets cross a process or
-  // remote boundary: header and metadata serialized, payloads copied, CopyReason::Ipc).
+  // (payloads converted by an fe.transfer node, CopyReason::Transfer), "serialization" (packets
+  // cross a process or remote boundary: header and metadata serialized, payloads copied,
+  // CopyReason::Ipc).
   std::string kind;
   // Edge ID or "<node>.<port>".
   std::string where;
   std::string detail;
+};
+
+// A memory domain conversion (FR-DATA-011): an fe.transfer node the builder inserted on an
+// edge between ports of different memory domains, or one the graph names.
+struct ReportTransfer {
+  std::string node;
+  // Inserted: the edge as connected ("from.port->to.port"); empty for a node of the graph.
+  std::string edge;
+  MemoryDomain from = MemoryDomain::HostHeap;
+  MemoryDomain to = MemoryDomain::HostHeap;
+  bool inserted = false;
 };
 
 // A node whose code runs behind a boundary (FR-GRAPH-004, FR-GRAPH-012, FR-PLUGIN-003).
@@ -208,6 +223,8 @@ struct GraphReport {
   std::vector<ReportBoundary> boundaries;
   std::vector<ReportPlacement> placements;
   std::vector<ReportCopy> copies;
+  // Memory domain conversions, also listed in `copies` (kind "memory-domain").
+  std::vector<ReportTransfer> transfers;
   // Queue budget: sums over every edge (graph input/output edges included) of
   // max_packets / max_bytes / max_staged_packets and of the SpillToDisk store bounds, and
   // the Input Group buffers (GraphRevision::matcher_demand()) against the graph budget.

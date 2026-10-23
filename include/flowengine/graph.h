@@ -214,6 +214,22 @@ struct GraphPortBinding {
   EdgeOptions options;
 };
 
+// An fe.transfer node GraphBuilder inserted on an edge whose ports are in different memory
+// domains (FR-DATA-011, flowengine/memory_transfer.h). The edge `from` -> `to` runs as two
+// edges: `from` -> node.in, with the edge's options, and node.out -> `to`, Block with one
+// packet (so the first edge's policy decides the queueing). The node ID is
+// "fe-transfer-<from node>-<from port>-<to node>-<to port>", with "-2", "-3"... appended
+// when another node has that ID; it is the same whenever the same graph is built.
+struct GraphTransfer {
+  std::string node;
+  // The edge as connected: "from.port->to.port".
+  std::string edge;
+  OutputPortRef from;
+  InputPortRef to;
+  MemoryDomain from_domain = MemoryDomain::HostHeap;
+  MemoryDomain to_domain = MemoryDomain::HostHeap;
+};
+
 namespace detail {
 struct GraphData;
 struct GraphAccess;
@@ -290,6 +306,10 @@ class GraphRevision {
   const std::vector<GraphEdge>& edges() const noexcept;
   const std::vector<GraphPortBinding>& inputs() const noexcept;
   const std::vector<GraphPortBinding>& outputs() const noexcept;
+  // The transfer nodes GraphBuilder inserted (they are in nodes() and their edges in
+  // edges()). Saving the graph as a document or starting a GraphBuilder from it gives back
+  // the edges as connected, without these nodes.
+  const std::vector<GraphTransfer>& transfers() const noexcept;
   // Node indices (into nodes()) in a topological order.
   const std::vector<std::size_t>& topological_order() const noexcept;
   const MatcherBudget& matcher_budget() const noexcept;
@@ -308,10 +328,12 @@ class GraphRevision {
 
 // Builds a GraphRevision. Calls record the graph; build() validates it as a whole and
 // reports the first problem with a precise Status:
-//   NotFound        unknown node type, node, port or Input Group, or a NodeOptions::config
-//                   entry the type does not declare
+//   NotFound        unknown node type, node, port or Input Group, a NodeOptions::config
+//                   entry the type does not declare, or no converter for the domains of
+//                   an fe.transfer node
 //   AlreadyExists   duplicate node ID, edge, or graph input/output name
-//   InvalidArgument bad identifier, incompatible port types/schemas/memory domains,
+//   InvalidArgument bad identifier, incompatible port types/schemas, memory domains with
+//                   no registered converter (otherwise a transfer node is inserted),
 //                   undeclared fan-in, unconnected required input, invalid edge options,
 //                   dropping policy on a Control/State port, invalid Input Group
 //                   configuration (unsupported matcher, value outside the declared

@@ -1170,6 +1170,20 @@ Result<GraphRevision> build_graph(const GraphBody& graph, const NodeRegistry& re
   return Status(first.status.code(), issue_path(graph, first) + ": " + first.status.message());
 }
 
+namespace {
+
+// The transfer node GraphBuilder inserted with ID `node`, if any.
+const GraphTransfer* inserted_transfer(const GraphRevision& graph, const std::string& node) {
+  for (const GraphTransfer& transfer : graph.transfers()) {
+    if (transfer.node == node) {
+      return &transfer;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
 GraphSpec spec_from_revision(const GraphRevision& graph) {
   GraphSpec spec;
   // A graph with instances: the document it was loaded from.
@@ -1188,10 +1202,17 @@ GraphSpec spec_from_revision(const GraphRevision& graph) {
   spec.path = "$";
   spec.name = graph.name();
   spec.matcher_budget = graph.matcher_budget();
+  // Transfer nodes the builder inserted are left out: the document has the edge as connected.
+  const auto inserted = [&graph](const std::string& node) {
+    return inserted_transfer(graph, node);
+  };
   const std::string nodes_path = "$.nodes";
-  for (std::size_t i = 0; i < graph.nodes().size(); ++i) {
-    const GraphNode& node = graph.nodes()[i];
-    NodeSpec spec_node{node.id, node.type_id, node.options, index_path(nodes_path, i)};
+  for (const GraphNode& node : graph.nodes()) {
+    if (inserted(node.id) != nullptr) {
+      continue;
+    }
+    NodeSpec spec_node{node.id, node.type_id, node.options,
+                       index_path(nodes_path, spec.nodes.size())};
     // Values in the declared type (an integer given for a Double parameter is written as the
     // double it loads as), so saved documents are canonical.
     ParamSet config;
@@ -1220,13 +1241,17 @@ GraphSpec spec_from_revision(const GraphRevision& graph) {
     const NodeDescriptor& d = graph.find_node(node)->descriptor;
     return d.inputs[d.input_index(port)];
   };
-  for (std::size_t i = 0; i < graph.edges().size(); ++i) {
-    const GraphEdge& edge = graph.edges()[i];
-    spec.edges.push_back(
-        EdgeSpec{edge.from, edge.to,
-                 explicit_options(edge.options, output_port(edge.from.node, edge.from.port),
-                                  input_port(edge.to.node, edge.to.port)),
-                 index_path("$.edges", i)});
+  for (const GraphEdge& edge : graph.edges()) {
+    if (inserted(edge.from.node) != nullptr) {
+      continue;  // out of an inserted node: written as the edge into it
+    }
+    const GraphTransfer* transfer = inserted(edge.to.node);
+    const OutputPortRef& from = transfer != nullptr ? transfer->from : edge.from;
+    const InputPortRef& to = transfer != nullptr ? transfer->to : edge.to;
+    spec.edges.push_back(EdgeSpec{from, to,
+                                  explicit_options(edge.options, output_port(from.node, from.port),
+                                                   input_port(to.node, to.port)),
+                                  index_path("$.edges", spec.edges.size())});
   }
   for (std::size_t i = 0; i < graph.inputs().size(); ++i) {
     const GraphPortBinding& b = graph.inputs()[i];

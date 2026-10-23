@@ -17,6 +17,9 @@ enum class CopyReason : std::uint8_t {
   // A payload crossed a process boundary by copy (process plugins, FR-IPC-002): written to
   // or read from the IPC channel of a plugin host process.
   Ipc = 3,
+  // A payload was converted into another memory domain by an fe.transfer node
+  // (FR-DATA-011, flowengine/memory_transfer.h).
+  Transfer = 4,
 };
 
 struct CopyStatsSnapshot {
@@ -26,6 +29,10 @@ struct CopyStatsSnapshot {
   std::uint64_t explicit_copies = 0;
   std::uint64_t spill_copies = 0;
   std::uint64_t ipc_copies = 0;
+  // Memory domain conversions (CopyReason::Transfer) and their bytes, also counted in
+  // `copies` and `bytes_copied`.
+  std::uint64_t transfer_copies = 0;
+  std::uint64_t transfer_bytes = 0;
 };
 
 // Thread-safe counter of payload copies. Every engine code path that copies payload bytes
@@ -51,6 +58,8 @@ class CopyStats {
   std::atomic<std::uint64_t> explicit_copies_{0};
   std::atomic<std::uint64_t> spill_copies_{0};
   std::atomic<std::uint64_t> ipc_copies_{0};
+  std::atomic<std::uint64_t> transfer_copies_{0};
+  std::atomic<std::uint64_t> transfer_bytes_{0};
 };
 
 // Process-wide default counter.

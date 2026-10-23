@@ -309,6 +309,10 @@ struct NodeMetrics {
   LatencySummary latency;
   // Monotonic clock when the snapshot was taken, nanoseconds.
   std::int64_t timestamp_ns = 0;
+  // fe.transfer nodes (flowengine/memory_transfer.h): payload buffers converted into the
+  // target memory domain and their bytes; 0 for other nodes.
+  std::uint64_t conversions = 0;
+  std::uint64_t conversion_bytes = 0;
 };
 
 // Edge queue metrics (FR-QUEUE-006). Counters are cumulative over the instance lifetime.

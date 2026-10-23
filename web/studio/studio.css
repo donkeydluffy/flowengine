@@ -581,6 +581,9 @@ textarea.bad { border-color: var(--crit); }
 .g .port.out { cursor: crosshair; }
 .g .dom-t { fill: var(--ink-2); }
 .g .elab.conv text { font-family: var(--mono); font-size: 9.5px; fill: var(--ink-2); }
+/* An inserted memory domain transfer (FR-DATA-011): compiler-generated, read-only. */
+.g .elab.conv.auto .glyph { stroke: var(--c3); fill: var(--c3); }
+.g .elab.conv.auto text { fill: var(--c3); }
 /* Boundaries (FR-PLUGIN-003): nodes served out of the engine's process, edges into them. */
 .g .node.bnd-remote .nbody { stroke: var(--c1); stroke-dasharray: 10 3 2 3; }
 .g .node.bnd-process .nbody { stroke: var(--c4); stroke-dasharray: 5 4; }

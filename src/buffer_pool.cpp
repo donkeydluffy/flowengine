@@ -108,6 +108,10 @@ Status validate(BufferPoolOptions& options) {
 
 }  // namespace
 
+bool pool_domain_supported(MemoryDomain domain) noexcept {
+  return supported(domain);
+}
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): private, single call site.
 PoolCore::PoolCore(BufferPoolOptions options, std::size_t alignment, std::size_t header_size)
     : name_(std::move(options.name)),

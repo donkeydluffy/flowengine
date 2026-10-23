@@ -148,4 +148,7 @@ class PoolCore {
 #endif
 };
 
+// Whether BufferPool::create() accepts pools of `domain` in this build.
+bool pool_domain_supported(MemoryDomain domain) noexcept;
+
 }  // namespace fe::detail

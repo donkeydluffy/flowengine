@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/config.h"
+#include "flowengine/memory_transfer.h"
 #include "flowengine/node.h"
 #include "flowengine/node_registry.h"
 #include "flowengine/status.h"
@@ -20,6 +22,7 @@
 #include "internal/graph_data.h"
 #include "internal/identifiers.h"
 #include "internal/input_group_config.h"
+#include "internal/memory_transfer.h"
 
 namespace fe {
 namespace {
@@ -88,6 +91,7 @@ std::string type_text(const PortDescriptor& port) {
   return text;
 }
 
+// Data types and schemas (memory domains are checked by the caller).
 Status check_compatible(const PortDescriptor& out, const PortDescriptor& in) {
   const bool any = out.data_type == kAnyDataType || in.data_type == kAnyDataType;
   if (!any && out.data_type != in.data_type) {
@@ -102,16 +106,45 @@ Status check_compatible(const PortDescriptor& out, const PortDescriptor& in) {
                                     " does not match input schema " + type_text(in));
     }
   }
-  if (out.memory_domain != in.memory_domain) {
-    return invalid_argument_error(
-        "memory domains differ (" + std::string(memory_domain_name(out.memory_domain)) + " -> " +
-        std::string(memory_domain_name(in.memory_domain)) + "); insert an explicit transfer node");
-  }
   return {};
+}
+
+// Ports of different memory domains with no converter registered for the pair.
+Status domain_error(const PortDescriptor& out, const PortDescriptor& in) {
+  return invalid_argument_error(
+      "memory domains differ (" + std::string(memory_domain_name(out.memory_domain)) + " -> " +
+      std::string(memory_domain_name(in.memory_domain)) + "); insert an explicit transfer node");
 }
 
 Status prefixed(const Status& status, const std::string& prefix) {
   return {status.code(), prefix + status.message()};
+}
+
+// The descriptor and factory of a registered type.
+Status resolve_registered(const NodeRegistry& registry, const std::string& type_id,
+                          NodeDescriptor& descriptor, NodeFactory& factory) {
+  Result<NodeDescriptor> found = registry.descriptor(type_id);
+  Result<NodeFactory> registered = registry.factory(type_id);
+  if (!found.ok() || !registered.ok()) {
+    return found.ok() ? registered.status() : found.status();
+  }
+  descriptor = std::move(found).value();
+  factory = std::move(registered).value();
+  return {};
+}
+
+// A built-in fe.transfer node: the graph's values of `from` and `to` set its port domains,
+// and the pair needs a converter. `check` is set to the failed check.
+Status resolve_transfer(const ParamSet& graph_values, NodeDescriptor& descriptor,
+                        NodeFactory& factory, GraphCheck& check) {
+  check = GraphCheck::Params;
+  FE_ASSIGN_OR_RETURN(descriptor, detail::transfer_descriptor(graph_values));
+  check = GraphCheck::NodeType;
+  FE_ASSIGN_OR_RETURN(std::shared_ptr<const MemoryDomainConverter> converter,
+                      detail::find_converter(descriptor.inputs[0].memory_domain,
+                                             descriptor.outputs[0].memory_domain));
+  factory = detail::transfer_factory(std::move(converter));
+  return {};
 }
 
 }  // namespace
@@ -202,18 +235,40 @@ class Validator {
     if (!in.ok()) {
       return fail(GraphCheck::PortRef, in.status());
     }
+    if (inserted(from.node) || inserted(to.node)) {
+      // Not part of the graph as connected (saving and rebuilding would drop the edge).
+      return fail(GraphCheck::PortRef,
+                  not_found_error(where + "unknown node '" +
+                                  (inserted(from.node) ? from.node : to.node) + "'"));
+    }
     const Status compatible = check_compatible(**out, **in);
     if (!compatible.ok()) {
       return fail(GraphCheck::PortType, prefixed(compatible, where));
     }
-    for (const GraphEdge& edge : data_->edges) {
-      if (edge.id == id) {
-        return fail(GraphCheck::Duplicate, {StatusCode::AlreadyExists, where + "duplicate edge"});
+    std::shared_ptr<const MemoryDomainConverter> converter;
+    if ((*out)->memory_domain != (*in)->memory_domain) {
+      converter =
+          MemoryDomainConverterRegistry::global().find((*out)->memory_domain, (*in)->memory_domain);
+      if (converter == nullptr) {
+        return fail(GraphCheck::PortType, prefixed(domain_error(**out, **in), where));
       }
+    }
+    const bool duplicate =
+        std::any_of(data_->edges.begin(), data_->edges.end(),
+                    [&id](const GraphEdge& edge) { return edge.id == id; }) ||
+        std::any_of(data_->transfers.begin(), data_->transfers.end(),
+                    [&id](const GraphTransfer& transfer) { return transfer.edge == id; });
+    if (duplicate) {
+      return fail(GraphCheck::Duplicate, {StatusCode::AlreadyExists, where + "duplicate edge"});
     }
     Result<EdgeOptions> resolved = resolve(options, **out, **in, where);
     if (!resolved.ok()) {
       return fail(GraphCheck::EdgeOptions, resolved.status());
+    }
+    if (converter != nullptr) {
+      // Copies: the port pointers refer to nodes the insertion may move.
+      return insert_transfer(std::move(id), {std::move(from), std::move(to)}, {**out, **in},
+                             std::move(converter), std::move(resolved).value(), index);
     }
     count_upstream(to);
     data_->edges.push_back(
@@ -405,6 +460,12 @@ class Validator {
     return true;
   }
 
+  // A transfer node inserted on an earlier edge.
+  bool inserted(std::string_view id) const noexcept {
+    return std::any_of(data_->transfers.begin(), data_->transfers.end(),
+                       [id](const GraphTransfer& transfer) { return transfer.node == id; });
+  }
+
   std::size_t find(std::string_view id) const noexcept {
     for (std::size_t i = 0; i < data_->nodes.size(); ++i) {
       if (data_->nodes[i].id == id) {
@@ -445,6 +506,58 @@ class Validator {
   void count_upstream(const InputPortRef& ref) {
     const std::size_t n = find(ref.node);
     ++upstreams_[n][data_->nodes[n].descriptor.input_index(ref.port)];
+  }
+
+  struct EdgeEnds {
+    OutputPortRef from;
+    InputPortRef to;
+  };
+  struct EdgePorts {
+    PortDescriptor out;
+    PortDescriptor in;
+  };
+
+  // Runs edge `id` through a new transfer node (FR-DATA-011): `options` on the edge into
+  // it, Block with one packet out of it, so the first edge decides the queueing.
+  bool insert_transfer(std::string id, EdgeEnds ends, const EdgePorts& ports,
+                       std::shared_ptr<const MemoryDomainConverter> converter, EdgeOptions options,
+                       std::size_t index) {
+    const std::string base = "fe-transfer-" + ends.from.node + "-" + ends.from.port + "-" +
+                             ends.to.node + "-" + ends.to.port;
+    std::string node_id = base;
+    for (std::size_t n = 2; find(node_id) != kMissing || failed_nodes_.count(node_id) != 0; ++n) {
+      node_id = base + "-" + std::to_string(n);
+    }
+    // The output carries the producer's data, in the consumer's domain and traffic class.
+    PortDescriptor output = ports.out;
+    output.memory_domain = ports.in.memory_domain;
+    output.traffic_class = ports.in.traffic_class;
+    GraphNode node{node_id,
+                   std::string(kTransferNodeType),
+                   detail::transfer_descriptor(ports.out, output),
+                   {},
+                   {}};
+    node.options.config
+        .set("from", ParamValue{std::string(memory_domain_name(ports.out.memory_domain))})
+        .set("to", ParamValue{std::string(memory_domain_name(ports.in.memory_domain))});
+    if (!add_node(std::move(node), detail::transfer_factory(std::move(converter)), index)) {
+      return false;
+    }
+    if (find(node_id) == kMissing) {
+      return skip(ends.to.node);  // rejected (and recorded) while collecting every problem
+    }
+    const InputPortRef into{node_id, "in"};
+    const OutputPortRef out_of{node_id, "out"};
+    count_upstream(into);
+    data_->edges.push_back(GraphEdge{ends.from.node + "." + ends.from.port + "->" + node_id + ".in",
+                                     ends.from, into, std::move(options)});
+    count_upstream(ends.to);
+    data_->edges.push_back(GraphEdge{node_id + ".out->" + ends.to.node + "." + ends.to.port, out_of,
+                                     ends.to, EdgeOptions::with_policy(QueueFullPolicy::Block, 1)});
+    data_->transfers.push_back(GraphTransfer{std::move(node_id), std::move(id),
+                                             std::move(ends.from), std::move(ends.to),
+                                             ports.out.memory_domain, ports.in.memory_domain});
+    return true;
   }
 
   // `from`/`to` are the producing and consuming ports (the same port for graph bindings).
@@ -641,6 +754,9 @@ const std::vector<GraphPortBinding>& GraphRevision::inputs() const noexcept {
 const std::vector<GraphPortBinding>& GraphRevision::outputs() const noexcept {
   return data_->outputs;
 }
+const std::vector<GraphTransfer>& GraphRevision::transfers() const noexcept {
+  return data_->transfers;
+}
 const std::vector<std::size_t>& GraphRevision::topological_order() const noexcept {
   return data_->topological_order;
 }
@@ -674,13 +790,29 @@ GraphBuilder::GraphBuilder(std::string name, const NodeRegistry& registry)
 GraphBuilder::GraphBuilder(const GraphRevision& base, const NodeRegistry& registry)
     : name_(base.name()), registry_(&registry), matcher_budget_(base.matcher_budget()) {
   const detail::GraphData& data = detail::GraphAccess::data(base);
+  // Inserted transfer nodes are left out and their edges connected as they were: build()
+  // inserts them again.
+  const auto inserted = [&data](const std::string& node) -> const GraphTransfer* {
+    for (const GraphTransfer& transfer : data.transfers) {
+      if (transfer.node == node) {
+        return &transfer;
+      }
+    }
+    return nullptr;
+  };
   for (std::size_t i = 0; i < data.nodes.size(); ++i) {
     const GraphNode& node = data.nodes[i];
-    nodes_.push_back(
-        PendingNode{node.id, node.type_id, node.options, node.descriptor, data.factories[i]});
+    if (inserted(node.id) == nullptr) {
+      nodes_.push_back(
+          PendingNode{node.id, node.type_id, node.options, node.descriptor, data.factories[i]});
+    }
   }
   for (const GraphEdge& edge : data.edges) {
-    edges_.push_back(PendingEdge{edge.from, edge.to, edge.options});
+    if (const GraphTransfer* transfer = inserted(edge.to.node)) {
+      edges_.push_back(PendingEdge{transfer->from, transfer->to, edge.options});
+    } else if (inserted(edge.from.node) == nullptr) {
+      edges_.push_back(PendingEdge{edge.from, edge.to, edge.options});
+    }
   }
   for (const GraphPortBinding& binding : data.inputs) {
     inputs_.push_back(PendingBinding{binding.name, binding.node, binding.port, binding.options});
@@ -725,22 +857,22 @@ bool GraphBuilder::add_nodes(detail::Validator& validator) const {
     const PendingNode& pending = nodes_[i];
     GraphNode node{pending.id, pending.type_id, {}, pending.options, {}};
     NodeFactory factory = pending.factory;
+    Status resolved;
+    GraphCheck check = GraphCheck::NodeType;
     if (pending.descriptor.has_value()) {
       node.descriptor = *pending.descriptor;
+    } else if (pending.type_id == kTransferNodeType) {
+      resolved = resolve_transfer(pending.options.config, node.descriptor, factory, check);
     } else {
-      Result<NodeDescriptor> descriptor = registry_->descriptor(pending.type_id);
-      Result<NodeFactory> registered = registry_->factory(pending.type_id);
-      if (!descriptor.ok() || !registered.ok()) {
-        if (!validator.reject_node(
-                pending.id, i, GraphCheck::NodeType,
-                prefixed(descriptor.ok() ? registered.status() : descriptor.status(),
-                         validator.prefix() + "node '" + pending.id + "': "))) {
-          return false;
-        }
-        continue;
+      resolved = resolve_registered(*registry_, pending.type_id, node.descriptor, factory);
+    }
+    if (!resolved.ok()) {
+      if (!validator.reject_node(
+              pending.id, i, check,
+              prefixed(resolved, validator.prefix() + "node '" + pending.id + "': "))) {
+        return false;
       }
-      node.descriptor = std::move(descriptor).value();
-      factory = std::move(registered).value();
+      continue;
     }
     // Graph-layer parameter values must be declared and pass the schema. The node is still
     // added when checking everything: its edges do not depend on its values.

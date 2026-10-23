@@ -6,7 +6,9 @@
    tag and an outline, and edges that cross into or out of them are drawn as IPC or network
    edges with a serialization glyph. In record mode (FR-WEB-060) every port and edge carries
    a recording-point toggle; in debug mode (FR-WEB-062) every node and edge carries a
-   breakpoint mark, and the nodes and edges a debug stop holds are highlighted. */
+   breakpoint mark, and the nodes and edges a debug stop holds are highlighted. An edge the
+   compiler runs through an inserted memory domain transfer node (FR-DATA-011) is labelled
+   with the conversion; the node itself is not part of the document and cannot be edited. */
 'use strict';
 
 (function (root) {
@@ -83,6 +85,7 @@
       this.metrics = null;
       this.boundaries = new Map();
       this.crossing = new Map();
+      this.transfers = new Map();
       this.search = '';
       // Record mode: the set of recording-point keys ("edge:<key>", "out:<node>.<port>",
       // "in:<node>.<port>"); null outside record mode.
@@ -147,6 +150,13 @@
     setMetrics(m) { this.metrics = m; this.contentVer++; this.render(); }
     // The boundaries of a compile report's graph (null: none known): node id -> boundary,
     // and edge key -> the boundary it crosses (a remote one wins).
+    // The transfer nodes the compile report says were inserted (memoryDomainTransitions):
+    // edge key -> transfer. They are not in the document, so they are drawn as an edge label.
+    setTransfers(list) {
+      this.transfers = new Map((list || []).filter(t => t.inserted).map(t => [t.edge, t]));
+      this.contentVer++;
+      this.render();
+    }
     setBoundaries(list) {
       this.boundaries = new Map((list || []).map(b => [b.node, b]));
       this.crossing = new Map();
@@ -409,6 +419,9 @@
         const fp = ft && ft.outputs.find(p => p.id === e.fromPort), tp = tt && tt.inputs.find(p => p.id === e.toPort);
         if (fp && tp && fp.memoryDomain !== tp.memoryDomain) conv = `${fp.memoryDomain}→${tp.memoryDomain}`;
       }
+      // The compiler runs it through an inserted fe.transfer node (read-only, not in the document).
+      const transfer = e.edge ? this.transfers.get(e.key) : null;
+      if (transfer) conv = `${transfer.from}→${transfer.to} · 自动转换`;
       // Packets crossing a process or network boundary are serialized and copied.
       const cross = e.edge ? this.crossing.get(e.key) : null;
       const kind = cross ? (cross.hosting === 'remote' ? 'net' : 'ipc') : '';
@@ -438,7 +451,9 @@
           const w = text.length * 5.6 + 12;
           g.append(s('g', { class: `elab${bp ? ' bp' : ''}` }, s('rect', { x: -w / 2, y: -8, width: w, height: 16, rx: 3 }), s('text', { x: 0, y: 3.5, 'text-anchor': 'middle' }, text)));
         } else if (conv) {
-          g.append(s('g', { class: 'elab conv' }, s('path', { class: 'glyph', d: 'M0 -6L6 0L0 6L-6 0Z' }), s('text', { x: 10, y: 3.5 }, conv)));
+          g.append(s('g', { class: `elab conv${transfer ? ' auto' : ''}` },
+            transfer ? s('title', null, `编译时插入的转换节点 ${transfer.node}（${transfer.from} → ${transfer.to}，只读）`) : null,
+            s('path', { class: 'glyph', d: 'M0 -6L6 0L0 6L-6 0Z' }), s('text', { x: 10, y: 3.5 }, conv)));
         }
       }
       return g;
