@@ -7,8 +7,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -35,6 +37,7 @@
 #include "control_support.h"
 #include "doctest/doctest.h"
 #include "engine_support.h"
+#include "recording/format.h"
 #include "recording_support.h"
 #include "run_support.h"
 #include "stream_support.h"
@@ -225,6 +228,54 @@ fe::control::ReproRunResult run_bundle(const std::string& directory,
   INFO(result.status().to_string());
   REQUIRE(result.ok());
   return std::move(result).value();
+}
+
+// Copies recording `from` to `to` as a 1.4 writer would have written it: format 1.4, no Source
+// records and no control.repository metadata. The segments lose their summaries, so they are
+// read like segments a crash cut short.
+void write_as_format_1_4(const std::string& from, const std::string& to) {
+  namespace fmt = fe::recording::detail;
+  fs::create_directories(to);
+  for (const fs::directory_entry& segment : fs::directory_iterator(from)) {
+    std::ifstream in(segment.path(), std::ios::binary);
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                          std::istreambuf_iterator<char>());
+    REQUIRE(bytes.size() > fmt::kFileHeaderBytes + fmt::kFooterBytes);
+    std::uint64_t summary = 0;
+    std::memcpy(&summary, bytes.data() + bytes.size() - fmt::kFooterBodyBytes, sizeof summary);
+    std::vector<std::uint8_t> out(bytes.begin(), bytes.begin() + fmt::kFileHeaderBytes);
+    out[10] = 4;  // the minor version
+    std::size_t offset = fmt::kFileHeaderBytes;
+    while (offset < summary) {
+      const auto op = static_cast<fmt::Op>(bytes[offset]);
+      std::uint64_t length = 0;
+      std::memcpy(&length, bytes.data() + offset + 8, sizeof length);
+      const std::uint8_t* start = bytes.data() + offset + fmt::kRecordHeaderBytes;
+      std::vector<std::uint8_t> body(start, start + length);
+      offset += fmt::kRecordHeaderBytes + length;
+      if (op == fmt::Op::Source) {
+        continue;
+      }
+      if (op == fmt::Op::Metadata) {
+        fmt::StringPairs metadata;
+        fmt::ByteReader reader(body);
+        REQUIRE(fmt::decode_metadata(reader, metadata));
+        fmt::StringPairs kept;
+        for (auto& [key, value] : metadata) {
+          if (key == "fe.format") {
+            value = "1.4";
+          }
+          if (key != "control.repository") {
+            kept.emplace_back(key, value);
+          }
+        }
+        body = fmt::encode_metadata(kept);
+      }
+      fmt::append_record(out, op, body);
+    }
+    std::ofstream(fs::path(to) / segment.path().filename(), std::ios::binary)
+        .write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+  }
 }
 
 }  // namespace
@@ -533,6 +584,7 @@ TEST_CASE("debug.repro takes the graph revision the recording was made with by d
   fe_test::ScratchDir dir;
   fe::control::ControlOptions options = fe_test::control_options(registry);
   options.recording_root = dir.path() + "/recordings";
+  options.repository_directory = dir.path() + "/repository";
   auto plane = fe_test::make_control(options);
   using fe::text::DocumentKind;
   const auto publish = [&](fe::control::ControlPlane& target, const std::string& json) {
@@ -567,6 +619,20 @@ TEST_CASE("debug.repro takes the graph revision the recording was made with by d
   }));
   REQUIRE(call(*plane, "recording.stop", "{}").ok());
 
+  // The recording (format 1.5) names the repository revision its graph was loaded from.
+  {
+    const auto reader = fe_test::open_recording(dir.path() + "/recordings/run");
+    const rec::RecordingInfo& info = reader->info();
+    CHECK(!info.metadata_value("control.repository").empty());
+    REQUIRE(info.sources.size() == 1);
+    CHECK(info.sources[0].graph == "chain");
+    CHECK(info.sources[0].source_revision == 1);
+    REQUIRE(info.graphs.size() == 1);
+    CHECK(info.sources[0].graph_revision == info.graphs[0].revision);
+  }
+  // The same recording as a 1.4 writer wrote it: no Source records, no repository.
+  write_as_format_1_4(dir.path() + "/recordings/run", dir.path() + "/recordings/run-1-4");
+
   // Republished after the recording: revision 2 changes the node's threshold.
   std::string changed = kGraph;
   const std::string option = R"("threshold": 3)";
@@ -581,15 +647,39 @@ TEST_CASE("debug.repro takes the graph revision the recording was made with by d
   bundle = call(*plane, "debug.repro", request + R"("named", "revision": 2})");
   REQUIRE(bundle.ok());
   CHECK(threshold("named") == 4);
+  // A 1.4 recording this plane made: the revisions its deployments ran.
+  const std::string old_request = R"({"recording": "run-1-4", "packetId": 103, "directory": )";
+  bundle = call(*plane, "debug.repro", old_request + R"("old"})");
+  INFO(bundle.status().to_string());
+  REQUIRE(bundle.ok());
+  CHECK(threshold("old") == 3);
 
-  // Another control plane (a restart) cannot tell which revision the recording ran: its
-  // graph revision numbers are the recording process's.
+  // A restart over the same data directory: the recording still names the revision it ran.
+  plane.reset();
   auto restarted = fe_test::make_control(options);
-  publish(*restarted, kGraph);
-  const fe::Result<JsonValue> refused = call(*restarted, "debug.repro", request + R"("unknown"})");
+  bundle = call(*restarted, "debug.repro", request + R"("restarted"})");
+  INFO(bundle.status().to_string());
+  REQUIRE(bundle.ok());
+  CHECK(threshold("restarted") == 3);
+  // A 1.4 recording made before the restart cannot tell: its graph revision numbers are the
+  // recording process's.
+  fe::Result<JsonValue> refused = call(*restarted, "debug.repro", old_request + R"("unknown"})");
   INFO(refused.status().to_string());
   CHECK(refused.status().code() == StatusCode::FailedPrecondition);
   CHECK(refused.status().message().find("\"revision\"") != std::string::npos);
-  CHECK(call(*restarted, "debug.repro", request + R"("explicit", "revision": 1})").ok());
+  CHECK(call(*restarted, "debug.repro", old_request + R"("explicit", "revision": 1})").ok());
   CHECK(threshold("explicit") == 3);
+  restarted.reset();
+
+  // Another repository (another data directory) refuses the recording: its revisions are not
+  // the ones the recording names.
+  options.repository_directory = dir.path() + "/elsewhere";
+  auto foreign = fe_test::make_control(options);
+  publish(*foreign, kGraph);
+  refused = call(*foreign, "debug.repro", request + R"("foreign"})");
+  INFO(refused.status().to_string());
+  CHECK(refused.status().code() == StatusCode::FailedPrecondition);
+  CHECK(refused.status().message().find("this repository") != std::string::npos);
+  CHECK(call(*foreign, "debug.repro", request + R"("foreign-explicit", "revision": 1})").ok());
+  CHECK(threshold("foreign-explicit") == 3);
 }

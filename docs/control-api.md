@@ -673,13 +673,21 @@ problem `packet` header, its `port` and `entrySequence`, the packets per input p
 (`inputs`) and the `expected` status. Run it with `flowengine repro run <bundle>`.
 
 A recording names the engine's `GraphRevision` numbers, which are only meaningful in the
-process that made it: the control plane maps them to the repository revisions its
-deployments ran (deployed, cut over or changed in membership), and marks the recordings it
-starts with metadata `control.session`. Without `revision`, a recording another process (or
-an earlier run of the service) made is refused with `409 FailedPrecondition`, as is one whose
-graph no deployment ran (a Run Plan's); one holding several revisions of the graph (a cutover
-during the recording) is `400 InvalidArgument`. Name the `revision` then. The audit detail
-names the graph revision used.
+process that made it. While it records, the control plane writes a Source record
+([recording-format.md](recording-format.md#consistency-metadata-fr-rec-006-nfr-det-001),
+format 1.5) for each revision its deployments run (deployed, cut over or changed in
+membership): the repository revision. It marks the recordings it starts with metadata
+`control.session` (this control plane) and `control.repository` (the repository's ID, kept in
+`repository.json` of the repository directory and made on its first start; an in-memory
+repository gets a new one per start). Without `revision`, debug.repro takes the revision
+from the recording's Source records when `control.repository` names this repository, so it
+still works after the service restarts over the same data directory; for a 1.4 recording
+(no Source records) only the control plane that made it knows the revisions. A recording
+made against another repository, or a 1.4 recording made before a restart, is refused with
+`409 FailedPrecondition`, as is one whose graph no deployment ran (a Run Plan's, including a
+Main graph expanded from a Prepare device list); one holding several revisions of the graph
+(a cutover during the recording) is `400 InvalidArgument`. Name the `revision` then. The
+audit detail names the graph revision used.
 
 ## Audit log
 
