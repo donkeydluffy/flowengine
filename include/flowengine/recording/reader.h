@@ -32,7 +32,7 @@ namespace fe::recording {
 
 // Format version this SDK writes; readers accept any minor version of this major version.
 inline constexpr std::uint16_t kFormatMajor = 1;
-inline constexpr std::uint16_t kFormatMinor = 4;
+inline constexpr std::uint16_t kFormatMinor = 5;
 
 struct RecordedPort {
   std::string id;
@@ -111,6 +111,19 @@ struct RecordedMembership {
   std::int64_t time_ns = 0;
 };
 
+// Where a recorded graph revision came from (format 1.5; FR-REC-006), as the application that
+// loaded it tells the recorder (Recorder::describe_source()): the control plane names the
+// repository revision of the graph document, which outlives the process-local
+// GraphRevision::revision() numbers a recording otherwise holds.
+struct RecordedGraphSource {
+  std::string graph;
+  std::uint64_t graph_revision = 0;
+  // The revision of the document the graph was loaded from.
+  std::uint64_t source_revision = 0;
+  // The Membership Epoch of the instance that ran the revision.
+  std::uint64_t membership_epoch = 0;
+};
+
 // Steady clock and system clock (since the epoch) read together, nanoseconds: maps record
 // times (recorder clock, by default the steady clock) to wall time (FR-REC-006).
 struct ClockSync {
@@ -175,6 +188,9 @@ struct RecordingInfo {
   // Membership Epochs of the graph instances recorded (format 1.3; empty in older
   // recordings, whose packet headers still carry the epoch they were stamped with).
   std::vector<RecordedMembership> memberships;
+  // Sources of graph revisions (format 1.5; empty in older recordings and for graphs whose
+  // source no one described).
+  std::vector<RecordedGraphSource> sources;
 
   // The metadata value of `key`, or empty.
   std::string metadata_value(std::string_view key) const;

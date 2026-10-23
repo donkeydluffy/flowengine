@@ -105,6 +105,19 @@ void add_membership(RecordingInfo& info, RecordedMembership membership) {
   }
 }
 
+// Every segment repeats the Source records known when it was opened.
+void add_source(RecordingInfo& info, RecordedGraphSource source) {
+  const bool known = std::any_of(
+      info.sources.begin(), info.sources.end(), [&](const RecordedGraphSource& existing) {
+        return existing.graph == source.graph && existing.graph_revision == source.graph_revision &&
+               existing.source_revision == source.source_revision &&
+               existing.membership_epoch == source.membership_epoch;
+      });
+  if (!known) {
+    info.sources.push_back(std::move(source));
+  }
+}
+
 // Counters are cumulative: a later segment's replace an earlier one's.
 void set_statistics(RecordingInfo& info,
                     std::vector<std::pair<std::string, std::uint64_t>> statistics) {
@@ -151,13 +164,13 @@ class SegmentScanner {
  private:
   // What the info held before a summary was read (rolled back if it is damaged).
   struct Mark {
-    std::size_t graphs, plans, channels, clock_syncs, chunks, memberships;
+    std::size_t graphs, plans, channels, clock_syncs, chunks, memberships, sources;
     std::vector<std::pair<std::string, std::uint64_t>> statistics;
   };
   Mark mark() const {
     return {info_->graphs.size(),      info_->plans.size(),  info_->channels.size(),
             info_->clock_syncs.size(), info_->chunks.size(), info_->memberships.size(),
-            info_->statistics};
+            info_->sources.size(),     info_->statistics};
   }
   void rollback(const Mark& mark) {
     info_->graphs.resize(mark.graphs);
@@ -166,6 +179,7 @@ class SegmentScanner {
     info_->clock_syncs.resize(mark.clock_syncs);
     info_->chunks.resize(mark.chunks);
     info_->memberships.resize(mark.memberships);
+    info_->sources.resize(mark.sources);
     info_->statistics = mark.statistics;
   }
 
@@ -294,6 +308,14 @@ class SegmentScanner {
           return false;
         }
         add_membership(*info_, std::move(membership));
+        return true;
+      }
+      case Op::Source: {
+        RecordedGraphSource source;
+        if (!detail::decode_source(body, source)) {
+          return false;
+        }
+        add_source(*info_, std::move(source));
         return true;
       }
       case Op::ClockSync: {
