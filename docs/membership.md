@@ -126,7 +126,9 @@ Prepare)` among its inputs. Deployment and run config entries of the Run Request
 against the published graphs when the Run starts, and apply to the nodes the expanded graph
 has: a node of a device that only Prepare lists cannot be configured by node ID (set it
 through the device's params), and an entry for a document item the list leaves out does not
-apply. Debug breakpoints are checked against the published graphs in the same way.
+apply. Debug breakpoints are checked against the published graphs in the same way. A recording
+that observes the Run describes the expanded graph (its own process-local revision) as it does
+any graph it taps.
 
 ## Not in this release
 
