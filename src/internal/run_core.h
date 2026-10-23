@@ -37,6 +37,7 @@ struct RunPlanData {
   std::uint64_t revision = 0;
   std::array<std::optional<PhasePlan>, kPhaseCount> phases;
   std::vector<PhaseBinding> bindings;
+  DeviceTemplateExpander device_template_expander;
 };
 
 struct RunPlanAccess {
@@ -105,6 +106,7 @@ class RunCore {
     PhaseKind kind = PhaseKind::Main;
     std::shared_ptr<PhaseServices> services;
     std::shared_ptr<InstanceCore> instance;
+    std::optional<GraphRevision> graph;
     std::map<std::string, std::vector<Packet>> inputs;
     std::vector<std::string> versions;
   };
@@ -124,14 +126,20 @@ class RunCore {
   struct Entry {
     std::shared_ptr<PhaseServices> services;
     std::shared_ptr<InstanceCore> instance;
+    // The graph the attempt instantiates (phase_graph()); unset with an error.
+    std::optional<GraphRevision> graph;
     std::map<std::string, std::vector<Packet>> packets;
     std::vector<std::string> versions;
     Status error;
   };
 
   void drive();
-  // The request's deployment / run config entries for the nodes of phase `kind`'s graph.
-  InstanceOptions instance_options(PhaseKind kind) const;
+  // The request's deployment / run config entries for the nodes of `graph`.
+  InstanceOptions instance_options(const GraphRevision& graph) const;
+  // The graph phase `kind` instantiates: Main's graph with its device template expanded with
+  // the devices of `prepared` (PhaseOptions::device_template, FR-PREP-005), else the plan's.
+  Result<GraphRevision> phase_graph(PhaseKind kind,
+                                    const std::shared_ptr<const PreparedRunContext>& prepared);
   Entry take_entry(PhaseKind kind, std::uint32_t attempt);
   // Enters Preparing (current attempt, audit record).
   void enter(PhaseKind kind, std::uint32_t attempt, const Entry& entry);
@@ -226,6 +234,9 @@ class RunCore {
 
   // Driver-only state.
   std::optional<Deployed> deployed_;
+  // Main's graph expanded with the device list of `expanded_for_` (phase_graph()).
+  std::optional<GraphRevision> expanded_;
+  std::shared_ptr<const PreparedRunContext> expanded_for_;
   std::vector<std::uint64_t> retained_;
   std::thread driver_;
 };

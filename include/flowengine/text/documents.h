@@ -50,6 +50,9 @@
 //   Phases name their graph; GraphRevision::revision() numbers are process-local and never
 //   written. {"file": ...} entries are read through LoadOptions::read_file. Savers write
 //   every graph inline (once per distinct graph; two different graphs with one name fail).
+//   "options": {"deviceTemplate": "<instance>"} on Main names the device template Prepare's
+//   device list expands (PhaseOptions::device_template; added without a schemaVersion change:
+//   an older release refuses it as an unknown field).
 //
 // Deployment document: { ..., "kind": "flowengine.deployment", "name": "lab",
 //   "params": {"<node>": {"<param>": <value>}},
@@ -264,6 +267,14 @@ struct GraphExpansion {
   JsonValue document;
   std::vector<InstanceExpansion> instances;
 };
+
+// The DeviceTemplateExpander of graphs loaded from documents (FR-PREP-005,
+// flowengine/run_plan.h "Device lists"): the graph's document with the template's "items"
+// replaced by the devices of the PreparedRunContext ({"key": <device>, "params": <its
+// parameters>}), loaded as load_graph() would, so every check of a published graph applies to
+// the list. load_run_plan() sets it on the plans it builds. It keeps options.registry
+// (nullptr = NodeRegistry::global(), which must outlive the plan's Runs) and options.json.
+DeviceTemplateExpander device_template_expander(const LoadOptions& options = {});
 
 // Expands the instances of a graph document into the flat graph (see "Subgraphs and device
 // templates" above), without building it; load_graph() errors otherwise.

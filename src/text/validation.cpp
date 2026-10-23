@@ -325,7 +325,11 @@ class Checker {
 
   void check_plan(const PlanSpec& plan,
                   const std::map<std::string, GraphRevision, std::less<>>& graphs) {
-    for (const auto& [path, status] : detail::plan_issues(plan, graphs)) {
+    LoadOptions load;
+    load.registry = registry_;
+    load.json = options_->json;
+    for (const auto& [path, status] :
+         detail::plan_issues(plan, graphs, device_template_expander(load))) {
       std::string code = "plan.binding";
       if (ends_with(path, ".graph")) {
         code = "plan.graph-ref";

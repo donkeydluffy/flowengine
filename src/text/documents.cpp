@@ -312,6 +312,7 @@ JsonValue encode_phase_options(const PhaseOptions& o, bool all) {
   out.put_if("cleanupTrigger", name_of(kCleanupTriggers, o.cleanup_trigger),
              o.cleanup_trigger != base.cleanup_trigger);
   out.put_if("freeze", JsonValue::boolean(o.freeze), o.freeze != base.freeze);
+  out.put_if("deviceTemplate", JsonValue::string(o.device_template), !o.device_template.empty());
   return out.take();
 }
 
@@ -368,6 +369,7 @@ PhaseOptions decode_phase_options(Decoder& decoder, const JsonValue* value,
   decode_declarations(in, o);
   o.cleanup_trigger = in.enumeration("cleanupTrigger", o.cleanup_trigger, kCleanupTriggers);
   o.freeze = in.boolean("freeze", o.freeze);
+  o.device_template = in.string("deviceTemplate");
   in.finish();
   return o;
 }
@@ -1282,9 +1284,11 @@ Result<PlanSpec> spec_from_plan(const RunPlan& plan) {
 }
 
 std::vector<std::pair<std::string, Status>> plan_issues(
-    const PlanSpec& plan, const std::map<std::string, GraphRevision, std::less<>>& graphs) {
+    const PlanSpec& plan, const std::map<std::string, GraphRevision, std::less<>>& graphs,
+    const DeviceTemplateExpander& expander) {
   std::vector<std::pair<std::string, Status>> issues;
   RunPlanBuilder phases_only(plan.name);
+  phases_only.set_device_template_expander(expander);
   for (const PhaseSpec& phase : plan.phases) {
     const auto graph = graphs.find(phase.graph);
     if (graph == graphs.end()) {
@@ -1341,7 +1345,12 @@ Result<std::map<std::string, GraphRevision, std::less<>>> build_plan_graphs(
 Result<RunPlan> build_plan(PlanSpec& plan, const NodeRegistry& registry,
                            const SubgraphResolver& resolve, const JsonParseOptions& json) {
   FE_ASSIGN_OR_RETURN(auto graphs, build_plan_graphs(plan, registry, resolve, json));
+  LoadOptions load;
+  load.registry = &registry;
+  load.json = json;
+  const DeviceTemplateExpander expander = device_template_expander(load);
   RunPlanBuilder builder(plan.name);
+  builder.set_device_template_expander(expander);
   for (const PhaseSpec& phase : plan.phases) {
     const auto graph = graphs.find(phase.graph);
     if (graph == graphs.end()) {
@@ -1357,7 +1366,7 @@ Result<RunPlan> build_plan(PlanSpec& plan, const NodeRegistry& registry,
   if (built.ok()) {
     return built;
   }
-  const auto issues = plan_issues(plan, graphs);
+  const auto issues = plan_issues(plan, graphs, expander);
   if (issues.empty()) {
     return built.status();
   }

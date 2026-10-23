@@ -16,6 +16,7 @@
 
 #include "flowengine/artifact.h"
 #include "flowengine/buffer_view.h"
+#include "flowengine/config.h"
 #include "flowengine/packet.h"
 #include "flowengine/phase_context.h"
 #include "flowengine/run_plan.h"
@@ -94,7 +95,7 @@ class PhaseServices {
                                            std::uint64_t config_epoch = 0);
   Status publish_file_artifact(std::string_view name);
   Status register_rollback(std::string description, RollbackAction action);
-  Status add_device(std::string device);
+  Status add_device(std::string device, std::map<std::string, ParamValue> params);
   Status set_prepared(PreparedSection section, std::string_view key, MetadataValue value);
   Status set_output_location(std::string location);
 
@@ -177,6 +178,7 @@ class PhaseServices {
   std::vector<Rollback> rollbacks_;
   // PreparedRunContext content.
   std::vector<std::string> devices_;
+  std::map<std::string, std::map<std::string, ParamValue>, std::less<>> device_params_;
   std::map<PreparedSection, ContextValues> sections_;
   std::string output_location_;
   FreezeRecord freeze_;

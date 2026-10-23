@@ -21,6 +21,7 @@
 #include "flowengine/phase_context.h"
 #include "flowengine/status.h"
 
+#include "internal/graph_data.h"
 #include "internal/identifiers.h"
 #include "internal/run_core.h"
 
@@ -264,6 +265,25 @@ const ArtifactDecl* find_artifact(const PhaseOptions& options, std::string_view 
     }
   }
   return nullptr;
+}
+
+// PhaseOptions::device_template: Main only, naming a device template of its graph.
+Status validate_device_template(const PhasePlan& phase) {
+  const std::string& name = phase.options.device_template;
+  if (name.empty()) {
+    return {};
+  }
+  const std::string where = phase_text(phase.kind);
+  if (phase.kind != PhaseKind::Main) {
+    return invalid_argument_error(where + ": device_template applies to the Main phase only");
+  }
+  const std::vector<std::string>& templates = GraphAccess::data(phase.graph).device_templates;
+  if (std::find(templates.begin(), templates.end(), name) == templates.end()) {
+    return not_found_error(where + ": graph '" + phase.graph.name() + "' has no device template '" +
+                           name +
+                           "' (an instance with \"items\" of a graph loaded from a document)");
+  }
+  return {};
 }
 
 Status validate_options(const PhasePlan& phase) {
@@ -521,6 +541,11 @@ RunPlanBuilder& RunPlanBuilder::add_binding(PhaseBinding binding) {
   return *this;
 }
 
+RunPlanBuilder& RunPlanBuilder::set_device_template_expander(DeviceTemplateExpander expander) {
+  device_template_expander_ = std::move(expander);
+  return *this;
+}
+
 Result<RunPlan> RunPlanBuilder::build() const {
   if (name_.empty()) {
     return invalid_argument_error("run plan name must not be empty");
@@ -550,6 +575,14 @@ Result<RunPlan> RunPlanBuilder::build() const {
     }
     Status status = detail::validate_options(*slot);
     if (status.ok()) {
+      status = detail::validate_device_template(*slot);
+    }
+    if (status.ok() && !slot->options.device_template.empty() && !device_template_expander_) {
+      status = invalid_argument_error(detail::phase_text(slot->kind) +
+                                      ": device_template needs a device template expander "
+                                      "(RunPlanBuilder::set_device_template_expander)");
+    }
+    if (status.ok()) {
       status = detail::validate_conditions(*data, *slot);
     }
     if (!status.ok()) {
@@ -573,6 +606,7 @@ Result<RunPlan> RunPlanBuilder::build() const {
     }
   }
   data->bindings = bindings_;
+  data->device_template_expander = device_template_expander_;
   data->revision = detail::next_plan_revision();
   return detail::RunPlanAccess::make(std::move(data));
 }
