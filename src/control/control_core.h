@@ -51,6 +51,9 @@ std::int64_t wall_ns() noexcept;
 inline constexpr std::string_view kSessionMetadataKey = "control.session";
 // A new value for ControlCore::session_, unique per control plane and process run.
 std::string new_session_id();
+// The recording metadata key that names the repository whose revisions the recording's
+// graph sources name (Repository::id(); format 1.5).
+inline constexpr std::string_view kRepositoryMetadataKey = "control.repository";
 
 // Short document kind names, also the repository's directory names: "graph", "runplan",
 // "deployment", "runconfig". parse_kind() also accepts the documents' "kind" values.
@@ -133,10 +136,15 @@ class TokenStore {
 };
 
 // Drafts and revisions of documents, optionally mirrored in a directory:
-//   <dir>/<kind>/<name>/draft.json, r<N>.json, index.json ({"current", "draftBase", "revisions"}).
+//   <dir>/<kind>/<name>/draft.json, r<N>.json, index.json ({"current", "draftBase", "revisions"}),
+//   <dir>/repository.json ({"id"}).
 class Repository {
  public:
   Status open(const std::string& directory);
+  // Names this repository: kept in repository.json (written when missing), so it survives
+  // restarts; an in-memory repository gets a new one per open(). Recordings carry it
+  // (kRepositoryMetadataKey) to show which repository's revisions their sources name.
+  const std::string& id() const noexcept { return id_; }
   std::vector<DocumentInfo> list() const;
   // The text of `revision` (0 = current, kDraft); `resolved` receives the revision number.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): kind, name, revision.
@@ -187,11 +195,15 @@ class Repository {
                                       const std::string& publisher, bool make_current,
                                       bool rebase_draft);
   Status load_document(text::DocumentKind kind, const std::string& name);
+  // Reads repository.json, writing it first when missing (open(), lock held).
+  Status open_id();
   Status save_index_locked(const Key& key, const Document& document) const;
   std::string document_directory(const Key& key) const;
 
   mutable std::mutex mutex_;
   std::string directory_;
+  // Set by open() only.
+  std::string id_;
   std::map<Key, Document> documents_;
 };
 
@@ -419,15 +431,20 @@ class ControlCore {
   // The repository graph revisions deployments ran (deploy, cutover, membership change), by
   // the engine's GraphRevision::revision() number, which is what a recording names: graph
   // name and repository revision (mutex_). Only the numbers of this process's recordings
-  // map; recordings this plane started carry session_ (kSessionMetadataKey).
-  void note_revision(const GraphRevision& graph, std::uint64_t revision);
+  // map; recordings this plane started carry session_ (kSessionMetadataKey). note_revision()
+  // also tells the active recording (a Source record, format 1.5), which keeps the revision
+  // after a restart: an instance created after the recording started (the only ones it taps)
+  // is noted while it records.
+  void note_revision(const GraphInstance& instance, std::uint64_t revision);
   std::map<std::uint64_t, std::pair<std::string, std::uint64_t>> repository_revisions_;
   const std::string session_ = new_session_id();
 #ifdef FE_CONTROL_RECORDING
   // The repository revision of graph `graph` that recording `recording` was made with
-  // (repro.cpp): FailedPrecondition when this plane did not start the recording or did not
-  // deploy the recorded revision (a Run Plan's graph), InvalidArgument when it holds several
-  // revisions of the graph, NotFound when none.
+  // (repro.cpp), from its Source records when it was made against this repository, else from
+  // repository_revisions_ when this plane started it: FailedPrecondition when neither holds
+  // (another repository, or a 1.4 recording made before a restart) or no deployment ran the
+  // recorded revision (a Run Plan's graph), InvalidArgument when it holds several revisions
+  // of the graph, NotFound when none.
   Result<std::uint64_t> recorded_revision(const std::string& recording,
                                           const std::string& graph) const;
 #endif

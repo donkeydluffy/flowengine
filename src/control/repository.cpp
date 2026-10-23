@@ -105,6 +105,7 @@ Status Repository::open(const std::string& directory) {
   const std::scoped_lock lock(mutex_);
   directory_ = directory;
   if (directory.empty()) {
+    id_ = new_session_id();
     return {};
   }
   for (const text::DocumentKind kind : kKinds) {
@@ -126,6 +127,24 @@ Status Repository::open(const std::string& directory) {
               "cannot list repository directory '" + root.string() + "': " + error.message()};
     }
   }
+  return open_id();
+}
+
+Status Repository::open_id() {
+  const fs::path path = fs::path(directory_) / "repository.json";
+  std::error_code error;
+  if (!fs::exists(path, error) && !error) {
+    text::JsonValue written = text::JsonValue::object();
+    written.set("id", text::JsonValue::string(new_session_id()));
+    FE_RETURN_IF_ERROR(write_text(path, text::write_json(written), directory_));
+  }
+  FE_ASSIGN_OR_RETURN(const std::string content, read_text(path));
+  const Result<text::JsonValue> parsed = text::parse_json(content);
+  const text::JsonValue* id = parsed.ok() ? parsed->find("id") : nullptr;
+  if (id == nullptr || !id->is_string() || id->as_string().empty()) {
+    return {StatusCode::DataLoss, "corrupt " + in_repository(path, directory_)};
+  }
+  id_ = id->as_string();
   return {};
 }
 

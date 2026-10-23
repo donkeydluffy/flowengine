@@ -1299,8 +1299,11 @@ Status ControlPlane::start_recording(const Principal& caller, const RecordingReq
   const std::string directory = root.empty() ? request.directory : root + "/" + request.directory;
   policy->directory = directory;
   JsonValue canonical = policy_json(*policy);
-  // Names this plane as the recording's maker (debug.repro maps its graph revisions).
+  // Names this plane as the recording's maker (debug.repro maps its graph revisions), and the
+  // repository whose revisions its Source records name (format 1.5).
   policy->user_metadata.emplace_back(std::string(detail::kSessionMetadataKey), core_->session_);
+  policy->user_metadata.emplace_back(std::string(detail::kRepositoryMetadataKey),
+                                     core_->repository_.id());
   recording::RecorderOptions recorder_options;
   // LogRing already forwards every record to the configured sink.
   recorder_options.forward_log_sink = &core_->null_sink_;
