@@ -20,7 +20,17 @@
 // header count, body size, read timeout, connections, event streams); every response
 // closes its connection.
 //
-// No third-party code: the HTTP parser is in src/service/http.cpp, sockets in
+// Engine manager (flowengine-service --manage; docs/control-api.md, "Engine manager"). With
+// ServiceOptions::manage the service also answers engines.list and engines.health, and a
+// command whose arguments carry "engine": "<peer id>" is forwarded to that peer service
+// with the manager's token for it, after the caller's own permission for the command was
+// checked here; the peer's status and body come back as they are. A peer that cannot be
+// reached is answered 502 (code Unavailable). Peers are polled (POST /v1/engine.info and
+// /v1/session) each on its own thread, so an offline peer delays no other. The peer tokens
+// appear in no response, log or audit record. Peers are reached over plain HTTP: a
+// non-loopback peer needs PeerEngine::trusted_network.
+//
+// No third-party code: the HTTP parser and client are in src/service/, sockets in
 // src/platform/socket_*.cpp.
 #pragma once
 
@@ -28,11 +38,39 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "flowengine/control/control.h"
 #include "flowengine/status.h"
 
 namespace fe::service {
+
+// A peer service of an engine manager.
+struct PeerEngine {
+  // Names the peer in the "engine" member of command arguments: 1 to 64 letters, digits,
+  // '.', '_' and '-'; unique; not "local" (the manager's own engine).
+  std::string id;
+  // Display name (optional).
+  std::string name;
+  // "http://<host>:<port>" (IPv6 addresses in brackets), optionally ending in "/"; no
+  // credentials, path, query or TLS.
+  std::string url;
+  // The SecretRef name of the token (parse_engine_manifest()); the token itself is `token`.
+  std::string token_secret;
+  // A token of the peer, sent as its bearer token; never shown.
+  std::string token;
+  // The network to a non-loopback peer is trusted (the token travels in plain text).
+  bool trusted_network = false;
+};
+
+// Parses an engine manifest (flowengine-service --manage):
+//   {"engines": [{"id": "b", "name": "Line B", "url": "http://127.0.0.1:8411",
+//                 "token": {"secretRef": "peers/b"}, "trustedNetwork": false}]}
+// "name" and "trustedNetwork" are optional. Tokens are SecretRefs only, never plain text;
+// the entries' `token` stays empty for the caller to resolve. InvalidArgument names the
+// first problem (unknown members included).
+Result<std::vector<PeerEngine>> parse_engine_manifest(std::string_view json);
 
 struct ServiceOptions {
   // Numeric address or "localhost". A non-loopback address needs allow_remote.
@@ -55,6 +93,15 @@ struct ServiceOptions {
   std::size_t event_queue = 1024;
   // Serves Web Studio at /; false answers 404 there.
   bool studio = true;
+  // Engine manager: engines.list, engines.health and the "engine" member of command
+  // arguments naming `peers` (or "local"). Off: none of them exists.
+  bool manage = false;
+  std::vector<PeerEngine> peers;
+  // How often each peer is polled, and the time a poll may take.
+  std::int64_t peer_poll_interval_ns = 5'000'000'000;
+  std::int64_t peer_poll_timeout_ns = 2'000'000'000;
+  // The time a forwarded command may take; above the 30 s waits of long-polling commands.
+  std::int64_t peer_request_timeout_ns = 40'000'000'000;
 };
 
 namespace detail {
