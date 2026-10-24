@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -729,7 +730,8 @@ std::uint64_t CatalogCore::reserve_id() noexcept {
   return next_id_++;
 }
 
-Status CatalogCore::insert(const std::vector<std::shared_ptr<const ArtifactData>>& artifacts) {
+Status CatalogCore::insert(const std::vector<std::shared_ptr<const ArtifactData>>& artifacts,
+                           const std::vector<std::uint64_t>& retained) {
   const std::scoped_lock lock(mutex_);
   const bool files = std::any_of(artifacts.begin(), artifacts.end(), [](const auto& artifact) {
     return artifact->info.storage == StorageDomain::File;
@@ -737,6 +739,12 @@ Status CatalogCore::insert(const std::vector<std::shared_ptr<const ArtifactData>
   std::map<std::uint64_t, Entry> next = entries_;
   for (const auto& artifact : artifacts) {
     next[artifact->info.id].data = artifact;
+  }
+  for (const std::uint64_t id : retained) {
+    const auto it = next.find(id);
+    if (it != next.end()) {
+      ++it->second.retains;
+    }
   }
   if (persistent_option_ && (files || persistent_)) {
     const Status written = write_index_locked(next);

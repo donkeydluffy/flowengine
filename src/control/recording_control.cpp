@@ -1490,12 +1490,14 @@ Result<JsonValue> ControlPlane::compare_revisions(const Principal& caller,
     return fail(options.status());
   }
   // The live engine's services, as ControlCore::init() sets them up: logs into the log
-  // history, resolved secrets into the redaction set; a state store of each replay's own
-  // (never the live engine's checkpoints).
+  // history, resolved secrets into the redaction set; a state store and an artifact
+  // directory of each replay's own (never the live engine's checkpoints or catalog).
   options->engine = core_->options_.engine;
   options->engine.hooks.packet_tap = nullptr;
   options->engine.hooks.log_sink = &core_->logs_;
   options->engine.state_store = nullptr;
+  options->engine.artifact_directory.clear();
+  options->engine.persist_artifact_catalog = false;
   if (options->engine.secret_resolver) {
     options->engine.secret_resolver = [resolver = options->engine.secret_resolver,
                                        secrets = &core_->secrets_](std::string_view name) {

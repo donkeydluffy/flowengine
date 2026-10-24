@@ -387,7 +387,7 @@ Reading needs only `read`, like `events.list`; pages are not audited.
 [replay.md](replay.md#version-comparison-fr-replay-004)): the base first, then each
 candidate, each on an engine of its own created with the service's engine options (domains,
 secret resolver; resolved secrets are redacted and logs go to the log history like the live
-engine's, but each replay has its own in-memory state store), and compares every graph output of each candidate with the base's.
+engine's, but each replay has its own in-memory state store and artifact directory), and compares every graph output of each candidate with the base's.
 
 ```json
 {"recording": "scan-0412",

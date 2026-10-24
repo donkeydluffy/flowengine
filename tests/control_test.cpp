@@ -1432,8 +1432,14 @@ TEST_CASE("replay.compare replays a recording into published revisions; debug on
   fe::control::ControlOptions options = fe_test::control_options(registry);
   options.recording_root = dir.file("recordings");
   options.audit_log = dir.file("audit.jsonl");
+  // The live engine owns a persistent artifact directory; replays must not touch it.
+  options.engine.artifact_directory = dir.file("artifacts");
+  options.engine.persist_artifact_catalog = true;
   auto plane = fe_test::make_control(std::move(options));
   fe_test::publish_control_documents(*plane);
+  const fs::path in_flight = fs::path(dir.file("artifacts")) / ".staging" / "run-1-1-main-a1-x.tmp";
+  fs::create_directories(in_flight.parent_path());
+  std::ofstream(in_flight) << "the live engine's";
   // Revision 2 of "scan" adds a graph output on the source's port.
   REQUIRE(plane
               ->put_draft(kAdmin, DocumentKind::Graph, "scan", R"({
@@ -1468,6 +1474,8 @@ TEST_CASE("replay.compare replays a recording into published revisions; debug on
 
   // Revision 2 against itself passes; revision 1 has no output "frames".
   const JsonValue result = call(*plane, fe_test::as(Role::Debug), "replay.compare", request);
+  CHECK(fs::exists(in_flight));
+  CHECK_FALSE(fs::exists(fs::path(dir.file("artifacts")) / ".catalog"));
   CHECK(result.find("recording")->as_string() == "cmp");
   CHECK(result.find("timeMode")->as_string() == "DeterministicStep");
   CHECK(result.find("pairing")->as_string() == "Order");

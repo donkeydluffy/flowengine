@@ -63,9 +63,11 @@ class CatalogCore {
 
   // Id for an artifact about to be committed (ids of rolled-back artifacts are not reused).
   std::uint64_t reserve_id() noexcept;
-  // Registers committed artifacts (ids from reserve_id()). With file artifacts among them,
-  // the index is written first; its error leaves the catalog unchanged.
-  Status insert(const std::vector<std::shared_ptr<const ArtifactData>>& artifacts);
+  // Registers committed artifacts (ids from reserve_id()), with a Run reference on each of
+  // `retained` (ids among them). With file artifacts among them, the index is written
+  // first; its error leaves the catalog unchanged.
+  Status insert(const std::vector<std::shared_ptr<const ArtifactData>>& artifacts,
+                const std::vector<std::uint64_t>& retained = {});
   // Run references (FR-ART-004). retain() fails with NotFound for an unknown id.
   Status retain(std::uint64_t id);
   void release(std::uint64_t id) noexcept;

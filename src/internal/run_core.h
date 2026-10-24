@@ -181,15 +181,12 @@ class RunCore {
   bool skip_condition_locked(PhaseKind kind, const Overrides* overrides, std::string& why) const;
   const PhaseResult& result_locked(PhaseKind kind, const Overrides* overrides) const;
   std::optional<PhaseKind> next_phase_after_prepare_locked(const PhaseResult& candidate) const;
-  // Registers a phase's staged artifacts in the catalog unless the phase was canceled; on
-  // failure (Cancelled, or the catalog's error) the deployed next phase is discarded and the
-  // error returned (the phase then rolls back).
+  // Registers a phase's staged artifacts in the catalog unless the phase was canceled,
+  // holding the Run's references on those that bindings consume (and on Prepare's) until the
+  // Run ends, then runs a retention sweep. On failure (Cancelled, or the catalog's error)
+  // the deployed next phase is discarded and the error returned (the phase rolls back).
   Status register_artifacts(PhaseKind kind, const PhaseServices& services,
                             const StagedOutputs& staged);
-  // Retains the committed artifacts consumed by bindings (and Prepare's) until the Run ends,
-  // then runs a retention sweep.
-  void retain_artifacts(PhaseKind kind,
-                        const std::map<std::string, Artifact, std::less<>>& artifacts);
   void finish();
   RunOutcome compute_outcome_locked() const;
 

@@ -113,6 +113,7 @@ Result<recording::ShadowOptions> shadow_options(detail::ControlCore& core,
   options.engine.default_domain_workers = request.workers;
   options.engine.state_store = nullptr;
   options.engine.artifact_directory.clear();
+  options.engine.persist_artifact_catalog = false;
   if (options.engine.secret_resolver) {
     options.engine.secret_resolver = [resolver = options.engine.secret_resolver,
                                       secrets = &core.secrets_](std::string_view name) {
