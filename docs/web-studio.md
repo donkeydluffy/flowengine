@@ -114,6 +114,10 @@ dims non-matching nodes and Enter centers the first match.
   management and no per-node log stream; the Studio shows what the API offers. The
   `artifacts.*` commands have no Studio view yet, and the Run Plan editor's binding check
   does not know cross-Run bindings (`crossRun`) and flags them.
+- Served by an engine manager (`--manage`), the Studio still shows the manager's own engine:
+  it sends no `engine` member. The commands for other engines (`engines.list`,
+  `engines.health`, `engine` in the arguments; [control-api.md](control-api.md#engine-manager))
+  are there for a multi-engine view, which the Studio does not have yet.
 
 ## Boundaries in the graph editor (FR-PLUGIN-003)
 

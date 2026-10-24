@@ -333,6 +333,8 @@ TEST_CASE("Every audit event class lands in the audit log") {
                                     parse(target + "}"))
                   .ok());
   p.audit_authentication_failure("127.0.0.1:5000", "bad token");
+  // Proxy (fe_service's engine manager).
+  p.audit_proxy(kAdmin, "deployments.start", "b", fe::Status());
 
   std::set<std::string> classes;
   std::set<std::string> actions;

@@ -298,6 +298,7 @@ Result<JsonValue> engine_info(ControlPlane& plane, const Principal& caller, Args
   out.set("apiVersion", JsonValue::string(std::to_string(kApiVersionMajor) + "." +
                                           std::to_string(kApiVersionMinor) + "." +
                                           std::to_string(kApiVersionPatch)));
+  out.set("engineId", JsonValue::string(info.engine_id));
   out.set("capabilities", detail::capabilities_json(info.capabilities));
   out.set("domains", list_json(info.domains, detail::domain_metrics_json));
   out.set("topology", detail::topology_json(info.topology));

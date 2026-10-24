@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 #include "flowengine/status.h"
@@ -288,6 +290,70 @@ RequestParser::State RequestParser::finish_headers() {
   return state_;
 }
 
+const std::string* HttpResponse::header(std::string_view name) const noexcept {
+  for (const auto& [key, value] : headers) {
+    if (key == name) {
+      return &value;
+    }
+  }
+  return nullptr;
+}
+
+Result<HttpResponse> parse_response(std::string_view raw) {
+  const std::size_t head_end = raw.find("\r\n\r\n");
+  if (head_end == std::string_view::npos) {
+    return invalid_argument_error("incomplete response head");
+  }
+  std::string_view head = raw.substr(0, head_end + 2);
+  const std::size_t line_end = head.find("\r\n");
+  const std::string_view line = head.substr(0, line_end);
+  // "HTTP/1.x NNN reason"
+  constexpr std::size_t kStatusAt = 9;
+  constexpr std::size_t kStatusDigits = 3;
+  if (line.size() < kStatusAt + kStatusDigits || line.substr(0, 7) != "HTTP/1." || line[8] != ' ' ||
+      !std::all_of(line.begin() + kStatusAt, line.begin() + kStatusAt + kStatusDigits,
+                   [](unsigned char c) { return std::isdigit(c) != 0; })) {
+    return invalid_argument_error("malformed status line");
+  }
+  HttpResponse response;
+  response.status = ((line[kStatusAt] - '0') * 100) + ((line[kStatusAt + 1] - '0') * 10) +
+                    (line[kStatusAt + 2] - '0');
+  head.remove_prefix(line_end + 2);
+  while (!head.empty()) {
+    const std::size_t end = head.find("\r\n");
+    const std::string_view header = head.substr(0, end);
+    head.remove_prefix(end + 2);
+    const std::size_t colon = header.find(':');
+    if (colon == std::string_view::npos || colon == 0) {
+      return invalid_argument_error("malformed header line");
+    }
+    const std::string_view value = trim(header.substr(colon + 1));
+    if (!std::all_of(value.begin(), value.end(), is_value_char) ||
+        !std::all_of(header.begin(), header.begin() + colon, is_tchar)) {
+      return invalid_argument_error("control character in a header");
+    }
+    response.headers.emplace_back(lowercase(header.substr(0, colon)), std::string(value));
+  }
+  if (response.header("transfer-encoding") != nullptr) {
+    return invalid_argument_error("chunked responses are not supported");
+  }
+  std::string_view body = raw.substr(head_end + 4);
+  if (const std::string* length = response.header("content-length")) {
+    std::size_t value = 0;
+    const auto [end, code] =
+        std::from_chars(length->data(), length->data() + length->size(), value);
+    if (code != std::errc() || end != length->data() + length->size()) {
+      return invalid_argument_error("malformed Content-Length");
+    }
+    if (body.size() < value) {
+      return invalid_argument_error("response shorter than its Content-Length");
+    }
+    body = body.substr(0, value);
+  }
+  response.body = std::string(body);
+  return response;
+}
+
 std::string_view reason_phrase(int status) noexcept {
   switch (status) {
     case 100:
@@ -318,6 +384,8 @@ std::string_view reason_phrase(int status) noexcept {
       return "Request Header Fields Too Large";
     case 501:
       return "Not Implemented";
+    case 502:
+      return "Bad Gateway";
     case 503:
       return "Service Unavailable";
     case 504:

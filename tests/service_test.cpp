@@ -101,9 +101,12 @@ struct Fixture {
   std::string admin;
   std::string viewer;
 
-  explicit Fixture(fe::service::ServiceOptions options = {}) {
+  explicit Fixture(fe::service::ServiceOptions options = {},
+                   std::vector<std::string> known_secrets = {}) {
     fe_test::register_control_types(registry);
-    plane = fe_test::make_control(fe_test::control_options(registry));
+    fe::control::ControlOptions control = fe_test::control_options(registry);
+    control.known_secrets = std::move(known_secrets);
+    plane = fe_test::make_control(std::move(control));
     fe_test::publish_control_documents(*plane);
     admin = *plane->create_token(fe_test::kAdmin, "root", fe::control::Role::Admin);
     viewer = *plane->create_token(fe_test::kAdmin, "viewer", fe::control::Role::ReadOnly);
@@ -772,4 +775,329 @@ TEST_CASE("Artifact downloads: a single-use token that expires, is revoked by de
   service->reset();
   plane.reset();
   std::filesystem::remove_all(root, error);
+}
+
+// ---- Engine manager (ServiceOptions::manage) ----
+
+namespace {
+
+fe::text::JsonValue json_of(const std::string& response) {
+  fe::Result<fe::text::JsonValue> parsed = fe::text::parse_json(body_of(response));
+  INFO(response);
+  REQUIRE(parsed.ok());
+  return std::move(parsed).value();
+}
+
+// The engines.list entry `id` of the manager on `port`.
+fe::text::JsonValue engine_entry(std::uint16_t port, const std::string& token,
+                                 const std::string& id) {
+  const fe::text::JsonValue list = json_of(post(port, "engines.list", token));
+  for (const fe::text::JsonValue& entry : list.find("engines")->items()) {
+    if (entry.find("id")->as_string() == id) {
+      return entry;
+    }
+  }
+  return {};
+}
+
+// Waits until the manager reports engine `id` with `status`.
+bool wait_status(std::uint16_t port, const std::string& token, const std::string& id,
+                 const std::string& status) {
+  for (int attempt = 0; attempt < 200; ++attempt) {
+    const fe::text::JsonValue entry = engine_entry(port, token, id);
+    if (entry.find("status") != nullptr && entry.find("status")->as_string() == status) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  return false;
+}
+
+std::string engine_id_of(std::uint16_t port, const std::string& token) {
+  return json_of(post(port, "engine.info", token)).find("engineId")->as_string();
+}
+
+}  // namespace
+
+TEST_CASE("Engine manifests take SecretRef tokens and loopback or trusted http peers") {
+  const fe::Result<std::vector<fe::service::PeerEngine>> parsed =
+      fe::service::parse_engine_manifest(R"({"engines": [
+        {"id": "b", "name": "Line B", "url": "http://127.0.0.1:8411/",
+         "token": {"secretRef": "peers/b"}},
+        {"id": "c", "url": "http://10.0.0.7:8410", "token": {"secretRef": "peers/c"},
+         "trustedNetwork": true}]})");
+  INFO(parsed.status().to_string());
+  REQUIRE(parsed.ok());
+  REQUIRE(parsed->size() == 2);
+  CHECK((*parsed)[0].id == "b");
+  CHECK((*parsed)[0].name == "Line B");
+  CHECK((*parsed)[0].token_secret == "peers/b");
+  CHECK((*parsed)[0].token.empty());
+  CHECK((*parsed)[1].trusted_network);
+  CHECK(fe::service::parse_engine_manifest(R"({"engines": []})").ok());
+
+  const auto refused = [](const std::string& entry, const std::string& message) {
+    const fe::Result<std::vector<fe::service::PeerEngine>> result =
+        fe::service::parse_engine_manifest(R"({"engines": [)" + entry + "]}");
+    INFO(entry);
+    INFO(result.status().to_string());
+    REQUIRE_FALSE(result.ok());
+    CHECK(result.status().code() == fe::StatusCode::InvalidArgument);
+    CHECK(result.status().message().find(message) != std::string::npos);
+  };
+  refused(R"({"id": "b", "url": "http://127.0.0.1:1", "token": "plain"})", "plain text");
+  refused(R"({"id": "b", "url": "http://127.0.0.1:1"})", "secretRef");
+  refused(R"({"id": "b", "url": "http://127.0.0.1:1", "token": {"secretRef": "x"}, "x": 1})",
+          "unknown member \"x\"");
+  refused(R"({"id": "local", "url": "http://127.0.0.1:1", "token": {"secretRef": "x"}})",
+          "not 'local'");
+  refused(R"({"id": "a b", "url": "http://127.0.0.1:1", "token": {"secretRef": "x"}})",
+          "engine id");
+  refused(R"({"id": "b", "url": "https://127.0.0.1:1", "token": {"secretRef": "x"}})", "TLS");
+  refused(R"({"id": "b", "url": "http://u:p@127.0.0.1:1", "token": {"secretRef": "x"}})",
+          "credentials");
+  refused(R"({"id": "b", "url": "http://127.0.0.1:1/api", "token": {"secretRef": "x"}})", "path");
+  refused(R"({"id": "b", "url": "http://127.0.0.1", "token": {"secretRef": "x"}})", "url");
+  refused(R"({"id": "b", "url": "http://10.0.0.7:1", "token": {"secretRef": "x"}})",
+          "trustedNetwork");
+  refused(R"({"id": "b", "url": "http://127.0.0.1:1", "token": {"secretRef": "x"}},
+             {"id": "b", "url": "http://127.0.0.1:2", "token": {"secretRef": "y"}})",
+          "twice");
+  CHECK_FALSE(fe::service::parse_engine_manifest(R"({"peers": []})").ok());
+
+  // Service::start() checks the peers too, and needs their tokens.
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  const std::unique_ptr<fe::control::ControlPlane> plane =
+      fe_test::make_control(fe_test::control_options(registry));
+  fe::service::ServiceOptions options;
+  options.port = 0;
+  options.manage = true;
+  options.peers = *parsed;
+  CHECK(fe::service::Service::start(*plane, options).status().code() ==
+        fe::StatusCode::InvalidArgument);
+  options.peers = {(*parsed)[0]};
+  options.peers[0].token = "abcd\r\nX-Injected: 1";
+  CHECK(fe::service::Service::start(*plane, options).status().code() ==
+        fe::StatusCode::InvalidArgument);
+}
+
+TEST_CASE("HTTP responses of peer services parse with their Content-Length") {
+  using fe::service::detail::parse_response;
+  const fe::Result<fe::service::detail::HttpResponse> ok = parse_response(
+      "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\n"
+      "{}\n\nextra");
+  REQUIRE(ok.ok());
+  CHECK(ok->status == 409);
+  CHECK(*ok->header("content-type") == "application/json");
+  CHECK(ok->body == "{}\n\n");
+  CHECK(parse_response("HTTP/1.1 200 OK\r\n\r\nall").value().body == "all");
+  CHECK_FALSE(parse_response("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort").ok());
+  CHECK_FALSE(parse_response("HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n").ok());
+  CHECK_FALSE(parse_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").ok());
+  CHECK_FALSE(parse_response("SSH-2.0\r\n\r\n").ok());
+  // A lone LF or CR would let a peer add header lines to the manager's response.
+  CHECK_FALSE(parse_response("HTTP/1.1 200 OK\r\nContent-Type: a\nSet-Cookie: x\r\n\r\n").ok());
+  CHECK_FALSE(parse_response("HTTP/1.1 200 OK\r\nContent-Type: a\rX: y\r\n\r\n").ok());
+  CHECK_FALSE(parse_response("HTTP/1.1 200 OK\r\n").ok());
+}
+
+TEST_CASE("Without manage, engines.* and the engine member do not exist") {
+  Fixture fixture;
+  CHECK(status_of(post(fixture.port(), "engines.list", fixture.admin)) == 404);
+  CHECK(status_of(post(fixture.port(), "engines.health", fixture.admin)) == 404);
+  const std::string engine =
+      post(fixture.port(), "deployments.list", fixture.admin, R"({"engine": "local"})");
+  CHECK(status_of(engine) == 400);
+  CHECK(body_of(engine).find("engine") != std::string::npos);
+}
+
+TEST_CASE("An engine manager lists, polls and forwards commands to peer services") {
+  Fixture b;
+  Fixture c;
+  const std::string b_token =
+      *b.plane->create_token(fe_test::kAdmin, "manager", fe::control::Role::Publish);
+  const std::string c_token =
+      *c.plane->create_token(fe_test::kAdmin, "manager", fe::control::Role::Admin);
+  fe::service::ServiceOptions options;
+  options.manage = true;
+  options.peer_poll_interval_ns = 50 * kMs;
+  options.peer_poll_timeout_ns = 2 * kSecond;
+  const auto peer = [](const std::string& id, std::uint16_t port, const std::string& token) {
+    fe::service::PeerEngine engine;
+    engine.id = id;
+    engine.name = "Line " + id;
+    engine.url = "http://127.0.0.1:" + std::to_string(port);
+    engine.token = token;
+    return engine;
+  };
+  options.peers = {peer("b", b.port(), b_token), peer("c", c.port(), c_token)};
+  Fixture manager(options, {b_token, c_token});
+  const std::uint16_t port = manager.port();
+  std::vector<std::string> responses;
+  const auto call = [&](const std::string& command, const std::string& token,
+                        const std::string& body = "{}") {
+    responses.push_back(post(port, command, token, body));
+    return responses.back();
+  };
+
+  REQUIRE(wait_status(port, manager.admin, "b", "online"));
+  REQUIRE(wait_status(port, manager.admin, "c", "online"));
+  const std::string listed = call("engines.list", manager.viewer);
+  REQUIRE(status_of(listed) == 200);
+  const fe::text::JsonValue engines = *json_of(listed).find("engines");
+  REQUIRE(engines.size() == 3);
+  const fe::text::JsonValue& local = engines.items()[0];
+  CHECK(local.find("id")->as_string() == "local");
+  CHECK(local.find("local")->as_bool());
+  CHECK(local.find("engineId")->as_string() == engine_id_of(port, manager.admin));
+  CHECK(local.find("role")->as_string() == "read-only");
+  const fe::text::JsonValue& listed_b = engines.items()[1];
+  CHECK(listed_b.find("id")->as_string() == "b");
+  CHECK(listed_b.find("name")->as_string() == "Line b");
+  CHECK(listed_b.find("url")->as_string() == "http://127.0.0.1:" + std::to_string(b.port()));
+  CHECK(listed_b.find("engineId")->as_string() == engine_id_of(b.port(), b.admin));
+  CHECK(listed_b.find("engineId")->as_string() != local.find("engineId")->as_string());
+  CHECK(listed_b.find("reachable")->as_bool());
+  CHECK(listed_b.find("lastSeenNs")->as_int() > 0);
+  CHECK_FALSE(listed_b.find("version")->as_string().empty());
+  CHECK(listed_b.find("role")->as_string() == "publish");
+  CHECK(engines.items()[2].find("role")->as_string() == "admin");
+  const fe::text::JsonValue health = json_of(call("engines.health", manager.viewer));
+  CHECK(health.find("status")->as_string() == "ok");
+  CHECK(health.find("online")->as_uint() == 3);
+  CHECK(status_of(call("engines.list", manager.viewer, R"({"x": 1})")) == 400);
+  CHECK(status_of(call("engines.list", "")) == 401);
+
+  // Deploy, start and stop on b through the manager; the manager's engine is untouched.
+  const std::string created =
+      call("deployments.create", manager.admin, R"({"engine": "b", "graph": "scan"})");
+  REQUIRE(status_of(created) == 200);
+  CHECK(body_of(created) == "{\"id\":1}\n");
+  CHECK(json_of(post(b.port(), "deployments.list", b.admin)).size() == 1);
+  CHECK(json_of(call("deployments.list", manager.admin)).size() == 0);
+  CHECK(json_of(call("deployments.list", manager.admin, R"({"engine": "local"})")).size() == 0);
+  CHECK(json_of(call("deployments.list", manager.admin, R"({"engine": "b"})")).size() == 1);
+  REQUIRE(status_of(call("deployments.start", manager.admin, R"({"engine": "b", "id": 1})")) ==
+          200);
+  REQUIRE(status_of(call("deployments.stop", manager.admin,
+                         R"({"engine": "b", "id": 1, "mode": "Immediate"})")) == 200);
+  // The peer's own errors come back as they are.
+  const std::string missing = call("deployments.get", manager.admin, R"({"engine": "b", "id": 9})");
+  CHECK(status_of(missing) == 404);
+  CHECK(body_of(missing).find("NotFound") != std::string::npos);
+  // The manager checks the caller's permission first; the peer checks the manager's token.
+  CHECK(status_of(call("deployments.create", manager.viewer,
+                       R"({"engine": "b", "graph": "scan"})")) == 403);
+  CHECK(status_of(call("tokens.create", manager.admin,
+                       R"({"engine": "c", "name": "x", "role": "admin"})")) == 400);
+  CHECK(status_of(call("artifacts.download", manager.admin, R"({"engine": "b", "id": 1})")) == 400);
+  CHECK(status_of(call("deployments.list", manager.admin, R"({"engine": "z"})")) == 404);
+  CHECK(status_of(call("deployments.list", manager.admin, R"({"engine": 7})")) == 400);
+  CHECK(status_of(round_trip(port,
+                             "GET /v1/events?engine=b HTTP/1.1\r\nHost: x\r\n"
+                             "Authorization: Bearer " +
+                                 manager.admin + "\r\n\r\n")) == 501);
+  CHECK(json_of(post(b.port(), "deployments.list", b.admin)).size() == 1);
+
+  // c goes away: marked offline, b unaffected, calls to c answered 502.
+  c.service->stop();
+  REQUIRE(wait_status(port, manager.admin, "c", "offline"));
+  CHECK(engine_entry(port, manager.admin, "b").find("status")->as_string() == "online");
+  const fe::text::JsonValue degraded = json_of(call("engines.health", manager.viewer));
+  CHECK(degraded.find("status")->as_string() == "degraded");
+  CHECK(degraded.find("online")->as_uint() == 2);
+  const std::string unreachable =
+      call("deployments.create", manager.admin, R"({"engine": "c", "graph": "scan"})");
+  CHECK(status_of(unreachable) == 502);
+  CHECK(body_of(unreachable).find("\"code\":\"Unavailable\"") != std::string::npos);
+  CHECK(body_of(unreachable).find("engine 'c'") != std::string::npos);
+  CHECK(status_of(call("deployments.list", manager.admin, R"({"engine": "b"})")) == 200);
+
+  // b revokes the manager's token: "unauthorized", and 502 rather than the peer's 401.
+  REQUIRE(b.plane->revoke_token(fe_test::kAdmin, "manager").ok());
+  REQUIRE(wait_status(port, manager.admin, "b", "unauthorized"));
+  const std::string refused = call("deployments.list", manager.admin, R"({"engine": "b"})");
+  CHECK(status_of(refused) == 502);
+  CHECK(body_of(refused).find("refused") != std::string::npos);
+
+  // Audited on both sides: the manager names the caller and the peer, the peer the manager.
+  std::multiset<std::string> proxied;
+  const std::vector<fe::control::AuditRecord> manager_audit =
+      manager.plane->audit(fe_test::kAdmin, 0, 1000).value();
+  for (const fe::control::AuditRecord& record : manager_audit) {
+    if (record.audit_class == fe::control::AuditClass::Proxy) {
+      proxied.insert(record.principal + " " + record.action + " " + record.target + " " +
+                     std::string(fe::status_code_name(record.outcome)));
+    }
+  }
+  CHECK(proxied == std::multiset<std::string>{
+                       "root deployments.create engine b Ok",
+                       "root deployments.start engine b Ok",
+                       "root deployments.stop engine b Ok",
+                       "root deployments.create engine c Unavailable",
+                       "root deployments.list engine b Unavailable",
+                   });
+  bool peer_audited = false;
+  const std::vector<fe::control::AuditRecord> peer_audit =
+      b.plane->audit(fe_test::kAdmin, 0, 1000).value();
+  for (const fe::control::AuditRecord& record : peer_audit) {
+    peer_audited |= record.action == "deployments.create" && record.principal == "manager";
+  }
+  CHECK(peer_audited);
+
+  // No response, audit record or log of the manager carries a peer token.
+  responses.push_back(call("diagnostics.export", manager.admin));
+  responses.push_back(call("audit.list", manager.admin, R"({"limit": 1000})"));
+  for (const std::string& response : responses) {
+    INFO(response.substr(0, 300));
+    CHECK(response.find(b_token) == std::string::npos);
+    CHECK(response.find(c_token) == std::string::npos);
+  }
+  for (const fe::control::AuditRecord& record : manager_audit) {
+    for (const std::string* text : {&record.detail, &record.target, &record.principal}) {
+      CHECK(text->find(b_token) == std::string::npos);
+      CHECK(text->find(c_token) == std::string::npos);
+    }
+  }
+  manager.service->stop();
+}
+
+TEST_CASE("A peer that takes the request but never answers is a 502 that may have run") {
+  fe::Result<fe::platform::TcpListener> listener =
+      fe::platform::TcpListener::listen("127.0.0.1", 0, 4);
+  REQUIRE(listener.ok());
+  std::atomic<bool> done{false};
+  std::thread silent([&] {
+    std::vector<fe::platform::TcpStream> held;
+    while (!done.load()) {
+      fe::Result<fe::platform::TcpStream> accepted = listener->accept(50 * kMs);
+      if (accepted.ok()) {
+        held.push_back(std::move(accepted).value());
+      }
+    }
+  });
+  fe::service::ServiceOptions options;
+  options.manage = true;
+  options.peer_poll_interval_ns = kSecond;
+  options.peer_poll_timeout_ns = 200 * kMs;
+  options.peer_request_timeout_ns = 300 * kMs;
+  fe::service::PeerEngine peer;
+  peer.id = "silent";
+  peer.url = "http://127.0.0.1:" + std::to_string(listener->port());
+  peer.token = "silent-peer-token";
+  options.peers = {peer};
+  {
+    Fixture manager(options, {peer.token});
+    const std::string answer = post(manager.port(), "deployments.create", manager.admin,
+                                    R"({"engine": "silent", "graph": "scan"})");
+    CHECK(status_of(answer) == 502);
+    CHECK(body_of(answer).find("may have run") != std::string::npos);
+    CHECK(answer.find(peer.token) == std::string::npos);
+    const auto started = std::chrono::steady_clock::now();
+    manager.service->stop();
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(3));
+  }
+  done.store(true);
+  silent.join();
 }

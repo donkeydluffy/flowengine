@@ -1,4 +1,5 @@
-// HTTP/1.1 request parser and response writer of fe_service (RFC 9112 subset).
+// HTTP/1.1 request parser and response writer of fe_service (RFC 9112 subset), and the
+// response parser of its engine manager's client.
 //
 // Requests are read with Content-Length bodies only: Transfer-Encoding is refused (501), so
 // there is no chunked decoding to get wrong, and every response closes the connection.
@@ -86,6 +87,22 @@ class RequestParser {
   int error_status_ = 0;
   std::string error_message_;
 };
+
+// A response of a peer service (the engine manager's client, src/service/engines.cpp).
+struct HttpResponse {
+  int status = 0;
+  // Header names lowercased, values without surrounding whitespace, in order.
+  std::vector<std::pair<std::string, std::string>> headers;
+  std::string body;
+
+  // The first header named `name` (lowercase), nullptr when absent.
+  const std::string* header(std::string_view name) const noexcept;
+};
+
+// Parses a whole response read until the server closed the connection: an HTTP/1.x status
+// line, headers, and a body of Content-Length bytes (the rest of `raw` without one).
+// InvalidArgument when malformed, chunked, or shorter than its Content-Length.
+Result<HttpResponse> parse_response(std::string_view raw);
 
 std::string_view reason_phrase(int status) noexcept;
 // The HTTP status of a Control API error.

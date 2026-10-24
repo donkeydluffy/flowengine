@@ -59,8 +59,9 @@
 // removed), run start and stop, config transactions and execution domain updates, Operations,
 // artifact pins, unpins and deletions, debugging
 // (recording, version comparison, shadow run start and stop, every debug session call except
-// debug.status), data export (diagnostic and repro bundles, artifact downloads) and permission
-// changes (tokens) are recorded with the caller, its role, the target, the outcome and a
+// debug.status), data export (diagnostic and repro bundles, artifact downloads), permission
+// changes (tokens) and the commands an engine manager forwards to peer engines (audit_proxy())
+// are recorded with the caller, its role, the target, the outcome and a
 // detail, whether they succeed or fail; calls refused for lack of permission and failed
 // authentications are recorded as Access.
 // Records are appended to ControlOptions::audit_log (JSON lines, flushed per record) and the last
@@ -165,9 +166,11 @@ enum class AuditClass : std::uint8_t {
   Access = 9,
   // Artifacts pinned, unpinned or deleted.
   Artifact = 10,
+  // Commands an engine manager forwarded to a peer service (flowengine-service --manage).
+  Proxy = 11,
 };
 
-inline constexpr std::size_t kAuditClassCount = 11;
+inline constexpr std::size_t kAuditClassCount = 12;
 
 std::string_view audit_class_name(AuditClass audit_class) noexcept;
 
@@ -640,6 +643,9 @@ struct Snapshot {
 };
 
 struct EngineInfo {
+  // The engine's ID in artifact handles (EngineOptions::engine_id; the repository's ID
+  // when the plane assigned it).
+  std::string engine_id;
   EngineCapabilities capabilities;
   std::vector<DomainMetrics> domains;
   // This machine's CPUs as the process sees them (cpu_topology()).
@@ -679,6 +685,9 @@ struct ControlOptions {
   // Where recordings go: recording.start then takes a directory name under it, never a
   // path (remote callers cannot write elsewhere). Empty = any path (local trust, the CLI).
   std::string recording_root;
+  // Further secret values to redact like resolved secrets and tokens (diagnostics, events,
+  // logs, audit details), e.g. the tokens an engine manager holds for its peer services.
+  std::vector<std::string> known_secrets;
   // Resolves {"file": ...} graph references of Run Plan drafts that name no graph of the
   // repository (a reference "x.json" or "x" names the current revision of graph "x").
   text::FileReader read_file;
@@ -988,6 +997,10 @@ class ControlPlane {
   std::optional<Principal> authenticate(std::string_view token) const;
   // Records a failed authentication (Access) from `source` (e.g. a peer address).
   void audit_authentication_failure(std::string_view source, std::string_view reason);
+  // Records `command` that an engine manager forwarded for `caller` to peer engine `engine`
+  // (Proxy), with the outcome the peer answered or the reason it could not be reached.
+  void audit_proxy(const Principal& caller, std::string_view command, std::string_view engine,
+                   const Status& outcome);
   // Creates a token for `name` (unique; letters, digits, '_', '-', '.') and returns it;
   // only its holder sees it again.
   Result<std::string> create_token(const Principal& caller, const std::string& name, Role role);

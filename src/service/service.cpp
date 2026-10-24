@@ -31,9 +31,11 @@
 #include "flowengine/event.h"
 #include "flowengine/status.h"
 #include "flowengine/text/json.h"
+#include "flowengine/version.h"
 
 #include "internal/endpoint.h"
 #include "platform/socket.h"
+#include "service/engines.h"
 #include "service/http.h"
 #include "service/studio_assets.h"
 
@@ -52,6 +54,16 @@ constexpr std::string_view kJson = "application/json";
 // GET <prefix><token>: the content of an artifact (ControlPlane::download_artifact()).
 constexpr std::string_view kDownloadPath = "/v1/artifacts/download/";
 constexpr std::size_t kDownloadChunk = std::size_t{64} * 1024;
+// The engine manager's commands (ServiceOptions::manage), answered by the service itself.
+constexpr std::string_view kEnginesList = "engines.list";
+constexpr std::string_view kEnginesHealth = "engines.health";
+// Commands never forwarded to a peer: the peer's tokens, audit log and the session of the
+// manager's own token there stay with the peer's operator; a download token the peer issues
+// is bound to the manager's principal, so the caller could not redeem it.
+constexpr std::array<std::string_view, 6> kNotForwarded = {
+    "session", "tokens.list", "tokens.create", "tokens.revoke", "audit.list", "artifacts.download"};
+// A forwarded response may carry a diagnostic bundle: larger than a request.
+constexpr std::size_t kMaxPeerResponse = std::size_t{64} * 1024 * 1024;
 
 std::int64_t now_ns() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -161,12 +173,99 @@ std::optional<std::uint64_t> parse_sequence(const std::string& text) {
   return value;
 }
 
+std::int64_t wall_now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+// engines.list: the manager's own engine ("local"), then the peers.
+JsonValue engines_list_json(const EngineManager& engines, const control::Principal& caller,
+                            const std::string& engine_id) {
+  JsonValue local = JsonValue::object();
+  local.set("id", JsonValue::string(std::string(kLocalEngine)));
+  local.set("name", JsonValue::string(""));
+  local.set("url", JsonValue::string(""));
+  local.set("local", JsonValue::boolean(true));
+  local.set("engineId", JsonValue::string(engine_id));
+  local.set("status", JsonValue::string("online"));
+  local.set("reachable", JsonValue::boolean(true));
+  local.set("lastSeenNs", JsonValue::integer(wall_now_ns()));
+  local.set("version", JsonValue::string(std::to_string(kApiVersionMajor) + "." +
+                                         std::to_string(kApiVersionMinor) + "." +
+                                         std::to_string(kApiVersionPatch)));
+  local.set("role", JsonValue::string(std::string(control::role_name(caller.role))));
+  local.set("error", JsonValue::null());
+  JsonValue list = JsonValue::array();
+  list.push_back(std::move(local));
+  const JsonValue peers = engines.list_json();
+  for (const JsonValue& peer : peers.items()) {
+    list.push_back(peer);
+  }
+  JsonValue out = JsonValue::object();
+  out.set("engines", std::move(list));
+  return out;
+}
+
+// engines.health: "ok" when every peer is online, "degraded" otherwise.
+JsonValue engines_health_json(const EngineManager& engines) {
+  JsonValue peers = engines.health_json();
+  std::size_t online = 1;
+  for (const JsonValue& peer : peers.items()) {
+    online += peer.find("status")->as_string() == "online" ? 1 : 0;
+  }
+  JsonValue local = JsonValue::object();
+  local.set("id", JsonValue::string(std::string(kLocalEngine)));
+  local.set("status", JsonValue::string("online"));
+  local.set("lastSeenNs", JsonValue::integer(wall_now_ns()));
+  local.set("error", JsonValue::null());
+  JsonValue list = JsonValue::array();
+  list.push_back(std::move(local));
+  for (const JsonValue& peer : peers.items()) {
+    list.push_back(peer);
+  }
+  JsonValue out = JsonValue::object();
+  out.set("status", JsonValue::string(online == list.size() ? "ok" : "degraded"));
+  out.set("online", JsonValue::unsigned_integer(online));
+  out.set("total", JsonValue::unsigned_integer(list.size()));
+  out.set("engines", std::move(list));
+  return out;
+}
+
+// The outcome a peer's response reports: its body's error code and message.
+Status peer_status(const HttpResponse& response) {
+  if (response.status == 200) {
+    return {};
+  }
+  const Result<JsonValue> body = text::parse_json(response.body);
+  const JsonValue* error = body.ok() ? body->find("error") : nullptr;
+  const JsonValue* code = error != nullptr ? error->find("code") : nullptr;
+  const JsonValue* message = error != nullptr ? error->find("message") : nullptr;
+  StatusCode status = StatusCode::Unknown;
+  constexpr auto kLastCode = static_cast<std::uint32_t>(StatusCode::RequiresNewGraphRevision);
+  for (std::uint32_t c = 1; c <= kLastCode && code != nullptr; ++c) {
+    if (status_code_name(static_cast<StatusCode>(c)) == code->as_string()) {
+      status = static_cast<StatusCode>(c);
+    }
+  }
+  return {status, message != nullptr ? message->as_string()
+                                     : "HTTP status " + std::to_string(response.status)};
+}
+
 }  // namespace
 
 class ServiceCore {
  public:
   ServiceCore(control::ControlPlane& plane, ServiceOptions options, platform::TcpListener listener)
-      : plane_(plane), options_(std::move(options)), listener_(std::move(listener)) {}
+      : plane_(plane), options_(std::move(options)), listener_(std::move(listener)) {
+    if (options_.manage) {
+      EngineManager::Limits limits;
+      limits.poll_interval_ns = options_.peer_poll_interval_ns;
+      limits.poll_timeout_ns = options_.peer_poll_timeout_ns;
+      limits.max_response_bytes = kMaxPeerResponse;
+      engines_ = std::make_unique<EngineManager>(options_.peers, limits);
+    }
+  }
   ServiceCore(const ServiceCore&) = delete;
   ServiceCore& operator=(const ServiceCore&) = delete;
   ServiceCore(ServiceCore&&) = delete;
@@ -174,6 +273,9 @@ class ServiceCore {
   ~ServiceCore() { stop(); }
 
   void start() {
+    if (engines_ != nullptr) {
+      engines_->start();
+    }
     acceptor_ = std::thread([this] { accept_loop(); });
   }
   std::uint16_t port() const noexcept { return listener_.port(); }
@@ -209,6 +311,13 @@ class ServiceCore {
   void studio(const HttpRequest& request, platform::TcpStream& stream);
   void command(const HttpRequest& request, const control::Principal& caller,
                const std::string& name, platform::TcpStream& stream);
+  // Engine manager: answers engines.list / engines.health, and a command whose arguments
+  // name a peer in "engine" (forwarded). Strips "engine": "local" from `args`. False when
+  // the command is the local engine's.
+  bool manage(const control::Principal& caller, const std::string& name, text::JsonValue& args,
+              platform::TcpStream& stream);
+  void forward(const control::Principal& caller, const std::string& name, const std::string& engine,
+               const text::JsonValue& args, platform::TcpStream& stream);
   void events(const HttpRequest& request, const control::Principal& caller,
               platform::TcpStream& stream);
   // Streams the artifact a download token grants (Content-Length, then the bytes).
@@ -227,6 +336,8 @@ class ServiceCore {
   std::mutex mutex_;
   std::list<std::unique_ptr<Connection>> connections_;
   std::thread acceptor_;
+  // With ServiceOptions::manage.
+  std::unique_ptr<EngineManager> engines_;
 };
 
 void ServiceCore::stop() noexcept {
@@ -244,6 +355,9 @@ void ServiceCore::stop() noexcept {
   }
   for (const auto& connection : connections) {
     connection->stream->shutdown();
+  }
+  if (engines_ != nullptr) {
+    engines_->stop();  // Ends forwarded requests too.
   }
   for (const auto& connection : connections) {
     connection->thread.join();
@@ -404,7 +518,9 @@ void ServiceCore::handle(const HttpRequest& request,
     return;
   }
   const std::string name = path.substr(4);
-  if (control::find_command(name) == nullptr) {
+  const bool manager_command =
+      engines_ != nullptr && (name == kEnginesList || name == kEnginesHealth);
+  if (!manager_command && control::find_command(name) == nullptr) {
     send(stream, error_response(404, "NotFound", "unknown command '" + name + "'"));
     return;
   }
@@ -477,9 +593,99 @@ void ServiceCore::command(const HttpRequest& request, const control::Principal& 
     }
     args = std::move(parsed).value();
   }
+  if (engines_ != nullptr && manage(caller, name, args, stream)) {
+    return;
+  }
   const Result<JsonValue> result = control::dispatch(plane_, caller, name, args);
   send(stream, result.ok() ? http_response(200, kJson, compact(*result))
                            : status_response(result.status()));
+}
+
+bool ServiceCore::manage(const control::Principal& caller, const std::string& name, JsonValue& args,
+                         platform::TcpStream& stream) {
+  if (name == kEnginesList || name == kEnginesHealth) {
+    Status checked = plane_.authorize(caller, control::Permission::Read, name);
+    if (checked.ok() && args.size() != 0) {
+      checked = invalid_argument_error(name + ": takes no arguments");
+    }
+    Result<control::EngineInfo> local =
+        checked.ok() ? plane_.engine_info(caller) : Result<control::EngineInfo>(checked);
+    if (!local.ok()) {
+      send(stream, status_response(local.status()));
+      return true;
+    }
+    send(stream, http_response(200, kJson,
+                               compact(name == kEnginesList
+                                           ? engines_list_json(*engines_, caller, local->engine_id)
+                                           : engines_health_json(*engines_))));
+    return true;
+  }
+  const JsonValue* engine = args.find("engine");
+  if (engine == nullptr) {
+    return false;
+  }
+  if (!engine->is_string()) {
+    send(stream, status_response(invalid_argument_error(name + ": \"engine\" must be a string")));
+    return true;
+  }
+  const std::string id = engine->as_string();
+  JsonValue rest = JsonValue::object();
+  for (const auto& [key, value] : args.members()) {
+    if (key != "engine") {
+      rest.set(key, value);
+    }
+  }
+  args = std::move(rest);
+  if (id == kLocalEngine) {
+    return false;
+  }
+  // The caller needs the command's permission here; the peer then checks the manager's token.
+  const Status allowed = plane_.authorize(caller, control::find_command(name)->permission, name);
+  if (!allowed.ok()) {
+    send(stream, status_response(allowed));
+    return true;
+  }
+  if (!engines_->has_peer(id)) {
+    send(stream, status_response(not_found_error("unknown engine '" + id + "'")));
+    return true;
+  }
+  forward(caller, name, id, args, stream);
+  return true;
+}
+
+void ServiceCore::forward(const control::Principal& caller, const std::string& name,
+                          const std::string& engine, const JsonValue& args,
+                          platform::TcpStream& stream) {
+  if (std::find(kNotForwarded.begin(), kNotForwarded.end(), name) != kNotForwarded.end()) {
+    send(stream,
+         status_response(invalid_argument_error(
+             name + " is not forwarded to peer engines; call engine '" + engine + "' directly")));
+    return;
+  }
+  const control::CommandInfo* info = control::find_command(name);
+  const Result<HttpResponse> answer =
+      engines_->forward(engine, name, compact(args), options_.peer_request_timeout_ns);
+  if (!answer.ok() || answer->status == 401) {
+    // A peer's 401 refused the manager's token, not the caller's: never passed on as one.
+    std::string reason = "it refused the manager's token";
+    if (!answer.ok()) {
+      reason = answer.status().code() == StatusCode::Unavailable ||
+                       answer.status().code() == StatusCode::InvalidArgument
+                   ? "it is unreachable: " + answer.status().message()
+                   : "the command may have run: " + answer.status().message();
+    }
+    const Status failed(StatusCode::Unavailable, "engine '" + engine + "': " + reason);
+    plane_.audit_proxy(caller, name, engine, failed);
+    send(stream, error_response(502, "Unavailable", failed.message()));
+    return;
+  }
+  // Audited like local calls: every command beyond read.
+  if (info->permission != control::Permission::Read) {
+    plane_.audit_proxy(caller, name, engine, peer_status(*answer));
+  }
+  const std::string* type = answer->header("content-type");
+  send(stream,
+       http_response(answer->status, type != nullptr ? *type : std::string(kJson), answer->body));
 }
 
 void ServiceCore::download(const control::Principal& caller, const std::string& token,
@@ -549,6 +755,17 @@ void ServiceCore::download(const control::Principal& caller, const std::string& 
 
 void ServiceCore::events(const HttpRequest& request, const control::Principal& caller,
                          platform::TcpStream& stream) {
+  const std::string engine = engines_ != nullptr ? request.query_parameter("engine") : "";
+  if (!engine.empty() && engine != kLocalEngine) {
+    send(stream,
+         status_response(engines_->has_peer(engine)
+                             ? Status(StatusCode::Unimplemented,
+                                      "event streams of peer engines are not forwarded; long-poll "
+                                      "events.list with \"engine\": \"" +
+                                          engine + "\"")
+                             : not_found_error("unknown engine '" + engine + "'")));
+    return;
+  }
   SubscribeOptions options;
   options.capacity = options_.event_queue;
   const std::string* last_id = request.header("last-event-id");
@@ -648,6 +865,21 @@ Result<std::unique_ptr<Service>> Service::start(control::ControlPlane& plane,
       options.request_timeout_ns <= 0 || options.keepalive_interval_ns <= 0 ||
       options.event_queue == 0) {
     return invalid_argument_error("service: limits and timeouts must be positive");
+  }
+  if (options.manage) {
+    if (options.peer_poll_interval_ns <= 0 || options.peer_poll_timeout_ns <= 0 ||
+        options.peer_request_timeout_ns <= 0) {
+      return invalid_argument_error("service: peer intervals and timeouts must be positive");
+    }
+    FE_RETURN_IF_ERROR(detail::check_peers(options.peers));
+    for (const PeerEngine& peer : options.peers) {
+      // Sent in a header line: visible ASCII only.
+      if (peer.token.empty() || !std::all_of(peer.token.begin(), peer.token.end(),
+                                             [](char c) { return c > ' ' && c < 0x7F; })) {
+        return invalid_argument_error("service: engine '" + peer.id +
+                                      "' needs a token of visible ASCII characters");
+      }
+    }
   }
   if (!options.allow_remote && !fe::detail::is_loopback_host(options.host)) {
     return invalid_argument_error(

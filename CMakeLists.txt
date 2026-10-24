@@ -398,6 +398,7 @@ endif()
 # src/platform/.
 if(FE_WITH_SERVICE)
   add_library(fe_service
+    src/service/engines.cpp
     src/service/http.cpp
     src/service/service.cpp
   )
