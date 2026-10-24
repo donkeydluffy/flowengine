@@ -27,8 +27,10 @@
 // Retention (FR-ART-004, FR-BIND-003): each artifact carries the policy its declaration
 // gave it (ArtifactPolicy). A retention sweep runs when the engine starts, after every phase
 // commit and on ArtifactCatalog::sweep(); it removes artifacts whose keep-for period has
-// passed or that have keep_last newer artifacts of the same name, and never an artifact
-// that is referenced or not ArtifactState::Ok.
+// passed or that have keep_last newer Ok artifacts of the same name and type, and never an
+// artifact that is referenced or not ArtifactState::Ok. Artifacts with
+// FailureCleanup::Delete of a Run that has not succeeded yet count as newer, and can be
+// bound across Runs, only once that Run succeeded.
 #pragma once
 
 #include <cstddef>
@@ -85,8 +87,8 @@ struct ArtifactPolicy {
   // A retention sweep removes the artifact once this long has passed since its commit
   // (wall clock), in nanoseconds; 0 = no limit.
   std::int64_t keep_for_ns = 0;
-  // A retention sweep removes the artifact once the catalog has this many newer artifacts
-  // of the same name and type; 0 = no limit.
+  // A retention sweep removes the artifact once the catalog has this many newer Ok
+  // artifacts of the same name and type; 0 = no limit.
   std::uint32_t keep_last = 0;
   // Later Runs may bind it (PhaseBinding::cross_run).
   bool shareable_across_runs = false;

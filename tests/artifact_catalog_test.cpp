@@ -206,6 +206,9 @@ TEST_CASE("reloading reports missing and damaged files and deletes orphaned temp
   CHECK(std::any_of(messages.begin(), messages.end(), [](const std::string& message) {
     return message.find("is Damaged") != std::string::npos;
   }));
+  CHECK(std::none_of(messages.begin(), messages.end(), [&dir](const std::string& message) {
+    return message.find(dir.path()) != std::string::npos;
+  }));
   // The damaged file is kept: neither the reload nor a sweep deletes it.
   CHECK(catalog.sweep().empty());
   CHECK(fe_test::read_file(damaged_path) == "tampered content");
@@ -221,7 +224,12 @@ TEST_CASE("an index this version cannot read fails engine creation") {
         std::string("flowengine-artifact-catalog 1 next_id=1\nid=1 name=x storage=File "
                     "path=../outside fnv=0\n"),
         std::string("flowengine-artifact-catalog 1 next_id=1\nid=1 name=x%2 storage=File "
-                    "path=run-1/main/x fnv=0\n")}) {
+                    "path=run-1/main/x fnv=0\n"),
+        std::string("flowengine-artifact-catalog 1 next_id=1\nid=1 name=x storage=File "
+                    "path=.staging/x fnv=0\n"),
+        std::string("flowengine-artifact-catalog 1 next_id=3\nid=1 name=x storage=File "
+                    "path=run-1/main/x fnv=0\nid=2 name=y storage=File path=run-1/main/x "
+                    "fnv=0\n")}) {
     fe_test::ScratchDir dir;
     fe_test::write_file((fs::path(dir.path()) / ".catalog").string(), index);
     const fe::Result<std::unique_ptr<fe::Engine>> engine = fe::Engine::create(persistent(dir));
@@ -299,6 +307,20 @@ TEST_CASE("failure cleanup Delete removes a failed Run's artifacts") {
   // The default keeps them.
   const fe::PlanRunResult kept = fe_test::run_to_end(*engine, producer.plan({}, true));
   CHECK(engine->artifacts().find(model_id(kept)).ok());
+
+  // keep_last does not trade a good copy for one its failing Run deletes afterwards.
+  fe::ArtifactPolicy last;
+  last.keep_last = 1;
+  last.failure_cleanup = fe::FailureCleanup::Delete;
+  producer.fail_finalize = false;
+  const fe::PlanRunResult good = fe_test::run_to_end(*engine, producer.plan(last, true));
+  REQUIRE(good.outcome == RunOutcome::Succeeded);
+  producer.fail_finalize = true;
+  const fe::PlanRunResult bad = fe_test::run_to_end(*engine, producer.plan(last, true));
+  CHECK(bad.outcome == RunOutcome::MainSucceededFinalizeFailed);
+  CHECK(engine->artifacts().find(model_id(bad)).status().code() == StatusCode::NotFound);
+  CHECK(engine->artifacts().find(model_id(good)).ok());
+  CHECK(fe_test::file_exists(model_of(good).info().uri));
 }
 
 TEST_CASE("a cross-Run binding binds the latest shareable artifact of an earlier Run") {

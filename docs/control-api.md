@@ -282,8 +282,11 @@ artifact reads:
   running Runs (bindings, PreparedRunContext) and do not.
 - `policy` comes from the Run Plan (a phase artifact's `policy`, below). A retention sweep
   runs at engine start and after every phase commit; it removes artifacts past `keepForNs`
-  or with `keepLast` newer artifacts of their name and type, never a referenced (pinned or
-  retained) or non-`Ok` one.
+  or with `keepLast` newer `Ok` artifacts of their name and type, never a referenced (pinned
+  or retained) or non-`Ok` one. An artifact with `failureCleanup: Delete` counts as newer
+  (and can be bound across Runs) only once its Run succeeded.
+- The catalog's log lines (reload problems, retention removals, index write failures) name
+  files relative to the artifact directory too.
 
 `flowengine-service` keeps file artifacts and the catalog's index in `<data-dir>/artifacts`
 (`EngineOptions::persist_artifact_catalog`); the CLI and embedders without that option keep

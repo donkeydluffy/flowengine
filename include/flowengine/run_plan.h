@@ -252,7 +252,8 @@ struct PhaseBinding {
   // of this Run. When the consumer phase is entered, the engine's catalog is searched for
   // artifacts named `source` that phase `from` of another Run committed, with the expected
   // type, schema version and storage, ArtifactState::Ok and
-  // ArtifactPolicy::shareable_across_runs; `selector` picks one, and the Run holds a
+  // ArtifactPolicy::shareable_across_runs (with FailureCleanup::Delete: of a Run that
+  // succeeded); `selector` picks one, and the Run holds a
   // reference on it until it ends. None found: a required binding fails the consumer phase
   // with FailedPrecondition. The plan need not have phase `from`.
   bool cross_run = false;

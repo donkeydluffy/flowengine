@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -80,6 +81,8 @@ class CatalogCore {
                           std::uint64_t exclude_run) const;
   // FailureCleanup::Delete artifacts of failed Run `run_id` that nothing references.
   void remove_for_failed_run(std::uint64_t run_id);
+  // Run `run_id` succeeded: its FailureCleanup::Delete artifacts count like any other.
+  void settle_run(std::uint64_t run_id);
 
   Result<Artifact> find(std::uint64_t id) const;
   std::vector<ArtifactInfo> list() const;
@@ -116,7 +119,12 @@ class CatalogCore {
   std::string expiry_locked(std::map<std::uint64_t, Entry>::const_iterator it,
                             std::int64_t now_ns) const;
   std::vector<std::uint64_t> sweep_locked(std::int64_t now_ns);
+  // Logs at once (no lock held).
   void log(LogLevel level, const std::string& message) const;
+  // Queues a log line while mutex_ is held; flush_logs() writes the queued lines after it
+  // is released, so a log sink may call back into the catalog.
+  void note_locked(LogLevel level, std::string message) const;
+  void flush_logs() const;
 
   const std::string directory_;
   const bool persistent_option_;
@@ -125,6 +133,11 @@ class CatalogCore {
   std::uint64_t highest_run_id_ = 0;
   mutable std::mutex mutex_;
   std::map<std::uint64_t, Entry> entries_;
+  mutable std::vector<std::pair<LogLevel, std::string>> pending_logs_;
+  // Runs with FailureCleanup::Delete artifacts whose outcome is not known yet (insert() adds
+  // them; settle_run() and remove_for_failed_run() remove them): their artifacts are neither
+  // counted for keep_last nor bound across Runs until the Run succeeded.
+  std::set<std::uint64_t> unsettled_runs_;
   std::uint64_t next_id_ = 1;
   // An index exists or a file artifact was committed: changes are written to the index.
   bool persistent_ = false;

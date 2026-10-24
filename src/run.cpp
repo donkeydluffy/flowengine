@@ -1409,7 +1409,9 @@ void RunCore::finish() {
     const std::scoped_lock lock(mutex_);
     succeeded = compute_outcome_locked() == RunOutcome::Succeeded;
   }
-  if (!succeeded) {
+  if (succeeded) {
+    engine_->catalog()->settle_run(id_);
+  } else {
     engine_->catalog()->remove_for_failed_run(id_);
   }
   RunEvent event = make_event(RunEventKind::RunFinished, std::nullopt);

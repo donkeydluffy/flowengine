@@ -30,13 +30,17 @@ ArtifactListing artifact_listing(const ArtifactCatalog& catalog, CatalogEntry en
   return out;
 }
 
-// `status` with the artifact directory taken out of its message.
+// `status` with the artifact directory ("<dir>/" or "<dir>\\") taken out of its message.
 Status relative_status(const Status& status, const std::string& directory) {
   if (status.ok() || directory.empty()) {
     return status;
   }
+  std::string base = directory;
+  while (base.size() > 1 && (base.back() == '/' || base.back() == '\\')) {
+    base.pop_back();
+  }
   std::string message = status.message();
-  for (const std::string& root : {directory + "/", directory + "\\", directory}) {
+  for (const std::string& root : {base + "/", base + "\\"}) {
     for (std::size_t at = message.find(root); at != std::string::npos; at = message.find(root)) {
       message.replace(at, root.size(), "");
     }

@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -339,9 +340,10 @@ std::string encode_entry(const ArtifactInfo& info, const std::string& path, std:
   return out.take();
 }
 
-// A path of the index: relative, without "..", "." or a root.
+// A path of the index: relative, without "..", "." or a root, and not under one of the
+// engine's own names (".catalog", ".staging", ...).
 bool safe_relative(const std::filesystem::path& path) {
-  if (path.empty() || path.has_root_path()) {
+  if (path.empty() || path.has_root_path() || path.begin()->string().rfind('.', 0) == 0) {
     return false;
   }
   return std::none_of(path.begin(), path.end(), [](const std::filesystem::path& part) {
@@ -541,6 +543,7 @@ Result<LoadedIndex> read_index(const std::filesystem::path& index,
     return bad(0, "cannot be read");
   }
   LoadedIndex out;
+  std::set<std::string> paths;
   std::string line;
   if (!std::getline(in, line)) {
     return bad(1, "empty");
@@ -569,6 +572,9 @@ Result<LoadedIndex> read_index(const std::filesystem::path& index,
       return bad(number, entry.status().message());
     }
     const std::uint64_t id = entry->data->info.id;
+    if (!paths.insert(entry->path).second) {
+      return bad(number, "duplicate path '" + entry->path + "'");
+    }
     if (!out.entries.emplace(id, std::move(entry).value()).second) {
       return bad(number, "duplicate " + id_text(id));
     }
@@ -641,8 +647,35 @@ CatalogCore::CatalogCore(std::string directory, bool persistent, CatalogLog log)
     : directory_(std::move(directory)), persistent_option_(persistent), log_(std::move(log)) {}
 
 void CatalogCore::log(LogLevel level, const std::string& message) const {
-  if (log_) {
-    log_(level, message);
+  if (!log_) {
+    return;
+  }
+  // Files are named relative to the directory (log lines reach the event stream).
+  std::string base = directory_;
+  while (base.size() > 1 && (base.back() == '/' || base.back() == '\\')) {
+    base.pop_back();
+  }
+  std::string text = message;
+  for (const std::string& root : {base + "/", base + "\\"}) {
+    for (std::size_t at = text.find(root); at != std::string::npos; at = text.find(root)) {
+      text.replace(at, root.size(), "");
+    }
+  }
+  log_(level, text);
+}
+
+void CatalogCore::note_locked(LogLevel level, std::string message) const {
+  pending_logs_.emplace_back(level, std::move(message));
+}
+
+void CatalogCore::flush_logs() const {
+  std::vector<std::pair<LogLevel, std::string>> pending;
+  {
+    const std::scoped_lock lock(mutex_);
+    pending.swap(pending_logs_);
+  }
+  for (const auto& line : pending) {
+    log(line.first, line.second);
   }
 }
 
@@ -677,8 +710,11 @@ Status CatalogCore::open() {
     next_id_ = loaded.next_id;
     persistent_ = true;
   }
-  const std::scoped_lock lock(mutex_);
-  load_report_.expired = sweep_locked(wall_clock_ns()).size();
+  {
+    const std::scoped_lock lock(mutex_);
+    load_report_.expired = sweep_locked(wall_clock_ns()).size();
+  }
+  flush_logs();
   return {};
 }
 
@@ -721,7 +757,7 @@ void CatalogCore::persist_locked() {
   }
   const Status written = write_index_locked(entries_);
   if (!written.ok()) {
-    log(LogLevel::Error, "artifact index not updated: " + written.message());
+    note_locked(LogLevel::Error, "artifact index not updated: " + written.message());
   }
 }
 
@@ -732,32 +768,39 @@ std::uint64_t CatalogCore::reserve_id() noexcept {
 
 Status CatalogCore::insert(const std::vector<std::shared_ptr<const ArtifactData>>& artifacts,
                            const std::vector<std::uint64_t>& retained) {
-  const std::scoped_lock lock(mutex_);
-  const bool files = std::any_of(artifacts.begin(), artifacts.end(), [](const auto& artifact) {
-    return artifact->info.storage == StorageDomain::File;
-  });
-  std::map<std::uint64_t, Entry> next = entries_;
-  for (const auto& artifact : artifacts) {
-    next[artifact->info.id].data = artifact;
-  }
-  for (const std::uint64_t id : retained) {
-    const auto it = next.find(id);
-    if (it != next.end()) {
-      ++it->second.retains;
+  Status result = [&]() -> Status {
+    const std::scoped_lock lock(mutex_);
+    const bool files = std::any_of(artifacts.begin(), artifacts.end(), [](const auto& artifact) {
+      return artifact->info.storage == StorageDomain::File;
+    });
+    std::map<std::uint64_t, Entry> next = entries_;
+    for (const auto& artifact : artifacts) {
+      next[artifact->info.id].data = artifact;
+      if (artifact->info.policy.failure_cleanup == FailureCleanup::Delete) {
+        unsettled_runs_.insert(artifact->info.run_id);
+      }
     }
-  }
-  if (persistent_option_ && (files || persistent_)) {
-    const Status written = write_index_locked(next);
-    if (!written.ok() && files) {
-      return written;
+    for (const std::uint64_t id : retained) {
+      const auto it = next.find(id);
+      if (it != next.end()) {
+        ++it->second.retains;
+      }
     }
-    if (!written.ok()) {
-      log(LogLevel::Error, "artifact index not updated: " + written.message());
+    if (persistent_option_ && (files || persistent_)) {
+      const Status written = write_index_locked(next);
+      if (!written.ok() && files) {
+        return written;
+      }
+      if (!written.ok()) {
+        note_locked(LogLevel::Error, "artifact index not updated: " + written.message());
+      }
     }
-  }
-  entries_ = std::move(next);
-  persistent_ = persistent_ || (persistent_option_ && files);
-  return {};
+    entries_ = std::move(next);
+    persistent_ = persistent_ || (persistent_option_ && files);
+    return {};
+  }();
+  flush_logs();
+  return result;
 }
 
 Status CatalogCore::retain(std::uint64_t id) {
@@ -788,7 +831,7 @@ Result<Artifact> CatalogCore::latest(std::string_view name, PhaseKind phase, std
     if (info.name == name && info.phase == phase && info.type == type &&
         info.schema_version == schema_version && info.storage == storage &&
         info.run_id != exclude_run && info.state == ArtifactState::Ok &&
-        info.policy.shareable_across_runs) {
+        info.policy.shareable_across_runs && unsettled_runs_.count(info.run_id) == 0) {
       return ArtifactAccess::make(it->second.data);
     }
   }
@@ -800,30 +843,40 @@ Result<Artifact> CatalogCore::latest(std::string_view name, PhaseKind phase, std
 }
 
 void CatalogCore::remove_for_failed_run(std::uint64_t run_id) {
+  [&]() {
+    const std::scoped_lock lock(mutex_);
+    unsettled_runs_.erase(run_id);
+    bool changed = false;
+    for (auto it = entries_.begin(); it != entries_.end();) {
+      const Entry& entry = it->second;
+      const ArtifactInfo& info = entry.data->info;
+      if (info.run_id != run_id || info.policy.failure_cleanup != FailureCleanup::Delete ||
+          entry.pins + entry.retains > 0) {
+        ++it;
+        continue;
+      }
+      const std::string label = id_text(info.id) + " ('" + info.name + "')";
+      auto next = std::next(it);
+      const Status erased = erase_locked(it);
+      if (erased.ok()) {
+        changed = true;
+        note_locked(LogLevel::Info, label + " removed: its Run failed (failure cleanup Delete)");
+      } else {
+        note_locked(LogLevel::Warn,
+                    label + " not removed after its Run failed: " + erased.message());
+      }
+      it = next;
+    }
+    if (changed) {
+      persist_locked();
+    }
+  }();
+  flush_logs();
+}
+
+void CatalogCore::settle_run(std::uint64_t run_id) {
   const std::scoped_lock lock(mutex_);
-  bool changed = false;
-  for (auto it = entries_.begin(); it != entries_.end();) {
-    const Entry& entry = it->second;
-    const ArtifactInfo& info = entry.data->info;
-    if (info.run_id != run_id || info.policy.failure_cleanup != FailureCleanup::Delete ||
-        entry.pins + entry.retains > 0) {
-      ++it;
-      continue;
-    }
-    const std::string label = id_text(info.id) + " ('" + info.name + "')";
-    auto next = std::next(it);
-    const Status erased = erase_locked(it);
-    if (erased.ok()) {
-      changed = true;
-      log(LogLevel::Info, label + " removed: its Run failed (failure cleanup Delete)");
-    } else {
-      log(LogLevel::Warn, label + " not removed after its Run failed: " + erased.message());
-    }
-    it = next;
-  }
-  if (changed) {
-    persist_locked();
-  }
+  unsettled_runs_.erase(run_id);
 }
 
 Result<Artifact> CatalogCore::find(std::uint64_t id) const {
@@ -925,25 +978,33 @@ Status CatalogCore::erase_locked(std::map<std::uint64_t, Entry>::iterator it) {
 }
 
 Status CatalogCore::remove(std::uint64_t id) {
-  const std::scoped_lock lock(mutex_);
-  const auto it = entries_.find(id);
-  if (it == entries_.end()) {
-    return not_found_error(id_text(id) + " is not in the catalog");
-  }
-  const Entry& entry = it->second;
-  if (entry.pins + entry.retains > 0) {
-    return failed_precondition_error(id_text(id) + " ('" + entry.data->info.name +
-                                     "') is still referenced (" +
-                                     std::to_string(entry.pins + entry.retains) + " reference(s))");
-  }
-  FE_RETURN_IF_ERROR(erase_locked(it));
-  persist_locked();
-  return {};
+  Status result = [&]() -> Status {
+    const std::scoped_lock lock(mutex_);
+    const auto it = entries_.find(id);
+    if (it == entries_.end()) {
+      return not_found_error(id_text(id) + " is not in the catalog");
+    }
+    const Entry& entry = it->second;
+    if (entry.pins + entry.retains > 0) {
+      return failed_precondition_error(
+          id_text(id) + " ('" + entry.data->info.name + "') is still referenced (" +
+          std::to_string(entry.pins + entry.retains) + " reference(s))");
+    }
+    FE_RETURN_IF_ERROR(erase_locked(it));
+    persist_locked();
+    return {};
+  }();
+  flush_logs();
+  return result;
 }
 
 std::vector<std::uint64_t> CatalogCore::sweep() {
-  const std::scoped_lock lock(mutex_);
-  return sweep_locked(wall_clock_ns());
+  std::vector<std::uint64_t> result = [&]() -> std::vector<std::uint64_t> {
+    const std::scoped_lock lock(mutex_);
+    return sweep_locked(wall_clock_ns());
+  }();
+  flush_logs();
+  return result;
 }
 
 std::string CatalogCore::expiry_locked(std::map<std::uint64_t, Entry>::const_iterator it,
@@ -962,8 +1023,13 @@ std::string CatalogCore::expiry_locked(std::map<std::uint64_t, Entry>::const_ite
   }
   std::uint32_t newer = 0;
   for (auto other = std::next(it); other != entries_.end() && newer < policy.keep_last; ++other) {
+    // Only good copies count: never trade the last Ok one for a damaged one, or for one
+    // its unfinished Run may still delete.
     const ArtifactInfo& later = other->second.data->info;
-    newer += later.name == info.name && later.type == info.type ? 1 : 0;
+    newer += later.name == info.name && later.type == info.type &&
+                     later.state == ArtifactState::Ok && unsettled_runs_.count(later.run_id) == 0
+                 ? 1
+                 : 0;
   }
   if (newer < policy.keep_last) {
     return {};
@@ -990,9 +1056,9 @@ std::vector<std::uint64_t> CatalogCore::sweep_locked(std::int64_t now_ns) {
     const Status erased = erase_locked(it);
     if (erased.ok()) {
       removed.push_back(id);
-      log(LogLevel::Info, label.append(" removed by retention: ").append(reason));
+      note_locked(LogLevel::Info, label.append(" removed by retention: ").append(reason));
     } else {
-      log(LogLevel::Warn, label + " not removed by retention: " + erased.message());
+      note_locked(LogLevel::Warn, label + " not removed by retention: " + erased.message());
     }
     it = next;
   }
