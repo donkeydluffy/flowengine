@@ -1,4 +1,5 @@
-// SHA-256 through the platform's cryptography API (FR-SEC-005; no cryptography of our own):
+// SHA-256 through the platform's cryptography API (FR-SEC-005 plugin allowlist, file
+// artifact checksums; no cryptography of our own):
 // CommonCrypto on Apple platforms, CNG (BCrypt) on Windows, the kernel crypto API (AF_ALG)
 // on Linux and Android. One implementation per platform is compiled; elsewhere hashing is
 // Unimplemented.

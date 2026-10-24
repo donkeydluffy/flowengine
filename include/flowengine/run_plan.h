@@ -198,6 +198,10 @@ struct PhaseOptions {
   // Outputs the phase produces.
   std::vector<ValueDecl> values;
   std::vector<ArtifactDecl> artifacts;
+  // Retention, cross-Run use, remote access, failure cleanup and encryption of declared
+  // artifacts, by artifact name (FR-BIND-003; flowengine/artifact.h); an artifact without
+  // an entry gets the default ArtifactPolicy (kept until removed).
+  std::map<std::string, ArtifactPolicy, std::less<>> artifact_policies;
   // The phase is Skipped when any condition holds when it would be entered.
   std::vector<PhaseCondition> skip_if;
   // Cleanup phase only.
@@ -214,6 +218,12 @@ enum class BindingKind : std::uint8_t {
   Value = 0,
   Artifact = 1,
   Packets = 2,
+};
+
+// Which artifact of an earlier Run a cross-Run binding binds (PhaseBinding::cross_run).
+enum class ArtifactSelector : std::uint8_t {
+  // The most recently committed one (highest catalog id).
+  Latest = 0,
 };
 
 // Explicit cross-phase binding (FR-BIND-001). The producer phase must run before the
@@ -238,6 +248,15 @@ struct PhaseBinding {
   // for a value or artifact, the producer's declaration is required). Bindings into
   // Cleanup must be optional: Cleanup runs after failures.
   bool required = true;
+  // Artifact only (FR-BIND-003): bind an artifact an earlier Run committed instead of one
+  // of this Run. When the consumer phase is entered, the engine's catalog is searched for
+  // artifacts named `source` that phase `from` of another Run committed, with the expected
+  // type, schema version and storage, ArtifactState::Ok and
+  // ArtifactPolicy::shareable_across_runs; `selector` picks one, and the Run holds a
+  // reference on it until it ends. None found: a required binding fails the consumer phase
+  // with FailedPrecondition. The plan need not have phase `from`.
+  bool cross_run = false;
+  ArtifactSelector selector = ArtifactSelector::Latest;
 
   // NOLINTBEGIN(bugprone-easily-swappable-parameters): producer pair, then consumer pair.
   static PhaseBinding value(PhaseKind from, std::string key, PhaseKind to, std::string name,
@@ -246,6 +265,10 @@ struct PhaseBinding {
                                const ArtifactDecl& expected, bool required = true);
   static PhaseBinding packets(PhaseKind from, std::string output, PhaseKind to, std::string input,
                               bool required = true);
+  // An Artifact binding with cross_run set.
+  static PhaseBinding previous_run_artifact(PhaseKind from, std::string name, PhaseKind to,
+                                            std::string target, const ArtifactDecl& expected,
+                                            bool required = true);
   // NOLINTEND(bugprone-easily-swappable-parameters)
 };
 
@@ -292,7 +315,9 @@ class RunPlan {
 
 // Builds a RunPlan. build() validates the plan as a whole and reports the first problem:
 //   InvalidArgument  empty name, no phase other than Cleanup, bad options or declarations
-//                    (e.g. freeze or device_template on a phase other than Main),
+//                    (e.g. freeze or device_template on a phase other than Main, an
+//                    artifact policy with a negative keep_for_ns or an encryption other
+//                    than "none", cross_run on a binding that is not an artifact one),
 //                    a device_template without an expander,
 //                    a condition or binding whose producer does not run before the
 //                    consumer, a contract that differs from the producer's declaration, a
@@ -300,7 +325,8 @@ class RunPlan {
 //                    Cleanup, incompatible packet ports, or a packet binding from a
 //                    ContinuousStream phase (use an artifact for stream results)
 //   NotFound         a condition or binding names a phase the plan omits, an undeclared
-//                    value / artifact, an unknown graph output / input, or a
+//                    value / artifact (also in artifact_policies), an unknown graph
+//                    output / input, or a
 //                    device_template Main's graph does not have
 //   AlreadyExists    a phase set twice, a duplicate declaration, or two bindings with the
 //                    same consumer target

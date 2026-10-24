@@ -13,6 +13,22 @@
 // every artifact of its PreparedRunContext, until the Run ends; users add references with
 // pin(). remove() refuses an artifact that is still referenced. Artifact handles keep the
 // metadata (and a memory artifact's buffer) alive, not the catalog entry or the file.
+//
+// Persistence (EngineOptions::persist_artifact_catalog): the catalog of file artifacts is
+// kept in an index file (".catalog") in the artifact directory, rewritten atomically
+// (temporary file, then rename) whenever it changes. Engine::create() reloads it: every file is
+// checked against its recorded size and checksums, and an entry whose file is missing or differs
+// stays listed with ArtifactState::Missing / Damaged (the file is never deleted for it). Temporary
+// files a crashed engine left in the staging directory are deleted. Pins persist; Run references do
+// not (Runs do not survive the engine). Memory artifacts are not persisted. An artifact
+// directory has one engine at a time: two engines sharing one would overwrite each other's
+// index. An index this version cannot read fails Engine::create() with DataLoss.
+//
+// Retention (FR-ART-004, FR-BIND-003): each artifact carries the policy its declaration
+// gave it (ArtifactPolicy). A retention sweep runs when the engine starts, after every phase
+// commit and on ArtifactCatalog::sweep(); it removes artifacts whose keep-for period has
+// passed or that have keep_last newer artifacts of the same name, and never an artifact
+// that is referenced or not ArtifactState::Ok.
 #pragma once
 
 #include <cstddef>
@@ -50,6 +66,48 @@ enum class StorageDomain : std::uint8_t {
 };
 
 std::string_view storage_domain_name(StorageDomain storage) noexcept;
+
+// What happens to a committed artifact when its Run does not succeed (FR-BIND-003).
+enum class FailureCleanup : std::uint8_t {
+  // Kept like the artifacts of a successful Run.
+  Keep = 0,
+  // Removed when the Run ends with an outcome other than Succeeded, unless it is still
+  // referenced then (e.g. pinned, or bound by another Run).
+  Delete = 1,
+};
+
+std::string_view failure_cleanup_name(FailureCleanup cleanup) noexcept;
+
+// Retention and access policy of an artifact (FR-ART-004, FR-BIND-003), declared with it
+// in the Run Plan (PhaseOptions::artifact_policies) and kept with it in the catalog. The
+// defaults keep an artifact until it is removed.
+struct ArtifactPolicy {
+  // A retention sweep removes the artifact once this long has passed since its commit
+  // (wall clock), in nanoseconds; 0 = no limit.
+  std::int64_t keep_for_ns = 0;
+  // A retention sweep removes the artifact once the catalog has this many newer artifacts
+  // of the same name and type; 0 = no limit.
+  std::uint32_t keep_last = 0;
+  // Later Runs may bind it (PhaseBinding::cross_run).
+  bool shareable_across_runs = false;
+  // It may be read from outside the engine's process (recorded for remote access; not
+  // enforced by this version).
+  bool remote_readable = false;
+  FailureCleanup failure_cleanup = FailureCleanup::Keep;
+  // Encryption at rest: "none" only (RunPlanBuilder::build() refuses anything else).
+  std::string encryption = "none";
+};
+
+// What the engine found when it reloaded a file artifact (see "Persistence" above).
+enum class ArtifactState : std::uint8_t {
+  Ok = 0,
+  // The file is gone.
+  Missing = 1,
+  // The file's size or checksum differs from the recorded one, or it cannot be read.
+  Damaged = 2,
+};
+
+std::string_view artifact_state_name(ArtifactState state) noexcept;
 
 // The consistency point a Finalize freeze froze its participants at (FR-FINAL-001): every
 // participant of the freeze sees the same point, and it is recorded in the State Snapshot
@@ -98,11 +156,44 @@ struct ArtifactInfo {
   std::uint64_t size = 0;
   // 64-bit FNV-1a of the content.
   std::uint64_t checksum = 0;
+  // File artifacts: SHA-256 of the content, 64 lowercase hex digits; empty for memory
+  // artifacts and where the platform offers no SHA-256 (then `checksum` alone is checked).
+  std::string sha256;
   // Config Epoch of the producing graph instance when the artifact was published
   // (FR-CONFIG-022).
   std::uint64_t config_epoch = 0;
   // Set for artifacts exported by a Finalize freeze (Node::export_artifact()).
   std::optional<FreezePoint> freeze;
+  // Wall clock (system_clock since the epoch) of the commit, nanoseconds.
+  std::int64_t committed_wall_ns = 0;
+  // From the producing phase's options (PhaseOptions::artifact_policies).
+  ArtifactPolicy policy;
+  // Ok, or what reloading the catalog found; `problem` then says what.
+  ArtifactState state = ArtifactState::Ok;
+  std::string problem;
+};
+
+// An artifact of the catalog with its references (ArtifactCatalog::entries()).
+struct CatalogEntry {
+  ArtifactInfo info;
+  // User references (pin()); they persist with the catalog.
+  std::uint32_t pins = 0;
+  // References held by Runs (bindings, PreparedRunContext).
+  std::uint32_t retains = 0;
+};
+
+// What Engine::create() found in the artifact directory (ArtifactCatalog::load_report()).
+struct CatalogLoadReport {
+  // An index was read.
+  bool loaded = false;
+  // File artifacts registered from the index, and how many of them are not Ok.
+  std::size_t artifacts = 0;
+  std::size_t missing = 0;
+  std::size_t damaged = 0;
+  // Temporary files of interrupted commits deleted.
+  std::size_t orphans_removed = 0;
+  // Artifacts the start-up retention sweep removed.
+  std::size_t expired = 0;
 };
 
 namespace detail {
@@ -150,6 +241,19 @@ class ArtifactCatalog {
   // it is referenced; NotFound for an unknown id; the file deletion error otherwise (the
   // artifact stays registered then).
   Status remove(std::uint64_t id);
+
+  // Every registered artifact with its references, by increasing id.
+  std::vector<CatalogEntry> entries() const;
+  // NotFound for an unknown id.
+  Result<CatalogEntry> entry(std::uint64_t id) const;
+  // Runs a retention sweep now (see "Retention" above); the ids it removed.
+  std::vector<std::uint64_t> sweep();
+  // The artifact directory (EngineOptions::artifact_directory, or the one the engine chose).
+  const std::string& directory() const noexcept;
+  // A file artifact's path relative to directory(), with '/' separators
+  // ("run-3/main/model"); a memory artifact's URI.
+  std::string relative_uri(const ArtifactInfo& info) const;
+  const CatalogLoadReport& load_report() const noexcept;
 
  private:
   friend struct detail::ArtifactAccess;

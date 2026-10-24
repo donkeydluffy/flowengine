@@ -1,8 +1,10 @@
-// Artifact storage behind fe::Artifact and the per-engine catalog (FR-ART-001..004).
+// Artifact storage behind fe::Artifact and the per-engine catalog (FR-ART-001..004), with
+// its persistent index (flowengine/artifact.h "Persistence").
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -13,6 +15,7 @@
 
 #include "flowengine/artifact.h"
 #include "flowengine/buffer_view.h"
+#include "flowengine/log.h"
 #include "flowengine/status.h"
 
 namespace fe::detail {
@@ -27,35 +30,72 @@ struct ArtifactData {
 inline constexpr std::uint64_t kFnvOffset = 14695981039346656037ULL;
 std::uint64_t fnv1a(std::uint64_t hash, const std::byte* data, std::size_t size) noexcept;
 
-// Size and checksum of a file; NotFound when it cannot be opened, DataLoss on a read error.
+// Size and checksums of a file; NotFound when it cannot be opened, DataLoss on a read error.
+// `sha256` is empty when not asked for or where the platform has no SHA-256.
 struct FileDigest {
   std::uint64_t size = 0;
   std::uint64_t checksum = 0;
+  std::string sha256;
 };
-Result<FileDigest> digest_file(const std::string& path);
+Result<FileDigest> digest_file(const std::string& path, bool sha256 = true);
 
 // Removes a file if it exists; OK when it does not exist.
 Status remove_file(const std::string& path);
 
+// Names in the artifact directory: the index, its temporary file and the staging directory
+// of uncommitted file artifacts (whose files are "run-*.tmp").
+inline constexpr std::string_view kCatalogIndex = ".catalog";
+inline constexpr std::string_view kCatalogIndexTemp = ".catalog.tmp";
+inline constexpr std::string_view kStagingDirectory = ".staging";
+
+// Receives the catalog's log lines (component "artifacts").
+using CatalogLog = std::function<void(LogLevel level, const std::string& message)>;
+
 class CatalogCore {
  public:
-  CatalogCore() = default;
+  // `persistent`: EngineOptions::persist_artifact_catalog.
+  CatalogCore(std::string directory, bool persistent, CatalogLog log = {});
+
+  // Engine start. Persistent: deletes orphaned temporary files, loads and verifies the index
+  // (DataLoss for an index this version cannot read) and logs every entry that is not Ok.
+  // Then runs a retention sweep. Creates nothing when the directory does not exist.
+  Status open();
 
   // Id for an artifact about to be committed (ids of rolled-back artifacts are not reused).
   std::uint64_t reserve_id() noexcept;
-  // Registers committed artifacts (ids from reserve_id()).
-  void insert(const std::vector<std::shared_ptr<const ArtifactData>>& artifacts);
+  // Registers committed artifacts (ids from reserve_id()). With file artifacts among them,
+  // the index is written first; its error leaves the catalog unchanged.
+  Status insert(const std::vector<std::shared_ptr<const ArtifactData>>& artifacts);
   // Run references (FR-ART-004). retain() fails with NotFound for an unknown id.
   Status retain(std::uint64_t id);
   void release(std::uint64_t id) noexcept;
+  // The artifact a cross-Run binding binds (PhaseBinding::cross_run): the highest id named
+  // `name` from phase `phase` of a Run other than `exclude_run`, with the contract of
+  // `expected` (type, schema version, storage), ArtifactState::Ok and shareable across Runs.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): name, then type.
+  Result<Artifact> latest(std::string_view name, PhaseKind phase, std::string_view type,
+                          std::uint32_t schema_version, StorageDomain storage,
+                          std::uint64_t exclude_run) const;
+  // FailureCleanup::Delete artifacts of failed Run `run_id` that nothing references.
+  void remove_for_failed_run(std::uint64_t run_id);
 
   Result<Artifact> find(std::uint64_t id) const;
   std::vector<ArtifactInfo> list() const;
+  std::vector<CatalogEntry> entries() const;
+  Result<CatalogEntry> entry(std::uint64_t id) const;
   std::size_t size() const;
   Status pin(std::uint64_t id);
   Status unpin(std::uint64_t id);
   Result<std::uint32_t> references(std::uint64_t id) const;
   Status remove(std::uint64_t id);
+  std::vector<std::uint64_t> sweep();
+
+  const std::string& directory() const noexcept { return directory_; }
+  std::string relative_uri(const ArtifactInfo& info) const;
+  const CatalogLoadReport& load_report() const noexcept { return load_report_; }
+  // The highest Run id open() found in the index or as a "run-<id>" directory (0 = none):
+  // new Runs must use higher ids, or their files would collide with existing ones.
+  std::uint64_t highest_run_id() const noexcept { return highest_run_id_; }
 
  private:
   struct Entry {
@@ -64,9 +104,28 @@ class CatalogCore {
     std::uint32_t retains = 0;
   };
 
+  // Writes the index (temporary file, then rename) from `entries`.
+  Status write_index_locked(const std::map<std::uint64_t, Entry>& entries) const;
+  // Rewrites the index after a change; failures are logged (the change stands).
+  void persist_locked();
+  // Unregisters an entry and deletes its file; the deletion error leaves it registered.
+  Status erase_locked(std::map<std::uint64_t, Entry>::iterator it);
+  // Why a retention sweep at `now_ns` removes the entry; empty when it keeps it.
+  std::string expiry_locked(std::map<std::uint64_t, Entry>::const_iterator it,
+                            std::int64_t now_ns) const;
+  std::vector<std::uint64_t> sweep_locked(std::int64_t now_ns);
+  void log(LogLevel level, const std::string& message) const;
+
+  const std::string directory_;
+  const bool persistent_option_;
+  const CatalogLog log_;
+  CatalogLoadReport load_report_;
+  std::uint64_t highest_run_id_ = 0;
   mutable std::mutex mutex_;
   std::map<std::uint64_t, Entry> entries_;
   std::uint64_t next_id_ = 1;
+  // An index exists or a file artifact was committed: changes are written to the index.
+  bool persistent_ = false;
 };
 
 struct ArtifactAccess {

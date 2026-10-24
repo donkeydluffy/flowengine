@@ -126,6 +126,11 @@ struct EngineOptions {
   // per-engine directory under the system temporary directory. Created on first use;
   // committed files outlive the engine (remove them with ArtifactCatalog::remove()).
   std::string artifact_directory;
+  // Keep the catalog of file artifacts in an index in artifact_directory and reload it when
+  // an engine is created over the same directory (flowengine/artifact.h "Persistence"); the
+  // engine then owns the directory: it also deletes the temporary files a crashed engine
+  // left there. Off: the catalog lives in memory only and nothing is deleted at start.
+  bool persist_artifact_catalog = false;
   // Resolves the SecretRefs of sensitive parameters (flowengine/config.h). Without it a
   // sensitive parameter fails instantiation with FailedPrecondition. Called from the
   // threads that instantiate graphs and commit transactions; must be thread-safe.

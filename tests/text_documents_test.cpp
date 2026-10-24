@@ -671,6 +671,56 @@ TEST_CASE("a Run Plan survives save -> load -> save and keeps its semantics") {
         fe::CleanupTrigger::Always);
 }
 
+TEST_CASE("artifact policies and cross-Run bindings round-trip") {
+  fe::NodeRegistry registry;
+  populate(registry);
+  fe::GraphBuilder main("main", registry);
+  main.add_node("sink", "t.sink").add_input("calib", {"sink", "in"});
+  const fe::GraphRevision main_graph = *main.build();
+  fe::PhaseOptions options;
+  fe::ArtifactDecl model;
+  model.name = "model";
+  model.type = "acme.model";
+  model.storage = fe::StorageDomain::File;
+  options.artifacts.push_back(model);
+  fe::ArtifactPolicy& policy = options.artifact_policies["model"];
+  policy.keep_for_ns = 3'600'000'000'000;
+  policy.keep_last = 3;
+  policy.shareable_across_runs = true;
+  policy.remote_readable = true;
+  policy.failure_cleanup = fe::FailureCleanup::Delete;
+  fe::RunPlanBuilder builder("plan");
+  builder.set_phase(fe::PhaseKind::Main, main_graph, options)
+      .add_binding(fe::PhaseBinding::previous_run_artifact(fe::PhaseKind::Main, "model",
+                                                           fe::PhaseKind::Main, "previous", model));
+  fe::Result<fe::RunPlan> plan = builder.build();
+  INFO(plan.status().to_string());
+  REQUIRE(plan.ok());
+  const std::string text = *fe::text::save_run_plan(*plan);
+  fe::Result<fe::RunPlan> loaded = fe::text::load_run_plan(text, with(registry));
+  INFO(loaded.status().to_string());
+  REQUIRE(loaded.ok());
+  CHECK(*fe::text::save_run_plan(*loaded) == text);
+  const fe::ArtifactPolicy& back =
+      loaded->phase(fe::PhaseKind::Main)->options.artifact_policies.at("model");
+  CHECK(back.keep_for_ns == policy.keep_for_ns);
+  CHECK(back.keep_last == 3);
+  CHECK(back.shareable_across_runs);
+  CHECK(back.remote_readable);
+  CHECK(back.failure_cleanup == fe::FailureCleanup::Delete);
+  CHECK(back.encryption == "none");
+  REQUIRE(loaded->bindings().size() == 1);
+  CHECK(loaded->bindings()[0].cross_run);
+  CHECK(loaded->bindings()[0].selector == fe::ArtifactSelector::Latest);
+  // Encryption other than "none" is refused when the plan is built.
+  std::string encrypted = text;
+  const std::string from = "\"failureCleanup\": \"Delete\"";
+  REQUIRE(encrypted.find(from) != std::string::npos);
+  encrypted.replace(encrypted.find(from), from.size(), from + ", \"encryption\": \"aes\"");
+  CHECK(fe::text::load_run_plan(encrypted, with(registry)).status().code() ==
+        fe::StatusCode::InvalidArgument);
+}
+
 TEST_CASE("Run Plans reference graph files and report plan errors with paths") {
   fe::NodeRegistry registry;
   populate(registry);
@@ -789,6 +839,7 @@ TEST_CASE("document enum names are the core enumerator names") {
   check_table(d::kRunModes, fe::run_mode_name);
   check_table(d::kValueTypes, fe::value_type_name);
   check_table(d::kStorageDomains, fe::storage_domain_name);
+  check_table(d::kFailureCleanups, fe::failure_cleanup_name);
   check_table(d::kParamTypes, fe::param_type_name);
   check_table(d::kNumaPolicies, fe::numa_policy_name);
   check_table(d::kNumaFailurePolicies, fe::numa_failure_policy_name);

@@ -169,6 +169,14 @@ PhaseBinding PhaseBinding::artifact(PhaseKind from, std::string name, PhaseKind 
   return binding;
 }
 
+PhaseBinding PhaseBinding::previous_run_artifact(PhaseKind from, std::string name, PhaseKind to,
+                                                 std::string target, const ArtifactDecl& expected,
+                                                 bool required) {
+  PhaseBinding binding = artifact(from, std::move(name), to, std::move(target), expected, required);
+  binding.cross_run = true;
+  return binding;
+}
+
 PhaseBinding PhaseBinding::packets(PhaseKind from, std::string output, PhaseKind to,
                                    std::string input, bool required) {
   PhaseBinding binding;
@@ -286,6 +294,25 @@ Status validate_device_template(const PhasePlan& phase) {
   return {};
 }
 
+// The policies of PhaseOptions::artifact_policies name declared artifacts and are valid.
+Status validate_artifact_policies(const PhaseOptions& options, const std::string& where) {
+  for (const auto& entry : options.artifact_policies) {
+    const ArtifactPolicy& policy = entry.second;
+    if (find_artifact(options, entry.first) == nullptr) {
+      return not_found_error(where + ": policy for undeclared artifact '" + entry.first + "'");
+    }
+    if (policy.keep_for_ns < 0) {
+      return invalid_argument_error(where + ": artifact '" + entry.first +
+                                    "': keep_for_ns must not be negative");
+    }
+    if (policy.encryption != "none") {
+      return invalid_argument_error(where + ": artifact '" + entry.first + "': encryption '" +
+                                    policy.encryption + "' is not supported (only \"none\")");
+    }
+  }
+  return {};
+}
+
 Status validate_options(const PhasePlan& phase) {
   const PhaseOptions& options = phase.options;
   const std::string where = phase_text(phase.kind);
@@ -330,7 +357,7 @@ Status validate_options(const PhasePlan& phase) {
               where + ": artifact '" + decl.name + "' declared twice (names ignore case)"};
     }
   }
-  return {};
+  return validate_artifact_policies(options, where);
 }
 
 // The plan of `kind`, or nullptr when the plan omits it.
@@ -490,7 +517,20 @@ Status validate_binding(const RunPlanData& data, const PhaseBinding& binding) {
   if (planned(data, binding.to) == nullptr) {
     return not_found_error(what + ": the plan has no " + phase_text(binding.to));
   }
-  FE_RETURN_IF_ERROR(check_order(data, binding.from, binding.to, what));
+  if (binding.cross_run) {
+    // Bound from the catalog when the consumer is entered: the producer is another Run's.
+    if (binding.kind != BindingKind::Artifact) {
+      return invalid_argument_error(what + ": only artifact bindings can be cross-Run");
+    }
+    if (binding.artifact_type.empty() || binding.schema_version == 0) {
+      return invalid_argument_error(what + ": needs an artifact type and a schema version >= 1");
+    }
+    if (binding.selector != ArtifactSelector::Latest) {
+      return invalid_argument_error(what + ": unknown selector");
+    }
+  } else {
+    FE_RETURN_IF_ERROR(check_order(data, binding.from, binding.to, what));
+  }
   if (binding.to == PhaseKind::Cleanup && binding.required) {
     return invalid_argument_error(what +
                                   ": bindings into Cleanup must be optional (Cleanup "
@@ -498,6 +538,9 @@ Status validate_binding(const RunPlanData& data, const PhaseBinding& binding) {
   }
   if (binding.kind != BindingKind::Packets && !is_key(binding.target)) {
     return invalid_argument_error(what + ": invalid target name");
+  }
+  if (binding.cross_run) {
+    return {};
   }
   const PhaseOptions& producer = planned(data, binding.from)->options;
   switch (binding.kind) {
