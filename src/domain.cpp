@@ -353,7 +353,13 @@ DomainMetrics Domain::metrics() const {
   cpu.effective = union_of(worker_effective_);
   cpu.effective_qos = effective_qos_;
   cpu.reasons = reasons_;
+  m.memory = plan_.memory.metrics;
   return m;
+}
+
+NumaPlacement Domain::numa_placement() const {
+  const std::scoped_lock lock(mutex_);
+  return plan_.memory.pools;
 }
 
 }  // namespace fe::detail

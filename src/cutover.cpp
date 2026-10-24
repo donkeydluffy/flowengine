@@ -26,6 +26,7 @@
 #include "internal/event_bus.h"
 #include "internal/instance.h"
 #include "internal/log_context.h"
+#include "internal/pool_core.h"
 #include "internal/state_services.h"
 #include "platform/cpu.h"
 
@@ -451,10 +452,21 @@ Status check_domain_update(const EngineEnvironment& environment,
   if (it == environment.domains.end()) {
     return not_found_error("no execution domain '" + options.name + "'");
   }
-  if (it->second->options().low_latency != options.low_latency) {
+  const ExecutionDomainOptions current = it->second->options();
+  if (current.low_latency != options.low_latency) {
     return invalid_argument_error("execution domain '" + options.name +
                                   "': low_latency cannot change (it decides which nodes the "
                                   "domain admits); publish a new graph revision instead");
+  }
+  NumaPlacement before = current.memory;
+  NumaPlacement after = options.memory;
+  FE_RETURN_IF_ERROR(normalize_numa_placement(before, options.name));
+  FE_RETURN_IF_ERROR(normalize_numa_placement(after, options.name));
+  if (before.policy != after.policy || before.nodes != after.nodes ||
+      before.on_failure != after.on_failure) {
+    return invalid_argument_error("execution domain '" + options.name +
+                                  "': the memory hint cannot change (pools already created keep "
+                                  "their placement); create a new engine instead");
   }
   return {};
 }
@@ -591,6 +603,13 @@ Result<DomainUpdateReport> Engine::update_domain(const ExecutionDomainOptions& o
       options.placement != PlacementMode::Automatic ? cpu_topology() : CpuTopology{};
   Result<detail::PlacementPlan> plan =
       detail::plan_placement(options, topology, platform::cpu_support());
+  if (plan.ok()) {
+    // FollowDomain follows the new CPUs for pools created from now on.
+    const Status memory = detail::plan_memory(options, topology, *plan);
+    if (!memory.ok()) {
+      plan = memory;
+    }
+  }
   DomainUpdateReport report;
   report.before = domain.metrics();
   Status status = plan.status();

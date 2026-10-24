@@ -205,6 +205,10 @@ Status validate_descriptor(const NodeDescriptor& descriptor) {
   return validate_configuration(descriptor);
 }
 
+NumaPlacement LifecycleContext::numa_placement() const {
+  return instance_ != nullptr ? instance_->numa_placement(instance_id_) : NumaPlacement{};
+}
+
 void LifecycleContext::log(LogLevel level, std::string_view message) const noexcept {
   LogRecord record;
   record.level = level;

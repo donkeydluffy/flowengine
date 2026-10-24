@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "flowengine/buffer.h"
 #include "flowengine/cpu.h"
 #include "flowengine/engine.h"
 #include "flowengine/status.h"
@@ -14,6 +15,13 @@
 #include "platform/cpu.h"
 
 namespace fe::detail {
+
+// The memory hint of a domain (ExecutionDomainOptions::memory), planned with its placement.
+struct MemoryPlan {
+  // What LifecycleContext::numa_placement() gives the domain's nodes (Any when dropped).
+  NumaPlacement pools;
+  NumaMetrics metrics;
+};
 
 struct PlacementPlan {
   // The mode the workers apply (after the failure policy).
@@ -27,6 +35,7 @@ struct PlacementPlan {
   ThreadQos qos = ThreadQos::Default;
   std::vector<std::string> reasons;
   std::uint64_t degradations = 0;
+  MemoryPlan memory;
 };
 
 // Plans `options` (already checked by validate_execution_domain()) on a platform with
@@ -35,6 +44,14 @@ struct PlacementPlan {
 Result<PlacementPlan> plan_placement(const ExecutionDomainOptions& options,
                                      const CpuTopology& topology,
                                      const platform::CpuSupport& support);
+
+// Plans the memory hint of `options` into `plan` (its CPU placement, planned already):
+// FollowDomain follows the NUMA nodes of `plan.resolved` in `topology`. Under
+// NumaFailurePolicy::Fail a hint that cannot be honoured fails (Unimplemented without a
+// placement API, FailedPrecondition otherwise); the other policies drop it to Any with a
+// reason in plan.memory.metrics. No system call for a domain without a hint.
+Status plan_memory(const ExecutionDomainOptions& options, const CpuTopology& topology,
+                   PlacementPlan& plan);
 
 // What a worker thread got when it applied a domain's placement.
 struct WorkerPlacement {

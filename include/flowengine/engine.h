@@ -89,6 +89,16 @@ struct ExecutionDomainOptions {
   CpuSelector cpus;
   CpuFailurePolicy on_placement_failure = CpuFailurePolicy::Fail;
   ThreadQos qos = ThreadQos::Default;
+  // Memory/NUMA hint (PRD §12.3) for the pools the engine creates for this domain's nodes
+  // (fe.transfer, flowengine/memory_transfer.h) and that nodes may adopt in prepare()
+  // (LifecycleContext::numa_placement()). FollowDomain (with no nodes; Prefer or Restrict
+  // placement only) follows the NUMA nodes of the CPUs the domain resolved to; Node names one
+  // node. Engine::create() applies `memory.on_failure` as BufferPool::create() does
+  // (flowengine/buffer.h): Fail rejects a hint the platform or machine cannot honour, the
+  // other policies drop it with a reason (DomainMetrics::memory). Plugin host processes and
+  // pools a node creates with its own options do not follow it. Fixed for the engine's
+  // lifetime: update_domain() rejects a change.
+  NumaPlacement memory;
 };
 
 struct EngineOptions {
@@ -188,6 +198,10 @@ struct EngineCapabilities {
   bool placement_prefer = false;
   // Exact binding with an effective-set query (Linux, Android, Windows).
   bool placement_restrict = false;
+  // A NUMA memory placement API (Linux, Windows; NumaPolicy, flowengine/buffer.h). Whether
+  // the OS accepts it (a container's seccomp profile, a kernel without NUMA) is only known on
+  // the machine.
+  bool numa_placement = false;
   // Bindings may be revoked by the OS at run time (Android).
   bool restrict_revocable = false;
   // Per-domain current CPU and migration metrics (CpuMetrics::supported).
@@ -215,9 +229,10 @@ EngineCapabilities engine_capabilities() noexcept;
 
 // Checks one execution domain without a topology: InvalidArgument for a bad name, a worker
 // count outside [1, 256], a selector on an Automatic domain, a bad selector
-// (validate_cpu_selector()) or Restrict on the "default" domain, which is the shared domain
-// graph inputs/outputs and unplaced nodes run on (NFR-PERF-005). Whether the platform and
-// the machine can honour the placement is checked by Engine::create().
+// (validate_cpu_selector()), Restrict on the "default" domain, which is the shared domain
+// graph inputs/outputs and unplaced nodes run on (NFR-PERF-005), or a memory hint that breaks
+// NumaPlacement's rules (FollowDomain with nodes or on an Automatic domain). Whether the
+// platform and the machine can honour the placement is checked by Engine::create().
 Status validate_execution_domain(const ExecutionDomainOptions& options);
 
 // Workers of the built-in default domain for EngineOptions::default_domain_workers =
@@ -283,6 +298,10 @@ struct DomainMetrics {
   std::uint64_t total_exec_latency_ns = 0;
   std::uint64_t max_exec_latency_ns = 0;
   CpuMetrics cpu;
+  // The memory hint (ExecutionDomainOptions::memory): its requested nodes (for FollowDomain,
+  // the nodes followed) and how the domain's pools will place blocks; per-pool Effective nodes
+  // are in BufferPoolStats::numa.
+  NumaMetrics memory;
 };
 
 // Node instance metrics (FR-OBS-002). Counters are cumulative over the instance lifetime;

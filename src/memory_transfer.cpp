@@ -131,6 +131,10 @@ class TransferNode final : public Node {
     options.memory_domain = converter_->to();
     options.size_classes.push_back(SizeClassOptions{block_size_, max_blocks_, 0});
     options.hooks = ctx.hooks();
+    // HostHeap targets follow the domain's memory hint; other domains cannot be placed.
+    if (options.memory_domain == MemoryDomain::HostHeap) {
+      options.numa = ctx.numa_placement();
+    }
     FE_ASSIGN_OR_RETURN(pool_, BufferPool::create(std::move(options)));
     return {};
   }

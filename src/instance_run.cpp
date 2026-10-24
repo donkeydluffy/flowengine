@@ -92,6 +92,15 @@ LogContext InstanceCore::log_context(std::size_t node, std::uint64_t run_id) con
   return context;
 }
 
+NumaPlacement InstanceCore::numa_placement(std::string_view id) const {
+  for (const auto& node : nodes_) {
+    if (node->id == id) {
+      return node->domain != nullptr ? node->domain->numa_placement() : NumaPlacement{};
+    }
+  }
+  return {};
+}
+
 void InstanceCore::report(const LogRecord& record, const LogContext& context,
                           Event* typed) const noexcept {
   detail::report(environment_.hooks.log_sink_or_default(), environment_.events.get(), record,

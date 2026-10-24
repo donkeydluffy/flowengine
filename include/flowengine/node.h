@@ -325,6 +325,11 @@ class LifecycleContext {
   PhaseContext phase() const noexcept;
   // The node's configuration in effect (values and Config Epoch).
   const ConfigSnapshot& config() const noexcept;
+  // The memory hint of the execution domain the node runs on (ExecutionDomainOptions::memory,
+  // flowengine/engine.h) for BufferPoolOptions::numa: FollowDomain with the nodes followed,
+  // Node, or Any (no hint, a hint the engine dropped, a DedicatedThread node, a plugin host
+  // process or a context built outside an engine).
+  NumaPlacement numa_placement() const;
 
  private:
   friend struct detail::ContextAccess;
