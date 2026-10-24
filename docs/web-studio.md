@@ -154,7 +154,9 @@ the single-engine Studio described above (no switcher, no overview, no `engine` 
   peer that goes offline while selected keeps its last state on screen under a banner. A
   `502` from a command is reported as the engine's connection problem ("may have run" adds:
   check its state before retrying), distinct from the caller's `401` (sign-out) and `403`
-  (the message names both roles). Other engines are not affected.
+  (the message names both roles). Other engines are not affected. Views keep their polls
+  (metrics once a second) while the selected peer is offline; the manager forwards each and
+  answers `502` after at most its 2-second connect timeout.
 - **引擎总览.** Status, address, last successful poll, API version, the manager token's role
   and the last poll error come from `engines.list`; the deployments (by state) and Runs (in
   progress / all) of each engine come from one forwarded `snapshot` per online engine every

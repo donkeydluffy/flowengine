@@ -382,7 +382,8 @@
     const [cls, zh] = C.ENGINE_STATUS[cur.local ? 'online' : cur.status] || C.ENGINE_STATUS.unknown;
     const sel = select(S.engines.map(e => [e.id, `${e.name || e.id}${e.local ? '（本机）' : ''} · ${(C.ENGINE_STATUS[e.local ? 'online' : e.status] || C.ENGINE_STATUS.unknown)[1]}`]), S.engine,
       { class: 'eng-sel', 'aria-label': '引擎', title: '切换引擎：所有视图随之切换（链接中的 ?engine= 记住所选引擎）' });
-    sel.addEventListener('change', () => selectEngine(sel.value));
+    // A <select> keeps focus after a pick, and the top bar waits for it to lose focus.
+    sel.addEventListener('change', () => { const id = sel.value; sel.blur(); selectEngine(id); });
     sel.addEventListener('blur', () => updateTop());
     return h('span', { class: `eng ${cls}`, title: cur.error || zh }, h('i', { class: 'dot' }), sel);
   }
@@ -417,7 +418,7 @@
     // A peer the manager cannot reach (502), not the browser's link to the manager.
     if (c.state === 'offline' && C.errorScope(c.status) === 'engine') {
       replace(bannerEl, h('div', { class: 'banner warn', role: 'status' }, h('span', { class: 'ico-warn' }, icon('wifi')),
-        h('span', null, `管理端无法连接引擎 ${S.engine}（${c.reason}）。`, h('b', null, '该引擎可能仍在运行'),
+        h('span', null, `${/refused the manager's token/.test(c.reason) ? `引擎 ${S.engine} 拒绝了管理端的 Token` : `管理端无法连接引擎 ${S.engine}`}（${c.reason}）。`, h('b', null, '该引擎可能仍在运行'),
           c.snapshotAt ? `，界面显示的是 ${at} 的快照；恢复后按快照 + 增量事件重新同步。其他引擎不受影响。` : '；恢复后自动读取。其他引擎不受影响。'),
         h('span', { class: 'grow' })));
       return;
