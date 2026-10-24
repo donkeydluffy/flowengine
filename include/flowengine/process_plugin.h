@@ -152,7 +152,8 @@ struct ProcessPluginInfo {
   std::uint32_t protocol_version = 0;
   std::uint64_t max_message_bytes = 0;
   // Negotiated capabilities: "cancel", "checkpoint", "operations", "config-update",
-  // "freeze", and "shared-memory" when payloads may travel without a copy (FE_WITH_SHM_IPC).
+  // "freeze", "shared-memory" when payloads may travel without a copy (FE_WITH_SHM_IPC), and
+  // "artifact-read" when the plugin can read the engine's artifacts by handle (D8).
   std::vector<std::string> capabilities;
   // Resource limits in effect in the host, and requested ones the OS cannot enforce there.
   std::vector<std::string> limits_applied;
@@ -171,8 +172,9 @@ struct ProcessPluginInfo {
 // host keeps running until nothing references its plugin any more.
 class ProcessPluginLoader {
  public:
-  // `engine` (optional) receives EventKind::PluginProcess events; it may be destroyed
-  // before the loader (events are then dropped).
+  // `engine` (optional) receives EventKind::PluginProcess events, and its artifact catalog
+  // serves the artifact reads of the plugins (docs/plugin-sdk.md "Artifacts"; none without
+  // it). It may be destroyed before the loader (events are then dropped).
   explicit ProcessPluginLoader(NodeRegistry& registry, const Engine* engine = nullptr);
   ~ProcessPluginLoader();
   ProcessPluginLoader(const ProcessPluginLoader&) = delete;

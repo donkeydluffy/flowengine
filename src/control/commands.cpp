@@ -807,6 +807,7 @@ JsonValue artifact_json(const ArtifactListing& listing) {
   out.set("producer", JsonValue::string(info.producer_node));
   out.set("storage", detail::string_json(storage_domain_name(info.storage)));
   out.set("location", JsonValue::string(listing.location));
+  out.set("handle", JsonValue::string(listing.handle));
   out.set("size", JsonValue::unsigned_integer(info.size));
   out.set("checksum", JsonValue::unsigned_integer(info.checksum));
   out.set("sha256", JsonValue::string(info.sha256));
@@ -886,6 +887,19 @@ Result<JsonValue> artifacts_delete(ControlPlane& plane, const Principal& caller,
   const std::uint64_t id = args.u64("id", true);
   FE_RETURN_IF_ERROR(args.finish());
   return done(plane.delete_artifact(caller, id));
+}
+
+Result<JsonValue> artifacts_download(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  const std::int64_t ttl_ns = args.i64("ttlNs", kDefaultDownloadTtlNs);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const ArtifactDownload download, plane.download_artifact(caller, id, ttl_ns));
+  JsonValue out = JsonValue::object();
+  out.set("token", JsonValue::string(download.token));
+  out.set("path", JsonValue::string(download.path));
+  out.set("expiresInNs", JsonValue::integer(download.expires_in_ns));
+  out.set("artifact", artifact_json(download.artifact));
+  return out;
 }
 
 Result<JsonValue> recordings_list(ControlPlane& plane, const Principal& caller, Args& args) {
@@ -1325,6 +1339,9 @@ const std::vector<Command>& command_table() {
       {{"artifacts.unpin", P::Operate, "removes a user reference"}, artifacts_unpin},
       {{"artifacts.delete", P::Operate, "removes an unreferenced artifact and its file"},
        artifacts_delete},
+      {{"artifacts.download", P::Debug,
+        "a single-use token to fetch the content from GET /v1/artifacts/download/<token>"},
+       artifacts_download},
       {{"recording.start", P::Debug, "starts recording new instances and Runs"}, recording_start},
       {{"recording.stop", P::Debug, "stops the recording"}, recording_stop},
       {{"recording.status", P::Read, "the active or last recording"}, recording_status},

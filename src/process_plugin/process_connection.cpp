@@ -89,7 +89,7 @@ Status ProcessConnection::start(HelloReply& reply) {
     channel->share(make_owner_link());
   }
 #endif
-  serve(std::move(channel), nullptr);
+  serve(std::move(channel), nullptr, reply);
   return {};
 }
 
@@ -144,6 +144,10 @@ Status ProcessConnection::handshake(Channel& channel, std::int64_t deadline, Hel
     hello.transport_capabilities |= kTransportSharedMemory;
   }
 #endif
+  // Artifact reads (D8) when the loader has an engine whose catalog serves them.
+  if (plugin().artifacts() != nullptr) {
+    hello.transport_capabilities |= kTransportArtifactRead;
+  }
   bool answered = false;
   Result<HelloReply> answer = exchange_hello(channel, hello, deadline, answered);
   if (!answer.ok()) {

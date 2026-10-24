@@ -73,6 +73,10 @@ pp::Hello RemoteConnection::hello(pp::ChannelRole role, std::uint64_t session) c
   hello.transport = platform::TransportKind::Tcp;
   hello.channel = role;
   hello.session = session;
+  // Artifact reads (D8) when the loader has an engine whose catalog serves them.
+  if (plugin().artifacts() != nullptr) {
+    hello.transport_capabilities |= pp::kTransportArtifactRead;
+  }
   return hello;
 }
 
@@ -96,13 +100,16 @@ Status RemoteConnection::start(pp::HelloReply& reply) {
 
   FE_ASSIGN_OR_RETURN(std::unique_ptr<pp::Channel> control, open());
   bool answered = false;
+  const pp::Hello offer = hello(pp::ChannelRole::Control, resume_);
   Result<pp::HelloReply> answer = exchange_hello(
-      *control, hello(pp::ChannelRole::Control, resume_),
+      *control, offer,
       detail::saturating_add(detail::monotonic_ns(), endpoint_.handshake_timeout_ns), answered);
   if (!answer.ok()) {
     return handshake_failure(answer.status(), answered, "control");
   }
   reply = std::move(answer).value();
+  // A capability is in use only when both ends set it.
+  reply.transport_capabilities &= offer.transport_capabilities;
   FE_RETURN_IF_ERROR(pp::check_reply(reply, describe()));
   if (reply.version < pp::kSessionFieldsVersion || reply.session == 0) {
     return {StatusCode::FailedPrecondition,
@@ -127,7 +134,7 @@ Status RemoteConnection::start(pp::HelloReply& reply) {
   if (attached->session != reply.session) {
     return {StatusCode::DataLoss, describe() + " answered the data connection for another session"};
   }
-  serve(std::move(control), std::move(data));
+  serve(std::move(control), std::move(data), reply);
   return {};
 }
 

@@ -364,9 +364,9 @@ bool get_location(ByteReader& in, PayloadLocation& location) {
 
 bool known_message_type(std::uint16_t type) noexcept {
   return (type >= static_cast<std::uint16_t>(MessageType::Hello) &&
-          type <= static_cast<std::uint16_t>(MessageType::ShmDetach)) ||
+          type <= static_cast<std::uint16_t>(MessageType::ArtifactData)) ||
          (type >= static_cast<std::uint16_t>(MessageType::HelloReply) &&
-          type <= static_cast<std::uint16_t>(MessageType::ShmAttached));
+          type <= static_cast<std::uint16_t>(MessageType::ArtifactClose));
 }
 
 const char* message_type_name(MessageType type) noexcept {
@@ -387,6 +387,10 @@ const char* message_type_name(MessageType type) noexcept {
       return "ShmAttach";
     case MessageType::ShmDetach:
       return "ShmDetach";
+    case MessageType::ArtifactOpened:
+      return "ArtifactOpened";
+    case MessageType::ArtifactData:
+      return "ArtifactData";
     case MessageType::HelloReply:
       return "HelloReply";
     case MessageType::Reply:
@@ -403,6 +407,12 @@ const char* message_type_name(MessageType type) noexcept {
       return "Pong";
     case MessageType::ShmRelease:
       return "ShmRelease";
+    case MessageType::ArtifactOpen:
+      return "ArtifactOpen";
+    case MessageType::ArtifactRead:
+      return "ArtifactRead";
+    case MessageType::ArtifactClose:
+      return "ArtifactClose";
     case MessageType::ShmAttached:
       return "ShmAttached";
   }

@@ -21,10 +21,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -47,6 +49,7 @@
 #include "flowengine/state.h"
 #include "flowengine/status.h"
 
+#include "internal/artifact_catalog.h"
 #include "internal/clock.h"
 #include "internal/cpu_placement.h"
 #include "internal/engine_access.h"
@@ -56,6 +59,7 @@
 #include "platform/cpu.h"
 #include "platform/ipc.h"
 #include "platform/process.h"
+#include "platform/sha256.h"
 #include "plugin/host.h"
 #include "process_plugin/protocol.h"
 #include "process_plugin/rate_limiter.h"
@@ -99,7 +103,9 @@ struct Instance {
 };
 
 // Unacknowledged Emit payload bytes of one Process/Flush call, and whether the call was
-// stopped: its connection was lost, or it ran past the session's call time limit.
+// stopped: its connection was lost, or it ran past the session's call time limit. Also the
+// call's artifact reads (D8): the answers the engine owes, and those received for open
+// transfers, by transfer (`acked` wakes their readers too).
 struct EmitCredit {
   std::mutex mutex;
   std::condition_variable acked;
@@ -107,6 +113,17 @@ struct EmitCredit {
   std::int64_t started_ns = 0;
   std::atomic<bool> stopped{false};
   std::atomic<bool> timed_out{false};
+  // The activation returned: its readers read no more. Set with `artifact_send` and `mutex`
+  // held, so no artifact frame of the call follows its Reply.
+  std::atomic<bool> done{false};
+  // Held while an artifact frame of the call is sent (after checking `done`).
+  std::mutex artifact_send;
+  std::uint32_t next_transfer = 0;
+  // Answers the engine owes, and ArtifactReads it has not answered: the call's read-ahead
+  // credit, shared by its readers (the engine counts per call).
+  std::uint32_t artifact_owed = 0;
+  std::uint32_t artifact_reads = 0;
+  std::map<std::uint32_t, std::deque<Incoming>> artifact_frames;
 };
 
 // A request's lifecycle context: configuration of the call.
@@ -169,6 +186,11 @@ class Host {
   // Waits for room in the call's Emit window, then sends the packet on `channel`.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): call, then port.
   Status emit(Channel& channel, std::uint64_t call, std::size_t port, const PacketRef& packet);
+  // Opens the artifact `handle` names for the activation `call` (D8): asks the engine on
+  // `channel` and waits for its answer.
+  Result<std::unique_ptr<plugin_host::ArtifactReader>> open_artifact(
+      const std::shared_ptr<Channel>& channel, std::uint64_t call,
+      const std::shared_ptr<EmitCredit>& credit, const std::string& handle);
   std::shared_ptr<Instance> instance(std::uint64_t id);
   // Ends a remote session (RemoteSession::end(), a protocol violation, the watchdog): shuts
   // the channels down, cancels every instance and wakes every waiting Emit. A plugin host ends
@@ -180,6 +202,26 @@ class Host {
 
  private:
   class ForwardingSink;
+  class ArtifactStream;
+
+  // Sends an artifact frame of `credit`'s call unless the activation returned (then
+  // FailedPrecondition); ArtifactOpen and ArtifactRead are owed an answer.
+  static Status ask_artifact(Channel& channel, EmitCredit& credit, const Outgoing& message);
+  // Takes one read of the call's read-ahead credit: waits for one when `wait` (Unavailable when
+  // the call was stopped, DeadlineExceeded after the heartbeat timeout), false when none is
+  // free and not `wait`.
+  Result<bool> reserve_read(EmitCredit& credit, bool wait);
+  // The next answer for `transfer` of `credit`'s call: Unavailable when the call was stopped
+  // or the session ended, DeadlineExceeded when the engine stays silent for the heartbeat
+  // timeout.
+  Result<Incoming> await_artifact(EmitCredit& credit, std::uint32_t transfer);
+  // An ArtifactOpened or ArtifactData: queued for its transfer's reader (dropped when the call
+  // or the transfer ended). False when the engine sent what it did not owe.
+  bool deliver_artifact(Incoming& message);
+  // Sends the ArtifactOpen of `transfer` and reads the engine's answer: the metadata.
+  Result<plugin_host::ArtifactMeta> open_transfer(Channel& channel, std::uint64_t call,
+                                                  EmitCredit& credit, std::uint32_t transfer,
+                                                  const std::string& handle);
 
   // Answers the engine's Hello (`reply` is sent whatever this returns).
   Status handshake(const Hello& hello, HelloReply& reply);
@@ -246,6 +288,8 @@ class Host {
   BufferPool pool_;
   FrameLimits limits_;
   std::uint64_t emit_window_ = 0;
+  // Both ends offered kTransportArtifactRead (D8).
+  bool artifact_reads_ = false;
   std::int64_t heartbeat_timeout_ns_ = 0;
   std::atomic<std::int64_t> last_heard_ns_{0};
   std::atomic<std::int64_t> data_heard_ns_{0};
@@ -326,14 +370,17 @@ namespace {
 // The engine's activation as the plugin sees it.
 class RemoteSink final : public plugin_host::ActivationSink {
  public:
-  RemoteSink(Host& host, Channel& channel, std::uint64_t call, std::shared_ptr<Instance> instance,
-             const Activation& activation, const EmitCredit& credit) noexcept
+  RemoteSink(Host& host, std::shared_ptr<Channel> channel, std::uint64_t call,
+             std::shared_ptr<Instance> instance, const Activation& activation,
+             std::shared_ptr<EmitCredit> credit) noexcept
       : host_(host),
-        channel_(channel),
+        link_(std::move(channel)),
+        channel_(*link_),
         call_(call),
         instance_(std::move(instance)),
         activation_(activation),
-        credit_(credit) {}
+        credit_ptr_(std::move(credit)),
+        credit_(*credit_ptr_) {}
 
   void log(LogLevel level, std::string_view message) const noexcept override {
     host_.send_log(&channel_, call_, level, instance_->instance_id, message);
@@ -368,15 +415,33 @@ class RemoteSink final : public plugin_host::ActivationSink {
     message.head.put(position.total);
     return channel_.send(message);
   }
+  Result<std::unique_ptr<plugin_host::ArtifactReader>> open_artifact(
+      std::string_view handle) override {
+    return host_.open_artifact(link_, call_, credit_ptr_, std::string(handle));
+  }
 
  private:
   Host& host_;
+  std::shared_ptr<Channel> link_;
   Channel& channel_;
   std::uint64_t call_;
   std::shared_ptr<Instance> instance_;
   const Activation& activation_;
+  std::shared_ptr<EmitCredit> credit_ptr_;
   const EmitCredit& credit_;
 };
+
+// Lowercase hex of a SHA-256 digest (ArtifactInfo::sha256).
+std::string hex_text(const platform::Sha256Digest& digest) {
+  static constexpr std::string_view kDigits = "0123456789abcdef";
+  std::string out;
+  out.reserve(digest.size() * 2);
+  for (const std::uint8_t byte : digest) {
+    out.push_back(kDigits[byte >> 4U]);
+    out.push_back(kDigits[byte & 0x0FU]);
+  }
+  return out;
+}
 
 }  // namespace
 
@@ -653,6 +718,11 @@ Status Host::handshake(const Hello& hello, HelloReply& reply) {
     reply.transport_capabilities |= kTransportSharedMemory;
   }
 #endif
+  // Artifact reads (D8): every host of this version, over any transport.
+  if ((hello.transport_capabilities & kTransportArtifactRead) != 0) {
+    reply.transport_capabilities |= kTransportArtifactRead;
+    artifact_reads_ = true;
+  }
   reply.max_message_bytes = hello.max_message_bytes;
   reply.session = setup_.session;
 
@@ -1131,7 +1201,7 @@ Status Host::process(const std::shared_ptr<Instance>& instance, bool flush, Byte
       credit->stopped.store(true);
     }
   }
-  RemoteSink sink(*this, *job.channel, request.call, instance, activation, *credit);
+  RemoteSink sink(*this, job.channel, request.call, instance, activation, credit);
   Status status;
   // The session's bandwidth limit paces the inputs the plugin takes (FR-SEC-009); with the
   // engine's credit window this bounds what crosses the link.
@@ -1148,6 +1218,14 @@ Status Host::process(const std::shared_ptr<Instance>& instance, bool flush, Byte
     const std::scoped_lock lock(credits_mutex_);
     credits_.erase(request.call);
   }
+  {
+    // Readers the plugin kept read no more; the engine closed its side with the call.
+    const std::scoped_lock send(credit->artifact_send);
+    const std::scoped_lock lock(credit->mutex);
+    credit->done.store(true);
+    credit->artifact_frames.clear();
+  }
+  credit->acked.notify_all();
   if (credit->timed_out.load()) {
     return {StatusCode::DeadlineExceeded,
             "the activation ran longer than the remote host's call time limit of " +
@@ -1239,6 +1317,337 @@ bool Host::acknowledge(std::uint64_t call, ByteReader& in) {
   return true;
 }
 
+// An artifact the plugin reads (D8): the content is pulled from the engine in chunks, at most
+// kArtifactReadsInFlight reads ahead (the credit), and verified against the checksums when the
+// plugin reached its end.
+class Host::ArtifactStream final : public plugin_host::ArtifactReader {
+ public:
+  ArtifactStream(Host& host, std::shared_ptr<Channel> channel, std::uint64_t call,
+                 std::shared_ptr<EmitCredit> credit, std::uint32_t transfer,
+                 plugin_host::ArtifactMeta meta) noexcept
+      : host_(host),
+        channel_(std::move(channel)),
+        call_(call),
+        credit_(std::move(credit)),
+        transfer_(transfer),
+        meta_(std::move(meta)) {
+    if (!meta_.sha256.empty()) {
+      Result<std::unique_ptr<platform::Sha256>> sha = platform::Sha256::create();
+      if (sha.ok()) {
+        sha_ = std::move(sha).value();
+      }
+    }
+  }
+  ArtifactStream(const ArtifactStream&) = delete;
+  ArtifactStream& operator=(const ArtifactStream&) = delete;
+  ArtifactStream(ArtifactStream&&) = delete;
+  ArtifactStream& operator=(ArtifactStream&&) = delete;
+
+  // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
+  ~ArtifactStream() override {
+    {
+      const std::scoped_lock lock(credit_->mutex);
+      credit_->artifact_frames.erase(transfer_);
+    }
+    Outgoing close;
+    close.type = MessageType::ArtifactClose;
+    close.call = call_;
+    close.head.put(transfer_);
+    // Not sent once the activation returned (the engine closed the transfer with the call).
+    static_cast<void>(ask_artifact(*channel_, *credit_, close));
+  }
+
+  const plugin_host::ArtifactMeta& meta() const noexcept override { return meta_; }
+
+  Result<std::size_t> read(std::uint8_t* data, std::size_t capacity) override {
+    FE_RETURN_IF_ERROR(failure_);
+    while (used_ == chunk_.length()) {
+      if (taken_ == meta_.size) {
+        if (!verified_) {
+          failure_ = verify();
+          FE_RETURN_IF_ERROR(failure_);
+          verified_ = true;
+        }
+        return std::size_t{0};
+      }
+      failure_ = fetch();
+      FE_RETURN_IF_ERROR(failure_);
+    }
+    const std::size_t n = std::min(capacity, chunk_.length() - used_);
+    if (n != 0) {
+      std::memcpy(data, chunk_.data() + used_, n);
+      used_ += n;
+    }
+    return n;
+  }
+
+ private:
+  // Asks for the next chunks within the call's read-ahead credit.
+  Status ask_ahead() {
+    const std::uint64_t most = std::min<std::uint64_t>(kArtifactReadMax, host_.limits_.max_payload);
+    while (asked_ < meta_.size && in_flight_ < kArtifactReadsInFlight) {
+      // A reader with nothing on the way waits for credit; others ask only for free credit.
+      FE_ASSIGN_OR_RETURN(const bool reserved, host_.reserve_read(*credit_, in_flight_ == 0));
+      if (!reserved) {
+        break;
+      }
+      const auto length = static_cast<std::uint32_t>(std::min(most, meta_.size - asked_));
+      Outgoing ask;
+      ask.type = MessageType::ArtifactRead;
+      ask.call = call_;
+      ask.head.put(transfer_);
+      ask.head.put(asked_);
+      ask.head.put(length);
+      FE_RETURN_IF_ERROR(ask_artifact(*channel_, *credit_, ask));
+      asked_ += length;
+      ++in_flight_;
+    }
+    return {};
+  }
+
+  // Asks ahead, then takes the next chunk into chunk_.
+  Status fetch() {
+    if (credit_->done.load()) {
+      return failed_precondition_error("the activation that opened artifact " +
+                                       std::to_string(meta_.id) + " has returned");
+    }
+    FE_RETURN_IF_ERROR(ask_ahead());
+    FE_ASSIGN_OR_RETURN(const Incoming answer, host_.await_artifact(*credit_, transfer_));
+    --in_flight_;
+    ByteReader in = answer.reader();
+    std::uint32_t transfer = 0;
+    std::uint64_t offset = 0;
+    Status status;
+    if (answer.type != MessageType::ArtifactData || !in.get(transfer) || !in.get(offset) ||
+        !get_status(in, status) || !in.at_end() || offset != taken_ || answer.payloads.size() > 1) {
+      return {StatusCode::DataLoss,
+              "the engine sent a malformed chunk of artifact " + std::to_string(meta_.id)};
+    }
+    FE_RETURN_IF_ERROR(status);
+    chunk_ = BufferView();
+    if (!answer.payloads.empty()) {
+      chunk_ = answer.windows.empty() ? BufferView(answer.payloads[0]) : answer.windows[0];
+    }
+    used_ = 0;
+    if (chunk_.length() == 0 || chunk_.length() > meta_.size - taken_) {
+      return {StatusCode::DataLoss, "the engine sent a chunk of artifact " +
+                                        std::to_string(meta_.id) + " that does not fit it"};
+    }
+    taken_ += chunk_.length();
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): bytes as bytes.
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(chunk_.data());
+    checksum_ = detail::fnv1a(checksum_, chunk_.data(), chunk_.length());
+    if (sha_ != nullptr && !sha_->update(bytes, chunk_.length()).ok()) {
+      sha_ = nullptr;
+    }
+    // The session's bandwidth limit paces what the plugin takes (FR-SEC-009).
+    if (host_.inbound_ != nullptr && !host_.inbound_->take(chunk_.length(), [this] {
+          return host_.ended_.load() || credit_->stopped.load();
+        })) {
+      return {StatusCode::Unavailable,
+              "the activation was stopped while paced to the session's bandwidth limit"};
+    }
+    return {};
+  }
+
+  Status verify() {
+    const std::string what = "artifact " + std::to_string(meta_.id);
+    if (checksum_ != meta_.checksum) {
+      return {StatusCode::DataLoss, what + ": the content read differs from its checksum"};
+    }
+    if (sha_ != nullptr) {
+      Result<platform::Sha256Digest> digest = sha_->finish();
+      sha_ = nullptr;
+      if (digest.ok() && hex_text(*digest) != meta_.sha256) {
+        return {StatusCode::DataLoss, what + ": the content read differs from its SHA-256"};
+      }
+    }
+    return {};
+  }
+
+  Host& host_;
+  std::shared_ptr<Channel> channel_;
+  std::uint64_t call_;
+  std::shared_ptr<EmitCredit> credit_;
+  std::uint32_t transfer_;
+  plugin_host::ArtifactMeta meta_;
+  // Content bytes asked for, received, and reads unanswered.
+  std::uint64_t asked_ = 0;
+  std::uint64_t taken_ = 0;
+  std::uint32_t in_flight_ = 0;
+  BufferView chunk_;
+  std::size_t used_ = 0;
+  std::uint64_t checksum_ = detail::kFnvOffset;
+  std::unique_ptr<platform::Sha256> sha_;
+  bool verified_ = false;
+  Status failure_;
+};
+
+Status Host::ask_artifact(Channel& channel, EmitCredit& credit, const Outgoing& message) {
+  const std::scoped_lock send(credit.artifact_send);
+  if (credit.done.load()) {
+    return failed_precondition_error("artifacts are read during process() or flush() only");
+  }
+  if (message.type != MessageType::ArtifactClose) {
+    const std::scoped_lock lock(credit.mutex);
+    ++credit.artifact_owed;
+  }
+  return channel.send(message);
+}
+
+Result<bool> Host::reserve_read(EmitCredit& credit, bool wait) {
+  std::unique_lock lock(credit.mutex);
+  const auto ready = [&] {
+    return ended_.load() || credit.stopped.load() || credit.done.load() ||
+           credit.artifact_reads < kArtifactReadsInFlight;
+  };
+  if (!wait && !ready()) {
+    return false;
+  }
+  if (heartbeat_timeout_ns_ > 0) {
+    if (!credit.acked.wait_for(lock, std::chrono::nanoseconds(heartbeat_timeout_ns_), ready)) {
+      return Status(StatusCode::DeadlineExceeded,
+                    "the engine did not answer artifact reads within " +
+                        std::to_string(heartbeat_timeout_ns_ / 1'000'000) + " ms");
+    }
+  } else {
+    credit.acked.wait(lock, ready);
+  }
+  if (ended_.load() || credit.stopped.load()) {
+    return Status(StatusCode::Unavailable,
+                  "the activation was stopped: its engine session ended or its connection was "
+                  "lost");
+  }
+  if (credit.done.load()) {
+    return failed_precondition_error("artifacts are read during process() or flush() only");
+  }
+  ++credit.artifact_reads;
+  return true;
+}
+
+Result<Incoming> Host::await_artifact(EmitCredit& credit, std::uint32_t transfer) {
+  std::unique_lock lock(credit.mutex);
+  const auto ready = [&] {
+    const auto it = credit.artifact_frames.find(transfer);
+    return ended_.load() || credit.stopped.load() || credit.done.load() ||
+           (it != credit.artifact_frames.end() && !it->second.empty());
+  };
+  if (heartbeat_timeout_ns_ > 0) {
+    if (!credit.acked.wait_for(lock, std::chrono::nanoseconds(heartbeat_timeout_ns_), ready)) {
+      return Status(StatusCode::DeadlineExceeded,
+                    "the engine did not answer an artifact read within " +
+                        std::to_string(heartbeat_timeout_ns_ / 1'000'000) + " ms");
+    }
+  } else {
+    credit.acked.wait(lock, ready);
+  }
+  if (ended_.load() || credit.stopped.load()) {
+    return Status(StatusCode::Unavailable,
+                  "the activation was stopped: its engine session ended or its connection was "
+                  "lost");
+  }
+  if (credit.done.load()) {
+    return failed_precondition_error("artifacts are read during process() or flush() only");
+  }
+  std::deque<Incoming>& frames = credit.artifact_frames.find(transfer)->second;
+  Incoming message = std::move(frames.front());
+  frames.pop_front();
+  return message;
+}
+
+bool Host::deliver_artifact(Incoming& message) {
+  std::shared_ptr<EmitCredit> credit;
+  {
+    const std::scoped_lock lock(credits_mutex_);
+    const auto it = credits_.find(message.call);
+    if (it != credits_.end()) {
+      credit = it->second;
+    }
+  }
+  if (credit == nullptr) {
+    return true;  // The activation returned: what it asked for is dropped.
+  }
+  ByteReader in = message.reader();
+  std::uint32_t transfer = 0;
+  if (!in.get(transfer)) {
+    return false;
+  }
+  {
+    const std::scoped_lock lock(credit->mutex);
+    if (credit->artifact_owed == 0) {
+      return false;
+    }
+    --credit->artifact_owed;
+    if (message.type == MessageType::ArtifactData && credit->artifact_reads != 0) {
+      --credit->artifact_reads;
+    }
+    const auto it = credit->artifact_frames.find(transfer);
+    if (it != credit->artifact_frames.end()) {
+      it->second.push_back(std::move(message));
+    }
+  }
+  credit->acked.notify_all();
+  return true;
+}
+
+Result<std::unique_ptr<plugin_host::ArtifactReader>> Host::open_artifact(
+    const std::shared_ptr<Channel>& channel, std::uint64_t call,
+    const std::shared_ptr<EmitCredit>& credit, const std::string& handle) {
+  if (!artifact_reads_) {
+    return Status(StatusCode::Unimplemented,
+                  "the engine does not serve artifact reads (an older engine, or one whose "
+                  "loader was given no engine)");
+  }
+  if (credit->done.load()) {
+    return failed_precondition_error("artifacts are opened during process() or flush() only");
+  }
+  std::uint32_t transfer = 0;
+  {
+    const std::scoped_lock lock(credit->mutex);
+    transfer = ++credit->next_transfer;
+    credit->artifact_frames[transfer];
+  }
+  Result<plugin_host::ArtifactMeta> meta = open_transfer(*channel, call, *credit, transfer, handle);
+  if (!meta.ok()) {
+    const std::scoped_lock lock(credit->mutex);
+    credit->artifact_frames.erase(transfer);
+    return meta.status();
+  }
+  return std::unique_ptr<plugin_host::ArtifactReader>(
+      new ArtifactStream(*this, channel, call, credit, transfer, std::move(meta).value()));
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): call, then transfer.
+Result<plugin_host::ArtifactMeta> Host::open_transfer(Channel& channel, std::uint64_t call,
+                                                      EmitCredit& credit, std::uint32_t transfer,
+                                                      const std::string& handle) {
+  Outgoing open;
+  open.type = MessageType::ArtifactOpen;
+  open.call = call;
+  open.head.put(transfer);
+  open.head.put_text(handle);
+  FE_RETURN_IF_ERROR(check_limits(open, limits_));
+  FE_RETURN_IF_ERROR(ask_artifact(channel, credit, open));
+  FE_ASSIGN_OR_RETURN(const Incoming answer, await_artifact(credit, transfer));
+  ByteReader in = answer.reader();
+  std::uint32_t echoed = 0;
+  Status status;
+  if (answer.type != MessageType::ArtifactOpened || !in.get(echoed) || !get_status(in, status) ||
+      echoed != transfer) {
+    return Status(StatusCode::DataLoss, "the engine sent a malformed ArtifactOpened");
+  }
+  FE_RETURN_IF_ERROR(status);
+  plugin_host::ArtifactMeta meta;
+  std::uint8_t storage = 0;
+  if (!in.get(meta.id) || !in.get(storage) || storage > FE_ARTIFACT_STORAGE_FILE ||
+      !in.get(meta.size) || !in.get(meta.checksum) || !in.get_text(meta.sha256) ||
+      !in.get_text(meta.name) || !in.get_text(meta.type) || !in.at_end()) {
+    return Status(StatusCode::DataLoss, "the engine sent a malformed ArtifactOpened");
+  }
+  meta.storage = storage;
+  return meta;
+}
+
 int Host::serve(const std::shared_ptr<Channel>& link, bool data) {
   Channel& channel = *link;
   std::atomic<std::int64_t>& heard = data ? data_heard_ns_ : last_heard_ns_;
@@ -1267,6 +1676,13 @@ int Host::serve(const std::shared_ptr<Channel>& link, bool data) {
         break;
       case MessageType::EmitAck:
         if (!acknowledge(message.call, in)) {
+          return kExitProtocol;
+        }
+        break;
+      case MessageType::ArtifactOpened:
+      case MessageType::ArtifactData:
+        if (!artifact_reads_ || !deliver_artifact(message)) {
+          say(std::string("unexpected ") + message_type_name(message.type) + " message");
           return kExitProtocol;
         }
         break;

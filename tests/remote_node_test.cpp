@@ -10,6 +10,9 @@
 // reported both ways; a reconnect policy that runs out fails the run. Activations in flight
 // are resent only for TransactionalIdempotent node types and counted as lost otherwise. The
 // host enforces its limits: bandwidth, concurrent sessions, call time and idle time.
+//
+// D8: the remote host's plugin reads remote_readable artifacts of the engine by handle over the
+// data connection; a killed peer fails such a read with a disconnect.
 #include "flowengine/remote_node.h"
 
 #include <algorithm>
@@ -24,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/artifact.h"
 #include "flowengine/buffer.h"
 #include "flowengine/buffer_view.h"
 #include "flowengine/copy_stats.h"
@@ -33,8 +37,10 @@
 #include "flowengine/hooks.h"
 #include "flowengine/node_registry.h"
 #include "flowengine/packet.h"
+#include "flowengine/plugin/abi.h"
 #include "flowengine/status.h"
 
+#include "artifact_read_support.h"
 #include "doctest/doctest.h"
 #include "engine_support.h"
 #include "internal/clock.h"
@@ -927,4 +933,78 @@ TEST_CASE("The remote host limits the time of an activation and of an idle sessi
     CHECK(count_run(**instance, 1) == std::vector<std::int64_t>{1});
     CHECK(peer.loader.info(host.endpoint())->last_reconnect == "new");
   }
+}
+
+TEST_CASE("A remote host reads remote_readable artifacts by handle; others are refused") {
+  RemoteHost host;
+  fe_test::ScratchDir dir;
+  auto engine = fe_test::make_engine(fe_test::artifact_engine(dir));
+  fe_test::ArtifactSource source;
+  fe::ArtifactPolicy policy;
+  policy.remote_readable = true;
+  policy.shareable_across_runs = true;
+  const std::string content = fe_test::artifact_content((std::size_t{3} << 20U) / 2);
+  const auto readable = source.publish(*engine, content, policy);
+  policy.remote_readable = false;
+  const auto hidden = source.publish(*engine, "not for remote hosts", policy);
+  fe::RemoteNodeOptions options = remote_options();
+  options.chunk_bytes = std::size_t{64} << 10U;
+  RemotePeer peer(host, options, engine.get());
+  CHECK(std::find(peer.info.capabilities.begin(), peer.info.capabilities.end(), "artifact-read") !=
+        peer.info.capabilities.end());
+  const fe::ArtifactCatalog catalog = engine->artifacts();
+
+  const fe_test::ArtifactRead read = fe_test::read_artifact(
+      peer.registry, *engine, catalog.handle(readable.file.info().id), 200'000);
+  INFO(read.status.to_string());
+  INFO(host.errors());
+  REQUIRE(read.status.ok());
+  INFO(read.message);
+  CHECK(read.code == FE_STATUS_OK);
+  CHECK(read.content == content);
+  CHECK(read.sha256 == readable.file.info().sha256);
+
+  const fe_test::ArtifactRead refused =
+      fe_test::read_artifact(peer.registry, *engine, catalog.handle(hidden.file.info().id));
+  REQUIRE(refused.status.ok());
+  CHECK(refused.code == FE_STATUS_PERMISSION_DENIED);
+  CHECK(refused.message.find("remote_readable") != std::string::npos);
+  CHECK(refused.message.find(dir.path()) == std::string::npos);
+}
+
+TEST_CASE("A peer killed in the middle of an artifact read fails the run with a disconnect") {
+  RemoteHost host;
+  fe_test::ScratchDir dir;
+  fe_test::CapturingLogSink logs;
+  fe::EngineOptions engine_options = fe_test::artifact_engine(dir);
+  engine_options.hooks.log_sink = &logs;
+  auto engine = fe_test::make_engine(engine_options);
+  fe_test::ArtifactSource source;
+  fe::ArtifactPolicy policy;
+  policy.remote_readable = true;
+  policy.shareable_across_runs = true;
+  const auto published =
+      source.publish(*engine, fe_test::artifact_content(std::size_t{1} << 20U), policy);
+  RemotePeer peer(host, remote_options(), engine.get());
+  std::atomic<bool> done{false};
+  std::thread killer([&] {
+    while (!done.load()) {
+      const std::vector<std::string> lines = logs.messages();
+      if (std::any_of(lines.begin(), lines.end(),
+                      [](const std::string& line) { return line.rfind("read ", 0) == 0; })) {
+        host.child().kill();
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  });
+  const auto started = std::chrono::steady_clock::now();
+  const fe_test::ArtifactRead read = fe_test::read_artifact(
+      peer.registry, *engine, engine->artifacts().handle(published.file.info().id), 4096, 20);
+  done.store(true);
+  killer.join();
+  INFO(read.status.to_string());
+  CHECK(read.status.code() == fe::StatusCode::Unavailable);
+  CHECK(read.status.message().find("disconnected") != std::string::npos);
+  CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(20));
 }

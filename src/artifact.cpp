@@ -66,6 +66,49 @@ std::string_view failure_cleanup_name(FailureCleanup cleanup) noexcept {
   return "Unknown";
 }
 
+namespace {
+
+constexpr std::string_view kHandleScheme = "artifact://";
+constexpr std::size_t kMaxEngineId = 64;
+
+}  // namespace
+
+bool valid_engine_id(std::string_view engine) noexcept {
+  return !engine.empty() && engine.size() <= kMaxEngineId &&
+         std::all_of(engine.begin(), engine.end(), [](char c) {
+           return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '.' || c == '_' || c == '-';
+         });
+}
+
+std::string format_artifact_handle(std::string_view engine, std::uint64_t id) {
+  return std::string(kHandleScheme) + std::string(engine) + "/" + std::to_string(id);
+}
+
+Result<ArtifactHandle> parse_artifact_handle(std::string_view text) {
+  const auto bad = [&] {
+    return invalid_argument_error("'" + std::string(text.substr(0, kMaxEngineId * 2)) +
+                                  "' is not an artifact handle (artifact://<engine>/<id>)");
+  };
+  if (text.substr(0, kHandleScheme.size()) != kHandleScheme) {
+    return bad();
+  }
+  const std::string_view rest = text.substr(kHandleScheme.size());
+  const std::size_t slash = rest.find('/');
+  if (slash == std::string_view::npos) {
+    return bad();
+  }
+  ArtifactHandle handle;
+  handle.engine = std::string(rest.substr(0, slash));
+  const std::string_view id = rest.substr(slash + 1);
+  const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), handle.id);
+  if (!valid_engine_id(handle.engine) || id.empty() || id.front() == '0' || error != std::errc() ||
+      end != id.data() + id.size()) {
+    return bad();
+  }
+  return handle;
+}
+
 std::string_view artifact_state_name(ArtifactState state) noexcept {
   switch (state) {
     case ArtifactState::Ok:
@@ -643,8 +686,12 @@ Status remove_file(const std::string& path) {
   return {};
 }
 
-CatalogCore::CatalogCore(std::string directory, bool persistent, CatalogLog log)
-    : directory_(std::move(directory)), persistent_option_(persistent), log_(std::move(log)) {}
+CatalogCore::CatalogCore(std::string directory, bool persistent, CatalogLog log,
+                         std::string engine_id)
+    : directory_(std::move(directory)),
+      engine_id_(engine_id.empty() ? std::string(kDefaultEngineId) : std::move(engine_id)),
+      persistent_option_(persistent),
+      log_(std::move(log)) {}
 
 void CatalogCore::log(LogLevel level, const std::string& message) const {
   if (!log_) {
@@ -1143,6 +1190,14 @@ std::vector<std::uint64_t> ArtifactCatalog::sweep() {
 
 const std::string& ArtifactCatalog::directory() const noexcept {
   return core_->directory();
+}
+
+const std::string& ArtifactCatalog::engine_id() const noexcept {
+  return core_->engine_id();
+}
+
+std::string ArtifactCatalog::handle(std::uint64_t id) const {
+  return format_artifact_handle(core_->engine_id(), id);
 }
 
 std::string ArtifactCatalog::relative_uri(const ArtifactInfo& info) const {

@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -21,7 +22,10 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
+#include "flowengine/artifact.h"
+#include "flowengine/buffer_view.h"
 #include "flowengine/control/commands.h"
 #include "flowengine/control/control.h"
 #include "flowengine/event.h"
@@ -45,6 +49,9 @@ constexpr std::int64_t kPollSliceNs = 200'000'000;
 constexpr std::size_t kReadBuffer = 8192;
 constexpr int kBacklog = 64;
 constexpr std::string_view kJson = "application/json";
+// GET <prefix><token>: the content of an artifact (ControlPlane::download_artifact()).
+constexpr std::string_view kDownloadPath = "/v1/artifacts/download/";
+constexpr std::size_t kDownloadChunk = std::size_t{64} * 1024;
 
 std::int64_t now_ns() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -204,6 +211,9 @@ class ServiceCore {
                const std::string& name, platform::TcpStream& stream);
   void events(const HttpRequest& request, const control::Principal& caller,
               platform::TcpStream& stream);
+  // Streams the artifact a download token grants (Content-Length, then the bytes).
+  void download(const control::Principal& caller, const std::string& token,
+                platform::TcpStream& stream);
   // Streams `subscription` until the client or the service goes away.
   // Ends when the token stops authenticating `caller` (revoked).
   void stream_events(EventSubscription& subscription, const control::Principal& caller,
@@ -385,6 +395,14 @@ void ServiceCore::handle(const HttpRequest& request,
     events(request, *caller, stream);
     return;
   }
+  if (starts_with(path, kDownloadPath)) {
+    if (request.method != "GET") {
+      send(stream, error_response(405, "InvalidArgument", "use GET", "Allow: GET\r\n"));
+      return;
+    }
+    download(*caller, path.substr(kDownloadPath.size()), stream);
+    return;
+  }
   const std::string name = path.substr(4);
   if (control::find_command(name) == nullptr) {
     send(stream, error_response(404, "NotFound", "unknown command '" + name + "'"));
@@ -462,6 +480,71 @@ void ServiceCore::command(const HttpRequest& request, const control::Principal& 
   const Result<JsonValue> result = control::dispatch(plane_, caller, name, args);
   send(stream, result.ok() ? http_response(200, kJson, compact(*result))
                            : status_response(result.status()));
+}
+
+void ServiceCore::download(const control::Principal& caller, const std::string& token,
+                           platform::TcpStream& stream) {
+  const Result<Artifact> artifact = plane_.redeem_download(caller, token, stream.peer());
+  if (!artifact.ok()) {
+    send(stream, status_response(artifact.status()));
+    return;
+  }
+  const ArtifactInfo& info = artifact->info();
+  std::ifstream file;
+  if (info.storage == StorageDomain::File) {
+    file.open(info.uri, std::ios::binary);
+    if (!file) {
+      // Named by id: no response carries a path.
+      send(stream, status_response(Status(StatusCode::FailedPrecondition,
+                                          "cannot read artifact " + std::to_string(info.id))));
+      return;
+    }
+  }
+  // Artifact names are letters, digits, '_' and '-' (ArtifactDecl); anything else is dropped.
+  std::string filename;
+  for (const char c : info.name) {
+    if (std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' || c == '-' || c == '.') {
+      filename.push_back(c);
+    }
+  }
+  std::string head =
+      "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
+      std::to_string(info.size) + "\r\nContent-Disposition: attachment; filename=\"" +
+      (filename.empty() ? std::string("artifact") : filename) + "\"\r\n";
+  if (!info.sha256.empty()) {
+    head += "X-Content-SHA256: " + info.sha256 + "\r\n";
+  }
+  head += "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
+  if (!stream.write_all(head.data(), head.size(), options_.request_timeout_ns).ok()) {
+    return;
+  }
+  // A failure after the head ends the connection: the client sees fewer bytes than
+  // Content-Length (and can check X-Content-SHA256).
+  if (info.storage == StorageDomain::Memory) {
+    const BufferView& data = artifact->data();
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): bytes as chars.
+    const auto* bytes = reinterpret_cast<const char*>(data.data());
+    for (std::size_t at = 0; at < data.length() && !stopping_.load(); at += kDownloadChunk) {
+      const std::size_t n = std::min(kDownloadChunk, data.length() - at);
+      if (!stream.write_all(bytes + at, n, options_.request_timeout_ns).ok()) {
+        return;
+      }
+    }
+    return;
+  }
+  std::vector<char> buffer(kDownloadChunk);
+  std::uint64_t left = info.size;
+  while (left > 0 && !stopping_.load()) {
+    const auto n = static_cast<std::streamsize>(std::min<std::uint64_t>(left, buffer.size()));
+    file.read(buffer.data(), n);
+    const std::streamsize got = file.gcount();
+    if (got <= 0 ||
+        !stream.write_all(buffer.data(), static_cast<std::size_t>(got), options_.request_timeout_ns)
+             .ok()) {
+      return;
+    }
+    left -= static_cast<std::uint64_t>(got);
+  }
 }
 
 void ServiceCore::events(const HttpRequest& request, const control::Principal& caller,

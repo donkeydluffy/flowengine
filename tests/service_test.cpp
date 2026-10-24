@@ -7,10 +7,15 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <random>
+#include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -606,4 +611,165 @@ TEST_CASE("Debug commands work over HTTP and their stops stream as Debug events"
   REQUIRE(status_of(post(port, "debug.close", debugger, R"({"deployment": 1})")) == 200);
   REQUIRE(status_of(post(port, "deployments.stop", fixture.admin,
                          R"({"id": 1, "mode": "Immediate"})")) == 200);
+}
+
+namespace {
+
+// 64-bit FNV-1a, the catalog's checksum of file artifacts.
+std::string fnv_hex(const std::string& text) {
+  std::uint64_t hash = 14695981039346656037ULL;
+  for (const char c : text) {
+    hash ^= static_cast<unsigned char>(c);
+    hash *= 1099511628211ULL;
+  }
+  std::ostringstream out;
+  out << std::hex << hash;
+  return out.str();
+}
+
+std::string get_with(std::uint16_t port, const std::string& target, const std::string& token) {
+  std::string raw = "GET " + target + " HTTP/1.1\r\nHost: localhost\r\n";
+  if (!token.empty()) {
+    raw += "Authorization: Bearer " + token + "\r\n";
+  }
+  return round_trip(port, raw + "\r\n");
+}
+
+std::string json_string(const std::string& body, const char* key) {
+  const fe::Result<fe::text::JsonValue> parsed = fe::text::parse_json(body);
+  REQUIRE(parsed.ok());
+  const fe::text::JsonValue* value = parsed->find(key);
+  REQUIRE(value != nullptr);
+  return value->as_string();
+}
+
+}  // namespace
+
+TEST_CASE("Artifact downloads: a single-use token that expires, is revoked by deletion, audited") {
+  // A persistent catalog as an engine writes it: artifact 3 is a file of several chunks.
+  std::error_code error;
+  const std::filesystem::path root =
+      std::filesystem::temp_directory_path() /
+      ("fe-service-download-" +
+       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(root / "artifacts" / "run-7" / "main", error);
+  REQUIRE_FALSE(error);
+  std::string content(200'000, '\0');
+  for (std::size_t i = 0; i < content.size(); ++i) {
+    content[i] = static_cast<char>(i % 253);
+  }
+  {
+    std::ofstream file(root / "artifacts" / "run-7" / "main" / "model", std::ios::binary);
+    file << content;
+    std::ofstream index(root / "artifacts" / ".catalog", std::ios::binary);
+    index << "flowengine-artifact-catalog 1 next_id=4\n"
+          << "id=3 name=model type=acme.model schema=1 run=7 phase=Main storage=File "
+             "path=run-7/main/model size="
+          << content.size() << " fnv=" << fnv_hex(content) << "\n";
+  }
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.repository_directory = (root / "repository").string();
+  options.audit_log = (root / "audit.jsonl").string();
+  options.engine.artifact_directory = (root / "artifacts").string();
+  options.engine.persist_artifact_catalog = true;
+  auto plane = fe_test::make_control(std::move(options));
+  const std::string debugger =
+      *plane->create_token(fe_test::kAdmin, "debugger", fe::control::Role::Debug);
+  const std::string operate =
+      *plane->create_token(fe_test::kAdmin, "operator", fe::control::Role::Operate);
+  const std::string admin = *plane->create_token(fe_test::kAdmin, "root", fe::control::Role::Admin);
+  fe::service::ServiceOptions service_options;
+  service_options.port = 0;
+  auto service = fe::service::Service::start(*plane, std::move(service_options));
+  REQUIRE(service.ok());
+  const std::uint16_t port = (*service)->port();
+  std::vector<std::string> responses;
+  const auto issue = [&](const std::string& body) {
+    const std::string response = post(port, "artifacts.download", debugger, body);
+    responses.push_back(response);
+    INFO(response);
+    REQUIRE(status_of(response) == 200);
+    return json_string(body_of(response), "path");
+  };
+
+  // Data export needs the debug permission.
+  CHECK(status_of(post(port, "artifacts.download", operate, R"({"id": 3})")) == 403);
+  const std::string issued = post(port, "artifacts.download", debugger, R"({"id": 3})");
+  responses.push_back(issued);
+  REQUIRE(status_of(issued) == 200);
+  const fe::Result<fe::text::JsonValue> parsed = fe::text::parse_json(body_of(issued));
+  REQUIRE(parsed.ok());
+  const std::string path = parsed->find("path")->as_string();
+  const std::string token = parsed->find("token")->as_string();
+  CHECK(path == "/v1/artifacts/download/" + token);
+  CHECK(parsed->find("expiresInNs")->as_int() == fe::control::kDefaultDownloadTtlNs);
+  const std::string handle = parsed->find("artifact")->find("handle")->as_string();
+  CHECK(handle.rfind("artifact://", 0) == 0);
+  CHECK(handle.substr(handle.size() - 2) == "/3");
+
+  // The token is the download's credential, the bearer token the caller's: both are needed.
+  const std::string anonymous = get_with(port, path, "");
+  responses.push_back(anonymous);
+  CHECK(status_of(anonymous) == 401);
+  const std::string other = get_with(port, path, admin);
+  responses.push_back(other);
+  CHECK(status_of(other) == 404);
+  const std::string fetched = get_with(port, path, debugger);
+  responses.push_back(fetched);
+  REQUIRE(status_of(fetched) == 200);
+  CHECK(header_of(fetched, "Content-Type") == "application/octet-stream");
+  CHECK(header_of(fetched, "Content-Length") == std::to_string(content.size()));
+  CHECK(header_of(fetched, "Content-Disposition") == "attachment; filename=\"model\"");
+  CHECK(header_of(fetched, "Cache-Control") == "no-store");
+  CHECK(body_of(fetched) == content);
+  // Single use.
+  const std::string again = get_with(port, path, debugger);
+  responses.push_back(again);
+  CHECK(status_of(again) == 404);
+  CHECK(status_of(post(port, "artifacts.download", debugger, R"({"id": 3, "ttlNs": 0})")) == 400);
+  CHECK(status_of(post(port, "artifacts.download", debugger, R"({"id": 99})")) == 404);
+
+  // Expired.
+  const std::string brief = issue(R"({"id": 3, "ttlNs": 1000000})");
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  const std::string expired = get_with(port, brief, debugger);
+  responses.push_back(expired);
+  CHECK(status_of(expired) == 404);
+
+  // Revoked when the artifact is deleted.
+  const std::string pending = issue(R"({"id": 3})");
+  REQUIRE(status_of(post(port, "artifacts.delete", operate, R"({"id": 3})")) == 200);
+  const std::string revoked = get_with(port, pending, debugger);
+  responses.push_back(revoked);
+  CHECK(status_of(revoked) == 404);
+
+  // No response carries the artifact directory.
+  for (const std::string& response : responses) {
+    INFO(response.substr(0, 300));
+    CHECK(response.find(root.string()) == std::string::npos);
+    CHECK(response.find(root.generic_string()) == std::string::npos);
+  }
+  // Audited as data export, issues and fetches with their outcome; tokens stay out of it.
+  std::multiset<std::string> actions;
+  const std::vector<fe::control::AuditRecord> records =
+      plane->audit(fe_test::kAdmin, 0, 1000).value();
+  for (const fe::control::AuditRecord& record : records) {
+    CHECK(record.detail.find(token) == std::string::npos);
+    CHECK(record.target.find(token) == std::string::npos);
+    CHECK(record.detail.find(root.string()) == std::string::npos);
+    if (record.audit_class == fe::control::AuditClass::Export) {
+      actions.insert(record.action + " " + std::string(fe::status_code_name(record.outcome)));
+    }
+  }
+  CHECK(actions == std::multiset<std::string>{
+                       "artifacts.download Ok", "artifacts.download Ok", "artifacts.download Ok",
+                       "artifacts.download InvalidArgument", "artifacts.download NotFound",
+                       "artifacts.fetch Ok", "artifacts.fetch NotFound", "artifacts.fetch NotFound",
+                       "artifacts.fetch NotFound", "artifacts.fetch NotFound"});
+  (*service)->stop();
+  service->reset();
+  plane.reset();
+  std::filesystem::remove_all(root, error);
 }

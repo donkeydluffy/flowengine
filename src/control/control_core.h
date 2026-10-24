@@ -51,6 +51,10 @@ std::int64_t wall_ns() noexcept;
 inline constexpr std::string_view kSessionMetadataKey = "control.session";
 // A new value for ControlCore::session_, unique per control plane and process run.
 std::string new_session_id();
+// Hex text of 24 bytes from the platform's random device (API and download tokens), and a
+// comparison of two tokens in time independent of where they differ (access.cpp).
+std::string random_token();
+bool tokens_equal(std::string_view a, std::string_view b) noexcept;
 // The recording metadata key that names the repository whose revisions the recording's
 // graph sources name (Repository::id(); format 1.5).
 inline constexpr std::string_view kRepositoryMetadataKey = "control.repository";
@@ -448,6 +452,17 @@ class ControlCore {
   Result<std::uint64_t> recorded_revision(const std::string& recording,
                                           const std::string& graph) const;
 #endif
+
+  // Artifact download tokens (artifact_control.cpp): what each grants, until it is used,
+  // expires (monotonic clock) or its artifact is deleted.
+  struct DownloadGrant {
+    std::string token;
+    std::uint64_t artifact = 0;
+    std::int64_t expires_ns = 0;
+    std::string principal;
+  };
+  std::mutex downloads_mutex_;
+  std::vector<DownloadGrant> downloads_;
 
   // Shadow runs by deployment ID (active or last); ended with their deployment. Lock order:
   // shadow_mutex_ -> mutex_ (shadow_start checks the deployment still exists).

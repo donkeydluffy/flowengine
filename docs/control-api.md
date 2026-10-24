@@ -95,6 +95,7 @@ holding `configure` (admin holds every tag). The CLI runs in local trust mode as
 | `GET /v1/health` | none | — | `200 {"status":"ok"}` |
 | `POST /v1/<command>` | Bearer | JSON object of arguments (empty = none) | `200` and the command's JSON result |
 | `GET /v1/events` | Bearer or `?token=` | — | `200 text/event-stream` (see Events) |
+| `GET /v1/artifacts/download/<token>` | Bearer (the principal `artifacts.download` issued the token to) and the download token | — | `200 application/octet-stream` with `Content-Length`: the artifact's content (see [Downloads](#downloads)) |
 | `GET /` and `GET /<file>` | none | — | Web Studio ([web-studio.md](web-studio.md)): the files embedded in the binary, with a Content-Security-Policy; anything else `404` |
 
 Errors have the body `{"error": {"code": "<StatusCode>", "message": "..."}}`:
@@ -171,7 +172,8 @@ prints this list from the binary.
 | `artifacts.list` | read | `name`, `type`, `runId`, `storage` (`Memory`, `File`), `state` (`Ok`, `Missing`, `Damaged`), `pinned` (bool), `after` (an id), `limit` (1..1000, default 100) | `{artifacts, next}` (`next`: the `after` of the next page, 0 = last page; see [Artifacts](#artifacts)) |
 | `artifacts.get` | read | `id` | one artifact |
 | `artifacts.pin` / `unpin` | operate | `id` | `{}` (unpin: `FailedPrecondition` when not pinned) |
-| `artifacts.delete` | operate | `id` | `{}` (`FailedPrecondition` while pinned or bound by a running Run) |
+| `artifacts.delete` | operate | `id` | `{}` (`FailedPrecondition` while pinned or bound by a running Run); revokes the artifact's download tokens |
+| `artifacts.download` | debug | `id`, `ttlNs` (1 ns..600 s, default 60 s) | `{token, path, expiresInNs, artifact}`: a single-use download (see [Downloads](#downloads)) |
 | `recording.start` | debug | `directory` (service: a name under `<data-dir>/recordings`), `level` (`header`, `metadata`, `payload`), `policy` (optional, see [Recording policy](#recording-policy)) | `{}` |
 | `recording.stop` | debug | — | the recording's final state |
 | `recording.status` | read | — | `{active, name, directory, policy, packetsRecorded, ..., stopReason}` (the policy in its canonical form; `directory` is the recording's directory under the recording root, the `directory` argument of `recording.start`); `active` is false once the recording stopped by itself, `stopReason` says why |
@@ -262,7 +264,8 @@ artifact reads:
 ```json
 {"id": 12, "name": "model", "type": "acme.model", "schemaVersion": 1, "runId": 7,
  "phase": "Main", "attempt": 1, "producer": "train", "storage": "File",
- "location": "run-7/main/model", "size": 1048576, "checksum": 1234567890123,
+ "location": "run-7/main/model", "handle": "artifact://1791775091694506000-1/12",
+ "size": 1048576, "checksum": 1234567890123,
  "sha256": "9f86d0...", "configEpoch": 0, "committedWallNs": 1791775091694506000,
  "state": "Ok", "problem": "", "pins": 1, "retains": 0,
  "policy": {"keepForNs": 0, "keepLast": 3, "shareableAcrossRuns": true,
@@ -273,6 +276,11 @@ artifact reads:
 - No response carries an absolute path: `location` is a file artifact's path relative to the
   artifact directory (a memory artifact's `memory://` URI), and error messages name files
   relative to it too.
+- `handle` names the artifact outside the engine (`artifact://<engine>/<id>`, FR-ART-005):
+  process plugins and remote nodes read artifacts by handle
+  ([plugin-sdk.md](plugin-sdk.md#artifacts)). `flowengine-service` names its engine by the
+  repository's ID (`repository.json`), which stays the same across restarts;
+  `EngineOptions::engine_id` sets another name (an embedded engine without it is `local`).
 - `checksum` is the 64-bit FNV-1a of the content; `sha256` its SHA-256 for file artifacts
   (empty for memory artifacts and where the platform has no SHA-256).
 - `state` is `Missing` or `Damaged` when the engine found the file gone or different from
@@ -291,6 +299,35 @@ artifact reads:
 `flowengine-service` keeps file artifacts and the catalog's index in `<data-dir>/artifacts`
 (`EngineOptions::persist_artifact_catalog`); the CLI and embedders without that option keep
 the catalog in memory. An artifact directory belongs to one engine at a time.
+
+### Downloads
+
+The content of an artifact goes through the data endpoint, not the JSON API (FR-DATA-024):
+
+1. `artifacts.download {"id": 12}` (permission `debug`: data export, like the diagnostic and
+   repro bundles) returns a token, `path` = `/v1/artifacts/download/<token>`, and the artifact.
+   The token is 24 random bytes in hex, kept by the service in memory only. It expires after
+   `ttlNs` (default 60 s), and at most 1024 are outstanding (`429` beyond).
+2. `GET <path>` with the same principal's `Authorization: Bearer` header streams the content:
+   `Content-Type: application/octet-stream`, `Content-Length`, `Content-Disposition:
+   attachment; filename="<name>"`, `X-Content-SHA256` (when the artifact has one) and
+   `Cache-Control: no-store`. The token works once. It is refused with `404` once it was used
+   or expired, after the artifact was deleted (deletion revokes its tokens), and for another
+   principal (the token then stays valid). Web Studio fetches it with the header, not with a
+   plain link. The service streams the file as it is and does not verify it on the way: the
+   client checks `X-Content-SHA256` (or `sha256` of the artifact). If the content cannot be
+   read completely, the connection ends early: the client receives fewer bytes than
+   `Content-Length`.
+
+Both steps are audited as `Export`: `artifacts.download` names the artifact and its expiry,
+`artifacts.fetch` names the client address and the artifact (refusals included). The token is
+never written to the audit log.
+
+```bash
+DL=$(curl -s -X POST -H "Authorization: Bearer $TOKEN" -d '{"id": 12}' \
+     http://127.0.0.1:8410/v1/artifacts.download | jq -r .path)
+curl -s -H "Authorization: Bearer $TOKEN" -o model.bin "http://127.0.0.1:8410$DL"
+```
 
 In a Run Plan document, an artifact declaration takes an optional `policy` object with
 the members above (`encryption`: `"none"` only), and an `Artifact` binding with
@@ -772,7 +809,7 @@ skipped):
 | `Config` | `deployments.config`, `domains.update` |
 | `Operation` | `deployments.operation` |
 | `Debug` | `recording.start` (with a summary of the policy), `recording.stop`, `replay.compare`, `shadow.start`, `shadow.stop`, `debug.open`, `debug.close`, `debug.break`, `debug.unbreak`, `debug.resume`, `debug.step`, `debug.inspect`, `debug.inject`, `debug.replace`, `debug.drop`, `debug.duplicate` (safe-mode refusals included) |
-| `Export` | `diagnostics.export`, `debug.repro` |
+| `Export` | `diagnostics.export`, `debug.repro`, `artifacts.download`, `artifacts.fetch` (the download itself) |
 | `Permission` | `tokens.create`, `tokens.revoke` |
 | `Artifact` | `artifacts.pin`, `artifacts.unpin`, `artifacts.delete` (the detail names the deleted artifact) |
 | `Access` | calls refused for lack of permission, failed authentications, remote peers refused by the allow-list |
@@ -836,8 +873,7 @@ same Control API.
 - Windows sockets (`src/platform/socket_windows.cpp`) are built by the Windows CI job only.
 - Failed authentications are audited without a rate limit; the audit log grows with them.
 - The artifact index is replaced by rename without fsync, like the repository and token
-  files. Artifacts are not encrypted at rest (`encryption` accepts `"none"` only), and
-  `remoteReadable` is recorded but not enforced yet (remote artifact access is a later
-  slice).
+  files. Artifacts are not encrypted at rest (`encryption` accepts `"none"` only).
+- Download tokens live in memory: a service restart drops them.
 - Repository and token files are replaced by rename without fsync: readers never see half a
   file, but a power loss right after a write can lose that write.

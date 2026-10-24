@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/artifact.h"
 #include "flowengine/config.h"
 #include "flowengine/cpu.h"
 #include "flowengine/engine.h"
@@ -242,6 +243,11 @@ Status ControlCore::init() {
     secrets_.add(std::move(token));
   }
   EngineOptions engine = options_.engine;
+  // Artifact handles name the engine by the repository's ID, which a repository directory
+  // keeps across restarts (D8); one that is no engine ID leaves the default.
+  if (engine.engine_id.empty() && valid_engine_id(repository_.id())) {
+    engine.engine_id = repository_.id();
+  }
   engine.hooks.log_sink = &logs_;
   engine.hooks.packet_tap = &tap_;
   if (engine.secret_resolver) {
