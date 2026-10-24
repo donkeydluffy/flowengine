@@ -30,7 +30,8 @@ neither module.
 
 ```bash
 flowengine-service --data-dir ./flowengine-data --port 8410 [--profile deployment.json] \
-                   [--allow-remote-peer <host>[:<port>]]... [--safe-mode] [--no-debug]
+                   [--allow-remote-peer <host>[:<port>]]... [--safe-mode] [--no-debug] \
+                   [--manage engines.json]
 ```
 
 The data directory holds `tokens` (owner read/write only), `audit.jsonl`,
@@ -50,7 +51,8 @@ non-loopback remote peers that profiles published through the API may connect
 Secrets referenced as `{"secretRef": "a/b"}` resolve from the environment variable
 `FLOWENGINE_SECRET_A_B`. `--safe-mode` is production safe mode for debugging: breakpoints and
 stepping are refused, read-only inspection stays ([Debugging](#debugging)); `--no-debug`
-refuses debug sessions altogether.
+refuses debug sessions altogether. `--manage` makes the service an engine manager for the peer
+services of a manifest ([Engine manager](#engine-manager)).
 
 ### Remote access and TLS
 
@@ -88,6 +90,11 @@ are read, and is audited (class `Access`). Operations receive the caller's permi
 as their permission tags: an Operation whose descriptor requires `configure` needs a role
 holding `configure` (admin holds every tag). The CLI runs in local trust mode as `admin`.
 
+On an engine manager, a command forwarded to a peer engine needs the command's own permission
+on the manager, and the peer then checks the role of the manager's token there: the caller
+gets at most what both allow ([Engine manager](#engine-manager)). `engines.list` and
+`engines.health` need `read`.
+
 ## HTTP endpoints
 
 | Method and path | Auth | Body | Response |
@@ -113,6 +120,7 @@ Errors have the body `{"error": {"code": "<StatusCode>", "message": "..."}}`:
 | 417 | an `Expect` other than `100-continue` (which is answered with `100 Continue`) |
 | 429 | `ResourceExhausted` |
 | 501 | `Transfer-Encoding` (send `Content-Length`), `Unimplemented` |
+| 502 | engine manager: the peer engine named by `engine` cannot be reached or refused the manager's token (code `Unavailable`) |
 | 503 | over 64 connections or 16 event streams, `Unavailable` |
 | 504 | `DeadlineExceeded` |
 | 505 | an HTTP version other than 1.0 / 1.1 |
@@ -136,7 +144,7 @@ prints this list from the binary.
 
 | Command | Permission | Arguments | Result |
 |---|---|---|---|
-| `engine.info` | read | — | `apiVersion`, `capabilities`, `domains`, `topology` (`source`, `cpus`, `notes`), `nodeTypes` (ports, parameters, Input Groups) |
+| `engine.info` | read | — | `apiVersion`, `engineId` (the engine's ID in artifact handles), `capabilities`, `domains`, `topology` (`source`, `cpus`, `notes`), `nodeTypes` (ports, parameters, Input Groups) |
 | `session` | read | — | the caller's `name`, `role` and `permissions` |
 | `snapshot` | read | — | `eventSequence`, `deployments`, `runs`, `recording` |
 | `events.list` | read | `after`, `limit` (≤ 1000), `timeoutNs` (≤ 30 s), `kinds` | `events`, `lastSequence` |
@@ -334,6 +342,73 @@ the members above (`encryption`: `"none"` only), and an `Artifact` binding with
 `"crossRun": true` (and `"selector": "Latest"`, the only selector) binds the latest
 shareable artifact named `source` that phase `from` of an earlier Run committed; the plan
 need not have phase `from`.
+
+## Engine manager
+
+`flowengine-service --manage engines.json` runs a normal service (its own engine, data
+directory and tokens) that also manages the peer services of a static manifest, so one Web
+Studio origin and one token reach several engines. There is no discovery: the manifest is
+read at start.
+
+```json
+{
+  "engines": [
+    {"id": "b", "name": "Line B", "url": "http://127.0.0.1:8411",
+     "token": {"secretRef": "peers/b"}},
+    {"id": "c", "url": "http://10.0.0.7:8410", "token": {"secretRef": "peers/c"},
+     "trustedNetwork": true}
+  ]
+}
+```
+
+| Member | Meaning |
+|---|---|
+| `id` | names the peer in the `engine` member of command arguments: 1 to 64 letters, digits, `.`, `_`, `-`; unique; not `local` |
+| `name` | display name (optional) |
+| `url` | `http://<host>:<port>` (`[<IPv6>]` in brackets, an ending `/` allowed); no credentials, path, query or `https` |
+| `token` | a token of the peer service as a SecretRef (`FLOWENGINE_SECRET_PEERS_B` for `peers/b`); a plain-text token is refused |
+| `trustedNetwork` | required (`true`) for a non-loopback host: the token travels in plain text |
+
+The manager has no TLS client. A peer behind a TLS gateway is reachable only through a plain
+HTTP address on a trusted network or loopback (the peer service itself, or the gateway's
+internal side). Give the manager's token on each peer the smallest role that serves the
+commands it should forward. The peer tokens are redacted from the manager's logs,
+diagnostics and audit details like its own tokens, and appear in no response.
+
+Each peer is polled on its own thread every 5 seconds (`POST /v1/engine.info` and
+`/v1/session` with the peer token, 2-second timeout), so an offline peer delays no other and
+no request waits for a poll.
+
+| Command | Permission | Arguments | Result |
+|---|---|---|---|
+| `engines.list` | read | — | `engines`: the manager's own engine first (`id` `local`, `local` true), then the peers in manifest order, each with `id`, `name`, `url`, `local`, `engineId` (learned from the peer's `engine.info`; `null` until reached), `status` (`online`, `offline`, `unauthorized` when the peer refuses the manager's token, `unknown` before the first poll), `reachable`, `lastSeenNs` (wall clock of the last successful poll), `version` (the peer's `apiVersion`), `role` (the manager token's role on the peer; the caller's own role for `local`) and `error` (why the last poll failed) |
+| `engines.health` | read | — | `status` (`ok` when every engine is online, else `degraded`), `online`, `total` and `engines` (`id`, `status`, `lastSeenNs`, `error`) |
+
+Both exist only on an engine manager (elsewhere `404`). They answer from the last poll and
+never wait for a peer.
+
+**Forwarding.** A command whose arguments carry `"engine": "<id>"` naming a peer is forwarded
+to that peer: the manager checks the caller's permission for the command (refusals are `403`
+and audited as `Access` on the manager), removes `engine` from the arguments, and POSTs them
+to `/v1/<command>` of the peer with the peer's token. The peer's status and body come back
+unchanged, its errors included. `"engine": "local"` (or no `engine`) runs the command on the
+manager's own engine exactly as on any service. Errors of the manager itself:
+
+| Status | When |
+|---|---|
+| 400 | `engine` is not a string; the command is not forwarded (`session`, `tokens.*`, `audit.list`: the peer's tokens and audit log stay with its operator, and the session there is the manager's) |
+| 404 | `engine` names no peer of the manifest |
+| 502 | the peer cannot be reached, does not answer within 40 seconds (long polls wait at most 30), or answers `401` to the manager's token; code `Unavailable`, the message names the engine. A peer's own `Unavailable` stays `503` |
+
+Forwarded commands that need more than `read` are audited on the manager as `Proxy` (the
+caller, the command, `engine <id>` and the peer's outcome), as are forwarded calls that could
+not reach the peer; the peer audits them as usual under the principal of the manager's token.
+Without `--manage`, an `engine` member is an unknown argument (`400`), as before.
+
+Event streams and downloads are not forwarded: `GET /v1/events?engine=<peer>` is answered
+`501` (long-poll `events.list` with `engine` instead, or poll `snapshot`), and
+`artifacts.download` tokens of a peer are redeemed only at that peer's own
+`/v1/artifacts/download/`.
 
 ## Recording policy
 
@@ -813,6 +888,7 @@ skipped):
 | `Permission` | `tokens.create`, `tokens.revoke` |
 | `Artifact` | `artifacts.pin`, `artifacts.unpin`, `artifacts.delete` (the detail names the deleted artifact) |
 | `Access` | calls refused for lack of permission, failed authentications, remote peers refused by the allow-list |
+| `Proxy` | commands an engine manager forwarded to a peer engine that need more than `read`, and forwarded calls that could not reach the peer (target `engine <id>`) |
 
 Successful and failed attempts are both recorded (`outcome` is the status code). Details
 show parameter values the way `param_value_to_string` does (SecretRefs by name) and are
@@ -875,5 +951,7 @@ same Control API.
 - The artifact index is replaced by rename without fsync, like the repository and token
   files. Artifacts are not encrypted at rest (`encryption` accepts `"none"` only).
 - Download tokens live in memory: a service restart drops them.
+- Engine manager: peers are a static manifest (no discovery) reached over plain HTTP (no TLS
+  client); event streams and artifact downloads of peers are not forwarded.
 - Repository and token files are replaced by rename without fsync: readers never see half a
   file, but a power loss right after a write can lose that write.
