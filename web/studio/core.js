@@ -728,7 +728,81 @@
     return x > 0 ? `+${f(x)}` : x < 0 ? `−${f(-x)}` : '0';
   }
 
+  /* ---------- several engines (engine manager, docs/control-api.md "Engine manager") ---------- */
+
+  // Commands a manager never forwards (400): the session, tokens and audit log stay with each
+  // engine's operator, a peer binds its download tokens to the manager's principal; the
+  // engines.* commands are the manager's own.
+  const LOCAL_ONLY = new Set(['session', 'tokens.list', 'tokens.create', 'tokens.revoke', 'audit.list', 'artifacts.download', 'engines.list', 'engines.health']);
+  const forwardable = command => !LOCAL_ONLY.has(command);
+  // The arguments of `command` for the selected engine: `engine` added for a peer (null or
+  // 'local' = the manager's own engine, sent as before: a service without --manage rejects
+  // the member).
+  function engineArgs(command, args, engine) {
+    if (!engine || engine === 'local' || !forwardable(command)) return args || {};
+    return Object.assign({}, args || {}, { engine });
+  }
+  const ENGINE_ID = /^[A-Za-z0-9._-]{1,64}$/;
+  // The engine a page URL selects (`?engine=<id>`, kept outside the hash so every route and
+  // link keeps it); null = the local engine.
+  function engineFromSearch(search) {
+    const id = new URLSearchParams(search || '').get('engine');
+    return id && id !== 'local' && ENGINE_ID.test(id) ? id : null;
+  }
+  // `search` with the engine set (null or 'local' removes it); other parameters stay.
+  function engineSearch(search, engine) {
+    const p = new URLSearchParams(search || '');
+    if (engine && engine !== 'local') p.set('engine', engine); else p.delete('engine');
+    const q = p.toString();
+    return q ? '?' + q : '';
+  }
+  // engines.list's answer, or null for a single engine: only a manager has the command, any
+  // other service answers 404 and the Studio looks as it always did.
+  function enginesFrom(err, result) {
+    if (err) {
+      if (err.status === 404) return null;
+      throw err;
+    }
+    return (result && result.engines) || null;
+  }
+  // Whose problem a failed call is: 'engine' (502: the manager cannot reach the selected
+  // peer or the peer refused the manager's token), 'auth' (401/403 for the caller),
+  // 'network' (the browser cannot reach the service), else 'command'.
+  function errorScope(status) {
+    if (status === 502) return 'engine';
+    if (status === 401 || status === 403) return 'auth';
+    if (!status) return 'network';
+    return 'command';
+  }
+  const ROLE_PERMS = {
+    'read-only': ['read'], operate: ['read', 'operate'], configure: ['read', 'operate', 'configure'],
+    publish: ['read', 'operate', 'configure', 'publish'], debug: ['read', 'debug'],
+    admin: ['read', 'operate', 'configure', 'publish', 'debug', 'admin'],
+  };
+  // What the caller may do on a peer: what the manager allows the caller and the peer allows
+  // the manager's token (`role`, from engines.list; unknown = the caller's own permissions,
+  // the services still decide).
+  function effectivePerms(perms, role) {
+    const peer = ROLE_PERMS[role];
+    return peer ? perms.filter(p => peer.includes(p)) : perms.slice();
+  }
+  const ENGINE_STATUS = {
+    online: ['st-good', '在线'], offline: ['st-crit', '离线'], unauthorized: ['st-serious', '未授权'], unknown: ['st-idle', '未知'],
+  };
+  // Counts of a snapshot for the overview: deployments by state, Runs in progress.
+  function engineSummary(snap) {
+    const deps = (snap && snap.deployments) || [];
+    const runs = (snap && snap.runs) || [];
+    const states = {};
+    for (const d of deps) {
+      const st = (d.progress && d.progress.state) || 'Created';
+      states[st] = (states[st] || 0) + 1;
+    }
+    return { deployments: deps.length, states, runs: runs.length, activeRuns: runs.filter(r => !r.done).length };
+  }
+
   root.FECore = {
+    LOCAL_ONLY, forwardable, engineArgs, engineFromSearch, engineSearch, enginesFrom, errorScope, ROLE_PERMS, effectivePerms, ENGINE_STATUS, engineSummary,
     SseParser, EventSync, recordingEvent, recordingKey, liveRefresh, planGraph, cutoverGate, cutoverView, cutoverDowngradable, membershipTemplates, membershipArgs,
     PLACEMENTS, QOS, PLACEMENT_FAILURE, domainUpdateArgs, splitRef, edgeKey, groupOf, groups, collapse, layout, cull, Rates, page, fmtNs, fmtRate, fmtBytes, fmtCount,
     TL_KINDS, tlClassify, tlFromEvent, tlWanted, tlZoom, tlPan, tlClamp, tlTicks, tlWallMs, tlNearest, tlOffset,

@@ -31,6 +31,8 @@
   // stop's time: a session opened again on the Run numbers its stops from 1 again.
   const seen = new Set();
   const seenKey = (t, st) => `${t.run}:${st.id}:${st.timeNs}`;
+  // Targets are IDs of the selected engine.
+  App.resets.push(() => { acked.clear(); seen.clear(); });
 
   // Whether the target's current run is debug-tainted (session, deployment progress or Run).
   function tainted(t, session) {

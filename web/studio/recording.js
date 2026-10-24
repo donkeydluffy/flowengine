@@ -22,6 +22,7 @@
   // Editable policy per graph (kept while the page lives). Numbers are the units the form
   // shows (seconds, MiB, days); toPolicy() converts them.
   const states = new Map();
+  App.resets.push(() => states.clear());  // Graphs of the selected engine.
   function stateOf(graph) {
     if (!states.has(graph)) {
       states.set(graph, {

@@ -48,6 +48,7 @@
     cpu: '<rect x="4" y="4" width="8" height="8" rx="1"/><path d="M6 1.5v2M10 1.5v2M6 12.5v2M10 12.5v2M1.5 6h2M1.5 10h2M12.5 6h2M12.5 10h2"/>',
     pub: '<path d="M8 10.5V2.5M5 5.5l3-3 3 3"/><path d="M2.5 10v2.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V10"/>',
     run: '<circle cx="8" cy="8" r="6.2"/><path d="M6.7 5.6v4.8L10.4 8z"/>',
+    hosts: '<rect x="2" y="2.5" width="12" height="4.5" rx="1"/><rect x="2" y="9" width="12" height="4.5" rx="1"/><path d="M4.5 4.75h1M4.5 11.25h1"/>',
     shield: '<path d="M8 1.8l5 2v4c0 3.1-2.2 5.2-5 6.4-2.8-1.2-5-3.3-5-6.4v-4z"/>',
     play: '<path d="M5 3.2v9.6L12.6 8z" fill="currentColor"/>',
     pause: '<path d="M5.2 3.5v9M10.8 3.5v9"/>',

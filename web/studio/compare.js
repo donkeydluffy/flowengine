@@ -22,6 +22,10 @@
     shadow: { dep: '', report: null, error: '', form: { revision: '', comparators: [], pairing: 'frame', workers: '2', queuePackets: '', maxPending: '' } },
   };
 
+  // Recordings, graphs and deployments of the selected engine.
+  const initial = JSON.stringify(st);
+  App.resets.push(() => Object.assign(st, JSON.parse(initial)));
+
   const revOptions = (graph, withCurrent) => {
     const info = docInfo('graph', graph);
     const revs = info ? info.revisions.map(r => [String(r.revision), `r${r.revision}${r.revision === info.current ? '（当前）' : ''}`]) : [];

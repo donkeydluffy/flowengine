@@ -9,7 +9,8 @@ const path = require('path');
 const vm = require('vm');
 
 const file = process.argv[2] || path.join(__dirname, '../../web/studio/core.js');
-const context = { globalThis: {} };
+// URLSearchParams is a browser global core.js uses; a vm context has only the language's.
+const context = { globalThis: {}, URLSearchParams };
 context.globalThis = context;
 vm.runInNewContext(fs.readFileSync(file, 'utf8'), context, { filename: file });
 const C = context.FECore;
@@ -488,6 +489,70 @@ test('Domain update forms become domains.update arguments', () => {
   assert.match(C.domainUpdateArgs({ workers: '1', qos: 'Default', placement: 'Restrict', onPlacementFailure: 'Fail', cpus: '' }, capture).error, /逻辑 CPU/);
   assert.match(C.domainUpdateArgs({ workers: '1', qos: 'Default', placement: 'Prefer', onPlacementFailure: 'Fail', cpus: 'a' }, capture).error, /逗号/);
   assert.match(C.domainUpdateArgs({ workers: '1', qos: 'Default', placement: 'Automatic', onPlacementFailure: 'Fail', timeoutS: '31' }, capture).error, /超时/);
+});
+
+test('Commands for a peer engine carry `engine`, except those a manager never forwards', () => {
+  assert.deepStrictEqual(plain(C.engineArgs('deployments.list', {}, 'b')), { engine: 'b' });
+  assert.deepStrictEqual(plain(C.engineArgs('deployments.get', { id: 3 }, 'b')), { id: 3, engine: 'b' });
+  assert.deepStrictEqual(plain(C.engineArgs('snapshot', undefined, 'b')), { engine: 'b' });
+  const args = { id: 3 };
+  C.engineArgs('deployments.get', args, 'b');
+  assert.deepStrictEqual(args, { id: 3 }, 'the caller\'s object is not changed');
+  // The local engine and a single engine: arguments as before (a service without --manage
+  // rejects an `engine` member).
+  assert.deepStrictEqual(plain(C.engineArgs('deployments.get', { id: 3 }, null)), { id: 3 });
+  assert.deepStrictEqual(plain(C.engineArgs('deployments.get', { id: 3 }, 'local')), { id: 3 });
+  for (const cmd of ['session', 'tokens.list', 'tokens.create', 'tokens.revoke', 'audit.list', 'artifacts.download', 'engines.list', 'engines.health']) {
+    assert.strictEqual(C.forwardable(cmd), false, cmd);
+    assert.strictEqual(C.engineArgs(cmd, {}, 'b').engine, undefined, cmd);
+  }
+  assert.strictEqual(C.forwardable('artifacts.list'), true);
+  assert.strictEqual(C.forwardable('events.list'), true);
+});
+
+test('engines.list 404 means a single engine; other failures are not swallowed', () => {
+  assert.strictEqual(C.enginesFrom({ status: 404 }), null);
+  const list = [{ id: 'local', local: true }, { id: 'b' }];
+  assert.strictEqual(C.enginesFrom(null, { engines: list }), list);
+  assert.throws(() => C.enginesFrom(Object.assign(new Error('x'), { status: 500 })), /x/);
+  assert.throws(() => C.enginesFrom(Object.assign(new Error('denied'), { status: 401 })), /denied/);
+});
+
+test('502 is the engine\'s problem, 401/403 the caller\'s', () => {
+  assert.strictEqual(C.errorScope(502), 'engine');
+  assert.strictEqual(C.errorScope(401), 'auth');
+  assert.strictEqual(C.errorScope(403), 'auth');
+  assert.strictEqual(C.errorScope(0), 'network');
+  assert.strictEqual(C.errorScope(503), 'command', 'a peer\'s own Unavailable stays its answer');
+  assert.strictEqual(C.errorScope(409), 'command');
+});
+
+test('Deep links select an engine with ?engine= and keep other parameters', () => {
+  assert.strictEqual(C.engineFromSearch('?engine=b'), 'b');
+  assert.strictEqual(C.engineFromSearch('engine=line_B.2-x'), 'line_B.2-x');
+  assert.strictEqual(C.engineFromSearch(''), null);
+  assert.strictEqual(C.engineFromSearch('?engine=local'), null);
+  assert.strictEqual(C.engineFromSearch('?engine='), null);
+  assert.strictEqual(C.engineFromSearch('?engine=a%20b'), null, 'not a manifest ID');
+  assert.strictEqual(C.engineFromSearch('?engine=' + 'x'.repeat(65)), null);
+  assert.strictEqual(C.engineSearch('', 'b'), '?engine=b');
+  assert.strictEqual(C.engineSearch('?engine=b', 'c'), '?engine=c');
+  assert.strictEqual(C.engineSearch('?engine=b', 'local'), '');
+  assert.strictEqual(C.engineSearch('?x=1&engine=b', null), '?x=1');
+});
+
+test('A peer allows what both the manager and the manager\'s token there allow', () => {
+  const admin = ['read', 'operate', 'configure', 'publish', 'debug', 'admin'];
+  assert.deepStrictEqual(plain(C.effectivePerms(admin, 'operate')), ['read', 'operate']);
+  assert.deepStrictEqual(plain(C.effectivePerms(['read', 'operate'], 'admin')), ['read', 'operate']);
+  assert.deepStrictEqual(plain(C.effectivePerms(['read', 'debug'], 'publish')), ['read']);
+  assert.deepStrictEqual(plain(C.effectivePerms(admin, null)), admin, 'unknown role: the services decide');
+});
+
+test('Overview counts deployments by state and Runs in progress', () => {
+  const s = C.engineSummary({ deployments: [{ progress: { state: 'Running' } }, { progress: { state: 'Running' } }, { progress: { state: 'Stopped' } }], runs: [{ done: true }, { done: false }] });
+  assert.deepStrictEqual(plain(s), { deployments: 3, states: { Running: 2, Stopped: 1 }, runs: 2, activeRuns: 1 });
+  assert.deepStrictEqual(plain(C.engineSummary(null)), { deployments: 0, states: {}, runs: 0, activeRuns: 0 });
 });
 
 if (failures) { console.log(`${failures} failed`); process.exit(1); }

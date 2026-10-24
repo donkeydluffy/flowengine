@@ -121,6 +121,7 @@ a.btn.primary { color: var(--bg); }
 .crumbs { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--ink-2); }
 .crumbs .sep { color: var(--ink-3); }
 .crumbs select { background: transparent; border: 0; color: var(--ink); font-weight: 560; cursor: pointer; padding: 2px 0; }
+.crumbs .eng { display: inline-flex; align-items: center; gap: 6px; }
 .top .grow { flex: 1; }
 .conn { display: inline-flex; align-items: center; gap: 8px; height: 28px; padding: 0 10px; border-radius: var(--r2); background: var(--s2); border: 1px solid var(--line); cursor: pointer; font-size: 12px; white-space: nowrap; transition: transform 120ms var(--ease); }
 .conn:active { transform: scale(0.97); }
@@ -444,6 +445,11 @@ table.t { width: 100%; border-collapse: collapse; }
 .endp { background: var(--s1); padding: 12px 14px; display: grid; gap: 6px; }
 .endp .h { display: flex; align-items: center; gap: 8px; }
 .endp .h .grow { flex: 1; }
+
+/* engines (engine manager) */
+.t.engines td { vertical-align: top; }
+.t.engines .sub { font-size: 11.5px; }
+.panel.down { display: grid; gap: 12px; max-width: 720px; }
 
 /* access */
 .matrix td.c { text-align: center; }
