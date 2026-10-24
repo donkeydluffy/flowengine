@@ -3,6 +3,7 @@
 #include "flowengine/recording/recording.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include "flowengine/artifact.h"
 #include "flowengine/buffer.h"
 #include "flowengine/copy_stats.h"
+#include "flowengine/device_backend.h"
 #include "flowengine/engine.h"
 #include "flowengine/event.h"
 #include "flowengine/graph.h"
@@ -873,4 +875,100 @@ TEST_CASE("packet interventions are recorded as Intervention entries, their pack
   CHECK(interventions ==
         std::vector<fe::DebugAction>{fe::DebugAction::Injected, fe::DebugAction::Duplicated});
   CHECK(injected_packets == 1);  // the injected packet reached the tap of its edge
+}
+
+TEST_CASE(
+    "a GpuDevice payload is recorded without its bytes; the host side of its transfer in full") {
+  const auto device = fe::emulated_device_backend();
+  REQUIRE(fe::register_device_backend(device).ok());
+  struct Unregister {
+    Unregister() = default;
+    Unregister(const Unregister&) = delete;
+    Unregister& operator=(const Unregister&) = delete;
+    Unregister(Unregister&&) = delete;
+    Unregister& operator=(Unregister&&) = delete;
+    ~Unregister() { (void)fe::unregister_device_backend(); }
+  } const unregister;
+  fe::BufferPoolOptions pool_options;
+  pool_options.memory_domain = fe::MemoryDomain::GpuDevice;
+  pool_options.size_classes.push_back({256, 4, 0});
+  auto pool = fe::BufferPool::create(std::move(pool_options));
+  REQUIRE(pool.ok());
+  const fe::BufferPool host = fe_test::make_pool(256, 4);
+  constexpr std::uint64_t kCount = 3;
+  auto next = std::make_shared<std::atomic<std::uint64_t>>(0);
+  fe_test::NodeHooks source;
+  source.process = [&, next](fe::ProcessContext& ctx) {
+    const std::uint64_t seq = next->fetch_add(1);
+    const fe::BufferHandle bytes = fe_test::make_filled(host, 256);
+    FE_ASSIGN_OR_RETURN(fe::WritableLease lease, pool->acquire(256));
+    fe::DeviceBackend* backend = lease.device_backend();
+    FE_ASSIGN_OR_RETURN(fe::DeviceFence fence,
+                        backend->copy_to_device({}, bytes.data(), lease.device_memory(), 0, 256));
+    FE_RETURN_IF_ERROR(backend->wait(fence));
+    fe::Packet packet;
+    packet.header().sequence = seq;
+    FE_RETURN_IF_ERROR(packet.metadata().set_int("seq", static_cast<std::int64_t>(seq)));
+    FE_RETURN_IF_ERROR(packet.add_payload(fe::BufferView(std::move(lease).publish())));
+    if (seq + 1 == kCount) {
+      ctx.source_done();
+    }
+    return ctx.emit(0, std::move(packet));
+  };
+  fe::NodeRegistry registry;
+  fe::NodeDescriptor gpu = fe_test::describe("t.gpu", {}, {"out"});
+  gpu.outputs[0].memory_domain = fe::MemoryDomain::GpuDevice;
+  fe_test::add_type(registry, gpu, source);
+  fe_test::add_type(registry, fe_test::describe("t.sink", {"in"}, {}), {});
+  fe::GraphBuilder builder("gpu", registry);
+  builder.add_node("gpu", "t.gpu")
+      .add_node("sink", "t.sink")
+      .connect({"gpu", "out"}, {"sink", "in"});
+  const fe::GraphRevision graph = fe_test::build(builder);
+
+  fe_test::ScratchDir dir;
+  rec::RecordingPolicy policy;
+  policy.directory = dir.path() + "/rec";
+  rec::RecordingPoint device_side = fe_test::point(PointKind::OutputPort, RecordLevel::FullPayload);
+  device_side.node = "gpu";
+  device_side.port = "out";
+  rec::RecordingPoint host_side = fe_test::point(PointKind::InputPort, RecordLevel::FullPayload);
+  host_side.node = "sink";
+  host_side.port = "in";
+  policy.points = {device_side, host_side};
+  auto recorder = fe_test::make_recorder(policy);
+  {
+    fe::EngineOptions options;
+    options.hooks.packet_tap = recorder->tap();
+    const auto engine = fe_test::make_engine(std::move(options));
+    REQUIRE(engine->run_single_shot(graph, {}).ok());
+  }
+  REQUIRE(recorder->stop().ok());
+  CHECK(recorder->stats().packets_degraded == kCount);
+
+  const auto reader = fe_test::open_recording(policy.directory);
+  const std::vector<rec::RecordingEntry> entries = fe_test::read_entries(*reader);
+  const auto device_packets =
+      fe_test::data_packets(entries, fe_test::channel_of(reader->info(), 0));
+  REQUIRE(device_packets.size() == kCount);
+  for (const rec::RecordedPacket& packet : device_packets) {
+    CHECK(packet.level == RecordLevel::HeaderMetadata);
+    CHECK(packet.degraded);
+    CHECK(packet.payload_count == 1);
+    CHECK(packet.payload_bytes == 256);
+    CHECK(packet.packet->payload_count() == 0);
+    CHECK(packet.packet->metadata().get<std::int64_t>("seq") != nullptr);
+  }
+  const auto host_packets = fe_test::data_packets(entries, fe_test::channel_of(reader->info(), 1));
+  REQUIRE(host_packets.size() == kCount);
+  for (const rec::RecordedPacket& packet : host_packets) {
+    CHECK(packet.level == RecordLevel::FullPayload);
+    CHECK_FALSE(packet.degraded);
+    REQUIRE(packet.packet->payload_count() == 1);
+    const fe::BufferView& view = packet.packet->payload(0);
+    REQUIRE(view.length() == 256);
+    for (std::size_t i = 0; i < view.length(); ++i) {
+      REQUIRE(view.data()[i] == static_cast<std::byte>(i % 251));
+    }
+  }
 }

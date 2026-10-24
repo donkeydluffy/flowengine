@@ -284,7 +284,7 @@ Status InstanceCore::write_checkpoint(CheckpointBuild& build, const BarrierInfo&
       FE_ASSIGN_OR_RETURN(const std::string ns, state_namespace(n, build.run_id).path());
       entry.groups_key = ns + "/checkpoint-" + build.token + ".groups";
       written.push_back(entry.groups_key);
-      FE_RETURN_IF_ERROR(store_->write(entry.groups_key, encode_groups(build.groups[n])));
+      FE_RETURN_IF_ERROR(write_groups(*store_, entry.groups_key, build.groups[n]));
     }
     entry.runtime = build.runtime[n];
     entry.runtime_epochs = build.runtime_epochs[n];

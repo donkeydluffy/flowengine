@@ -469,6 +469,26 @@ StateBlob encode_groups(const std::vector<GroupSnapshot>& groups) {
   return out.take();
 }
 
+Status write_groups(StateStore& store, std::string_view key,
+                    const std::vector<GroupSnapshot>& groups) {
+  for (const GroupSnapshot& group : groups) {
+    for (const GroupSnapshot::Port& port : group.ports) {
+      for (const PacketRef& packet : port.packets) {
+        for (std::size_t i = 0; i < packet->payload_count(); ++i) {
+          const MemoryDomain domain = packet->payload(i).memory_domain();
+          if (!host_accessible(domain)) {
+            return failed_precondition_error(
+                "input group '" + group.group + "' holds a packet with a " +
+                std::string(memory_domain_name(domain)) +
+                " payload, which a checkpoint cannot save (transfer it to HostHeap first)");
+          }
+        }
+      }
+    }
+  }
+  return store.write(key, encode_groups(groups));
+}
+
 Result<std::vector<GroupSnapshot>> decode_groups(const StateBlob& data, const BufferPool& pool) {
   ByteReader in(data);
   std::uint32_t magic = 0;

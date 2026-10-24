@@ -24,6 +24,7 @@
 #include "flowengine/config.h"
 #include "flowengine/copy_stats.h"
 #include "flowengine/cpu.h"
+#include "flowengine/device_backend.h"
 #include "flowengine/engine.h"
 #include "flowengine/event.h"
 #include "flowengine/graph.h"
@@ -867,4 +868,71 @@ TEST_CASE("Host log lines carry the node's context") {
   request.inputs["in"] = {fe_test::seq_packet(41)};
   REQUIRE((*instance)->run_single_shot(std::move(request)).ok());
   CHECK(any_line(log.messages(), "packet 41"));
+}
+
+TEST_CASE("A GpuDevice output feeding a process plugin node is downloaded before the boundary") {
+  // Process plugin ports cannot declare GpuDevice: the edge into one gets a download transfer.
+  const auto device = fe::emulated_device_backend();
+  REQUIRE(fe::register_device_backend(device).ok());
+  struct Unregister {
+    Unregister() = default;
+    Unregister(const Unregister&) = delete;
+    Unregister& operator=(const Unregister&) = delete;
+    Unregister(Unregister&&) = delete;
+    Unregister& operator=(Unregister&&) = delete;
+    ~Unregister() { (void)fe::unregister_device_backend(); }
+  } const unregister;
+  fe_test::ProcessPlugins plugins;
+  fe::BufferPoolOptions pool_options;
+  pool_options.memory_domain = fe::MemoryDomain::GpuDevice;
+  pool_options.size_classes.push_back({4096, 4, 0});
+  auto pool = fe::BufferPool::create(std::move(pool_options));
+  REQUIRE(pool.ok());
+  const fe::BufferPool host = fe_test::make_pool(4096, 4);
+  fe_test::NodeHooks source;
+  source.process = [&](fe::ProcessContext& ctx) {
+    const fe::BufferHandle bytes = fe_test::make_filled(host, 4096);
+    FE_ASSIGN_OR_RETURN(fe::WritableLease lease, pool->acquire(4096));
+    fe::DeviceBackend* backend = lease.device_backend();
+    FE_ASSIGN_OR_RETURN(fe::DeviceFence fence,
+                        backend->copy_to_device({}, bytes.data(), lease.device_memory(), 0, 4096));
+    FE_RETURN_IF_ERROR(backend->wait(fence));
+    fe::Packet packet;
+    packet.header().sequence = 1;
+    FE_RETURN_IF_ERROR(packet.add_payload(fe::BufferView(std::move(lease).publish())));
+    ctx.source_done();
+    return ctx.emit(0, std::move(packet));
+  };
+  fe::NodeDescriptor gpu = fe_test::describe("t.gpu.source", {}, {"out"});
+  gpu.outputs[0].memory_domain = fe::MemoryDomain::GpuDevice;
+  fe_test::add_type(plugins.registry, gpu, source);
+  REQUIRE(plugins.registry.descriptor("fe.test.annotate")->inputs[0].memory_domain ==
+          fe::MemoryDomain::HostHeap);
+
+  fe::GraphBuilder builder("gpu", plugins.registry);
+  builder.add_node("gpu", "t.gpu.source")
+      .add_node("annotate", "fe.test.annotate")
+      .connect({"gpu", "out"}, {"annotate", "in"})
+      .add_output("out", {"annotate", "out"});
+  const fe::GraphRevision graph = fe_test::build(builder);
+  REQUIRE(graph.transfers().size() == 1);
+  CHECK(graph.transfers()[0].from_domain == fe::MemoryDomain::GpuDevice);
+  CHECK(graph.transfers()[0].to_domain == fe::MemoryDomain::HostHeap);
+  auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(graph);
+  REQUIRE(instance.ok());
+  auto result = (*instance)->run_single_shot({});
+  INFO(result.status().to_string());
+  REQUIRE(result.ok());
+  const auto& out = result->outputs.at("out");
+  REQUIRE(out.size() == 1);
+  const fe::BufferView& view = out[0]->payload(0);
+  CHECK(view.memory_domain() == fe::MemoryDomain::HostHeap);
+  REQUIRE(view.length() == 4096);
+  bool same = true;
+  for (std::size_t i = 0; i < 4096; ++i) {
+    same = same && view.data()[i] == static_cast<std::byte>(i % 251);
+  }
+  CHECK(same);
+  CHECK(device->stats().downloads == 1);
 }

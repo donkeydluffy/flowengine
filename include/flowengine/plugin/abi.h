@@ -254,7 +254,8 @@ typedef struct fe_view_layout {
 /* Memory domains (fe::MemoryDomain). */
 #define FE_MEMORY_HOST_HEAP 0u
 
-/* A payload of a packet (fe::BufferView); `data` is read-only and borrowed. */
+/* A payload of a packet (fe::BufferView); `data` is read-only and borrowed, and NULL for memory
+   that is not host memory (fe::MemoryDomain::GpuDevice, which plugin ports cannot declare). */
 typedef struct fe_payload_view {
   const uint8_t* data;
   size_t offset;

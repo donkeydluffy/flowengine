@@ -130,6 +130,10 @@ Result<Manifest> read_manifest(const StateStore& store, std::string_view locatio
 // Input Group snapshots of one node, packets with their payload bytes. Restored payloads
 // are copied into `pool`.
 StateBlob encode_groups(const std::vector<GroupSnapshot>& groups);
+// Writes encode_groups(groups) to `store` under `key`; FailedPrecondition when a queued packet
+// has a payload outside host memory (GpuDevice), whose bytes cannot be written.
+Status write_groups(StateStore& store, std::string_view key,
+                    const std::vector<GroupSnapshot>& groups);
 Result<std::vector<GroupSnapshot>> decode_groups(const StateBlob& data, const BufferPool& pool);
 
 // The chain of migrators from `from` to `to` (in order); FailedPrecondition naming both

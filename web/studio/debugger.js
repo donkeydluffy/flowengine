@@ -453,6 +453,7 @@
           h('span', { class: 'mono' }, `Payload ${p.index}`), h('span', { class: 'muted' }, `${C.fmtBytes(p.length)} · ${p.domain}${p.numaNode >= 0 ? ` · NUMA ${p.numaNode}` : ''}${p.shape.length ? ` · [${p.shape.join('×')}]` : ''}`),
           h('span', { class: 'grow' }),
           p.readable ? btn('查看字节', { cls: 'sm', on: () => { this.payload = { title: `${title} · ${headerText(v)} · Payload ${p.index}`, p }; this.view = { page: 0, words: '' }; this.ctx.drawer('payload'); } })
+            : p.domain === 'GpuDevice' ? h('span', { class: 'muted', title: '设备内存不在主机读取；在 Transfer 之后的主机侧查看' }, '设备缓冲')
             : h('span', { class: 'muted', title: '只读取主机可访问的内存域（HostHeap、HostPinned、SharedMemory、MappedFile）' }, '不可读'))));
     }
 
