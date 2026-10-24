@@ -1310,7 +1310,9 @@ TEST_CASE(
   EngineService b;
   // Larger than the socket buffers: the stream is still going while the reader pauses.
   const std::string content = fe_test::artifact_content(std::size_t{32} << 20U);
-  const std::string sha256 = b.seed(3, content, "remote=1 shareable=1 keepFor=1000000000");
+  // Kept for 5 s after its commit: long enough to survive a slow (sanitized) start.
+  const std::string sha256 = b.seed(3, content, "remote=1 shareable=1 keepFor=5000000000");
+  const auto expires = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   b.start();
   const std::string debugger =
       *b.plane->create_token(fe_test::kAdmin, "debugger", fe::control::Role::Debug);
@@ -1319,8 +1321,8 @@ TEST_CASE(
         .find("retains")
         ->as_uint();
   };
-  // The token's lease lapses after 200 ms, the artifact's keep-for after 1 s: the stream keeps
-  // it while it lasts.
+  // The token's lease lapses after 200 ms, then the artifact's keep-for: the stream keeps it
+  // while it lasts.
   const std::string exported =
       post(b.port, "artifacts.export", debugger, R"({"id": 3, "ttlNs": 200000000})");
   REQUIRE(status_of(exported) == 200);
@@ -1341,7 +1343,8 @@ TEST_CASE(
     REQUIRE(*got > 0);
     received.append(buffer.data(), *got);
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  std::this_thread::sleep_until(expires + std::chrono::milliseconds(100));
   CHECK(b.engine->artifacts().sweep().empty());
   CHECK(retains() == 1);
   for (;;) {
