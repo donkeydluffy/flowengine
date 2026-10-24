@@ -275,7 +275,8 @@ BufferView BufferView::with_plane(std::uint32_t plane) const {
 }
 
 const std::byte* BufferView::data() const noexcept {
-  return buffer_.valid() ? buffer_.data() + offset_ : nullptr;
+  // nullptr for a buffer without host bytes (GpuDevice), whatever the offset.
+  return buffer_.data() != nullptr ? buffer_.data() + offset_ : nullptr;
 }
 
 // ---- copy_payload ----
@@ -283,6 +284,13 @@ const std::byte* BufferView::data() const noexcept {
 Result<BufferHandle> copy_payload(const BufferView& view, const BufferPool& destination) {
   if (!view.valid()) {
     return invalid_argument_error("copy_payload of an empty view");
+  }
+  if (!host_accessible(view.memory_domain()) || !host_accessible(destination.memory_domain())) {
+    return failed_precondition_error("copy_payload copies host memory only (" +
+                                     std::string(memory_domain_name(view.memory_domain())) +
+                                     " -> " +
+                                     std::string(memory_domain_name(destination.memory_domain())) +
+                                     "); device memory is copied through its DeviceBackend");
   }
   const ViewLayout& layout = view.layout();
   const bool strided = layout.rank > 0 && !layout.is_packed();

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -14,6 +15,7 @@
 #include <vector>
 
 #include "flowengine/config.h"
+#include "flowengine/device_backend.h"
 #include "flowengine/engine.h"
 #include "flowengine/graph.h"
 #include "flowengine/node.h"
@@ -405,9 +407,13 @@ class Checker {
     check_node_domain(node, descriptor);
     check_node_peer(node);
     if (descriptor.concurrency.model == ConcurrencyModel::GpuQueueBound) {
+      const std::shared_ptr<DeviceBackend> backend = registered_device_backend();
       add(Severity::Info, "platform.gpu-queue", member_path(node.path, "type"),
-          "node '" + node.id +
-              "' is GpuQueueBound; this release has no GPU queues and runs it as InstanceSerial");
+          "node '" + node.id + "' is GpuQueueBound; " +
+              (backend == nullptr
+                   ? std::string("this release has no GPU queues and runs it as InstanceSerial")
+                   : "it runs as InstanceSerial on a device queue of its own (" +
+                         backend->info().name + ")"));
     }
   }
 

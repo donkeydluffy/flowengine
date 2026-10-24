@@ -496,6 +496,13 @@ class PacketStore {
     out->clear_payloads();
     for (std::size_t i = 0; i < packet.payload_count(); ++i) {
       const BufferView& view = packet.payload(i);
+      if (!host_accessible(view.memory_domain())) {
+        return failed_precondition_error(
+            "payload " + std::to_string(i) + " is in " +
+            std::string(memory_domain_name(view.memory_domain())) +
+            " memory, which the comparison cannot read; compare an output on the host side of a "
+            "transfer");
+      }
       FE_ASSIGN_OR_RETURN(WritableLease lease, pool_.acquire(view.length()));
       std::memcpy(lease.data(), view.data(), view.length());
       FE_RETURN_IF_ERROR(out->add_payload(BufferView(std::move(lease).publish())));

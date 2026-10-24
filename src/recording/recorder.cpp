@@ -648,8 +648,15 @@ Item RecorderCore::packet_item(std::uint32_t channel, const ChannelState& state,
   item.level = state.level;
   item.header = packet->header();
   item.payload_count = static_cast<std::uint32_t>(packet->payload_count());
+  bool host = true;
   for (std::size_t i = 0; i < packet->payload_count(); ++i) {
     item.payload_bytes += packet->payload(i).length();
+    host = host && host_accessible(packet->payload(i).memory_domain());
+  }
+  if (item.level == RecordLevel::FullPayload && !host) {
+    // Device memory is never read on the tap path: header and metadata only.
+    item.level = RecordLevel::HeaderMetadata;
+    item.degraded = true;
   }
   if (item.level == RecordLevel::FullPayload) {
     item.packet = packet;
@@ -671,8 +678,8 @@ void RecorderCore::apply_cap_locked(Item& item, RecordLevel cap) {
   }
   item.packet.reset();
   item.level = cap;
+  stats_.packets_degraded += item.degraded ? 0 : 1;  // A device packet was counted already.
   item.degraded = true;
-  ++stats_.packets_degraded;
   account(item);
 }
 
@@ -834,6 +841,7 @@ void RecorderCore::on_packet(TapToken token, const PacketRef& packet) noexcept {
         continue;
       }
       Item item = packet_item(id, state, packet, control, now);
+      stats_.packets_degraded += item.degraded ? 1 : 0;
       if (policy_.mode == RecordMode::Triggered && !control && now > post_until_) {
         push_ring_locked(state, std::move(item), now);
         continue;

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "flowengine/config.h"
+#include "flowengine/device_backend.h"
 #include "flowengine/memory_transfer.h"
 #include "flowengine/node.h"
 #include "flowengine/node_registry.h"
@@ -116,6 +117,35 @@ Status domain_error(const PortDescriptor& out, const PortDescriptor& in) {
       std::string(memory_domain_name(in.memory_domain)) + "); insert an explicit transfer node");
 }
 
+// A port in the GpuDevice domain while no DeviceBackend is registered: nothing could allocate
+// or convert its payloads.
+Status device_port_error(const NodeDescriptor& descriptor) {
+  const auto device = [](const PortDescriptor& port) {
+    return port.memory_domain == MemoryDomain::GpuDevice;
+  };
+  const auto in = std::find_if(descriptor.inputs.begin(), descriptor.inputs.end(), device);
+  const auto out = std::find_if(descriptor.outputs.begin(), descriptor.outputs.end(), device);
+  if ((in == descriptor.inputs.end() && out == descriptor.outputs.end()) ||
+      registered_device_backend() != nullptr) {
+    return {};
+  }
+  const bool input = in != descriptor.inputs.end();
+  return failed_precondition_error((input ? "input port '" + in->id : "output port '" + out->id) +
+                                   "' is in memory domain GpuDevice, which needs a registered "
+                                   "DeviceBackend (none is registered)");
+}
+
+// A graph input or output on a GpuDevice port: packets crossing the graph boundary are host
+// packets (callers, replay digests and comparisons read their bytes).
+Status device_binding_error(const PortDescriptor& port) {
+  if (port.memory_domain != MemoryDomain::GpuDevice) {
+    return {};
+  }
+  return invalid_argument_error("port '" + port.id +
+                                "' is in memory domain GpuDevice; graph inputs and outputs carry "
+                                "host payloads (bind a port on the host side of a transfer)");
+}
+
 Status prefixed(const Status& status, const std::string& prefix) {
   return {status.code(), prefix + status.message()};
 }
@@ -192,6 +222,10 @@ class Validator {
         timeouts.freeze_ns < 0) {
       return reject_node(node.id, index, GraphCheck::NodeOptions,
                          invalid_argument_error(where + "timeouts must not be negative"));
+    }
+    const Status device = device_port_error(node.descriptor);
+    if (!device.ok()) {
+      return reject_node(node.id, index, GraphCheck::PortType, prefixed(device, where));
     }
     Result<std::vector<InputGroupSpec>> groups =
         detail::resolve_input_groups(node.descriptor, node.options);
@@ -294,6 +328,10 @@ class Validator {
     if (!in.ok()) {
       return fail(GraphCheck::PortRef, in.status());
     }
+    const Status host = device_binding_error(**in);
+    if (!host.ok()) {
+      return fail(GraphCheck::PortType, prefixed(host, where));
+    }
     Result<EdgeOptions> resolved = resolve(options, **in, **in, where);
     if (!resolved.ok()) {
       return fail(GraphCheck::EdgeOptions, resolved.status());
@@ -316,6 +354,10 @@ class Validator {
     Result<const PortDescriptor*> out = output_port(from, where);
     if (!out.ok()) {
       return record(GraphElement::Output, index, GraphCheck::PortRef, out.status());
+    }
+    const Status host = device_binding_error(**out);
+    if (!host.ok()) {
+      return record(GraphElement::Output, index, GraphCheck::PortType, prefixed(host, where));
     }
     Result<EdgeOptions> resolved = resolve(options, **out, **out, where);
     if (!resolved.ok()) {

@@ -330,7 +330,9 @@ struct RecorderStats {
 
   // Packets that reached a channel, were filtered out (stream key, device, frame, time),
   // sampled out, recorded (written into a chunk), dropped (queue overflow, stop, disk
-  // full), recorded below their channel's level (degraded), and evicted from a ring.
+  // full), recorded below their channel's level (degraded: the level cap, or a FullPayload
+  // packet with a payload outside host memory, e.g. GpuDevice, which is recorded at
+  // HeaderMetadata because the recorder never reads device memory), and evicted from a ring.
   std::uint64_t packets_seen = 0;
   std::uint64_t packets_filtered = 0;
   std::uint64_t packets_sampled_out = 0;

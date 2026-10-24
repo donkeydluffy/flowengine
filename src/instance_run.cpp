@@ -92,6 +92,15 @@ LogContext InstanceCore::log_context(std::size_t node, std::uint64_t run_id) con
   return context;
 }
 
+const NodeRuntime* InstanceCore::node_runtime(std::string_view id) const noexcept {
+  for (const auto& node : nodes_) {
+    if (node->id == id) {
+      return node.get();
+    }
+  }
+  return nullptr;
+}
+
 NumaPlacement InstanceCore::numa_placement(std::string_view id) const {
   for (const auto& node : nodes_) {
     if (node->id == id) {

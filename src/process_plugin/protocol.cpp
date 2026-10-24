@@ -55,6 +55,7 @@ constexpr std::uint8_t kMaxStateKind = 5;
 constexpr std::uint8_t kMaxRecovery = 3;
 constexpr std::uint8_t kMaxSourceRecovery = 2;
 constexpr std::uint8_t kMaxSideEffect = 3;
+// RemoteBlob: process plugin and remote ports cannot declare GpuDevice (payloads cross as bytes).
 constexpr std::uint8_t kMaxMemoryDomain = 5;
 constexpr std::uint8_t kMaxTrafficClass = 3;
 constexpr std::uint8_t kMaxFanIn = 1;
@@ -604,6 +605,11 @@ Status Channel::write_frame(const Outgoing& message, const std::vector<PayloadLo
 }
 
 Status Channel::write_payload(const BufferView& view) {
+  if (!host_accessible(view.memory_domain())) {
+    return failed_precondition_error(
+        "a " + std::string(memory_domain_name(view.memory_domain())) +
+        " payload cannot cross a process or remote boundary; transfer it to HostHeap first");
+  }
   const std::byte* data = view.data();
   std::size_t left = view.length();
   while (left > 0) {

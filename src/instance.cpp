@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/device_backend.h"
 #include "flowengine/engine.h"
 #include "flowengine/event.h"
 #include "flowengine/graph.h"
@@ -51,6 +52,27 @@ NodeDescriptor internal_descriptor(NodeRole role) {
     descriptor.inputs.push_back(PortDescriptor::of("in"));
   }
   return descriptor;
+}
+
+// GpuQueueBound nodes while a DeviceBackend is registered: the node's queue, created before the
+// node (InstanceCore::destroy_nodes_reverse() destroys it after the node).
+Status create_device_queue(NodeRuntime& node) {
+  if (node.role != NodeRole::User ||
+      node.descriptor.concurrency.model != ConcurrencyModel::GpuQueueBound) {
+    return {};
+  }
+  std::shared_ptr<DeviceBackend> backend = registered_device_backend();
+  if (backend == nullptr) {
+    return {};
+  }
+  Result<DeviceQueue> queue = backend->create_queue(0);
+  if (!queue.ok()) {
+    return {queue.status().code(), "cannot create its device queue on " + backend->info().name +
+                                       ": " + queue.status().message()};
+  }
+  node.device_backend = std::move(backend);
+  node.device_queue = *queue;
+  return {};
 }
 
 std::uint32_t slot_limit_for(const Concurrency& concurrency, const Domain& domain) {
@@ -466,9 +488,15 @@ Status InstanceCore::run_lifecycle_setup() {
   // Create, in lifecycle order.
   for (const std::size_t n : order_) {
     NodeRuntime& node = *nodes_[n];
+    const Status queue = create_device_queue(node);
+    if (!queue.ok()) {
+      destroy_nodes_reverse();
+      return lifecycle_error(n, "create", queue);
+    }
     if (node.role == NodeRole::User) {
       node.node = node.factory();
       if (node.node == nullptr) {
+        created_.push_back(n);  // Its device queue, if any, is destroyed with the others.
         destroy_nodes_reverse();
         return lifecycle_error(n, "create", internal_error("factory returned no node"));
       }
@@ -526,7 +554,13 @@ Status InstanceCore::run_lifecycle_setup() {
 
 void InstanceCore::destroy_nodes_reverse() noexcept {
   for (auto it = created_.rbegin(); it != created_.rend(); ++it) {
-    nodes_[*it]->node.reset();
+    NodeRuntime& node = *nodes_[*it];
+    node.node.reset();
+    if (node.device_backend != nullptr) {
+      node.device_backend->destroy_queue(node.device_queue);
+      node.device_backend.reset();
+      node.device_queue = {};
+    }
   }
   created_.clear();
 }

@@ -664,20 +664,6 @@ void debug_graph_ids(const GraphRevision& graph, std::set<std::string>& nodes,
 
 namespace {
 
-bool host_readable(MemoryDomain domain) noexcept {
-  switch (domain) {
-    case MemoryDomain::HostHeap:
-    case MemoryDomain::HostPinned:
-    case MemoryDomain::SharedMemory:
-    case MemoryDomain::MappedFile:
-      return true;
-    case MemoryDomain::ExternalDevice:
-    case MemoryDomain::RemoteBlob:
-      break;
-  }
-  return false;
-}
-
 bool redacted_key(std::string_view key, const DebugPolicy& policy) {
   std::string lower(key);
   std::transform(lower.begin(), lower.end(), lower.begin(),
@@ -706,7 +692,8 @@ PayloadPreview preview(const BufferView& view, std::size_t index, const PreviewO
     out.shape.push_back(layout.dims[axis]);
   }
   const std::byte* data = view.data();
-  out.readable = data != nullptr && host_readable(out.domain);
+  // Device payloads are never read here (no device copy on the debug path).
+  out.readable = data != nullptr && host_accessible(out.domain);
   if (!out.readable || options.max_bytes == 0 || out.length == 0) {
     return out;
   }

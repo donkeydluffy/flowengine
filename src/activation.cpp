@@ -50,6 +50,14 @@ std::uint64_t ProcessContext::run_id() const noexcept {
   return state_->run_id;
 }
 
+DeviceBackend* ProcessContext::device_backend() const noexcept {
+  return state_->instance->node_runtime(state_->node).device_backend.get();
+}
+
+DeviceQueue ProcessContext::device_queue() const noexcept {
+  return state_->instance->node_runtime(state_->node).device_queue;
+}
+
 PhaseContext ProcessContext::phase() const noexcept {
   return detail::PhaseAccess::make(state_->instance->phase_services(), instance_id(),
                                    config_epoch());

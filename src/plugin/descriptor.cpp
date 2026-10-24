@@ -36,6 +36,7 @@ constexpr std::uint32_t kMaxThreadModel = 2;
 constexpr std::uint32_t kMaxStateKind = 5;
 constexpr std::uint32_t kMaxRecovery = 3;
 constexpr std::uint32_t kMaxSourceRecovery = 2;
+// RemoteBlob: plugin ports cannot declare GpuDevice; the ABI hands payloads out as host bytes.
 constexpr std::uint32_t kMaxMemoryDomain = 5;
 constexpr std::uint32_t kMaxTrafficClass = 3;
 constexpr std::uint32_t kMaxFanIn = 1;
