@@ -1382,12 +1382,8 @@ class Host::ArtifactStream final : public plugin_host::ArtifactReader {
   }
 
  private:
-  // Asks ahead within the credit, then takes the next chunk into chunk_.
-  Status fetch() {
-    if (credit_->done.load()) {
-      return failed_precondition_error("the activation that opened artifact " +
-                                       std::to_string(meta_.id) + " has returned");
-    }
+  // Asks for the next chunks within the call's read-ahead credit.
+  Status ask_ahead() {
     const std::uint64_t most = std::min<std::uint64_t>(kArtifactReadMax, host_.limits_.max_payload);
     while (asked_ < meta_.size && in_flight_ < kArtifactReadsInFlight) {
       // A reader with nothing on the way waits for credit; others ask only for free credit.
@@ -1406,6 +1402,16 @@ class Host::ArtifactStream final : public plugin_host::ArtifactReader {
       asked_ += length;
       ++in_flight_;
     }
+    return {};
+  }
+
+  // Asks ahead, then takes the next chunk into chunk_.
+  Status fetch() {
+    if (credit_->done.load()) {
+      return failed_precondition_error("the activation that opened artifact " +
+                                       std::to_string(meta_.id) + " has returned");
+    }
+    FE_RETURN_IF_ERROR(ask_ahead());
     FE_ASSIGN_OR_RETURN(const Incoming answer, host_.await_artifact(*credit_, transfer_));
     --in_flight_;
     ByteReader in = answer.reader();
