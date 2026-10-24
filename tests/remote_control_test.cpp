@@ -1,25 +1,30 @@
 // Remote peers through the Control API (C3): a deployment profile published or deployed
 // through the Control API connects its remotePeers as `--profile` does
 // (ControlOptions::connect_remote_peers), with the permission checks and audit records of
-// deployments; the compile report shows the remote boundary. The test plugin is served by
+// deployments; the compile report shows the remote boundary; a loader created with the
+// plane's engine (ControlOptions::engine_ready) serves artifact reads. The test plugin is served by
 // flowengine-remote-host on the loopback interface (FE_REMOTE_HOST_PATH).
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "flowengine/artifact.h"
 #include "flowengine/control/commands.h"
 #include "flowengine/control/control.h"
 #include "flowengine/engine.h"
 #include "flowengine/node_registry.h"
+#include "flowengine/plugin/abi.h"
 #include "flowengine/remote_node.h"
 #include "flowengine/status.h"
 #include "flowengine/text/documents.h"
 #include "flowengine/text/json.h"
 
+#include "artifact_read_support.h"
 #include "control_support.h"
 #include "doctest/doctest.h"
 #include "engine_support.h"
@@ -198,4 +203,61 @@ TEST_CASE("A stored profile connects its remote peers when the control plane sta
   CHECK(registry.contains("fe.test.forward"));
   plane.reset();
   std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("A loader created with the plane's engine lets remote peers read its artifacts") {
+  // What flowengine-service does (D8): its RemoteNodeLoader is created once the engine exists
+  // (ControlOptions::engine_ready), before any peer connects.
+  fe_test::RemoteHost host;
+  fe_test::ScratchDir dir;
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  std::unique_ptr<fe::RemoteNodeLoader> loader;
+  fe::Engine* engine = nullptr;
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.engine.artifact_directory = dir.path();
+  options.engine_ready = [&](fe::Engine& ready) {
+    engine = &ready;
+    loader = std::make_unique<fe::RemoteNodeLoader>(registry, &ready);
+    return fe::Status();
+  };
+  options.connect_remote_peers = [&loader](const std::vector<fe::text::RemotePeerSpec>& peers) {
+    return connect_specs(*loader, peers);
+  };
+  auto plane = fe_test::make_control(std::move(options));
+  REQUIRE(engine != nullptr);
+  REQUIRE(
+      plane->put_draft(kAdmin, DocumentKind::Deployment, "lab", lab_profile(host.endpoint())).ok());
+  REQUIRE(plane->publish(kAdmin, DocumentKind::Deployment, "lab").ok());
+  const auto peer = loader->info(host.endpoint());
+  REQUIRE(peer.ok());
+  CHECK(std::find(peer->capabilities.begin(), peer->capabilities.end(), "artifact-read") !=
+        peer->capabilities.end());
+
+  fe_test::ArtifactSource source;
+  fe::ArtifactPolicy policy;
+  policy.remote_readable = true;
+  policy.shareable_across_runs = true;
+  const std::string content = fe_test::artifact_content(300'000);
+  const auto published = source.publish(*engine, content, policy);
+  const fe_test::ArtifactRead read = fe_test::read_artifact(
+      registry, *engine, engine->artifacts().handle(published.file.info().id), 100'000);
+  INFO(read.status.to_string());
+  INFO(host.errors());
+  REQUIRE(read.status.ok());
+  INFO(read.message);
+  CHECK(read.code == FE_STATUS_OK);
+  CHECK(read.content == content);
+  plane.reset();
+}
+
+TEST_CASE("An engine_ready error fails the control plane's creation") {
+  fe::NodeRegistry registry;
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.engine_ready = [](fe::Engine&) {
+    return fe::Status(fe::StatusCode::Unavailable, "peer down");
+  };
+  const auto plane = fe::control::ControlPlane::create(std::move(options));
+  CHECK(plane.status().code() == fe::StatusCode::Unavailable);
+  CHECK(plane.status().message() == "peer down");
 }
