@@ -81,6 +81,7 @@ add_library(fe_core
   src/cpu.cpp
   src/cutover.cpp
   src/debug.cpp
+  src/device_backend.cpp
   src/domain.cpp
   src/edge_queue.cpp
   src/endpoint.cpp

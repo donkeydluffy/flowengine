@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "flowengine/buffer.h"
+#include "flowengine/device_backend.h"
 #include "flowengine/graph.h"
 #include "flowengine/memory_transfer.h"
 #include "flowengine/node.h"
@@ -177,4 +178,61 @@ TEST_CASE("A document may name an fe.transfer node") {
   REQUIRE_FALSE(report.validation.ok());
   CHECK(report.validation.diagnostics[0].code == "graph.node-type");
   CHECK(report.validation.diagnostics[0].path == "$.nodes[1].type");
+}
+
+TEST_CASE("A GPU node between host nodes: the report lists upload and download, or a clear error") {
+  fe::NodeRegistry registry;
+  fe_test::add_type(registry, fe_test::describe("t.source", {}, {"out"}), {});
+  fe::NodeDescriptor gpu =
+      fe_test::describe("t.gpu", {"in"}, {"out"}, fe::Concurrency::gpu_queue_bound());
+  gpu.inputs[0].memory_domain = fe::MemoryDomain::GpuDevice;
+  gpu.outputs[0].memory_domain = fe::MemoryDomain::GpuDevice;
+  fe_test::add_type(registry, gpu, {});
+  fe_test::add_type(registry, fe_test::describe("t.sink", {"in"}, {}), {});
+  fe::text::ValidationOptions options;
+  options.registry = &registry;
+  const std::string text = graph_doc(
+      R"({"id": "src", "type": "t.source"}, {"id": "gpu", "type": "t.gpu"},
+         {"id": "sink", "type": "t.sink"})",
+      R"({"from": "src.out", "to": "gpu.in"}, {"from": "gpu.out", "to": "sink.in"})");
+
+  // No backend: the GPU node's ports are a port-type error.
+  {
+    const fe::text::CompileReport report = fe::text::compile_report(text, options);
+    CHECK_FALSE(report.validation.ok());
+    CHECK(std::any_of(report.validation.diagnostics.begin(), report.validation.diagnostics.end(),
+                      [](const fe::text::Diagnostic& d) {
+                        return d.code == "graph.port-type" && d.path == "$.nodes[1]" &&
+                               d.message.find(
+                                   "input port 'in' is in memory domain GpuDevice, "
+                                   "which needs a registered DeviceBackend") != std::string::npos;
+                      }));
+    CHECK(report.graphs.empty());
+  }
+
+  REQUIRE(fe::register_device_backend(fe::emulated_device_backend()).ok());
+  const fe::text::CompileReport report = fe::text::compile_report(text, options);
+  REQUIRE(fe::unregister_device_backend().ok());
+  INFO(fe::text::format_diagnostics(report.validation));
+  REQUIRE(report.validation.ok());
+  CHECK(std::any_of(report.validation.diagnostics.begin(), report.validation.diagnostics.end(),
+                    [](const fe::text::Diagnostic& d) {
+                      return d.code == "platform.gpu-queue" &&
+                             d.message.find("on a device queue of its own (emulated") !=
+                                 std::string::npos;
+                    }));
+  REQUIRE(report.graphs.size() == 1);
+  const fe::text::GraphReport& g = report.graphs[0];
+  REQUIRE(g.transfers.size() == 2);
+  CHECK(g.transfers[0].node == "fe-transfer-src-out-gpu-in");
+  CHECK(g.transfers[0].from == fe::MemoryDomain::HostHeap);
+  CHECK(g.transfers[0].to == fe::MemoryDomain::GpuDevice);
+  CHECK(g.transfers[1].node == "fe-transfer-gpu-out-sink-in");
+  CHECK(g.transfers[1].from == fe::MemoryDomain::GpuDevice);
+  CHECK(g.transfers[1].to == fe::MemoryDomain::HostHeap);
+  const std::string formatted = fe::text::format_report(report);
+  CHECK(formatted.find("    fe-transfer-src-out-gpu-in: HostHeap -> GpuDevice, inserted on edge "
+                       "src.out->gpu.in\n") != std::string::npos);
+  CHECK(formatted.find("    fe-transfer-gpu-out-sink-in: GpuDevice -> HostHeap, inserted on edge "
+                       "gpu.out->sink.in\n") != std::string::npos);
 }

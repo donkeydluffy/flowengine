@@ -57,6 +57,7 @@
 
 #include "flowengine/buffer.h"
 #include "flowengine/config.h"
+#include "flowengine/device_backend.h"
 #include "flowengine/hooks.h"
 #include "flowengine/input_group.h"
 #include "flowengine/log.h"
@@ -163,8 +164,10 @@ enum class ConcurrencyModel : std::uint8_t {
   // process() may defer completion to an external runtime (ProcessContext::defer()); at
   // most `limit` activations are in flight, counting deferred ones.
   ExternalAsync = 5,
-  // Declared for GPU-queue nodes. Milestone A has no GPU queues and schedules it exactly
-  // like InstanceSerial.
+  // Submits work to a device queue: one activation at a time (scheduled like
+  // InstanceSerial). While a DeviceBackend is registered each instance of the node gets a queue
+  // of its own (LifecycleContext / ProcessContext::device_queue(), flowengine/device_backend.h);
+  // without one it runs with no queue.
   GpuQueueBound = 6,
 };
 
@@ -330,6 +333,12 @@ class LifecycleContext {
   // Node, or Any (no hint, a hint the engine dropped, a DedicatedThread node, a plugin host
   // process or a context built outside an engine).
   NumaPlacement numa_placement() const;
+  // GpuQueueBound nodes while a DeviceBackend is registered: the backend and the queue the
+  // engine created for this node instance on device 0 (flowengine/device_backend.h), from
+  // before prepare() until after the node is destroyed. nullptr / an empty queue otherwise
+  // (other nodes, no backend, a context built outside an engine).
+  DeviceBackend* device_backend() const noexcept;
+  DeviceQueue device_queue() const noexcept;
 
  private:
   friend struct detail::ContextAccess;
@@ -452,6 +461,10 @@ class ProcessContext {
   // stamps on emitted packets whose epoch is unset.
   const ConfigSnapshot& config() const noexcept;
   std::uint64_t config_epoch() const noexcept;
+
+  // As LifecycleContext::device_backend() and device_queue().
+  DeviceBackend* device_backend() const noexcept;
+  DeviceQueue device_queue() const noexcept;
 
   // True for a flush() call, which carries no inputs.
   bool is_flush() const noexcept;

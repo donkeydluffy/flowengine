@@ -51,6 +51,7 @@
 
 #include "flowengine/buffer.h"
 #include "flowengine/config.h"
+#include "flowengine/device_backend.h"
 #include "flowengine/engine.h"
 #include "flowengine/graph.h"
 #include "flowengine/hooks.h"
@@ -278,6 +279,10 @@ struct NodeRuntime {
   GraphInputNode* graph_input = nullptr;
   GraphOutputNode* graph_output = nullptr;
   std::shared_ptr<Domain> domain;
+  // GpuQueueBound nodes while a DeviceBackend is registered: the queue created for the node
+  // before it and destroyed after it (LifecycleContext / ProcessContext::device_queue()).
+  std::shared_ptr<DeviceBackend> device_backend;
+  DeviceQueue device_queue;
   bool dedicated = false;
   std::uint32_t slot_limit = 1;
   bool key_serial = false;
@@ -497,6 +502,9 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   LogContext log_context(std::size_t node, std::uint64_t run_id) const noexcept;
   // The memory hint of the domain node `id` runs on (LifecycleContext::numa_placement()).
   NumaPlacement numa_placement(std::string_view id) const;
+  // Node `id` (nullptr when none has it) / `node`, for the contexts' device queue accessors.
+  const NodeRuntime* node_runtime(std::string_view id) const noexcept;
+  const NodeRuntime& node_runtime(std::size_t node) const noexcept { return *nodes_[node]; }
   // Writes `record` with `context` to the engine's log sink and publishes it: as `typed`
   // when given, else as an Alert when it is Warn or above (internal/event_bus.h report()).
   void report(const LogRecord& record, const LogContext& context,

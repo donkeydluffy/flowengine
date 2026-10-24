@@ -205,6 +205,18 @@ Status validate_descriptor(const NodeDescriptor& descriptor) {
   return validate_configuration(descriptor);
 }
 
+DeviceBackend* LifecycleContext::device_backend() const noexcept {
+  const detail::NodeRuntime* node =
+      instance_ != nullptr ? instance_->node_runtime(instance_id_) : nullptr;
+  return node != nullptr ? node->device_backend.get() : nullptr;
+}
+
+DeviceQueue LifecycleContext::device_queue() const noexcept {
+  const detail::NodeRuntime* node =
+      instance_ != nullptr ? instance_->node_runtime(instance_id_) : nullptr;
+  return node != nullptr ? node->device_queue : DeviceQueue{};
+}
+
 NumaPlacement LifecycleContext::numa_placement() const {
   return instance_ != nullptr ? instance_->numa_placement(instance_id_) : NumaPlacement{};
 }

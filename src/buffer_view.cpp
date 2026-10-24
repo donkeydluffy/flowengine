@@ -284,6 +284,13 @@ Result<BufferHandle> copy_payload(const BufferView& view, const BufferPool& dest
   if (!view.valid()) {
     return invalid_argument_error("copy_payload of an empty view");
   }
+  if (!host_accessible(view.memory_domain()) || !host_accessible(destination.memory_domain())) {
+    return failed_precondition_error("copy_payload copies host memory only (" +
+                                     std::string(memory_domain_name(view.memory_domain())) +
+                                     " -> " +
+                                     std::string(memory_domain_name(destination.memory_domain())) +
+                                     "); device memory is copied through its DeviceBackend");
+  }
   const ViewLayout& layout = view.layout();
   const bool strided = layout.rank > 0 && !layout.is_packed();
   std::size_t bytes = view.length();

@@ -84,6 +84,7 @@ fe_add_test(memory_transfer_test)
 if(FE_WITH_SHM_IPC)
   target_compile_definitions(memory_transfer_test PRIVATE FE_WITH_SHM_IPC=1)
 endif()
+fe_add_test(device_backend_test)
 
 if(TARGET fe_reference_nodes)
   fe_add_test(reference_nodes_test fe_reference_nodes)

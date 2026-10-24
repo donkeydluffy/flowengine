@@ -19,10 +19,12 @@
 //                        platform.placement-degraded (warning: the same under DegradeToPrefer
 //                        or IgnoreWithWarning; reported, never silently ignored, PRD §21.1),
 //                        platform.qos-unsupported (warning), platform.gpu-queue (info:
-//                        GpuQueueBound runs as InstanceSerial in this release)
+//                        GpuQueueBound runs as InstanceSerial, on a device queue of its own
+//                        while a DeviceBackend is registered)
 //   memory domains       graph.memory-transfer (info: an edge between memory domains runs
 //                        through an inserted fe.transfer node, FR-DATA-011); an edge between
-//                        domains with no converter is graph.port-type
+//                        domains with no converter, and a GpuDevice port while no
+//                        DeviceBackend is registered, are graph.port-type
 //   cycles               graph.cycle
 //   state and artifacts  plan.binding (artifact type / schema version / storage contracts
 //                        between phases); state schema versions and migrators of node types

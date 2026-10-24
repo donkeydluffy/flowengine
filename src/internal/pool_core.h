@@ -5,12 +5,15 @@
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "flowengine/buffer.h"
+#include "flowengine/device_backend.h"
 #include "flowengine/hooks.h"
 #include "flowengine/status.h"
 
@@ -43,6 +46,11 @@ struct BufferBlock {
   BufferBlock* live_prev = nullptr;
   BufferBlock* live_next = nullptr;
   std::int64_t acquired_at_ns = 0;
+  // GpuDevice pools: the block's device memory (`data` stays null). Imported memory
+  // (BufferPool::import_device_memory()) is not pooled: `device_import` holds the deleter its
+  // last release calls instead of recycling the block.
+  DeviceMemory device;
+  std::function<void()>* device_import = nullptr;
 #ifdef FE_WITH_SHM_IPC
   // Bytes of a peer's segment (adopt_external()): not pooled, never handed out as an
   // exclusive lease; its last release tells `external` instead of recycling the block.
@@ -100,6 +108,10 @@ class PoolCore {
   BufferPoolStats stats() const;
   BufferTrackingReport tracking_report() const;
 
+  // GpuDevice pools: a block over imported device memory (BufferPool::import_device_memory()).
+  Result<BufferBlock*> import_device(ExternalDeviceMemory external);
+  DeviceBackend* device_backend() const noexcept { return device_backend_.get(); }
+
 #ifdef FE_WITH_SHM_IPC
   // A block over `size` bytes at `data` that the pool does not own (adopt_external()).
   Result<BufferBlock*> adopt(const std::byte* data, std::size_t size, ExternalOwner& owner,
@@ -140,6 +152,10 @@ class PoolCore {
   // must not keep it.
   bool check_numa_block(const BufferBlock* block, NumaBinding binding, int refused) noexcept;
   std::string numa_failure_text() const;
+  // GpuDevice pools: a header from the allocator over device memory from the backend.
+  BufferBlock* allocate_device_block(std::uint32_t class_index) noexcept;
+  void release_import(BufferBlock* block) noexcept;
+  bool on_device() const noexcept { return device_backend_ != nullptr; }
   void free_block(BufferBlock* block) noexcept;
   void report_leaks() const noexcept;
 #ifdef FE_WITH_SHM_IPC
@@ -161,6 +177,9 @@ class PoolCore {
   std::size_t alignment_;
   std::size_t header_size_;
   PoolNuma numa_;
+  // GpuDevice pools: the backend registered at create() and the device blocks come from.
+  std::shared_ptr<DeviceBackend> device_backend_;
+  std::uint32_t device_ = 0;
 
   std::atomic<std::uint32_t> refs_{1};
   std::atomic<std::uint32_t> facades_{1};
@@ -180,7 +199,8 @@ class PoolCore {
 #endif
 };
 
-// Whether BufferPool::create() accepts pools of `domain` in this build.
+// Whether BufferPool::create() accepts pools of `domain` in this build (GpuDevice: while a
+// DeviceBackend is registered).
 bool pool_domain_supported(MemoryDomain domain) noexcept;
 
 // NUMA requests, shared by pools and execution domains (ExecutionDomainOptions::memory).

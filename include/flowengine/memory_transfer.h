@@ -8,7 +8,8 @@
 // stays an error.
 //
 // Built-in converters: HostHeap <-> SharedMemory in builds with FE_WITH_SHM_IPC (the only
-// builds whose pools allocate SharedMemory). Every conversion is counted as a copy with
+// builds whose pools allocate SharedMemory), and HostHeap <-> GpuDevice while a DeviceBackend
+// is registered (flowengine/device_backend.h). Every conversion is counted as a copy with
 // CopyReason::Transfer and in the node's NodeMetrics::conversions.
 #pragma once
 
@@ -76,8 +77,9 @@ class MemoryDomainConverterRegistry {
   static MemoryDomainConverterRegistry& global();
 
   // InvalidArgument for a null converter, one whose from() equals to(), or one whose to()
-  // no BufferPool of this build allocates (HostHeap, and SharedMemory with FE_WITH_SHM_IPC);
-  // AlreadyExists when the pair has a converter.
+  // no BufferPool of this build allocates (HostHeap, SharedMemory with FE_WITH_SHM_IPC, and
+  // GpuDevice while a DeviceBackend is registered); AlreadyExists when the pair has a
+  // converter.
   Status register_converter(std::shared_ptr<const MemoryDomainConverter> converter);
   // NotFound when the pair has no converter.
   Status unregister_converter(MemoryDomain from, MemoryDomain to);

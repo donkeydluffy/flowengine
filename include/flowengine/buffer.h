@@ -16,6 +16,7 @@
 #include <string_view>
 #include <vector>
 
+#include "flowengine/device_backend.h"
 #include "flowengine/hooks.h"
 #include "flowengine/status.h"
 
@@ -23,8 +24,9 @@ namespace fe {
 
 // Where buffer memory lives (FR-DATA-010). Moving data between incompatible domains is an
 // explicit, visible transfer (FR-DATA-011, flowengine/memory_transfer.h). Pools in this release
-// allocate HostHeap, and SharedMemory in builds with the optional FE_WITH_SHM_IPC extension (shared
-// with process plugin hosts without a copy; docs/shm-ipc-admission.md).
+// allocate HostHeap, SharedMemory in builds with the optional FE_WITH_SHM_IPC extension (shared
+// with process plugin hosts without a copy; docs/shm-ipc-admission.md), and GpuDevice while a
+// DeviceBackend is registered (flowengine/device_backend.h).
 enum class MemoryDomain : std::uint8_t {
   HostHeap = 0,
   HostPinned = 1,
@@ -32,9 +34,15 @@ enum class MemoryDomain : std::uint8_t {
   MappedFile = 3,
   ExternalDevice = 4,
   RemoteBlob = 5,
+  GpuDevice = 6,
 };
 
 std::string_view memory_domain_name(MemoryDomain domain) noexcept;
+
+// Whether the bytes of buffers in `domain` are host memory that BufferHandle::data() exposes:
+// HostHeap, HostPinned, SharedMemory and MappedFile. GpuDevice buffers are reached through their
+// DeviceBackend instead (BufferHandle::device_memory()).
+bool host_accessible(MemoryDomain domain) noexcept;
 
 namespace detail {
 struct BufferBlock;
@@ -57,7 +65,7 @@ class BufferHandle {
   bool valid() const noexcept { return block_ != nullptr; }
   explicit operator bool() const noexcept { return valid(); }
 
-  // Read-only payload bytes; nullptr when empty.
+  // Read-only payload bytes; nullptr when empty and for GpuDevice buffers.
   const std::byte* data() const noexcept;
   // Logical payload size in bytes (0 when empty).
   std::size_t size() const noexcept;
@@ -73,6 +81,10 @@ class BufferHandle {
   // seccomp filter, a kernel without NUMA support), for SharedMemory pools and for bytes
   // adopted from a peer's segment. Reading it costs no system call.
   std::int32_t numa_node() const noexcept;
+  // GpuDevice buffers: the device memory (DeviceMemory::size is capacity()) and the backend
+  // that owns it, which every access to the bytes goes through. Empty / nullptr otherwise.
+  DeviceMemory device_memory() const noexcept;
+  DeviceBackend* device_backend() const noexcept;
   // Number of handles/leases sharing the storage. Exact when it is 1 for the caller's own
   // handle; otherwise a snapshot that may change concurrently.
   std::uint32_t use_count() const noexcept;
@@ -108,20 +120,25 @@ class WritableLease {
 
   // Obtains write access to the buffer referenced by `handle` (FR-DATA-005). If `handle` is
   // the only reference, the lease takes it over without copying. Otherwise the result
-  // follows `policy`. On success `handle` is reset; on failure it is left unchanged.
+  // follows `policy`; CopyOnWrite fails with FailedPrecondition for a GpuDevice buffer (the
+  // copy would be device work: copy it on the node's queue). On success `handle` is reset; on
+  // failure it is left unchanged.
   static Result<WritableLease> acquire(BufferHandle& handle, WritePolicy policy);
 
   bool valid() const noexcept { return block_ != nullptr; }
   explicit operator bool() const noexcept { return valid(); }
 
+  // nullptr for GpuDevice buffers (fill them through device_backend()).
   std::byte* data() noexcept;
   const std::byte* data() const noexcept;
   std::size_t size() const noexcept;
   std::size_t capacity() const noexcept;
   MemoryDomain memory_domain() const noexcept;
   std::uint64_t buffer_id() const noexcept;
-  // As BufferHandle::numa_node().
+  // As BufferHandle::numa_node(), device_memory() and device_backend().
   std::int32_t numa_node() const noexcept;
+  DeviceMemory device_memory() const noexcept;
+  DeviceBackend* device_backend() const noexcept;
 
   // Sets the logical payload size; fails with OutOfRange above capacity().
   Status resize(std::size_t size);
@@ -258,6 +275,9 @@ struct BufferPoolOptions {
   // HostHeap pools only (see NumaPolicy).
   NumaPlacement numa;
   RuntimeHooks hooks;
+  // GpuDevice pools only: the device of the registered DeviceBackend the blocks are allocated
+  // on (< DeviceInfo::device_count). Block headers still come from hooks.allocator.
+  std::uint32_t device = 0;
 };
 
 struct BufferPoolStats {
@@ -310,8 +330,10 @@ class BufferPool {
   ~BufferPool();
 
   // Validates options and creates the pool. Fails with InvalidArgument for bad options,
-  // Unimplemented for unsupported memory domains, ResourceExhausted if preallocation fails,
-  // and as NumaPolicy describes for a NUMA placement that cannot be honoured.
+  // Unimplemented for unsupported memory domains (GpuDevice without a registered
+  // DeviceBackend), ResourceExhausted if preallocation fails, and as NumaPolicy describes for a
+  // NUMA placement that cannot be honoured. A GpuDevice pool keeps the backend registered at
+  // creation; its size classes must fit DeviceInfo::max_allocation.
   static Result<BufferPool> create(BufferPoolOptions options);
 
   bool valid() const noexcept { return core_ != nullptr; }
@@ -321,6 +343,12 @@ class BufferPool {
   // with InvalidArgument when `size` exceeds the largest size class, and with
   // FailedPrecondition when a new block cannot be placed under NumaFailurePolicy::Fail.
   Result<WritableLease> acquire(std::size_t size) const;
+
+  // GpuDevice pools: wraps memory another runtime owns (DeviceBackend::import_external()) in a
+  // published buffer of external.size bytes, outside the size classes and never recycled; its
+  // last release releases the import and calls external.deleter. FailedPrecondition for other
+  // pools; the backend's error when it refuses the import (the deleter is then not called).
+  Result<BufferHandle> import_device_memory(ExternalDeviceMemory external) const;
 
   BufferPoolStats stats() const;
   // Outstanding buffers and reference activity; empty unless buffer_tracking_enabled().

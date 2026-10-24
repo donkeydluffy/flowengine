@@ -4,6 +4,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
@@ -14,6 +16,7 @@
 #include "flowengine/allocator.h"
 #include "flowengine/buffer.h"
 #include "flowengine/copy_stats.h"
+#include "flowengine/device_backend.h"
 #include "flowengine/log.h"
 #include "flowengine/status.h"
 
@@ -60,14 +63,38 @@ struct Adoption {
 };
 thread_local const Adoption* t_adoption = nullptr;  // NOLINT(*-avoid-non-const-global-variables)
 
-bool supported(MemoryDomain domain) noexcept {
+bool host_supported(MemoryDomain domain) noexcept {
   return domain == MemoryDomain::HostHeap || domain == MemoryDomain::SharedMemory;
 }
 #else
-bool supported(MemoryDomain domain) noexcept {
+bool host_supported(MemoryDomain domain) noexcept {
   return domain == MemoryDomain::HostHeap;
 }
 #endif
+
+// GpuDevice pools: the registered backend, checked against the options.
+Result<std::shared_ptr<DeviceBackend>> device_backend_for(const BufferPoolOptions& options) {
+  std::shared_ptr<DeviceBackend> backend = registered_device_backend();
+  if (backend == nullptr) {
+    return Status(StatusCode::Unimplemented,
+                  "buffer pool '" + options.name +
+                      "': memory domain 'GpuDevice' needs a registered DeviceBackend (none is "
+                      "registered)");
+  }
+  const DeviceInfo info = backend->info();
+  if (options.device >= info.device_count) {
+    return invalid_argument_error("buffer pool '" + options.name + "': device " +
+                                  std::to_string(options.device) + " does not exist (" + info.name +
+                                  " has " + std::to_string(info.device_count) + ")");
+  }
+  if (info.max_allocation != 0 && options.size_classes.back().block_size > info.max_allocation) {
+    return invalid_argument_error("buffer pool '" + options.name + "': block size " +
+                                  std::to_string(options.size_classes.back().block_size) +
+                                  " exceeds the device's largest allocation (" +
+                                  std::to_string(info.max_allocation) + ")");
+  }
+  return backend;
+}
 
 Status validate(BufferPoolOptions& options) {
   FE_RETURN_IF_ERROR(normalize_numa_placement(options.numa, "pool '" + options.name + "'"));
@@ -81,14 +108,14 @@ Status validate(BufferPoolOptions& options) {
                                     std::to_string(kMaxNumaAlignment));
     }
   }
-  if (!supported(options.memory_domain)) {
+  if (options.memory_domain != MemoryDomain::GpuDevice && !host_supported(options.memory_domain)) {
     return {StatusCode::Unimplemented, "buffer pool memory domain '" +
                                            std::string(memory_domain_name(options.memory_domain)) +
                                            "' is not supported; only HostHeap"
 #ifdef FE_WITH_SHM_IPC
-                                           " and SharedMemory"
+                                           ", SharedMemory"
 #endif
-    };
+                                           " and GpuDevice (with a DeviceBackend)"};
   }
 #ifdef FE_WITH_SHM_IPC
   if (options.memory_domain == MemoryDomain::SharedMemory &&
@@ -175,7 +202,8 @@ Result<PoolNuma> plan_numa(const BufferPoolOptions& options) {
 }  // namespace
 
 bool pool_domain_supported(MemoryDomain domain) noexcept {
-  return supported(domain);
+  return host_supported(domain) ||
+         (domain == MemoryDomain::GpuDevice && registered_device_backend() != nullptr);
 }
 
 Status normalize_numa_placement(NumaPlacement& placement, std::string_view subject) {
@@ -240,7 +268,8 @@ PoolCore::PoolCore(BufferPoolOptions options, std::size_t alignment, std::size_t
       copy_stats_(&options.hooks.copy_stats_or_default()),
       alignment_(alignment),
       header_size_(header_size),
-      numa_(std::move(numa)) {
+      numa_(std::move(numa)),
+      device_(options.device) {
   classes_.reserve(options.size_classes.size());
   for (const SizeClassOptions& size_class : options.size_classes) {
     SizeClass entry;
@@ -275,6 +304,10 @@ Result<PoolCore*> PoolCore::create(BufferPoolOptions options) {
     return invalid_argument_error("size class block_size too large");
   }
   FE_ASSIGN_OR_RETURN(PoolNuma numa, plan_numa(options));
+  std::shared_ptr<DeviceBackend> backend;
+  if (options.memory_domain == MemoryDomain::GpuDevice) {
+    FE_ASSIGN_OR_RETURN(backend, device_backend_for(options));
+  }
 
   Allocator& allocator = options.hooks.allocator_or_default();
   // Non-const pointee: placement new below constructs into it.
@@ -289,6 +322,7 @@ Result<PoolCore*> PoolCore::create(BufferPoolOptions options) {
     preallocate.push_back(size_class.preallocate);
   }
   auto* core = new (memory) PoolCore(std::move(options), alignment, header_size, std::move(numa));
+  core->device_backend_ = std::move(backend);
 #ifdef FE_WITH_SHM_IPC
   if (core->shared()) {
     const Status segments = core->create_segments();
@@ -326,6 +360,9 @@ BufferBlock* PoolCore::allocate_block(std::uint32_t class_index, bool& numa_refu
     return allocate_shared_block(class_index);
   }
 #endif
+  if (on_device()) {
+    return allocate_device_block(class_index);
+  }
   std::size_t block_size = 0;
   NumaBinding binding = NumaBinding::None;
   {
@@ -437,7 +474,118 @@ std::string PoolCore::numa_failure_text() const {
          " (NumaFailurePolicy Fail)";
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
+BufferBlock* PoolCore::allocate_device_block(std::uint32_t class_index) noexcept {
+  std::size_t block_size = 0;
+  {
+    const std::scoped_lock lock(mutex_);
+    SizeClass& size_class = classes_[class_index];
+    if (size_class.allocated >= size_class.max_blocks) {
+      return nullptr;
+    }
+    ++size_class.allocated;  // Reserve the slot; the allocations run without the lock.
+    block_size = size_class.block_size;
+  }
+  // Non-const pointee: placement new below constructs into it.
+  void* memory =  // NOLINT(misc-const-correctness)
+      allocator_->allocate(sizeof(BufferBlock), alignof(BufferBlock));
+  Result<DeviceMemory> device = memory != nullptr
+                                    ? device_backend_->allocate(device_, block_size)
+                                    : Result<DeviceMemory>(resource_exhausted_error("header"));
+  if (!device.ok() || !device->valid()) {
+    if (memory != nullptr) {
+      allocator_->deallocate(memory, sizeof(BufferBlock), alignof(BufferBlock));
+    }
+    const std::scoped_lock lock(mutex_);
+    --classes_[class_index].allocated;
+    return nullptr;
+  }
+  auto* block = new (memory) BufferBlock();
+  block->size_class = class_index;
+  block->capacity = block_size;
+  block->device = *device;
+  block->pool = this;
+  block->id = next_block_id_.fetch_add(1, std::memory_order_relaxed);
+  const std::scoped_lock lock(mutex_);
+  allocated_bytes_ += block_size;
+  return block;
+}
+
+Result<BufferBlock*> PoolCore::import_device(ExternalDeviceMemory external) {
+  if (!on_device()) {
+    return failed_precondition_error("pool '" + name_ + "' is not a GpuDevice pool; only those " +
+                                     "import device memory");
+  }
+  // Non-const pointee: placement new below constructs into it.
+  void* memory =  // NOLINT(misc-const-correctness)
+      allocator_->allocate(sizeof(BufferBlock), alignof(BufferBlock));
+  auto* deleter = memory != nullptr ? new (std::nothrow)
+                                          std::function<void()>(std::move(external.deleter))
+                                    : nullptr;
+  if (deleter == nullptr) {
+    if (memory != nullptr) {
+      allocator_->deallocate(memory, sizeof(BufferBlock), alignof(BufferBlock));
+    }
+    return resource_exhausted_error("cannot allocate a buffer header in pool '" + name_ + "'");
+  }
+  Result<DeviceMemory> device = device_backend_->import_external(external);
+  if (!device.ok() || !device->valid()) {
+    delete deleter;
+    allocator_->deallocate(memory, sizeof(BufferBlock), alignof(BufferBlock));
+    return device.ok() ? internal_error("the device backend imported no memory") : device.status();
+  }
+  auto* block = new (memory) BufferBlock();
+  block->capacity = external.size;
+  block->size.store(external.size, std::memory_order_relaxed);
+  block->device = *device;
+  block->device_import = deleter;
+  block->pool = this;
+  block->id = next_block_id_.fetch_add(1, std::memory_order_relaxed);
+  block->refs.store(1, std::memory_order_relaxed);
+  if constexpr (kBufferTracking) {
+    const std::scoped_lock lock(mutex_);
+    block->acquired_at_ns = now_ns();
+    block->live_next = live_head_;
+    if (live_head_ != nullptr) {
+      live_head_->live_prev = block;
+    }
+    live_head_ = block;
+  }
+  add_ref();  // Every imported block keeps the pool alive, as an in-use one does.
+  return block;
+}
+
+// NOLINTNEXTLINE(bugprone-exception-escape): the deleter must not throw (no exceptions).
+void PoolCore::release_import(BufferBlock* block) noexcept {
+  if constexpr (kBufferTracking) {
+    const std::scoped_lock lock(mutex_);
+    if (block->live_prev != nullptr) {
+      block->live_prev->live_next = block->live_next;
+    } else {
+      live_head_ = block->live_next;
+    }
+    if (block->live_next != nullptr) {
+      block->live_next->live_prev = block->live_prev;
+    }
+  }
+  const std::function<void()>* deleter = block->device_import;
+  device_backend_->deallocate(block->device);
+  block->~BufferBlock();
+  allocator_->deallocate(block, sizeof(BufferBlock), alignof(BufferBlock));
+  if (*deleter) {
+    (*deleter)();
+  }
+  delete deleter;
+  release_ref();
+}
+
 void PoolCore::free_block(BufferBlock* block) noexcept {
+  if (on_device()) {
+    device_backend_->deallocate(block->device);
+    block->~BufferBlock();
+    allocator_->deallocate(block, sizeof(BufferBlock), alignof(BufferBlock));
+    return;
+  }
 #ifdef FE_WITH_SHM_IPC
   if (shared()) {
     // The payload bytes belong to the class's segment; only the header was allocated.
@@ -539,6 +687,10 @@ void PoolCore::release(BufferBlock* block) noexcept {
 }
 
 void PoolCore::recycle(BufferBlock* block) noexcept {
+  if (block->device_import != nullptr) {
+    release_import(block);
+    return;
+  }
 #ifdef FE_WITH_SHM_IPC
   if (block->external != nullptr) {
     release_external(block);
@@ -849,6 +1001,14 @@ Result<WritableLease> BufferPool::acquire(std::size_t size) const {
   }
   FE_ASSIGN_OR_RETURN(detail::BufferBlock * block, core_->acquire(size));
   return WritableLease(block);
+}
+
+Result<BufferHandle> BufferPool::import_device_memory(ExternalDeviceMemory external) const {
+  if (core_ == nullptr) {
+    return failed_precondition_error("import_device_memory on an empty BufferPool");
+  }
+  FE_ASSIGN_OR_RETURN(detail::BufferBlock * block, core_->import_device(std::move(external)));
+  return WritableLease(block).publish();
 }
 
 BufferPoolStats BufferPool::stats() const {

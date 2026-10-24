@@ -29,9 +29,10 @@
 namespace fe {
 namespace {
 
-constexpr std::array<MemoryDomain, 6> kDomains = {
+constexpr std::array<MemoryDomain, 7> kDomains = {
     MemoryDomain::HostHeap,   MemoryDomain::HostPinned,     MemoryDomain::SharedMemory,
     MemoryDomain::MappedFile, MemoryDomain::ExternalDevice, MemoryDomain::RemoteBlob,
+    MemoryDomain::GpuDevice,
 };
 constexpr std::int64_t kDefaultBlockSize = std::int64_t{1} << 20U;
 constexpr std::int64_t kDefaultMaxBlocks = 16;
@@ -150,7 +151,7 @@ class TransferNode final : public Node {
     Packet out = *input;
     out.clear_payloads();
     // Views of one buffer (planes, slices) share one converted buffer.
-    std::vector<std::pair<const std::byte*, BufferHandle>> converted;
+    std::vector<std::pair<const void*, BufferHandle>> converted;
     for (std::size_t i = 0; i < input->payload_count(); ++i) {
       const BufferView& view = input->payload(i);
       FE_ASSIGN_OR_RETURN(BufferHandle buffer, converted_buffer(view.buffer(), converted));
@@ -169,10 +170,22 @@ class TransferNode final : public Node {
   }
 
  private:
-  Result<BufferHandle> converted_buffer(
-      const BufferHandle& source, std::vector<std::pair<const std::byte*, BufferHandle>>& done) {
+  // The storage `source` refers to: its bytes, or its device memory (GpuDevice buffers have
+  // no host bytes).
+  static const void* storage(const BufferHandle& source) noexcept {
+    if (source.data() != nullptr) {
+      return source.data();
+    }
+    // NOLINTNEXTLINE(performance-no-int-to-ptr): an identity, never dereferenced.
+    return reinterpret_cast<const void*>(  // NOLINT(*-reinterpret-cast)
+        static_cast<std::uintptr_t>(source.device_memory().handle));
+  }
+
+  Result<BufferHandle> converted_buffer(const BufferHandle& source,
+                                        std::vector<std::pair<const void*, BufferHandle>>& done) {
+    const void* key = storage(source);
     for (const auto& entry : done) {
-      if (entry.first == source.data()) {
+      if (entry.first == key) {
         return entry.second;
       }
     }
@@ -185,7 +198,7 @@ class TransferNode final : public Node {
     pool_.copy_stats().record(CopyReason::Transfer, source.size());
     conversions_.fetch_add(1, std::memory_order_relaxed);
     bytes_.fetch_add(source.size(), std::memory_order_relaxed);
-    done.emplace_back(source.data(), buffer);
+    done.emplace_back(key, buffer);
     return buffer;
   }
 

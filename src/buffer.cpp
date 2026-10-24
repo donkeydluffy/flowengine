@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "flowengine/copy_stats.h"
+#include "flowengine/device_backend.h"
 #include "flowengine/status.h"
 
 #include "internal/pool_core.h"
@@ -56,8 +57,25 @@ std::string_view memory_domain_name(MemoryDomain domain) noexcept {
       return "ExternalDevice";
     case MemoryDomain::RemoteBlob:
       return "RemoteBlob";
+    case MemoryDomain::GpuDevice:
+      return "GpuDevice";
   }
   return "Unknown";
+}
+
+bool host_accessible(MemoryDomain domain) noexcept {
+  switch (domain) {
+    case MemoryDomain::HostHeap:
+    case MemoryDomain::HostPinned:
+    case MemoryDomain::SharedMemory:
+    case MemoryDomain::MappedFile:
+      return true;
+    case MemoryDomain::ExternalDevice:
+    case MemoryDomain::RemoteBlob:
+    case MemoryDomain::GpuDevice:
+      break;
+  }
+  return false;
 }
 
 std::string_view numa_policy_name(NumaPolicy policy) noexcept {
@@ -157,6 +175,14 @@ std::int32_t BufferHandle::numa_node() const noexcept {
   return block_ != nullptr ? block_->numa_node : -1;
 }
 
+DeviceMemory BufferHandle::device_memory() const noexcept {
+  return block_ != nullptr ? block_->device : DeviceMemory{};
+}
+
+DeviceBackend* BufferHandle::device_backend() const noexcept {
+  return block_ != nullptr ? block_->pool->device_backend() : nullptr;
+}
+
 std::uint32_t BufferHandle::use_count() const noexcept {
   return block_ != nullptr ? block_->refs.load(std::memory_order_acquire) : 0;
 }
@@ -197,6 +223,11 @@ Result<WritableLease> WritableLease::acquire(BufferHandle& handle, WritePolicy p
                                      " is shared; exclusive write access denied");
   }
   detail::PoolCore* pool = source->pool;
+  if (pool->device_backend() != nullptr) {
+    return failed_precondition_error("buffer " + std::to_string(source->id) +
+                                     " is a shared GpuDevice buffer; copy-on-write does not copy "
+                                     "device memory (copy it on the node's device queue)");
+  }
   const std::size_t size = source->size.load(std::memory_order_relaxed);
   FE_ASSIGN_OR_RETURN(detail::BufferBlock * copy, pool->acquire(size));
   if (size != 0) {
@@ -233,6 +264,14 @@ std::uint64_t WritableLease::buffer_id() const noexcept {
 
 std::int32_t WritableLease::numa_node() const noexcept {
   return block_ != nullptr ? block_->numa_node : -1;
+}
+
+DeviceMemory WritableLease::device_memory() const noexcept {
+  return block_ != nullptr ? block_->device : DeviceMemory{};
+}
+
+DeviceBackend* WritableLease::device_backend() const noexcept {
+  return block_ != nullptr ? block_->pool->device_backend() : nullptr;
 }
 
 Status WritableLease::resize(std::size_t size) {
