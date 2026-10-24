@@ -250,6 +250,28 @@ class Checker {
     }
   }
 
+  // A domain's memory hint against the target's NUMA placement support, as check_domains()
+  // checks its placement mode.
+  void check_memory(const ExecutionDomainOptions& domain, const std::string& path,
+                    std::string_view document) {
+    if (domain.memory.policy == NumaPolicy::Any || options_->capabilities.numa_placement) {
+      return;
+    }
+    const std::string message = "execution domain '" + domain.name +
+                                "' requests NUMA memory placement (" +
+                                std::string(numa_policy_name(domain.memory.policy)) +
+                                "), which the target platform does not support";
+    if (domain.memory.on_failure == NumaFailurePolicy::Fail) {
+      error("platform.numa-unsupported", member_path(path, "memory"),
+            message + "; Engine::create() rejects it (memory.onFailure is Fail)", document);
+    } else {
+      add(Severity::Warning, "platform.numa-degraded", member_path(path, "memory"),
+          message + "; the hint will be dropped (" +
+              std::string(numa_failure_policy_name(domain.memory.on_failure)) + ")",
+          document);
+    }
+  }
+
   // Each domain as validate_execution_domain() checks it; the placement mode is checked
   // against the target's capabilities (PRD §21.1: reported, never silently ignored): an
   // error under the Fail policy, as Engine::create() refuses it, a warning when it will
@@ -285,6 +307,7 @@ class Checker {
               document);
         }
       }
+      check_memory(domain, path, document);
       if (domain.qos != ThreadQos::Default && !caps.thread_qos) {
         add(Severity::Warning, "platform.qos-unsupported", member_path(path, "qos"),
             "execution domain '" + domain.name + "' requests QoS " +

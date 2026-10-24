@@ -953,7 +953,7 @@
         h('tbody', null, info.domains.map(d => h('tr', { class: `click${st.dom === d.name ? ' sel' : ''}`, onclick: () => { st.dom = d.name; st.upd = null; st.updResult = null; drawDomains(); drawTopo(); drawSide(); drawUpdate(); } },
           h('td', { class: 'mono' }, d.name), h('td', null, d.placement), h('td', null, d.qos), h('td', { class: 'r mono' }, String(d.workers)),
           h('td', { class: 'r mono' }, `${(d.utilization * 100).toFixed(0)}%`), h('td', { class: 'r mono' }, String(d.queued)), h('td', { class: 'r mono' }, String(d.running)),
-          h('td', null, d.cpu.reasons.length ? h('span', { class: 'ico-warn' }, icon('warn')) : h('span', { class: 'muted' }, '—')),
+          h('td', null, d.cpu.reasons.length || (d.memory && d.memory.reasons.length) ? h('span', { class: 'ico-warn' }, icon('warn')) : h('span', { class: 'muted' }, '—')),
           h('td', null, d.cpu.effectivePlacement !== d.placement ? h('span', { class: 'chip' }, `生效 ${d.cpu.effectivePlacement}`) : null)))))));
     }
     function drawTopo() {
@@ -1042,7 +1042,19 @@
         h('div', { class: 'tri' }, h('span', { class: 'lbl' }, 'Requested'), chips(d.cpu.requested),
           h('span', { class: 'lbl' }, 'Resolved'), chips(d.cpu.resolved),
           h('span', { class: 'lbl' }, 'Effective'), chips(d.cpu.effective)),
-        d.cpu.reasons.length ? d.cpu.reasons.map(r => h('p', { class: 'warnline' }, h('span', { class: 'ico-warn' }, icon('warn')), r)) : h('p', { class: 'muted' }, '无差异原因。'));
+        d.cpu.reasons.length ? d.cpu.reasons.map(r => h('p', { class: 'warnline' }, h('span', { class: 'ico-warn' }, icon('warn')), r)) : h('p', { class: 'muted' }, '无差异原因。'),
+        memoryHint(d));
+    }
+    // The domain's memory/NUMA hint (ExecutionDomainOptions::memory); per-pool Effective nodes
+    // are in BufferPoolStats, per payload in the debugger.
+    function memoryHint(d) {
+      const m = d.memory;
+      if (!m || m.numa === 'Any') return null;
+      return h('div', null, h('h3', null, '内存 NUMA'),
+        h('div', { class: 'tri' }, h('span', { class: 'lbl' }, 'Requested'),
+          m.requested.length ? h('div', { class: 'chips' }, m.requested.map(n => h('span', { class: 'chip mono' }, `NUMA ${n}`))) : h('span', { class: 'muted' }, '无已知节点'),
+          h('span', { class: 'lbl' }, '放置'), h('span', null, `${m.numa} · ${m.onFailure} → ${m.effectiveBinding}`)),
+        m.reasons.map(r => h('p', { class: 'warnline' }, h('span', { class: 'ico-warn' }, icon('warn')), r)));
     }
     function drawSide() {
       const d = info.domains.find(x => x.name === st.dom);

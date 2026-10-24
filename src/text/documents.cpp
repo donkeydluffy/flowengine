@@ -462,6 +462,17 @@ JsonValue encode_selector(const CpuSelector& s, bool all) {
   return out.take();
 }
 
+// {"numa": "Node", "node": 1, "onFailure": "DegradeToPrefer"}.
+JsonValue encode_memory(const NumaPlacement& m, bool all) {
+  ObjectWriter out(all);
+  out.put("numa", name_of(kNumaPolicies, m.policy));
+  out.put_if("node", JsonValue::integer(m.nodes.empty() ? -1 : m.nodes.front()),
+             m.policy == NumaPolicy::Node && !m.nodes.empty());
+  out.put_if("onFailure", name_of(kNumaFailurePolicies, m.on_failure),
+             m.on_failure != NumaFailurePolicy::Fail);
+  return out.take();
+}
+
 JsonValue encode_domains(const std::vector<ExecutionDomainOptions>& domains, bool all) {
   const ExecutionDomainOptions base;
   JsonValue array = JsonValue::array();
@@ -478,6 +489,7 @@ JsonValue encode_domains(const std::vector<ExecutionDomainOptions>& domains, boo
     out.put_if("onPlacementFailure", name_of(kCpuFailurePolicies, d.on_placement_failure),
                d.on_placement_failure != CpuFailurePolicy::Fail);
     out.put_if("qos", name_of(kThreadQos, d.qos), d.qos != ThreadQos::Default);
+    out.put_if("memory", encode_memory(d.memory, all), d.memory.policy != NumaPolicy::Any);
     array.push_back(out.take());
   }
   return array;
@@ -957,6 +969,21 @@ CpuSelector decode_selector(Decoder& decoder, const JsonValue* value, const std:
   return s;
 }
 
+// A node given with another policy than Node is kept, for validate_execution_domain() to
+// reject.
+NumaPlacement decode_memory(Decoder& decoder, const JsonValue* value, const std::string& path) {
+  ObjectReader in(decoder, value, path);
+  NumaPlacement m;
+  m.policy = in.enumeration("numa", NumaPolicy::Any, kNumaPolicies);
+  const std::int64_t node = in.int64("node", -1, -1, kMaxNumaNode);
+  if (node >= 0) {
+    m.nodes.push_back(static_cast<std::int32_t>(node));
+  }
+  m.on_failure = in.enumeration("onFailure", NumaFailurePolicy::Fail, kNumaFailurePolicies);
+  in.finish();
+  return m;
+}
+
 }  // namespace
 
 void decode_deployment(Decoder& decoder, const JsonValue& document, DeploymentDocument& out) {
@@ -976,6 +1003,7 @@ void decode_deployment(Decoder& decoder, const JsonValue& document, DeploymentDo
     domain.on_placement_failure =
         d.enumeration("onPlacementFailure", CpuFailurePolicy::Fail, kCpuFailurePolicies);
     domain.qos = d.enumeration("qos", ThreadQos::Default, kThreadQos);
+    domain.memory = decode_memory(decoder, d.get("memory"), d.path_of("memory"));
     d.finish();
     out.domains.push_back(std::move(domain));
   });

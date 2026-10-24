@@ -435,6 +435,19 @@ TEST_CASE("deployment placement fields are checked when loading") {
         "$.executionDomains[0].qos: expected one of Default, Background, Low, High");
   CHECK(load(R"({"name": "rt", "cpus": {"numaNode": -2}})").status().code() ==
         fe::StatusCode::InvalidArgument);
+  CHECK(
+      load(
+          R"({"name": "rt", "memory": {"numa": "Node", "node": 2, "onFailure": "DegradeToPrefer"}})")
+          .ok());
+  CHECK(load(R"({"name": "rt", "memory": {"numa": "Interleave"}})").status().message() ==
+        "$.executionDomains[0].memory.numa: expected one of Any, FollowDomain, Node");
+  CHECK(load(R"({"name": "rt", "memory": {"numa": "Node", "node": 1024}})").status().code() ==
+        fe::StatusCode::InvalidArgument);
+  CHECK(
+      load(R"({"name": "rt", "memory": {"numa": "Node", "onFailure": "Retry"}})").status().code() ==
+      fe::StatusCode::InvalidArgument);
+  CHECK(load(R"({"name": "rt", "memory": {"nodes": [1]}})").status().message() ==
+        "$.executionDomains[0].memory.nodes: unknown field \"nodes\"");
 }
 
 TEST_CASE("deployment remote peers round-trip and stay optional") {
@@ -499,6 +512,9 @@ TEST_CASE("deployment and run-config documents round-trip") {
   cpus.exclude = {7};
   deployment.domains.back().on_placement_failure = fe::CpuFailurePolicy::DegradeToPrefer;
   deployment.domains.back().qos = fe::ThreadQos::High;
+  deployment.domains.back().memory = {
+      fe::NumaPolicy::FollowDomain, {}, fe::NumaFailurePolicy::IgnoreWithWarning};
+  deployment.domains.front().memory = {fe::NumaPolicy::Node, {1}, fe::NumaFailurePolicy::Fail};
   deployment.default_domain_workers = 3;
   fe::Result<std::string> text = fe::text::save_deployment(deployment);
   REQUIRE(text.ok());
@@ -523,6 +539,13 @@ TEST_CASE("deployment and run-config documents round-trip") {
   CHECK(back->domains[1].on_placement_failure == fe::CpuFailurePolicy::DegradeToPrefer);
   CHECK(back->domains[1].qos == fe::ThreadQos::High);
   CHECK(back->domains[0].cpus.empty());
+  CHECK(back->domains[1].memory.policy == fe::NumaPolicy::FollowDomain);
+  CHECK(back->domains[1].memory.nodes.empty());
+  CHECK(back->domains[1].memory.on_failure == fe::NumaFailurePolicy::IgnoreWithWarning);
+  CHECK(back->domains[0].memory.policy == fe::NumaPolicy::Node);
+  CHECK(back->domains[0].memory.nodes == std::vector<std::int32_t>{1});
+  CHECK(back->domains[0].memory.on_failure == fe::NumaFailurePolicy::Fail);
+  CHECK(text->find(R"("numa": "Node")") != std::string::npos);
   CHECK(back->default_domain_workers == 3);
   CHECK(*fe::text::save_deployment(*back) == *text);
 
@@ -767,6 +790,8 @@ TEST_CASE("document enum names are the core enumerator names") {
   check_table(d::kValueTypes, fe::value_type_name);
   check_table(d::kStorageDomains, fe::storage_domain_name);
   check_table(d::kParamTypes, fe::param_type_name);
+  check_table(d::kNumaPolicies, fe::numa_policy_name);
+  check_table(d::kNumaFailurePolicies, fe::numa_failure_policy_name);
 }
 
 TEST_CASE("text output escapes control characters taken from documents") {
