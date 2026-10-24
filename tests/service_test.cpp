@@ -876,6 +876,10 @@ TEST_CASE("Engine manifests take SecretRef tokens and loopback or trusted http p
   options.peers = *parsed;
   CHECK(fe::service::Service::start(*plane, options).status().code() ==
         fe::StatusCode::InvalidArgument);
+  options.peers = {(*parsed)[0]};
+  options.peers[0].token = "abcd\r\nX-Injected: 1";
+  CHECK(fe::service::Service::start(*plane, options).status().code() ==
+        fe::StatusCode::InvalidArgument);
 }
 
 TEST_CASE("HTTP responses of peer services parse with their Content-Length") {

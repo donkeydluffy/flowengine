@@ -867,8 +867,11 @@ Result<std::unique_ptr<Service>> Service::start(control::ControlPlane& plane,
     }
     FE_RETURN_IF_ERROR(detail::check_peers(options.peers));
     for (const PeerEngine& peer : options.peers) {
-      if (peer.token.empty()) {
-        return invalid_argument_error("service: engine '" + peer.id + "' has no token");
+      // Sent in a header line: visible ASCII only.
+      if (peer.token.empty() || !std::all_of(peer.token.begin(), peer.token.end(),
+                                             [](char c) { return c > ' ' && c < 0x7F; })) {
+        return invalid_argument_error("service: engine '" + peer.id +
+                                      "' needs a token of visible ASCII characters");
       }
     }
   }
