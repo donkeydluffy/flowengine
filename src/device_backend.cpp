@@ -124,6 +124,16 @@ Status register_device_backend(std::shared_ptr<DeviceBackend> backend) {
   const std::string name = backend->info().name;
   Registration& state = registration();
   const std::scoped_lock serial(state.registration);
+  MemoryDomainConverterRegistry& converters = MemoryDomainConverterRegistry::global();
+  for (const auto& [from, to] : {std::pair{MemoryDomain::HostHeap, MemoryDomain::GpuDevice},
+                                 std::pair{MemoryDomain::GpuDevice, MemoryDomain::HostHeap}}) {
+    if (converters.find(from, to) != nullptr) {
+      return {StatusCode::AlreadyExists,
+              "device backend '" + name + "' not registered: a memory domain converter " +
+                  std::string(memory_domain_name(from)) + " -> " +
+                  std::string(memory_domain_name(to)) + " is already registered"};
+    }
+  }
   {
     const std::scoped_lock lock(state.mutex);
     if (state.backend != nullptr) {
@@ -133,7 +143,7 @@ Status register_device_backend(std::shared_ptr<DeviceBackend> backend) {
     // First: the converters' target check asks whether a pool can allocate GpuDevice.
     state.backend = std::move(backend);
   }
-  MemoryDomainConverterRegistry& converters = MemoryDomainConverterRegistry::global();
+  // Fails only when another thread registered one of the pairs meanwhile.
   Status status = converters.register_converter(std::make_shared<UploadConverter>());
   if (status.ok()) {
     status = converters.register_converter(std::make_shared<DownloadConverter>());
@@ -199,6 +209,7 @@ Result<DeviceMemory> EmulatedDeviceBackend::allocate(std::uint32_t device, std::
                                   " does not exist");
   }
   {
+    // Reserved under the lock, so concurrent allocations stay within the capacity.
     const std::scoped_lock lock(mutex_);
     if (options_.capacity != 0 &&
         size >
@@ -206,18 +217,19 @@ Result<DeviceMemory> EmulatedDeviceBackend::allocate(std::uint32_t device, std::
       return resource_exhausted_error("emulated device backend: " + std::to_string(size) +
                                       " bytes exceed the remaining capacity");
     }
+    stats_.allocated_bytes += size;
   }
   const void* memory =
       default_allocator().allocate(std::max<std::size_t>(size, 1), kEmulatedAlignment);
+  const std::scoped_lock lock(mutex_);
   if (memory == nullptr) {
+    stats_.allocated_bytes -= size;
     return resource_exhausted_error("emulated device backend: cannot allocate " +
                                     std::to_string(size) + " bytes");
   }
   const std::uint64_t handle = handle_of(memory);
-  const std::scoped_lock lock(mutex_);
   allocations_.push_back(Allocation{handle, size, false});
   ++stats_.allocations;
-  stats_.allocated_bytes += size;
   return DeviceMemory{handle, size, device};
 }
 
@@ -230,6 +242,14 @@ Result<DeviceMemory> EmulatedDeviceBackend::import_external(const ExternalDevice
     return invalid_argument_error("emulated device backend: imported memory has no address");
   }
   const std::scoped_lock lock(mutex_);
+  for (const Allocation& allocation : allocations_) {
+    // Memory is released by handle: two entries over the same bytes would be ambiguous.
+    if (external.handle < allocation.handle + std::max<std::size_t>(allocation.size, 1) &&
+        allocation.handle < external.handle + std::max<std::size_t>(external.size, 1)) {
+      return invalid_argument_error(
+          "emulated device backend: imported memory overlaps device memory it already holds");
+    }
+  }
   allocations_.push_back(Allocation{external.handle, external.size, true});
   ++stats_.imports;
   return DeviceMemory{external.handle, external.size, 0};

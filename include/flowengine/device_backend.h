@@ -18,7 +18,9 @@
 //     edges between host and device ports (flowengine/memory_transfer.h).
 //   - Each GpuQueueBound node instance gets a queue of its own, created on device 0 before the
 //     node is created and destroyed after it (LifecycleContext / ProcessContext::device_queue()).
-// Without a backend, graphs whose nodes declare GpuDevice ports fail to build.
+// Without a backend, graphs whose nodes declare GpuDevice ports fail to build. Graph inputs and
+// outputs never bind a GpuDevice port (their packets are host packets that callers, replay
+// digests and comparisons read).
 //
 // Device payloads never reach code that reads payload bytes on the host: process plugin and
 // remote ports cannot declare GpuDevice (the plugin ABI and the process protocol stop at
@@ -138,7 +140,7 @@ class DeviceBackend {
 // Registers `backend` and, in MemoryDomainConverterRegistry::global(), its HostHeap <->
 // GpuDevice converters. InvalidArgument for a null backend or one reporting no device;
 // AlreadyExists when a backend, or a converter for either pair, is registered (nothing is then
-// changed).
+// registered).
 Status register_device_backend(std::shared_ptr<DeviceBackend> backend);
 // Removes the backend and its converters. NotFound when none is registered.
 Status unregister_device_backend();
@@ -166,7 +168,8 @@ struct EmulatedDeviceStats {
 // copies are memcpy and complete before they return, fences are complete when issued. For
 // tests and for running GPU graphs where no GPU backend is built; it counts what it is asked
 // to do. One device. import_external() takes `handle` as the address of `size` host bytes that
-// stay valid until the import is released.
+// stay valid until the import is released (InvalidArgument when they overlap memory the backend
+// already holds).
 class EmulatedDeviceBackend final : public DeviceBackend {
  public:
   struct Options {

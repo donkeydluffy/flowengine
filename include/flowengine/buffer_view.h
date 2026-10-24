@@ -68,7 +68,7 @@ class BufferView {
   MemoryDomain memory_domain() const noexcept { return buffer_.memory_domain(); }
   std::int32_t numa_node() const noexcept { return buffer_.numa_node(); }
 
-  // First byte of the view (read-only); nullptr when empty.
+  // First byte of the view (read-only); nullptr when empty and for GpuDevice buffers.
   const std::byte* data() const noexcept;
 
  private:

@@ -241,6 +241,18 @@ TEST_CASE("Device buffers keep handle semantics and are never read on the host")
   buffer = std::move(exclusive).value().publish();
   CHECK(download(buffer, 0, kPayload) == bytes);
 
+  // A view into a device buffer has no host bytes either, whatever its offset.
+  fe::Result<fe::BufferView> part = fe::BufferView::create(buffer, 16, 32);
+  REQUIRE(part.ok());
+  CHECK(part->data() == nullptr);
+  CHECK(part->slice(4, 4)->data() == nullptr);
+
+  // Re-importing memory the backend already holds is refused.
+  fe::ExternalDeviceMemory alias;
+  alias.handle = buffer.device_memory().handle + 8;
+  alias.size = 16;
+  CHECK(pool->import_device_memory(alias).status().code() == fe::StatusCode::InvalidArgument);
+
   // Host copies refuse device views.
   const fe::BufferPool host = fe_test::make_pool(kPayload, 2);
   const fe::Status copy = fe::copy_payload(fe::BufferView(buffer), host).status();
@@ -310,6 +322,18 @@ TEST_CASE("Without a device backend a GpuDevice port fails to build") {
   // With a backend the same graph builds (the edge gets an upload).
   const ScopedBackend backend;
   CHECK(fe_test::build(builder).transfers().size() == 1);
+
+  // Graph inputs and outputs carry host packets: they cannot bind a GpuDevice port.
+  fe::GraphBuilder bound("g", registry);
+  bound.add_node("gpu", "t.gpu").add_input("in", {"gpu", "in"}).add_output("out", {"gpu", "out"});
+  const std::vector<fe::GraphIssue> bindings = bound.check();
+  REQUIRE(bindings.size() == 2);
+  CHECK(bindings[0].element == fe::GraphElement::Input);
+  CHECK(bindings[0].check == fe::GraphCheck::PortType);
+  CHECK(bindings[1].element == fe::GraphElement::Output);
+  CHECK(bindings[1].status.message() ==
+        "graph 'g': graph output 'out': port 'out' is in memory domain GpuDevice; graph inputs "
+        "and outputs carry host payloads (bind a port on the host side of a transfer)");
 }
 
 TEST_CASE("Host source -> GPU node -> host sink runs on the emulated backend") {

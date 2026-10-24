@@ -135,6 +135,17 @@ Status device_port_error(const NodeDescriptor& descriptor) {
                                    "DeviceBackend (none is registered)");
 }
 
+// A graph input or output on a GpuDevice port: packets crossing the graph boundary are host
+// packets (callers, replay digests and comparisons read their bytes).
+Status device_binding_error(const PortDescriptor& port) {
+  if (port.memory_domain != MemoryDomain::GpuDevice) {
+    return {};
+  }
+  return invalid_argument_error("port '" + port.id +
+                                "' is in memory domain GpuDevice; graph inputs and outputs carry "
+                                "host payloads (bind a port on the host side of a transfer)");
+}
+
 Status prefixed(const Status& status, const std::string& prefix) {
   return {status.code(), prefix + status.message()};
 }
@@ -317,6 +328,10 @@ class Validator {
     if (!in.ok()) {
       return fail(GraphCheck::PortRef, in.status());
     }
+    const Status host = device_binding_error(**in);
+    if (!host.ok()) {
+      return fail(GraphCheck::PortType, prefixed(host, where));
+    }
     Result<EdgeOptions> resolved = resolve(options, **in, **in, where);
     if (!resolved.ok()) {
       return fail(GraphCheck::EdgeOptions, resolved.status());
@@ -339,6 +354,10 @@ class Validator {
     Result<const PortDescriptor*> out = output_port(from, where);
     if (!out.ok()) {
       return record(GraphElement::Output, index, GraphCheck::PortRef, out.status());
+    }
+    const Status host = device_binding_error(**out);
+    if (!host.ok()) {
+      return record(GraphElement::Output, index, GraphCheck::PortType, prefixed(host, where));
     }
     Result<EdgeOptions> resolved = resolve(options, **out, **out, where);
     if (!resolved.ok()) {

@@ -678,8 +678,8 @@ void RecorderCore::apply_cap_locked(Item& item, RecordLevel cap) {
   }
   item.packet.reset();
   item.level = cap;
+  stats_.packets_degraded += item.degraded ? 0 : 1;  // A device packet was counted already.
   item.degraded = true;
-  ++stats_.packets_degraded;
   account(item);
 }
 

@@ -267,8 +267,9 @@ enum class GraphCheck : std::uint8_t {
   MatcherBudget = 6,
   // An edge or binding naming an unknown node or port.
   PortRef = 7,
-  // Incompatible port data types, schemas or memory domains, or a node with a GpuDevice port
-  // while no DeviceBackend is registered (flowengine/device_backend.h).
+  // Incompatible port data types, schemas or memory domains, a node with a GpuDevice port
+  // while no DeviceBackend is registered, or a graph input or output on a GpuDevice port
+  // (flowengine/device_backend.h).
   PortType = 8,
   // Duplicate edge, or an invalid or duplicate graph input/output name.
   Duplicate = 9,

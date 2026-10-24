@@ -275,7 +275,8 @@ BufferView BufferView::with_plane(std::uint32_t plane) const {
 }
 
 const std::byte* BufferView::data() const noexcept {
-  return buffer_.valid() ? buffer_.data() + offset_ : nullptr;
+  // nullptr for a buffer without host bytes (GpuDevice), whatever the offset.
+  return buffer_.data() != nullptr ? buffer_.data() + offset_ : nullptr;
 }
 
 // ---- copy_payload ----
