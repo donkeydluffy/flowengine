@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/allocator.h"
 #include "flowengine/artifact.h"
 #include "flowengine/buffer.h"
 #include "flowengine/cpu.h"
@@ -223,10 +224,11 @@ std::string engine_path(const std::string& directory, const std::string& stem,
 // A domain's placement and memory hint (plan_placement(), plan_memory()); a dropped memory
 // hint is logged and published as an Alert.
 Result<PlacementPlan> plan_domain(const ExecutionDomainOptions& domain, const CpuTopology& topology,
-                                  const platform::CpuSupport& support, LogSink& log,
-                                  EventBus* events) {
+                                  const platform::CpuSupport& support, const RuntimeHooks& hooks,
+                                  LogSink& log, EventBus* events) {
   FE_ASSIGN_OR_RETURN(PlacementPlan plan, plan_placement(domain, topology, support));
-  FE_RETURN_IF_ERROR(plan_memory(domain, topology, plan));
+  const bool custom_allocator = &hooks.allocator_or_default() != &default_allocator();
+  FE_RETURN_IF_ERROR(plan_memory(domain, topology, custom_allocator, plan));
   for (const std::string& reason : plan.memory.metrics.reasons) {
     LogRecord record;
     record.level = LogLevel::Warn;
@@ -265,8 +267,9 @@ Status create_domains(EngineOptions& options, EngineEnvironment& environment) {
   const platform::CpuSupport support = platform::cpu_support();
   LogSink& log = options.hooks.log_sink_or_default();
   for (ExecutionDomainOptions& domain : options.domains) {
-    FE_ASSIGN_OR_RETURN(detail::PlacementPlan plan,
-                        plan_domain(domain, topology, support, log, environment.events.get()));
+    FE_ASSIGN_OR_RETURN(
+        detail::PlacementPlan plan,
+        plan_domain(domain, topology, support, options.hooks, log, environment.events.get()));
     if (plan.degradations != 0) {
       std::string message = "execution domain '" + domain.name + "':";
       for (const std::string& reason : plan.reasons) {

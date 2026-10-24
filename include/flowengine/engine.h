@@ -94,10 +94,12 @@ struct ExecutionDomainOptions {
   // (LifecycleContext::numa_placement()). FollowDomain (with no nodes; Prefer or Restrict
   // placement only) follows the NUMA nodes of the CPUs the domain resolved to; Node names one
   // node. Engine::create() applies `memory.on_failure` as BufferPool::create() does
-  // (flowengine/buffer.h): Fail rejects a hint the platform or machine cannot honour, the
-  // other policies drop it with a reason (DomainMetrics::memory). Plugin host processes and
-  // pools a node creates with its own options do not follow it. Fixed for the engine's
-  // lifetime: update_domain() rejects a change.
+  // (flowengine/buffer.h): Fail rejects a hint that cannot be honoured here (no placement API,
+  // NUMA calls refused, no node to follow, a custom Allocator in `hooks`), the other policies
+  // drop it with a logged reason (DomainMetrics::memory). Whether a named node is online is
+  // learnt when the domain's pools place blocks (per BufferPool's failure policy). Plugin host
+  // processes and pools a node creates with its own options do not follow it. Fixed for the
+  // engine's lifetime: update_domain() rejects a change.
   NumaPlacement memory;
 };
 

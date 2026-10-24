@@ -400,6 +400,8 @@ TEST_CASE("an explicit domain node and a live update that would change the hint"
   domain.memory = {fe::NumaPolicy::Node, {0}, fe::NumaFailurePolicy::IgnoreWithWarning};
   fe::EngineOptions options;
   options.domains.push_back(domain);
+  fe_test::CapturingLogSink log;
+  options.hooks.log_sink = &log;
   const auto engine = fe_test::make_engine(options);
   const fe::DomainMetrics m = domain_metrics(*engine, "mem");
   CHECK(m.memory.requested == Nodes{0});
@@ -418,6 +420,31 @@ TEST_CASE("an explicit domain node and a live update that would change the hint"
   CHECK(refused.status().message().find("memory hint cannot change") != std::string::npos);
   fe::ExecutionDomainOptions workers = domain;
   workers.workers = 2;
+  const std::size_t logged = log.messages().size();
   CHECK(engine->update_domain(workers, 1'000'000'000).ok());
   CHECK(domain_metrics(*engine, "mem").memory.requested == Nodes{0});
+  if (!placement_works()) {
+    // The update re-plans the hint and reports the drop again, as Engine::create() did.
+    const std::vector<std::string> messages = log.messages();
+    CHECK(mentions({messages.begin() + static_cast<std::ptrdiff_t>(logged), messages.end()},
+                   "memory hint of execution domain 'mem'"));
+  }
+}
+
+TEST_CASE("a domain memory hint with a custom engine Allocator is refused under Fail") {
+  fe_test::CountingAllocator allocator;
+  fe::ExecutionDomainOptions domain;
+  domain.name = "mem";
+  domain.memory = {fe::NumaPolicy::Node, {0}, fe::NumaFailurePolicy::Fail};
+  fe::EngineOptions options;
+  options.domains.push_back(domain);
+  options.hooks.allocator = &allocator;
+  const fe::Result<std::unique_ptr<fe::Engine>> engine = fe::Engine::create(options);
+  REQUIRE_FALSE(engine.ok());
+  if (placement_works()) {
+    CHECK(engine.status().code() == fe::StatusCode::FailedPrecondition);
+    CHECK(engine.status().message().find("custom Allocator") != std::string::npos);
+  } else {
+    MESSAGE("NUMA placement unavailable here: refused for that reason first");
+  }
 }

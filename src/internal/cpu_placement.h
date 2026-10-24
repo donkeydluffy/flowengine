@@ -46,12 +46,14 @@ Result<PlacementPlan> plan_placement(const ExecutionDomainOptions& options,
                                      const platform::CpuSupport& support);
 
 // Plans the memory hint of `options` into `plan` (its CPU placement, planned already):
-// FollowDomain follows the NUMA nodes of `plan.resolved` in `topology`. Under
+// FollowDomain follows the NUMA nodes of `plan.resolved` in `topology`. The engine's pools
+// would use `custom_allocator` (EngineOptions::hooks), which cannot place memory. Whether a
+// named node is online is only learnt when a pool places a block. Under
 // NumaFailurePolicy::Fail a hint that cannot be honoured fails (Unimplemented without a
 // placement API, FailedPrecondition otherwise); the other policies drop it to Any with a
 // reason in plan.memory.metrics. No system call for a domain without a hint.
 Status plan_memory(const ExecutionDomainOptions& options, const CpuTopology& topology,
-                   PlacementPlan& plan);
+                   bool custom_allocator, PlacementPlan& plan);
 
 // What a worker thread got when it applied a domain's placement.
 struct WorkerPlacement {

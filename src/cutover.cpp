@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/allocator.h"
 #include "flowengine/cpu.h"
 #include "flowengine/engine.h"
 #include "flowengine/event.h"
@@ -605,9 +606,21 @@ Result<DomainUpdateReport> Engine::update_domain(const ExecutionDomainOptions& o
       detail::plan_placement(options, topology, platform::cpu_support());
   if (plan.ok()) {
     // FollowDomain follows the new CPUs for pools created from now on.
-    const Status memory = detail::plan_memory(options, topology, *plan);
+    const bool custom_allocator = &environment.hooks.allocator_or_default() != &default_allocator();
+    const Status memory = detail::plan_memory(options, topology, custom_allocator, *plan);
+    const std::vector<std::string> dropped =
+        memory.ok() ? plan->memory.metrics.reasons : std::vector<std::string>{};
     if (!memory.ok()) {
       plan = memory;
+    }
+    // A dropped hint is reported as Engine::create() reports it.
+    for (const std::string& reason : dropped) {
+      LogRecord record;
+      record.level = LogLevel::Warn;
+      record.component = "numa";
+      record.message = reason;
+      detail::report(environment.hooks.log_sink_or_default(), environment.events.get(), record, {},
+                     nullptr);
     }
   }
   DomainUpdateReport report;

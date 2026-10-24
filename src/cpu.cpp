@@ -716,7 +716,7 @@ Result<PlacementPlan> plan_placement(const ExecutionDomainOptions& options,
 }
 
 Status plan_memory(const ExecutionDomainOptions& options, const CpuTopology& topology,
-                   PlacementPlan& plan) {
+                   bool custom_allocator, PlacementPlan& plan) {
   MemoryPlan& memory = plan.memory;
   memory = MemoryPlan{};
   const NumaPlacement& hint = options.memory;
@@ -738,7 +738,10 @@ Status plan_memory(const ExecutionDomainOptions& options, const CpuTopology& top
   }
   memory.metrics.requested = nodes;
   bool platform_gap = false;
-  const std::string problem = numa_problem(nodes, platform_gap);
+  std::string problem = numa_problem(nodes, platform_gap);
+  if (problem.empty() && custom_allocator) {
+    problem = "the engine has a custom Allocator, which cannot place memory on NUMA nodes";
+  }
   if (problem.empty()) {
     memory.pools = {hint.policy, std::move(nodes), hint.on_failure};
     memory.metrics.effective_binding = numa_binding(hint.on_failure);
