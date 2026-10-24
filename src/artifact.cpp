@@ -353,6 +353,9 @@ std::string encode_entry(const ArtifactInfo& info, const std::string& path, std:
   out.put("remote", policy.remote_readable);
   out.put("failure", failure_cleanup_name(policy.failure_cleanup));
   out.put("encryption", policy.encryption);
+  if (!info.origin.empty()) {
+    out.put("origin", info.origin);
+  }
   if (info.freeze.has_value()) {
     const FreezePoint& freeze = *info.freeze;
     out.put("freeze.run", freeze.run_id);
@@ -448,6 +451,7 @@ Result<LoadedEntry> decode_entry(std::string_view line, const std::filesystem::p
   if (in.has("encryption")) {
     policy.encryption = in.text("encryption");
   }
+  info.origin = in.text("origin");
   if (in.has("freeze.run")) {
     FreezePoint freeze;
     freeze.run_id = in.number<std::uint64_t>("freeze.run");
@@ -533,8 +537,9 @@ bool ends_with(const std::string& text, std::string_view suffix) {
          text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-// Deletes the temporary files of commits a crash interrupted (only the engine's own names:
-// "<root>/.staging/run-*.tmp" and the index's temporary file); how many.
+// Deletes the temporary files of commits and fetches a crash interrupted (only the engine's
+// own names: "<root>/.staging/run-*.tmp", "<root>/.staging/cache-*.tmp" and the index's
+// temporary file); how many.
 std::size_t remove_orphans(const std::filesystem::path& root) {
   std::size_t removed = 0;
   std::error_code error;
@@ -542,8 +547,8 @@ std::size_t remove_orphans(const std::filesystem::path& root) {
   for (std::filesystem::directory_iterator it(staging, error), end; !error && it != end;
        it.increment(error)) {
     const std::string name = it->path().filename().string();
-    if (name.rfind("run-", 0) == 0 && ends_with(name, ".tmp") && it->is_regular_file(error) &&
-        remove_file(it->path().string()).ok()) {
+    if ((name.rfind("run-", 0) == 0 || name.rfind("cache-", 0) == 0) && ends_with(name, ".tmp") &&
+        it->is_regular_file(error) && remove_file(it->path().string()).ok()) {
       ++removed;
     }
   }
@@ -693,22 +698,25 @@ CatalogCore::CatalogCore(std::string directory, bool persistent, CatalogLog log,
       persistent_option_(persistent),
       log_(std::move(log)) {}
 
-void CatalogCore::log(LogLevel level, const std::string& message) const {
-  if (!log_) {
-    return;
-  }
-  // Files are named relative to the directory (log lines reach the event stream).
+std::string CatalogCore::relative_text(std::string text) const {
   std::string base = directory_;
   while (base.size() > 1 && (base.back() == '/' || base.back() == '\\')) {
     base.pop_back();
   }
-  std::string text = message;
   for (const std::string& root : {base + "/", base + "\\"}) {
     for (std::size_t at = text.find(root); at != std::string::npos; at = text.find(root)) {
       text.replace(at, root.size(), "");
     }
   }
-  log_(level, text);
+  return text;
+}
+
+void CatalogCore::log(LogLevel level, const std::string& message) const {
+  if (!log_) {
+    return;
+  }
+  // Files are named relative to the directory (log lines reach the event stream).
+  log_(level, relative_text(message));
 }
 
 void CatalogCore::note_locked(LogLevel level, std::string message) const {
@@ -749,7 +757,7 @@ Status CatalogCore::open() {
                                 std::string(artifact_state_name(info.state)) + ": " + info.problem +
                                 "; kept in the catalog");
       }
-      entries[item.first] = Entry{std::move(item.second.data), item.second.pins, 0};
+      entries[item.first] = Entry{std::move(item.second.data), item.second.pins, 0, {}};
     }
     load_report_.loaded = true;
     const std::scoped_lock lock(mutex_);
@@ -868,6 +876,33 @@ void CatalogCore::release(std::uint64_t id) noexcept {
   }
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the id, then the expiry.
+Status CatalogCore::lease(std::uint64_t id, std::int64_t until_ns) {
+  const std::scoped_lock lock(mutex_);
+  const auto it = entries_.find(id);
+  if (it == entries_.end()) {
+    return not_found_error(id_text(id) + " is not in the catalog");
+  }
+  std::vector<std::int64_t>& leases = it->second.leases;
+  const std::int64_t now = monotonic_ns();
+  leases.erase(std::remove_if(leases.begin(), leases.end(),
+                              [now](std::int64_t until) { return until <= now; }),
+               leases.end());
+  leases.push_back(until_ns);
+  return {};
+}
+
+std::uint32_t CatalogCore::holds(const Entry& entry, std::int64_t now_ns) noexcept {
+  const auto leased = std::count_if(entry.leases.begin(), entry.leases.end(),
+                                    [now_ns](std::int64_t until) { return until > now_ns; });
+  return entry.retains + static_cast<std::uint32_t>(leased);
+}
+
+void CatalogCore::set_fetcher(ArtifactFetcher fetcher) {
+  const std::scoped_lock lock(mutex_);
+  fetcher_ = std::move(fetcher);
+}
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): name, then type.
 Result<Artifact> CatalogCore::latest(std::string_view name, PhaseKind phase, std::string_view type,
                                      std::uint32_t schema_version, StorageDomain storage,
@@ -898,7 +933,7 @@ void CatalogCore::remove_for_failed_run(std::uint64_t run_id) {
       const Entry& entry = it->second;
       const ArtifactInfo& info = entry.data->info;
       if (info.run_id != run_id || info.policy.failure_cleanup != FailureCleanup::Delete ||
-          entry.pins + entry.retains > 0) {
+          entry.pins + holds(entry, monotonic_ns()) > 0) {
         ++it;
         continue;
       }
@@ -949,8 +984,10 @@ std::vector<CatalogEntry> CatalogCore::entries() const {
   const std::scoped_lock lock(mutex_);
   std::vector<CatalogEntry> out;
   out.reserve(entries_.size());
+  const std::int64_t now = monotonic_ns();
   for (const auto& entry : entries_) {
-    out.push_back(CatalogEntry{entry.second.data->info, entry.second.pins, entry.second.retains});
+    out.push_back(
+        CatalogEntry{entry.second.data->info, entry.second.pins, holds(entry.second, now)});
   }
   return out;
 }
@@ -961,7 +998,7 @@ Result<CatalogEntry> CatalogCore::entry(std::uint64_t id) const {
   if (it == entries_.end()) {
     return not_found_error(id_text(id) + " is not in the catalog");
   }
-  return CatalogEntry{it->second.data->info, it->second.pins, it->second.retains};
+  return CatalogEntry{it->second.data->info, it->second.pins, holds(it->second, monotonic_ns())};
 }
 
 std::size_t CatalogCore::size() const {
@@ -1012,7 +1049,7 @@ Result<std::uint32_t> CatalogCore::references(std::uint64_t id) const {
   if (it == entries_.end()) {
     return not_found_error(id_text(id) + " is not in the catalog");
   }
-  return it->second.pins + it->second.retains;
+  return it->second.pins + holds(it->second, monotonic_ns());
 }
 
 Status CatalogCore::erase_locked(std::map<std::uint64_t, Entry>::iterator it) {
@@ -1032,10 +1069,11 @@ Status CatalogCore::remove(std::uint64_t id) {
       return not_found_error(id_text(id) + " is not in the catalog");
     }
     const Entry& entry = it->second;
-    if (entry.pins + entry.retains > 0) {
-      return failed_precondition_error(
-          id_text(id) + " ('" + entry.data->info.name + "') is still referenced (" +
-          std::to_string(entry.pins + entry.retains) + " reference(s))");
+    const std::uint32_t references = entry.pins + holds(entry, monotonic_ns());
+    if (references > 0) {
+      return failed_precondition_error(id_text(id) + " ('" + entry.data->info.name +
+                                       "') is still referenced (" + std::to_string(references) +
+                                       " reference(s))");
     }
     FE_RETURN_IF_ERROR(erase_locked(it));
     persist_locked();
@@ -1059,7 +1097,7 @@ std::string CatalogCore::expiry_locked(std::map<std::uint64_t, Entry>::const_ite
   const Entry& entry = it->second;
   const ArtifactInfo& info = entry.data->info;
   const ArtifactPolicy& policy = info.policy;
-  if (entry.pins + entry.retains > 0 || info.state != ArtifactState::Ok) {
+  if (entry.pins + holds(entry, monotonic_ns()) > 0 || info.state != ArtifactState::Ok) {
     return {};
   }
   if (policy.keep_for_ns > 0 && now_ns - info.committed_wall_ns >= policy.keep_for_ns) {
@@ -1206,6 +1244,10 @@ std::string ArtifactCatalog::relative_uri(const ArtifactInfo& info) const {
 
 const CatalogLoadReport& ArtifactCatalog::load_report() const noexcept {
   return core_->load_report();
+}
+
+void ArtifactCatalog::set_fetcher(ArtifactFetcher fetcher) {
+  core_->set_fetcher(std::move(fetcher));
 }
 
 }  // namespace fe

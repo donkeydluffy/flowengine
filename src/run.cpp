@@ -1043,11 +1043,17 @@ bool RunCore::bind_input(const PhaseBinding& binding, const PhaseResult& produce
   return false;
 }
 
-Status RunCore::bind_previous_run(const PhaseBinding& binding, Inputs& inputs) {
+Status RunCore::bind_previous_run(const PhaseBinding& binding, Inputs& inputs,
+                                  const Result<Artifact>* by_handle) {
   Result<Artifact> found =
-      engine_->catalog()->latest(binding.source, binding.from, binding.artifact_type,
-                                 binding.schema_version, binding.storage, id_);
-  if (!found.ok() || !engine_->catalog()->retain(found->info().id).ok()) {
+      by_handle != nullptr
+          ? *by_handle
+          : engine_->catalog()->latest(binding.source, binding.from, binding.artifact_type,
+                                       binding.schema_version, binding.storage, id_);
+  // A binding by handle holds its reference already (CatalogCore::bind_handle()).
+  const bool held =
+      found.ok() && (by_handle != nullptr || engine_->catalog()->retain(found->info().id).ok());
+  if (!held) {
     if (!binding.required) {
       return {};
     }
@@ -1057,11 +1063,29 @@ Status RunCore::bind_previous_run(const PhaseBinding& binding, Inputs& inputs) {
         (found.ok() ? "artifact #" + std::to_string(found->info().id) + " was removed meanwhile"
                     : found.status().message()));
   }
-  retained_.push_back(found->info().id);
-  inputs.versions.push_back("artifact " + binding.target + "#" + std::to_string(found->info().id) +
-                            " (run " + std::to_string(found->info().run_id) + ")");
+  if (by_handle == nullptr) {
+    retained_.push_back(found->info().id);
+  }
+  const ArtifactInfo& info = found->info();
+  inputs.versions.push_back("artifact " + binding.target + "#" + std::to_string(info.id) +
+                            (info.origin.empty() ? " (run " + std::to_string(info.run_id) + ")"
+                                                 : " (from " + info.origin + ")"));
   inputs.setup.input_artifacts.insert_or_assign(binding.target, *std::move(found));
   return {};
+}
+
+std::map<std::string, Result<Artifact>> RunCore::bind_handles(PhaseKind kind) {
+  std::map<std::string, Result<Artifact>> out;
+  for (const PhaseBinding& binding : plan_.bindings()) {
+    if (binding.to == kind && binding.cross_run && !binding.handle.empty()) {
+      Result<Artifact> bound = engine_->catalog()->bind_handle(binding);
+      if (bound.ok()) {
+        retained_.push_back(bound->info().id);
+      }
+      out.insert_or_assign(binding.target, std::move(bound));
+    }
+  }
+  return out;
 }
 
 Result<RunCore::Inputs> RunCore::resolve_inputs(
@@ -1082,6 +1106,8 @@ Result<RunCore::Inputs> RunCore::resolve_inputs(
   if (request != request_.inputs.end()) {
     inputs.packets = request->second;
   }
+  // Resolved before mutex_ is taken: another engine's artifact may be fetched over the network.
+  const std::map<std::string, Result<Artifact>> by_handle = bind_handles(kind);
   const std::scoped_lock lock(mutex_);
   if (kind == PhaseKind::Cleanup) {
     setup.failure = root_cause_;
@@ -1091,7 +1117,9 @@ Result<RunCore::Inputs> RunCore::resolve_inputs(
       continue;
     }
     if (binding.cross_run) {
-      FE_RETURN_IF_ERROR(bind_previous_run(binding, inputs));
+      const auto bound = by_handle.find(binding.target);
+      FE_RETURN_IF_ERROR(
+          bind_previous_run(binding, inputs, bound != by_handle.end() ? &bound->second : nullptr));
       continue;
     }
     const PhaseResult& producer = result_locked(binding.from, overrides);

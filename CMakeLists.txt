@@ -73,6 +73,7 @@ add_library(fe_core
   src/activation.cpp
   src/allocator.cpp
   src/artifact.cpp
+  src/artifact_pull.cpp
   src/buffer.cpp
   src/buffer_pool.cpp
   src/buffer_view.cpp
