@@ -1489,7 +1489,7 @@ Result<Incoming> Host::await_artifact(EmitCredit& credit, std::uint32_t transfer
                   "the activation was stopped: its engine session ended or its connection was "
                   "lost");
   }
-  std::deque<Incoming>& frames = credit.artifact_frames[transfer];
+  std::deque<Incoming>& frames = credit.artifact_frames.find(transfer)->second;
   Incoming message = std::move(frames.front());
   frames.pop_front();
   return message;

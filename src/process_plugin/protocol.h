@@ -53,7 +53,8 @@
 // The host chooses transfer IDs per call. Credit: at most kArtifactReadsInFlight reads of a
 // call are unanswered at once, each at most kArtifactReadMax bytes (and the negotiated
 // message limit); the engine treats more as a protocol violation. The host verifies the
-// checksums when it reached the end. No message carries a path.
+// checksums when it reached the end. A transfer the host gave up on before its ArtifactOpened
+// arrived stays open on the engine until the call ends. No message carries a path.
 #pragma once
 
 #include <atomic>

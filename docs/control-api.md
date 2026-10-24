@@ -314,8 +314,10 @@ The content of an artifact goes through the data endpoint, not the JSON API (FR-
    `Cache-Control: no-store`. The token works once. It is refused with `404` once it was used
    or expired, after the artifact was deleted (deletion revokes its tokens), and for another
    principal (the token then stays valid). Web Studio fetches it with the header, not with a
-   plain link. If the content cannot be read completely, the connection ends early: the client
-   receives fewer bytes than `Content-Length`.
+   plain link. The service streams the file as it is and does not verify it on the way: the
+   client checks `X-Content-SHA256` (or `sha256` of the artifact). If the content cannot be
+   read completely, the connection ends early: the client receives fewer bytes than
+   `Content-Length`.
 
 Both steps are audited as `Export`: `artifacts.download` names the artifact and its expiry,
 `artifacts.fetch` names the client address and the artifact (refusals included). The token is

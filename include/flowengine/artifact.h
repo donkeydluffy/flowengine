@@ -35,9 +35,10 @@
 // Handles (FR-ART-005): "artifact://<engine>/<id>" names an artifact outside the engine's
 // process without its path: <engine> is the engine's ID (EngineOptions::engine_id; "local"
 // when not set; flowengine-service uses its repository ID, which survives restarts) and
-// <id> the catalog id in decimal. Process plugins and remote nodes read artifacts by handle
-// through their data channel (docs/plugin-sdk.md "Artifacts"), when the artifact's policy
-// says remote_readable.
+// <id> the catalog id in decimal (engines left at "local" give handles that do not tell them
+// apart; give each its own ID where handles leave the process). Process plugins and remote
+// nodes read artifacts by handle through their data channel (docs/plugin-sdk.md
+// "Artifacts"), when the artifact's policy says remote_readable.
 #pragma once
 
 #include <cstddef>
