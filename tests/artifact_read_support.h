@@ -99,11 +99,12 @@ struct ArtifactRead {
 
 inline ArtifactRead read_artifact(const fe::NodeRegistry& registry, fe::Engine& engine,
                                   const std::string& handle, std::int64_t read_bytes = 65536,
-                                  std::int64_t delay_ms = 0) {
+                                  std::int64_t delay_ms = 0, bool twice = false) {
   fe::NodeOptions options;
   options.config.set("handle", handle);
   options.config.set("read_bytes", read_bytes);
   options.config.set("delay_ms", delay_ms);
+  options.config.set("twice", std::int64_t{twice ? 1 : 0});
   fe::GraphBuilder builder("reader", registry);
   builder.add_node("read", "fe.test.read-artifact", std::move(options))
       .add_input("in", {"read", "in"})

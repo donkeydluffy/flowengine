@@ -16,9 +16,10 @@
 //   fe.test.read-artifact  per input packet, reads the artifact named by `handle` (or the
 //                     input's "handle" metadata) through the artifacts host extension,
 //                     `read_bytes` per read (with `delay_ms`, it logs "read <bytes so far>"
-//                     and waits after each read), and emits one packet: the content as its
-//                     payload, metadata "code" and "message" (the status of open or read),
-//                     "size" and "sha256" (from the artifact's info)
+//                     and waits after each read; with `twice`, a second reader of the same
+//                     artifact reads interleaved and must read the same bytes), and emits
+//                     one packet: the content as its payload, metadata "code" and "message"
+//                     (the status of open or read), "size" and "sha256" (from the info)
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -711,7 +712,7 @@ class ReadArtifact : public sdk::Node {
       fe_error error{};
       s = sdk::check(api.desc_add_param(b, &p, &error), error);
     }
-    for (const char* id : {"read_bytes", "delay_ms"}) {
+    for (const char* id : {"read_bytes", "delay_ms", "twice"}) {
       if (s.ok()) {
         fe_param_desc p = sdk::param(id, kParamInt);
         const fe_value fallback = sdk::int_value(std::strcmp(id, "read_bytes") == 0 ? 65536 : 0);
@@ -727,6 +728,7 @@ class ReadArtifact : public sdk::Node {
     handle_ = sdk::get_string(values, "handle", "");
     read_bytes_ = static_cast<std::size_t>(sdk::get_int(values, "read_bytes", 65536));
     delay_ms_ = sdk::get_int(values, "delay_ms", 0);
+    twice_ = sdk::get_int(values, "twice", 0) != 0;
     return {};
   }
 
@@ -745,6 +747,7 @@ class ReadArtifact : public sdk::Node {
   Status process(fe_process_ctx* ctx) override {
     const fe_host_api& api = sdk::api();
     std::string content;
+    std::string second;
     fe_artifact_info info{};
     info.struct_size = sizeof(info);
     std::string sha256;
@@ -765,9 +768,13 @@ class ReadArtifact : public sdk::Node {
       code = ext->open(ctx, handle.c_str(), &reader, &error);
       if (code == FE_STATUS_OK) {
         ext->info(reader, &info);
+        fe_artifact_reader* other = nullptr;
+        if (twice_) {
+          code = ext->open(ctx, handle.c_str(), &other, &error);
+        }
         sha256 = info.sha256 != nullptr ? info.sha256 : "";
         std::string buffer(read_bytes_, '\0');
-        while (content.size() <= kMaxContent) {
+        while (code == FE_STATUS_OK && content.size() <= kMaxContent) {
           std::size_t got = 0;
           // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): bytes as chars.
           code = ext->read(reader, reinterpret_cast<std::uint8_t*>(&buffer[0]), buffer.size(), &got,
@@ -776,11 +783,29 @@ class ReadArtifact : public sdk::Node {
             break;
           }
           content.append(buffer, 0, got);
+          if (other != nullptr) {
+            // Interleaved with the first reader: both share the activation's read credit.
+            code = read_all(*ext, other, got, second, error);
+            if (code != FE_STATUS_OK) {
+              break;
+            }
+          }
           if (delay_ms_ > 0) {
             const std::string line = "read " + std::to_string(content.size());
             api.proc_log(ctx, 2, line.c_str());
             std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms_));
           }
+        }
+        if (other != nullptr) {
+          if (code == FE_STATUS_OK) {
+            code = read_all(*ext, other, kMaxContent, second, error);
+          }
+          if (code == FE_STATUS_OK && second != content) {
+            code = FE_STATUS_DATA_LOSS;
+            std::snprintf(error.message, sizeof(error.message),
+                          "the two readers read different bytes");
+          }
+          ext->close(other);
         }
         ext->close(reader);
       }
@@ -814,12 +839,34 @@ class ReadArtifact : public sdk::Node {
   }
 
  private:
+  // Reads up to `limit` more bytes (stopping at the end) of `reader` into `out`.
+  static std::uint32_t read_all(const fe_host_artifacts_ext& ext, fe_artifact_reader* reader,
+                                std::size_t limit, std::string& out, fe_error& error) {
+    std::string buffer(limit, '\0');
+    std::size_t total = 0;
+    while (total < limit) {
+      std::size_t got = 0;
+      const std::uint32_t code = ext.read(reader, reinterpret_cast<std::uint8_t*>(&buffer[total]),
+                                          limit - total, &got, &error);
+      if (code != FE_STATUS_OK) {
+        return code;
+      }
+      if (got == 0) {
+        break;
+      }
+      total += got;
+    }
+    out.append(buffer, 0, total);
+    return FE_STATUS_OK;
+  }
+
   // The largest content emitted (larger ones fail the pool acquire).
   static constexpr std::size_t kMaxContent = std::size_t{8} << 20U;
 
   std::string handle_;
   std::size_t read_bytes_ = 65536;
   std::int64_t delay_ms_ = 0;
+  bool twice_ = false;
   sdk::OwnedPool pool_;
 };
 

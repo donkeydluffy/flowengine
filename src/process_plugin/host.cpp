@@ -113,10 +113,16 @@ struct EmitCredit {
   std::int64_t started_ns = 0;
   std::atomic<bool> stopped{false};
   std::atomic<bool> timed_out{false};
-  // The activation returned: its readers read no more.
+  // The activation returned: its readers read no more. Set with `artifact_send` and `mutex`
+  // held, so no artifact frame of the call follows its Reply.
   std::atomic<bool> done{false};
+  // Held while an artifact frame of the call is sent (after checking `done`).
+  std::mutex artifact_send;
   std::uint32_t next_transfer = 0;
+  // Answers the engine owes, and ArtifactReads it has not answered: the call's read-ahead
+  // credit, shared by its readers (the engine counts per call).
   std::uint32_t artifact_owed = 0;
+  std::uint32_t artifact_reads = 0;
   std::map<std::uint32_t, std::deque<Incoming>> artifact_frames;
 };
 
@@ -198,8 +204,13 @@ class Host {
   class ForwardingSink;
   class ArtifactStream;
 
-  // Sends an ArtifactOpen or ArtifactRead of `credit`'s call, which the engine owes an answer.
+  // Sends an artifact frame of `credit`'s call unless the activation returned (then
+  // FailedPrecondition); ArtifactOpen and ArtifactRead are owed an answer.
   static Status ask_artifact(Channel& channel, EmitCredit& credit, const Outgoing& message);
+  // Takes one read of the call's read-ahead credit: waits for one when `wait` (Unavailable when
+  // the call was stopped, DeadlineExceeded after the heartbeat timeout), false when none is
+  // free and not `wait`.
+  Result<bool> reserve_read(EmitCredit& credit, bool wait);
   // The next answer for `transfer` of `credit`'s call: Unavailable when the call was stopped
   // or the session ended, DeadlineExceeded when the engine stays silent for the heartbeat
   // timeout.
@@ -1209,10 +1220,12 @@ Status Host::process(const std::shared_ptr<Instance>& instance, bool flush, Byte
   }
   {
     // Readers the plugin kept read no more; the engine closed its side with the call.
+    const std::scoped_lock send(credit->artifact_send);
     const std::scoped_lock lock(credit->mutex);
     credit->done.store(true);
     credit->artifact_frames.clear();
   }
+  credit->acked.notify_all();
   if (credit->timed_out.load()) {
     return {StatusCode::DeadlineExceeded,
             "the activation ran longer than the remote host's call time limit of " +
@@ -1336,13 +1349,12 @@ class Host::ArtifactStream final : public plugin_host::ArtifactReader {
       const std::scoped_lock lock(credit_->mutex);
       credit_->artifact_frames.erase(transfer_);
     }
-    if (!credit_->done.load()) {
-      Outgoing close;
-      close.type = MessageType::ArtifactClose;
-      close.call = call_;
-      close.head.put(transfer_);
-      static_cast<void>(channel_->send(close));
-    }
+    Outgoing close;
+    close.type = MessageType::ArtifactClose;
+    close.call = call_;
+    close.head.put(transfer_);
+    // Not sent once the activation returned (the engine closed the transfer with the call).
+    static_cast<void>(ask_artifact(*channel_, *credit_, close));
   }
 
   const plugin_host::ArtifactMeta& meta() const noexcept override { return meta_; }
@@ -1378,6 +1390,11 @@ class Host::ArtifactStream final : public plugin_host::ArtifactReader {
     }
     const std::uint64_t most = std::min<std::uint64_t>(kArtifactReadMax, host_.limits_.max_payload);
     while (asked_ < meta_.size && in_flight_ < kArtifactReadsInFlight) {
+      // A reader with nothing on the way waits for credit; others ask only for free credit.
+      FE_ASSIGN_OR_RETURN(const bool reserved, host_.reserve_read(*credit_, in_flight_ == 0));
+      if (!reserved) {
+        break;
+      }
       const auto length = static_cast<std::uint32_t>(std::min(most, meta_.size - asked_));
       Outgoing ask;
       ask.type = MessageType::ArtifactRead;
@@ -1461,18 +1478,52 @@ class Host::ArtifactStream final : public plugin_host::ArtifactReader {
 };
 
 Status Host::ask_artifact(Channel& channel, EmitCredit& credit, const Outgoing& message) {
-  {
+  const std::scoped_lock send(credit.artifact_send);
+  if (credit.done.load()) {
+    return failed_precondition_error("artifacts are read during process() or flush() only");
+  }
+  if (message.type != MessageType::ArtifactClose) {
     const std::scoped_lock lock(credit.mutex);
     ++credit.artifact_owed;
   }
   return channel.send(message);
 }
 
+Result<bool> Host::reserve_read(EmitCredit& credit, bool wait) {
+  std::unique_lock lock(credit.mutex);
+  const auto ready = [&] {
+    return ended_.load() || credit.stopped.load() || credit.done.load() ||
+           credit.artifact_reads < kArtifactReadsInFlight;
+  };
+  if (!wait && !ready()) {
+    return false;
+  }
+  if (heartbeat_timeout_ns_ > 0) {
+    if (!credit.acked.wait_for(lock, std::chrono::nanoseconds(heartbeat_timeout_ns_), ready)) {
+      return Status(StatusCode::DeadlineExceeded,
+                    "the engine did not answer artifact reads within " +
+                        std::to_string(heartbeat_timeout_ns_ / 1'000'000) + " ms");
+    }
+  } else {
+    credit.acked.wait(lock, ready);
+  }
+  if (ended_.load() || credit.stopped.load()) {
+    return Status(StatusCode::Unavailable,
+                  "the activation was stopped: its engine session ended or its connection was "
+                  "lost");
+  }
+  if (credit.done.load()) {
+    return failed_precondition_error("artifacts are read during process() or flush() only");
+  }
+  ++credit.artifact_reads;
+  return true;
+}
+
 Result<Incoming> Host::await_artifact(EmitCredit& credit, std::uint32_t transfer) {
   std::unique_lock lock(credit.mutex);
   const auto ready = [&] {
     const auto it = credit.artifact_frames.find(transfer);
-    return ended_.load() || credit.stopped.load() ||
+    return ended_.load() || credit.stopped.load() || credit.done.load() ||
            (it != credit.artifact_frames.end() && !it->second.empty());
   };
   if (heartbeat_timeout_ns_ > 0) {
@@ -1488,6 +1539,9 @@ Result<Incoming> Host::await_artifact(EmitCredit& credit, std::uint32_t transfer
     return Status(StatusCode::Unavailable,
                   "the activation was stopped: its engine session ended or its connection was "
                   "lost");
+  }
+  if (credit.done.load()) {
+    return failed_precondition_error("artifacts are read during process() or flush() only");
   }
   std::deque<Incoming>& frames = credit.artifact_frames.find(transfer)->second;
   Incoming message = std::move(frames.front());
@@ -1518,6 +1572,9 @@ bool Host::deliver_artifact(Incoming& message) {
       return false;
     }
     --credit->artifact_owed;
+    if (message.type == MessageType::ArtifactData && credit->artifact_reads != 0) {
+      --credit->artifact_reads;
+    }
     const auto it = credit->artifact_frames.find(transfer);
     if (it != credit->artifact_frames.end()) {
       it->second.push_back(std::move(message));

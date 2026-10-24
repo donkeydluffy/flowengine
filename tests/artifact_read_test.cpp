@@ -91,6 +91,13 @@ TEST_CASE("A process plugin reads file and memory artifacts by handle, in chunks
   CHECK(read.content == content);
   // The host verified the content against the SHA-256 it was given (DataLoss otherwise).
   CHECK(read.sha256 == file.sha256);
+  // Two readers of one activation, interleaved, share its read-ahead credit.
+  const ArtifactRead both =
+      fe_test::read_artifact(plugins.registry, *engine, handle, 600'000, 0, true);
+  REQUIRE(both.status.ok());
+  INFO(both.message);
+  CHECK(both.code == FE_STATUS_OK);
+  CHECK(both.content == content);
 
   const fe::ArtifactInfo& blob = published.blob.info();
   const ArtifactRead memory =
