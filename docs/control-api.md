@@ -390,7 +390,9 @@ or unreachable, refuses the export or the manager's token, the artifact differs 
 binding, or the copy does not match. A cached copy is used only while the peer confirms its
 SHA-256: with the peer offline the binding fails. Resolving waits for the transfer on the Run's
 driver thread (a cancel takes effect once it ended; the transfer ends when the peer sends
-nothing for `peer_request_timeout_ns`, 40 s). There is no replication or consistency protocol:
+nothing for `peer_request_timeout_ns`, 40 s, or the service stops; it has no overall limit, so
+a peer that keeps sending slowly keeps the Run waiting). Cached copies never count as newer
+versions for this engine's `keepLast`. There is no replication or consistency protocol:
 the artifact stays the peer's; the copy is a verified cache. Two Runs that miss the cache at
 the same time each fetch a copy.
 

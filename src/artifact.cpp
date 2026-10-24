@@ -1111,7 +1111,8 @@ std::string CatalogCore::expiry_locked(std::map<std::uint64_t, Entry>::const_ite
     // Only good copies count: never trade the last Ok one for a damaged one, or for one
     // its unfinished Run may still delete.
     const ArtifactInfo& later = other->second.data->info;
-    newer += later.name == info.name && later.type == info.type &&
+    // Cached copies of other engines' artifacts are not newer versions of this engine's.
+    newer += later.name == info.name && later.type == info.type && later.origin.empty() &&
                      later.state == ArtifactState::Ok && unsettled_runs_.count(later.run_id) == 0
                  ? 1
                  : 0;

@@ -477,7 +477,8 @@ Result<std::string> EngineManager::receive_head(const platform::TcpStream& strea
   }
   if (response->status != 200) {
     // Its error body may not be complete: the status alone tells what happened.
-    return Status(response->status == 404 ? StatusCode::NotFound : StatusCode::Unavailable,
+    // 404: the token expired or was used, or the artifact went away since the export.
+    return Status(StatusCode::Unavailable,
                   "the download was refused with HTTP status " + std::to_string(response->status));
   }
   if (response->content_length != size) {
@@ -559,7 +560,11 @@ Result<ArtifactInfo> EngineManager::fetch_artifact(
   if (path == nullptr || !path->is_string() || listed == nullptr || !listed->is_object()) {
     return failed(Status(StatusCode::DataLoss, "malformed artifacts.export answer"));
   }
-  FE_ASSIGN_OR_RETURN(const ArtifactInfo info, artifact_of(*listed));
+  const Result<ArtifactInfo> parsed = artifact_of(*listed);
+  if (!parsed.ok()) {
+    return failed(parsed.status());
+  }
+  const ArtifactInfo& info = *parsed;
   // A cached copy (empty path) leaves the token unused: it expires with its lease.
   FE_ASSIGN_OR_RETURN(const std::string file, destination(info));
   if (!file.empty()) {

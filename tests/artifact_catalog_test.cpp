@@ -630,6 +630,35 @@ TEST_CASE("a foreign artifact that is not exported, unreachable or corrupted is 
   CHECK(catalog.entries().empty());
 }
 
+TEST_CASE("a cached copy is no newer version for this engine's keep_last") {
+  fe_test::ScratchDir dir_b;
+  fe_test::ScratchDir dir_a;
+  Producer producer;
+  const auto engine_b = fe_test::make_engine(named(dir_b, "site-b"));
+  fe::ArtifactPolicy exported;
+  exported.shareable_across_runs = true;
+  exported.remote_readable = true;
+  const fe::Artifact original = model_of(fe_test::run_to_end(*engine_b, producer.plan(exported)));
+  if (original.info().sha256.empty()) {
+    MESSAGE("no SHA-256 on this platform: artifacts of other engines cannot be verified");
+    return;
+  }
+  const auto engine_a = fe_test::make_engine(named(dir_a, "site-a"));
+  fe::ArtifactCatalog catalog = engine_a->artifacts();
+  // A's own "model" (same name and type as B's), keep the last one.
+  fe::ArtifactPolicy keep_one;
+  keep_one.keep_last = 1;
+  const std::uint64_t own = model_id(fe_test::run_to_end(*engine_a, producer.plan(keep_one)));
+  FakeFetcher fake{engine_b->artifacts()};
+  catalog.set_fetcher(fake.fetcher());
+  Consumer consumer;
+  REQUIRE(fe_test::run_to_end(*engine_a,
+                              consumer.plan(engine_b->artifacts().handle(original.info().id)))
+              .outcome == RunOutcome::Succeeded);
+  CHECK(catalog.sweep().empty());
+  CHECK(catalog.find(own).ok());
+}
+
 TEST_CASE("plan validation of cross-Run bindings by handle") {
   Producer producer;
   const auto build = [&](const fe::PhaseBinding& binding) {
