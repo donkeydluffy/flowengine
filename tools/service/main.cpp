@@ -4,7 +4,7 @@
 //   flowengine-service [--data-dir <dir>] [--host <address>] [--port <n>] [--allow-remote]
 //                      [--profile <deployment.json>] [--plugin <library>]...
 //                      [--allow-remote-peer <host>[:<port>]]... [--safe-mode]
-//                      [--no-debug]
+//                      [--no-debug] [--manage <engines.json>]
 //
 // <dir> (default ./flowengine-data) holds the token file (tokens), the audit log
 // (audit.jsonl), the document repository (repository/), recordings (recordings/) and file
@@ -76,6 +76,9 @@ options:
                                 intervention are refused (debug.inspect of a live node
                                 stays allowed)
   --no-debug                    no debug sessions at all
+  --manage <engines.json>       engine manager: also lists, polls and forwards commands to
+                                the peer services of the manifest (http://<host>:<port>,
+                                tokens as SecretRefs; docs/control-api.md, Engine manager)
 
 On the first start an admin token is written to <dir>/tokens. Every request but GET
 /v1/health needs "Authorization: Bearer <token>". Stops on SIGINT or SIGTERM.
@@ -97,6 +100,7 @@ struct Options {
   std::vector<std::string> allowed_remote_peers;
   bool safe_mode = false;
   bool debug = true;
+  std::string manage;
 };
 
 int usage_error(const std::string& message) {
@@ -149,6 +153,8 @@ std::optional<Options> parse(int argc, char** argv, std::string& error) {
       options.port = static_cast<std::uint16_t>(port);
     } else if (word == "--profile") {
       options.profile = value;
+    } else if (word == "--manage") {
+      options.manage = value;
     } else if (word == "--plugin") {
       options.plugins.push_back(value);
     } else if (word == "--allow-remote-peer") {
@@ -188,6 +194,24 @@ fe::Result<std::string> environment_secret(std::string_view name) {
     return fe::not_found_error("secret '" + std::string(name) + "' is not set (" + variable + ")");
   }
   return std::string(value);
+}
+
+// The peers of an engine manifest with their tokens resolved through `secrets`.
+fe::Result<std::vector<fe::service::PeerEngine>> load_engines(
+    const std::string& path,
+    const std::function<fe::Result<std::string>(std::string_view)>& secrets) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    return fe::not_found_error("cannot read '" + path + "'");
+  }
+  std::ostringstream content;
+  content << in.rdbuf();
+  FE_ASSIGN_OR_RETURN(std::vector<fe::service::PeerEngine> peers,
+                      fe::service::parse_engine_manifest(content.str()));
+  for (fe::service::PeerEngine& peer : peers) {
+    FE_ASSIGN_OR_RETURN(peer.token, secrets(peer.token_secret));
+  }
+  return peers;
 }
 
 // Connects the remote peers of a profile (ControlOptions::connect_remote_peers); empty
@@ -232,13 +256,28 @@ int serve(const Options& options, const fe::NodeRegistry& registry, const PeerCo
       control.allowed_remote_peers.push_back(peer.endpoint);
     }
   }
+  fe::service::ServiceOptions service_options;
+  if (!options.manage.empty()) {
+    fe::Result<std::vector<fe::service::PeerEngine>> engines =
+        load_engines(options.manage, environment_secret);
+    if (!engines.ok()) {
+      std::cerr << "flowengine-service: " << options.manage << ": " << engines.status().to_string()
+                << "\n";
+      return kFailed;
+    }
+    // The peer tokens are redacted like the service's own.
+    for (const fe::service::PeerEngine& peer : *engines) {
+      control.known_secrets.push_back(peer.token);
+    }
+    service_options.manage = true;
+    service_options.peers = std::move(engines).value();
+  }
   fe::Result<std::unique_ptr<fe::control::ControlPlane>> plane =
       fe::control::ControlPlane::create(std::move(control));
   if (!plane.ok()) {
     std::cerr << "flowengine-service: " << plane.status().to_string() << "\n";
     return kFailed;
   }
-  fe::service::ServiceOptions service_options;
   service_options.host = options.host;
   service_options.port = options.port;
   service_options.allow_remote = options.allow_remote;

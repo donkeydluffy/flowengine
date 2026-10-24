@@ -261,6 +261,19 @@ if(TARGET fe_service)
                      "-DEXPECT_OUTPUT=--allow-remote-peer '\\[::1'.*<host>\\[:<port>\\]"
                      -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
     set_tests_properties(service_allow_remote_peer_malformed PROPERTIES TIMEOUT 30)
+    # --manage: plain-text tokens and unresolvable SecretRefs fail before anything starts.
+    add_test(NAME service_manage_plaintext_token
+             COMMAND ${fe_service_run}
+                     "-DARGS=--data-dir|service_manage_data|--port|0|--manage|${CMAKE_CURRENT_SOURCE_DIR}/cli/engines_plaintext.json"
+                     -DEXPECT_CODE=1 "-DEXPECT_OUTPUT=never written in plain text"
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
+    add_test(NAME service_manage_missing_secret
+             COMMAND ${fe_service_run}
+                     "-DARGS=--data-dir|service_manage_data|--port|0|--manage|${CMAKE_CURRENT_SOURCE_DIR}/cli/engines_manifest.json"
+                     -DEXPECT_CODE=1 "-DEXPECT_OUTPUT=FLOWENGINE_SECRET_TEST_UNSET_PEER_TOKEN"
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
+    set_tests_properties(service_manage_plaintext_token service_manage_missing_secret
+                         PROPERTIES TIMEOUT 30)
   endif()
   # Web Studio (web/studio): the browser-free logic and the syntax of every script, when
   # Node.js is installed (no packages needed).
