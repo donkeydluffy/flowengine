@@ -1043,6 +1043,27 @@ bool RunCore::bind_input(const PhaseBinding& binding, const PhaseResult& produce
   return false;
 }
 
+Status RunCore::bind_previous_run(const PhaseBinding& binding, Inputs& inputs) {
+  Result<Artifact> found =
+      engine_->catalog()->latest(binding.source, binding.from, binding.artifact_type,
+                                 binding.schema_version, binding.storage, id_);
+  if (!found.ok() || !engine_->catalog()->retain(found->info().id).ok()) {
+    if (!binding.required) {
+      return {};
+    }
+    return failed_precondition_error(
+        "phase " + phase_name(binding.to) + ": required cross-Run binding " +
+        binding_label(binding) + " is unavailable: " +
+        (found.ok() ? "artifact #" + std::to_string(found->info().id) + " was removed meanwhile"
+                    : found.status().message()));
+  }
+  retained_.push_back(found->info().id);
+  inputs.versions.push_back("artifact " + binding.target + "#" + std::to_string(found->info().id) +
+                            " (run " + std::to_string(found->info().run_id) + ")");
+  inputs.setup.input_artifacts.insert_or_assign(binding.target, *std::move(found));
+  return {};
+}
+
 Result<RunCore::Inputs> RunCore::resolve_inputs(
     PhaseKind kind, std::uint32_t attempt, const Overrides* overrides,
     std::shared_ptr<const PreparedRunContext> prepared) {
@@ -1067,6 +1088,10 @@ Result<RunCore::Inputs> RunCore::resolve_inputs(
   }
   for (const PhaseBinding& binding : plan_.bindings()) {
     if (binding.to != kind) {
+      continue;
+    }
+    if (binding.cross_run) {
+      FE_RETURN_IF_ERROR(bind_previous_run(binding, inputs));
       continue;
     }
     const PhaseResult& producer = result_locked(binding.from, overrides);
@@ -1109,12 +1134,13 @@ Status RunCore::commit(PhaseKind kind, PhaseServices& services, GraphRun& graph)
       }
     }
   }
-  if (services.cancel_requested()) {
-    discard_deployed();
-    return {StatusCode::Cancelled, "phase " + phase_name(kind) + " canceled before its commit"};
+  // A cancel, or the catalog failing to register (and index) the artifacts, rolls the phase
+  // back.
+  Status registered = register_artifacts(kind, services, staged);
+  if (!registered.ok()) {
+    return registered;
   }
   // Commit point: from here on the phase succeeds.
-  engine_->catalog()->insert(staged.catalog_entries);
   services.mark_committed();
   {
     const std::scoped_lock lock(mutex_);
@@ -1126,7 +1152,6 @@ Status RunCore::commit(PhaseKind kind, PhaseServices& services, GraphRun& graph)
       prepared_ = prepared;
     }
   }
-  retain_artifacts(kind, staged.artifacts);
   const FreezeRecord freeze = services.freeze_record();
   if (freeze.frozen) {
     {
@@ -1320,19 +1345,35 @@ std::optional<PhaseKind> RunCore::next_phase_after_prepare_locked(
   return std::nullopt;
 }
 
-void RunCore::retain_artifacts(PhaseKind kind,
-                               const std::map<std::string, Artifact, std::less<>>& artifacts) {
-  for (const auto& entry : artifacts) {
-    const bool bound = std::any_of(plan_.bindings().begin(), plan_.bindings().end(),
-                                   [&](const PhaseBinding& binding) {
-                                     return binding.kind == BindingKind::Artifact &&
-                                            binding.from == kind && binding.source == entry.first;
-                                   });
-    if ((bound || kind == PhaseKind::Prepare) &&
-        engine_->catalog()->retain(entry.second.info().id).ok()) {
-      retained_.push_back(entry.second.info().id);
+Status RunCore::register_artifacts(PhaseKind kind, const PhaseServices& services,
+                                   const StagedOutputs& staged) {
+  if (services.cancel_requested()) {
+    discard_deployed();
+    return {StatusCode::Cancelled, "phase " + phase_name(kind) + " canceled before its commit"};
+  }
+  // The Run's references on artifacts that bindings of this plan consume (and on Prepare's)
+  // are taken with the registration, so no sweep sees them unreferenced.
+  std::vector<std::uint64_t> retained;
+  for (const auto& entry : staged.artifacts) {
+    const bool bound = std::any_of(
+        plan_.bindings().begin(), plan_.bindings().end(), [&](const PhaseBinding& binding) {
+          return binding.kind == BindingKind::Artifact && !binding.cross_run &&
+                 binding.from == kind && binding.source == entry.first;
+        });
+    if (bound || kind == PhaseKind::Prepare) {
+      retained.push_back(entry.second.info().id);
     }
   }
+  Status registered = engine_->catalog()->insert(staged.catalog_entries, retained);
+  if (!registered.ok()) {
+    discard_deployed();
+    return registered;
+  }
+  retained_.insert(retained_.end(), retained.begin(), retained.end());
+  if (!staged.catalog_entries.empty()) {
+    (void)engine_->catalog()->sweep();
+  }
+  return registered;
 }
 
 RunOutcome RunCore::compute_outcome_locked() const {
@@ -1363,6 +1404,16 @@ void RunCore::finish() {
     engine_->catalog()->release(id);
   }
   retained_.clear();
+  bool succeeded = false;
+  {
+    const std::scoped_lock lock(mutex_);
+    succeeded = compute_outcome_locked() == RunOutcome::Succeeded;
+  }
+  if (succeeded) {
+    engine_->catalog()->settle_run(id_);
+  } else {
+    engine_->catalog()->remove_for_failed_run(id_);
+  }
   RunEvent event = make_event(RunEventKind::RunFinished, std::nullopt);
   {
     const std::scoped_lock lock(mutex_);

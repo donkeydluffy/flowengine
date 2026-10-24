@@ -36,9 +36,23 @@
 
 namespace fe::detail {
 
-std::uint64_t next_run_id() noexcept {
+namespace {
+std::atomic<std::uint64_t>& run_id_counter() noexcept {
   static std::atomic<std::uint64_t> counter{1};
-  return counter.fetch_add(1, std::memory_order_relaxed);
+  return counter;
+}
+}  // namespace
+
+std::uint64_t next_run_id() noexcept {
+  return run_id_counter().fetch_add(1, std::memory_order_relaxed);
+}
+
+void advance_run_ids(std::uint64_t next) noexcept {
+  std::atomic<std::uint64_t>& counter = run_id_counter();
+  std::uint64_t current = counter.load(std::memory_order_relaxed);
+  while (current < next &&
+         !counter.compare_exchange_weak(current, next, std::memory_order_relaxed)) {
+  }
 }
 
 namespace {

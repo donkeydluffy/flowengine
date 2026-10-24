@@ -85,10 +85,20 @@ bool remote_nodes_supported() noexcept {
   return remote_nodes().load();
 }
 
-EngineCore::EngineCore(EngineEnvironment environment, std::string artifact_directory)
+EngineCore::EngineCore(EngineEnvironment environment, std::string artifact_directory,
+                       bool persist_artifact_catalog)
     : environment_(std::move(environment)),
       artifact_directory_(std::move(artifact_directory)),
-      catalog_(std::make_shared<CatalogCore>()) {}
+      catalog_(std::make_shared<CatalogCore>(
+          artifact_directory_, persist_artifact_catalog,
+          [hooks = environment_.hooks, events = environment_.events](LogLevel level,
+                                                                     const std::string& message) {
+            LogRecord record;
+            record.level = level;
+            record.component = "artifacts";
+            record.message = message;
+            report(hooks.log_sink_or_default(), events.get(), record, {});
+          })) {}
 
 EngineCore::~EngineCore() {
   shutdown();
@@ -411,8 +421,12 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
   std::string artifact_directory = options.artifact_directory.empty()
                                        ? detail::engine_path({}, "fe-artifacts", environment)
                                        : std::move(options.artifact_directory);
-  auto core =
-      std::make_shared<detail::EngineCore>(std::move(environment), std::move(artifact_directory));
+  auto core = std::make_shared<detail::EngineCore>(
+      std::move(environment), std::move(artifact_directory), options.persist_artifact_catalog);
+  // The persistent catalog: verified, orphans removed, expired artifacts swept; new Runs get
+  // ids above those its files use.
+  FE_RETURN_IF_ERROR(core->catalog()->open());
+  detail::advance_run_ids(core->catalog()->highest_run_id() + 1);
   // On failure the core's destruction stops the workers already started.
   FE_RETURN_IF_ERROR(core->start());
   return std::unique_ptr<Engine>(new Engine(std::move(core)));

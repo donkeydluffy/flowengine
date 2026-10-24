@@ -110,8 +110,10 @@ dims non-matching nodes and Enter centers the first match.
 - The engine's execution domains are created when the service starts (`--profile`) and
   changed one at a time with 在线调整 Domain; profile documents' `executionDomains` are
   edited, validated and published for the next start.
-- The Control API has no manual phase retry (phases retry per `maxRetries`), no Artifact or
-  plugin management and no per-node log stream; the Studio shows what the API offers.
+- The Control API has no manual phase retry (phases retry per `maxRetries`), no plugin
+  management and no per-node log stream; the Studio shows what the API offers. The
+  `artifacts.*` commands have no Studio view yet, and the Run Plan editor's binding check
+  does not know cross-Run bindings (`crossRun`) and flags them.
 
 ## Boundaries in the graph editor (FR-PLUGIN-003)
 

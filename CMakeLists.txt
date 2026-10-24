@@ -140,6 +140,19 @@ else()
   target_sources(fe_core PRIVATE src/platform/numa_generic.cpp)
 endif()
 
+# SHA-256 (src/platform/sha256.h): file artifact checksums (fe_core) and the plugin
+# allowlist (fe_plugins).
+if(WIN32)
+  target_sources(fe_core PRIVATE src/platform/sha256_windows.cpp)
+  target_link_libraries(fe_core PRIVATE bcrypt)
+elseif(APPLE)
+  target_sources(fe_core PRIVATE src/platform/sha256_darwin.cpp)
+elseif(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android)$")
+  target_sources(fe_core PRIVATE src/platform/sha256_linux.cpp)
+else()
+  target_sources(fe_core PRIVATE src/platform/sha256_generic.cpp)
+endif()
+
 target_include_directories(fe_core
   PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
@@ -204,7 +217,8 @@ if(FE_WITH_TEXT)
 endif()
 
 # fe_plugins: loader and host side of the dynamic plugin C ABI (PRD §15.2,
-# include/flowengine/plugin/abi.h). Platform loader and SHA-256 code lives in src/platform/.
+# include/flowengine/plugin/abi.h). Platform loader code lives in src/platform/ (SHA-256 is
+# in fe_core).
 if(FE_WITH_PLUGINS)
   add_library(fe_plugins
     src/plugin/descriptor.cpp
@@ -214,18 +228,9 @@ if(FE_WITH_PLUGINS)
   )
   add_library(flowengine::plugins ALIAS fe_plugins)
   if(WIN32)
-    target_sources(fe_plugins PRIVATE src/platform/dynamic_library_windows.cpp
-                                      src/platform/sha256_windows.cpp)
-    target_link_libraries(fe_plugins PRIVATE bcrypt)
+    target_sources(fe_plugins PRIVATE src/platform/dynamic_library_windows.cpp)
   else()
     target_sources(fe_plugins PRIVATE src/platform/dynamic_library_posix.cpp)
-    if(APPLE)
-      target_sources(fe_plugins PRIVATE src/platform/sha256_darwin.cpp)
-    elseif(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android)$")
-      target_sources(fe_plugins PRIVATE src/platform/sha256_linux.cpp)
-    else()
-      target_sources(fe_plugins PRIVATE src/platform/sha256_generic.cpp)
-    endif()
     target_link_libraries(fe_plugins PRIVATE ${CMAKE_DL_LIBS})
   endif()
   target_link_libraries(fe_plugins PUBLIC fe_core)
@@ -359,6 +364,7 @@ endif()
 if(FE_WITH_TEXT AND (FE_BUILD_CLI OR FE_WITH_SERVICE))
   add_library(fe_control
     src/control/access.cpp
+    src/control/artifact_control.cpp
     src/control/commands.cpp
     src/control/control.cpp
     src/control/cutover_control.cpp

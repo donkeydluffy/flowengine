@@ -1,4 +1,4 @@
-// Monotonic clock used for scheduling and queue metrics.
+// Monotonic clock used for scheduling and queue metrics, and the wall clock.
 #pragma once
 
 #include <chrono>
@@ -10,6 +10,13 @@ namespace fe::detail {
 inline std::int64_t monotonic_ns() noexcept {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// Wall clock (system_clock since the epoch), nanoseconds.
+inline std::int64_t wall_clock_ns() noexcept {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
       .count();
 }
 

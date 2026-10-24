@@ -261,9 +261,9 @@ JsonValue encode_values(const std::vector<ValueDecl>& values, bool all) {
   return array;
 }
 
-JsonValue encode_artifacts(const std::vector<ArtifactDecl>& artifacts, bool all) {
+JsonValue encode_artifacts(const PhaseOptions& o, bool all) {
   JsonValue array = JsonValue::array();
-  for (const ArtifactDecl& decl : artifacts) {
+  for (const ArtifactDecl& decl : o.artifacts) {
     ObjectWriter out(all);
     out.put("name", JsonValue::string(decl.name));
     out.put("type", JsonValue::string(decl.type));
@@ -272,6 +272,24 @@ JsonValue encode_artifacts(const std::vector<ArtifactDecl>& artifacts, bool all)
     out.put_if("storage", name_of(kStorageDomains, decl.storage),
                decl.storage != StorageDomain::Memory);
     out.put_if("required", JsonValue::boolean(decl.required), !decl.required);
+    const ArtifactPolicy base;
+    const auto found = o.artifact_policies.find(decl.name);
+    const ArtifactPolicy& p = found != o.artifact_policies.end() ? found->second : base;
+    ObjectWriter policy(all);
+    policy.put_if("keepForNs", JsonValue::integer(p.keep_for_ns),
+                  p.keep_for_ns != base.keep_for_ns);
+    policy.put_if("keepLast", JsonValue::unsigned_integer(p.keep_last),
+                  p.keep_last != base.keep_last);
+    policy.put_if("shareableAcrossRuns", JsonValue::boolean(p.shareable_across_runs),
+                  p.shareable_across_runs != base.shareable_across_runs);
+    policy.put_if("remoteReadable", JsonValue::boolean(p.remote_readable),
+                  p.remote_readable != base.remote_readable);
+    policy.put_if("failureCleanup", name_of(kFailureCleanups, p.failure_cleanup),
+                  p.failure_cleanup != base.failure_cleanup);
+    policy.put_if("encryption", JsonValue::string(p.encryption), p.encryption != base.encryption);
+    JsonValue encoded = policy.take();
+    const bool custom = !encoded.members().empty();
+    out.put_if("policy", std::move(encoded), custom);
     array.push_back(out.take());
   }
   return array;
@@ -307,7 +325,7 @@ JsonValue encode_phase_options(const PhaseOptions& o, bool all) {
              o.retry_delay_ns != base.retry_delay_ns);
   out.put_if("repeatable", JsonValue::boolean(o.repeatable), o.repeatable != base.repeatable);
   out.put_if("values", encode_values(o.values, all), !o.values.empty());
-  out.put_if("artifacts", encode_artifacts(o.artifacts, all), !o.artifacts.empty());
+  out.put_if("artifacts", encode_artifacts(o, all), !o.artifacts.empty());
   out.put_if("skipIf", encode_conditions(o.skip_if, all), !o.skip_if.empty());
   out.put_if("cleanupTrigger", name_of(kCleanupTriggers, o.cleanup_trigger),
              o.cleanup_trigger != base.cleanup_trigger);
@@ -335,7 +353,20 @@ void decode_declarations(ObjectReader& in, PhaseOptions& o) {
     decl.schema_version = a.unsigned_value<std::uint32_t>("schemaVersion", 1);
     decl.storage = a.enumeration("storage", StorageDomain::Memory, kStorageDomains);
     decl.required = a.boolean("required", true);
+    ObjectReader p(decoder, a.get("policy"), a.path_of("policy"));
+    ArtifactPolicy policy;
+    policy.keep_for_ns = p.int64("keepForNs", policy.keep_for_ns);
+    policy.keep_last = p.unsigned_value<std::uint32_t>("keepLast", policy.keep_last);
+    policy.shareable_across_runs = p.boolean("shareableAcrossRuns", policy.shareable_across_runs);
+    policy.remote_readable = p.boolean("remoteReadable", policy.remote_readable);
+    policy.failure_cleanup =
+        p.enumeration("failureCleanup", policy.failure_cleanup, kFailureCleanups);
+    policy.encryption = p.string("encryption", policy.encryption);
+    p.finish();
     a.finish();
+    if (p.present()) {
+      o.artifact_policies.insert_or_assign(decl.name, std::move(policy));
+    }
     o.artifacts.push_back(std::move(decl));
   });
   for_each_item(in, "skipIf", [&](const JsonValue& item, const std::string& path) {
@@ -387,6 +418,8 @@ JsonValue encode_binding(const PhaseBinding& b, bool all) {
   out.put_if("schemaVersion", JsonValue::unsigned_integer(b.schema_version), artifact);
   out.put_if("storage", name_of(kStorageDomains, b.storage), artifact);
   out.put_if("required", JsonValue::boolean(b.required), !b.required);
+  out.put_if("crossRun", JsonValue::boolean(b.cross_run), b.cross_run);
+  out.put_if("selector", name_of(kArtifactSelectors, b.selector), b.cross_run);
   return out.take();
 }
 
@@ -403,6 +436,8 @@ PhaseBinding decode_binding(Decoder& decoder, const JsonValue& value, const std:
   b.schema_version = in.unsigned_value<std::uint32_t>("schemaVersion", b.schema_version);
   b.storage = in.enumeration("storage", b.storage, kStorageDomains);
   b.required = in.boolean("required", b.required);
+  b.cross_run = in.boolean("crossRun", b.cross_run);
+  b.selector = in.enumeration("selector", b.selector, kArtifactSelectors);
   in.finish();
   return b;
 }

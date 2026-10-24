@@ -80,6 +80,8 @@ struct GraphData;
 
 // Process-unique id shared by graph runs and Run Plan Runs.
 std::uint64_t next_run_id() noexcept;
+// Makes next_run_id() return at least `next` from now on (ids never go back).
+void advance_run_ids(std::uint64_t next) noexcept;
 
 // Snapshot: Node::snapshot() for a checkpoint barrier (no inputs, emits nothing).
 enum class ActivationKind : std::uint8_t { Process = 0, Flush = 1, Snapshot = 2 };

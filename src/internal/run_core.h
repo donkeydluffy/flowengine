@@ -164,6 +164,9 @@ class RunCore {
                                   std::map<std::string, std::vector<Packet>> inputs);
   // Binds `binding` from `producer` into `inputs`; false when the source is unavailable.
   static bool bind_input(const PhaseBinding& binding, const PhaseResult& producer, Inputs& inputs);
+  // Binds a cross-Run artifact binding from the catalog and holds a reference on it until
+  // the Run ends; FailedPrecondition when a required one finds none.
+  Status bind_previous_run(const PhaseBinding& binding, Inputs& inputs);
   bool stop_requested() const;
   // Validates, stages and commits the attempt's outputs (Prepare: also deploys the next
   // phase). `graph` holds the collected outputs.
@@ -178,9 +181,12 @@ class RunCore {
   bool skip_condition_locked(PhaseKind kind, const Overrides* overrides, std::string& why) const;
   const PhaseResult& result_locked(PhaseKind kind, const Overrides* overrides) const;
   std::optional<PhaseKind> next_phase_after_prepare_locked(const PhaseResult& candidate) const;
-  // Retains the committed artifacts consumed by bindings (and Prepare's) until the Run ends.
-  void retain_artifacts(PhaseKind kind,
-                        const std::map<std::string, Artifact, std::less<>>& artifacts);
+  // Registers a phase's staged artifacts in the catalog unless the phase was canceled,
+  // holding the Run's references on those that bindings consume (and on Prepare's) until the
+  // Run ends, then runs a retention sweep. On failure (Cancelled, or the catalog's error)
+  // the deployed next phase is discarded and the error returned (the phase rolls back).
+  Status register_artifacts(PhaseKind kind, const PhaseServices& services,
+                            const StagedOutputs& staged);
   void finish();
   RunOutcome compute_outcome_locked() const;
 

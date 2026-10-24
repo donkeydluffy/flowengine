@@ -36,8 +36,8 @@ constexpr std::array<std::string_view, kRoleCount> kRoleNames = {
 constexpr std::array<std::string_view, kPermissionCount> kPermissionNames = {
     "read", "operate", "configure", "publish", "debug", "admin"};
 constexpr std::array<std::string_view, kAuditClassCount> kAuditClassNames = {
-    "Publish",   "Rollback", "RunStart", "RunStop",    "Config",
-    "Operation", "Debug",    "Export",   "Permission", "Access"};
+    "Publish", "Rollback", "RunStart",   "RunStop", "Config",  "Operation",
+    "Debug",   "Export",   "Permission", "Access",  "Artifact"};
 
 constexpr unsigned bit(Permission permission) noexcept {
   return 1U << static_cast<unsigned>(permission);

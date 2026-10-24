@@ -167,7 +167,7 @@ Result<std::string> PhaseServices::create_file_artifact(std::string_view node,
                   "file artifact '" + std::string(name) + "' was already created");
   }
   const std::filesystem::path staging =
-      std::filesystem::path(setup_.artifact_directory) / ".staging";
+      std::filesystem::path(setup_.artifact_directory) / std::string(kStagingDirectory);
   std::error_code error;
   std::filesystem::create_directories(staging, error);
   if (error) {
@@ -201,7 +201,8 @@ Status PhaseServices::publish_file_artifact(std::string_view name) {
     }
     path = it->second.temp_path;
   }
-  FE_ASSIGN_OR_RETURN(const FileDigest digest, digest_file(path));
+  // Size and FNV-1a only: stage() digests the committed content again, SHA-256 included.
+  FE_ASSIGN_OR_RETURN(const FileDigest digest, digest_file(path, false));
   const std::scoped_lock lock(mutex_);
   FE_RETURN_IF_ERROR(writable_locked());
   FileCandidate& candidate = files_.find(name)->second;
@@ -334,6 +335,10 @@ ArtifactInfo PhaseServices::base_info(const ArtifactDecl& decl, const std::strin
   info.producer_node = node;
   info.storage = decl.storage;
   info.config_epoch = config_epoch;
+  const auto policy = setup_.options->artifact_policies.find(decl.name);
+  if (policy != setup_.options->artifact_policies.end()) {
+    info.policy = policy->second;
+  }
   if (exported && freeze_.frozen) {
     info.freeze = freeze_.point;
   }
@@ -342,6 +347,7 @@ ArtifactInfo PhaseServices::base_info(const ArtifactDecl& decl, const std::strin
 
 Result<StagedOutputs> PhaseServices::stage(CatalogCore& catalog) {
   const std::scoped_lock lock(mutex_);
+  const std::int64_t committed_ns = wall_clock_ns();
   StagedOutputs staged;
   staged.values = values_;
   for (const auto& entry : memory_) {
@@ -353,6 +359,7 @@ Result<StagedOutputs> PhaseServices::stage(CatalogCore& catalog) {
                      phase_dir_name(setup_.phase) + "/" + entry.first;
     data->info.size = entry.second.data.length();
     data->info.checksum = entry.second.checksum;
+    data->info.committed_wall_ns = committed_ns;
     data->data = entry.second.data;
     staged.artifacts.emplace(entry.first, ArtifactAccess::make(data));
     staged.catalog_entries.push_back(std::move(data));
@@ -389,6 +396,8 @@ Result<StagedOutputs> PhaseServices::stage(CatalogCore& catalog) {
       data->info.uri = final_path;
       data->info.size = digest.size;
       data->info.checksum = digest.checksum;
+      data->info.sha256 = digest.sha256;
+      data->info.committed_wall_ns = committed_ns;
       staged.artifacts.emplace(entry.first, ArtifactAccess::make(data));
       staged.catalog_entries.push_back(std::move(data));
     }

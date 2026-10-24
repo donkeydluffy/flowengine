@@ -19,7 +19,8 @@ class RunCore;
 
 class EngineCore {
  public:
-  EngineCore(EngineEnvironment environment, std::string artifact_directory);
+  EngineCore(EngineEnvironment environment, std::string artifact_directory,
+             bool persist_artifact_catalog);
   EngineCore(const EngineCore&) = delete;
   EngineCore& operator=(const EngineCore&) = delete;
   EngineCore(EngineCore&&) = delete;

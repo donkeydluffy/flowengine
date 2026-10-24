@@ -153,6 +153,15 @@ inline constexpr EnumTable<CleanupTrigger, 2> kCleanupTriggers{{
     {CleanupTrigger::Always, "Always"},
 }};
 
+inline constexpr EnumTable<FailureCleanup, 2> kFailureCleanups{{
+    {FailureCleanup::Keep, "Keep"},
+    {FailureCleanup::Delete, "Delete"},
+}};
+
+inline constexpr EnumTable<ArtifactSelector, 1> kArtifactSelectors{{
+    {ArtifactSelector::Latest, "Latest"},
+}};
+
 inline constexpr EnumTable<BindingKind, 3> kBindingKinds{{
     {BindingKind::Value, "Value"},
     {BindingKind::Artifact, "Artifact"},

@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -183,6 +184,11 @@ TEST_CASE("Every command is allowed or denied per role, and denials are audited"
       {"runs.list", Permission::Read},
       {"runs.get", Permission::Read},
       {"runs.wait", Permission::Read},
+      {"artifacts.list", Permission::Read},
+      {"artifacts.get", Permission::Read},
+      {"artifacts.pin", Permission::Operate},
+      {"artifacts.unpin", Permission::Operate},
+      {"artifacts.delete", Permission::Operate},
       {"recording.start", Permission::Debug},
       {"recording.stop", Permission::Debug},
       {"recording.status", Permission::Read},
@@ -314,6 +320,11 @@ TEST_CASE("Every audit event class lands in the audit log") {
     CHECK(recording.status().code() == fe::StatusCode::Unimplemented);
   }
   call(p, fe_test::as(Role::Debug), "diagnostics.export");
+  // Artifact (audited when refused too).
+  CHECK(
+      fe::control::dispatch(p, fe_test::as(Role::Operate), "artifacts.pin", parse(R"({"id": 999})"))
+          .status()
+          .code() == fe::StatusCode::NotFound);
   call(p, kAdmin, "tokens.create", R"({"name": "alice", "role": "operate"})");
   call(p, kAdmin, "tokens.revoke", R"({"name": "alice"})");
   // Access.
@@ -901,6 +912,115 @@ TEST_CASE("The CLI control script calls every command") {
 }
 #endif
 
+// 64-bit FNV-1a, the catalog's checksum of file artifacts.
+std::uint64_t fnv1a(const std::string& text) {
+  std::uint64_t hash = 14695981039346656037ULL;
+  for (const char c : text) {
+    hash ^= static_cast<unsigned char>(c);
+    hash *= 1099511628211ULL;
+  }
+  return hash;
+}
+
+std::string hex(std::uint64_t value) {
+  std::ostringstream out;
+  out << std::hex << value;
+  return out.str();
+}
+
+TEST_CASE("Artifacts through the Control API carry no absolute paths") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  TempDir dir("fe-control-artifacts");
+  const fs::path root = dir.file("artifacts");
+  fs::create_directories(root / "run-7" / "main" / "broken");
+  {
+    std::ofstream model(root / "run-7" / "main" / "model", std::ios::binary);
+    model << "weights";
+    std::ofstream inside(root / "run-7" / "main" / "broken" / "inside", std::ios::binary);
+    inside << "x";
+  }
+  // An index as a persistent engine writes it: "model" intact, "broken" now a directory.
+  {
+    std::ofstream index(root / ".catalog", std::ios::binary);
+    index << "flowengine-artifact-catalog 1 next_id=5\n"
+          << "id=3 name=model type=acme.model schema=1 run=7 phase=Main storage=File "
+             "path=run-7/main/model size=7 fnv="
+          << hex(fnv1a("weights")) << "\n"
+          << "id=4 name=broken type=acme.model schema=1 run=7 phase=Main storage=File "
+             "path=run-7/main/broken size=1 fnv=0\n";
+  }
+  fe::control::ControlOptions options = fe_test::control_options(registry);
+  options.engine.artifact_directory = root.string();
+  options.engine.persist_artifact_catalog = true;
+  options.audit_log = dir.file("audit.jsonl");
+  auto plane = fe_test::make_control(std::move(options));
+  fe::control::ControlPlane& p = *plane;
+  const auto no_root = [&root](const std::string& text) {
+    INFO(text);
+    CHECK(text.find(root.string()) == std::string::npos);
+    CHECK(text.find(root.generic_string()) == std::string::npos);
+  };
+
+  const JsonValue list = call(p, fe_test::as(Role::ReadOnly), "artifacts.list");
+  no_root(fe::text::write_json(list));
+  REQUIRE(list.find("artifacts")->items().size() == 2);
+  const JsonValue& model = list.find("artifacts")->items()[0];
+  CHECK(model.find("location")->as_string() == "run-7/main/model");
+  CHECK(model.find("state")->as_string() == "Ok");
+  CHECK(model.find("checksum")->as_uint() == fnv1a("weights"));
+  CHECK(list.find("artifacts")->items()[1].find("state")->as_string() == "Damaged");
+  // Filters and paging.
+  const JsonValue damaged = call(p, kAdmin, "artifacts.list", R"({"state": "Damaged"})");
+  REQUIRE(damaged.find("artifacts")->items().size() == 1);
+  CHECK(damaged.find("artifacts")->items()[0].find("id")->as_uint() == 4);
+  const JsonValue page = call(p, kAdmin, "artifacts.list", R"({"limit": 1})");
+  CHECK(page.find("artifacts")->items().size() == 1);
+  CHECK(page.find("next")->as_uint() == 3);
+  CHECK(call(p, kAdmin, "artifacts.list", R"({"after": 3})").find("next")->as_uint() == 0);
+  CHECK(fe::control::dispatch(p, kAdmin, "artifacts.list", parse(R"({"limit": 0})"))
+            .status()
+            .code() == fe::StatusCode::InvalidArgument);
+  no_root(fe::text::write_json(call(p, kAdmin, "artifacts.get", R"({"id": 4})")));
+
+  // Pins are managed with operate; read-only callers are refused (and audited).
+  CHECK(
+      fe::control::dispatch(p, fe_test::as(Role::ReadOnly), "artifacts.pin", parse(R"({"id": 3})"))
+          .status()
+          .code() == fe::StatusCode::PermissionDenied);
+  call(p, fe_test::as(Role::Operate), "artifacts.pin", R"({"id": 3})");
+  CHECK(
+      call(p, kAdmin, "artifacts.list", R"({"pinned": true})").find("artifacts")->items().size() ==
+      1);
+  const fe::Result<JsonValue> referenced = fe::control::dispatch(
+      p, fe_test::as(Role::Operate), "artifacts.delete", parse(R"({"id": 3})"));
+  CHECK(referenced.status().code() == fe::StatusCode::FailedPrecondition);
+  call(p, fe_test::as(Role::Operate), "artifacts.unpin", R"({"id": 3})");
+  // A deletion error names the file relative to the directory.
+  const fe::Result<JsonValue> stuck = fe::control::dispatch(
+      p, fe_test::as(Role::Operate), "artifacts.delete", parse(R"({"id": 4})"));
+  REQUIRE_FALSE(stuck.ok());
+  no_root(stuck.status().message());
+  CHECK(stuck.status().message().find("run-7/main/broken") != std::string::npos);
+  call(p, fe_test::as(Role::Operate), "artifacts.delete", R"({"id": 3})");
+  CHECK_FALSE(fs::exists(root / "run-7" / "main" / "model"));
+  CHECK(fe::control::dispatch(p, kAdmin, "artifacts.get", parse(R"({"id": 3})")).status().code() ==
+        fe::StatusCode::NotFound);
+
+  // Audited as Artifact, failures included, without absolute paths.
+  std::multiset<std::string> actions;
+  const std::vector<fe::control::AuditRecord> records = p.audit(kAdmin, 0, 100).value();
+  for (const fe::control::AuditRecord& record : records) {
+    no_root(record.detail);
+    if (record.audit_class == fe::control::AuditClass::Artifact) {
+      actions.insert(record.action + " " + std::string(fe::status_code_name(record.outcome)));
+    }
+  }
+  CHECK(actions == std::multiset<std::string>{
+                       "artifacts.pin Ok", "artifacts.delete FailedPrecondition",
+                       "artifacts.unpin Ok", "artifacts.delete Internal", "artifacts.delete Ok"});
+}
+
 TEST_CASE("Recordings stay under the recording root") {
   fe::NodeRegistry registry;
   fe_test::register_control_types(registry);
@@ -1312,8 +1432,14 @@ TEST_CASE("replay.compare replays a recording into published revisions; debug on
   fe::control::ControlOptions options = fe_test::control_options(registry);
   options.recording_root = dir.file("recordings");
   options.audit_log = dir.file("audit.jsonl");
+  // The live engine owns a persistent artifact directory; replays must not touch it.
+  options.engine.artifact_directory = dir.file("artifacts");
+  options.engine.persist_artifact_catalog = true;
   auto plane = fe_test::make_control(std::move(options));
   fe_test::publish_control_documents(*plane);
+  const fs::path in_flight = fs::path(dir.file("artifacts")) / ".staging" / "run-1-1-main-a1-x.tmp";
+  fs::create_directories(in_flight.parent_path());
+  std::ofstream(in_flight) << "the live engine's";
   // Revision 2 of "scan" adds a graph output on the source's port.
   REQUIRE(plane
               ->put_draft(kAdmin, DocumentKind::Graph, "scan", R"({
@@ -1348,6 +1474,8 @@ TEST_CASE("replay.compare replays a recording into published revisions; debug on
 
   // Revision 2 against itself passes; revision 1 has no output "frames".
   const JsonValue result = call(*plane, fe_test::as(Role::Debug), "replay.compare", request);
+  CHECK(fs::exists(in_flight));
+  CHECK_FALSE(fs::exists(fs::path(dir.file("artifacts")) / ".catalog"));
   CHECK(result.find("recording")->as_string() == "cmp");
   CHECK(result.find("timeMode")->as_string() == "DeterministicStep");
   CHECK(result.find("pairing")->as_string() == "Order");
