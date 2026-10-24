@@ -240,6 +240,13 @@ Notes:
   with `403 PermissionDenied` before anything is connected, and an `Access` audit record
   names it ([remote-nodes.md](remote-nodes.md#remote-peer-allow-list)). The `flowengine` CLI
   applies no allow-list: its caller is the operator.
+- A profile's `resourceBudget` (D12, [plugin-sdk.md](plugin-sdk.md#process-plugins)) is
+  checked against the engine's plugin hosts and the profile's remote peers before anything is
+  connected: `deployments.create` and `runs.start` with a profile that exceeds it, or that
+  leaves a budgeted request unbounded, fail with `409 FailedPrecondition` listing every
+  contributor. `documents.validate` and `documents.report` with that profile show the same
+  problems as `budget.resource-exceeded` / `budget.resource-unbounded` diagnostics. Without a
+  budget nothing changes.
 - A build without `fe_recording` (`FE_WITH_RECORDING=OFF`) answers `recording.start`,
   `recording.validate` and `recording.timeline` with `501 Unimplemented`, before it reads
   their arguments; `recording.stop` is `409 FailedPrecondition` (no recording is active),
