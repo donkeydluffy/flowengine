@@ -258,6 +258,15 @@ struct PhaseBinding {
   // with FailedPrecondition. The plan need not have phase `from`.
   bool cross_run = false;
   ArtifactSelector selector = ArtifactSelector::Latest;
+  // Cross-Run artifact bindings only: bind the artifact this handle names
+  // ("artifact://<engine>/<id>", flowengine/artifact.h "Handles") instead of the selector's
+  // pick. It must be named `source`, come from phase `from` and have the expected contract,
+  // ArtifactState::Ok and ArtifactPolicy::shareable_across_runs; `storage` must be File. A
+  // handle of another engine is fetched and cached through the catalog's fetcher
+  // (flowengine/artifact.h "Artifacts of other engines"; the artifact must also be
+  // remote_readable there), before the consumer phase is entered. Unavailable: a required
+  // binding fails the consumer phase with FailedPrecondition naming the reason.
+  std::string handle;
 
   // NOLINTBEGIN(bugprone-easily-swappable-parameters): producer pair, then consumer pair.
   static PhaseBinding value(PhaseKind from, std::string key, PhaseKind to, std::string name,
@@ -318,7 +327,9 @@ class RunPlan {
 //   InvalidArgument  empty name, no phase other than Cleanup, bad options or declarations
 //                    (e.g. freeze or device_template on a phase other than Main, an
 //                    artifact policy with a negative keep_for_ns or an encryption other
-//                    than "none", cross_run on a binding that is not an artifact one),
+//                    than "none", cross_run on a binding that is not an artifact one, a
+//                    handle without cross_run, that does not parse or with a storage other
+//                    than File),
 //                    a device_template without an expander,
 //                    a condition or binding whose producer does not run before the
 //                    consumer, a contract that differs from the producer's declaration, a

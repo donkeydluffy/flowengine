@@ -106,7 +106,9 @@ artifact of the engine by its handle, `artifact://<engine>/<id>`, through the ar
 extension ([plugin-sdk.md](plugin-sdk.md#artifacts)). The reads travel on the data connection
 under the activation's call. The engine serves them only from the catalog of the engine given
 to `RemoteNodeLoader`, and only when both sides set the artifact capability bit in their
-handshake (below). The artifact's policy must say `remote_readable`, and the artifact must
+handshake (below). `flowengine-service` creates its loader with its engine
+(`ControlOptions::engine_ready`), so the peers of its profiles read the service's artifacts.
+The artifact's policy must say `remote_readable`, and the artifact must
 belong to the activation's Run or be shareable across Runs. No message carries a path. The
 host verifies the content against the artifact's checksums. When the session is lost in the
 middle of a read, the read fails with `UNAVAILABLE` and the run fails like any activation of a
@@ -290,6 +292,6 @@ the traffic:
 - Disk limits per session (a remote host has no per-session disk; its plugins' files are the
   operator's).
 - Zero-copy transfer (`ExternalAsync` node types are not available, as for plugins).
-- Artifact reads for the remote peers of `flowengine-service`: the service creates its
-  `RemoteNodeLoader` before its engine, so it offers no artifact reads to them yet.
-- Artifacts of another engine (`artifact://<other engine>/…` is `NOT_FOUND`).
+- Artifacts of another engine for plugins (`artifact://<other engine>/…` is `NOT_FOUND`);
+  a Run Plan of an engine manager binds them by handle instead
+  ([control-api.md](control-api.md#cross-engine-artifacts)).

@@ -721,6 +721,38 @@ TEST_CASE("artifact policies and cross-Run bindings round-trip") {
         fe::StatusCode::InvalidArgument);
 }
 
+TEST_CASE("a cross-Run binding by handle round-trips") {
+  fe::NodeRegistry registry;
+  populate(registry);
+  fe::GraphBuilder main("main", registry);
+  main.add_node("sink", "t.sink").add_input("calib", {"sink", "in"});
+  fe::ArtifactDecl model;
+  model.name = "model";
+  model.type = "acme.model";
+  model.storage = fe::StorageDomain::File;
+  fe::PhaseBinding binding = fe::PhaseBinding::previous_run_artifact(
+      fe::PhaseKind::Main, "model", fe::PhaseKind::Main, "pinned", model);
+  binding.handle = "artifact://site-b/12";
+  fe::RunPlanBuilder builder("plan");
+  builder.set_phase(fe::PhaseKind::Main, *main.build()).add_binding(binding);
+  fe::Result<fe::RunPlan> plan = builder.build();
+  INFO(plan.status().to_string());
+  REQUIRE(plan.ok());
+  const std::string text = *fe::text::save_run_plan(*plan);
+  CHECK(text.find("\"handle\": \"artifact://site-b/12\"") != std::string::npos);
+  fe::Result<fe::RunPlan> loaded = fe::text::load_run_plan(text, with(registry));
+  INFO(loaded.status().to_string());
+  REQUIRE(loaded.ok());
+  REQUIRE(loaded->bindings().size() == 1);
+  CHECK(loaded->bindings()[0].handle == "artifact://site-b/12");
+  CHECK(*fe::text::save_run_plan(*loaded) == text);
+  // A handle that does not parse is refused when the plan is built.
+  std::string bad = text;
+  bad.replace(bad.find("artifact://site-b/12"), 20, "artifact://site-b/00");
+  CHECK(fe::text::load_run_plan(bad, with(registry)).status().code() ==
+        fe::StatusCode::InvalidArgument);
+}
+
 TEST_CASE("Run Plans reference graph files and report plan errors with paths") {
   fe::NodeRegistry registry;
   populate(registry);

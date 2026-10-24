@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -60,8 +61,9 @@ constexpr std::string_view kEnginesHealth = "engines.health";
 // Commands never forwarded to a peer: the peer's tokens, audit log and the session of the
 // manager's own token there stay with the peer's operator; a download token the peer issues
 // is bound to the manager's principal, so the caller could not redeem it.
-constexpr std::array<std::string_view, 6> kNotForwarded = {
-    "session", "tokens.list", "tokens.create", "tokens.revoke", "audit.list", "artifacts.download"};
+constexpr std::array<std::string_view, 7> kNotForwarded = {
+    "session",    "tokens.list",        "tokens.create",   "tokens.revoke",
+    "audit.list", "artifacts.download", "artifacts.export"};
 // A forwarded response may carry a diagnostic bundle: larger than a request.
 constexpr std::size_t kMaxPeerResponse = std::size_t{64} * 1024 * 1024;
 
@@ -232,26 +234,6 @@ JsonValue engines_health_json(const EngineManager& engines) {
   return out;
 }
 
-// The outcome a peer's response reports: its body's error code and message.
-Status peer_status(const HttpResponse& response) {
-  if (response.status == 200) {
-    return {};
-  }
-  const Result<JsonValue> body = text::parse_json(response.body);
-  const JsonValue* error = body.ok() ? body->find("error") : nullptr;
-  const JsonValue* code = error != nullptr ? error->find("code") : nullptr;
-  const JsonValue* message = error != nullptr ? error->find("message") : nullptr;
-  StatusCode status = StatusCode::Unknown;
-  constexpr auto kLastCode = static_cast<std::uint32_t>(StatusCode::RequiresNewGraphRevision);
-  for (std::uint32_t c = 1; c <= kLastCode && code != nullptr; ++c) {
-    if (status_code_name(static_cast<StatusCode>(c)) == code->as_string()) {
-      status = static_cast<StatusCode>(c);
-    }
-  }
-  return {status, message != nullptr ? message->as_string()
-                                     : "HTTP status " + std::to_string(response.status)};
-}
-
 }  // namespace
 
 class ServiceCore {
@@ -263,7 +245,8 @@ class ServiceCore {
       limits.poll_interval_ns = options_.peer_poll_interval_ns;
       limits.poll_timeout_ns = options_.peer_poll_timeout_ns;
       limits.max_response_bytes = kMaxPeerResponse;
-      engines_ = std::make_unique<EngineManager>(options_.peers, limits);
+      limits.request_timeout_ns = options_.peer_request_timeout_ns;
+      engines_ = std::make_shared<EngineManager>(options_.peers, limits);
     }
   }
   ServiceCore(const ServiceCore&) = delete;
@@ -275,6 +258,14 @@ class ServiceCore {
   void start() {
     if (engines_ != nullptr) {
       engines_->start();
+      // The engine resolves handles of the peers' engines through the manager (D11); a fetch
+      // in progress keeps it alive and ends once it is stopped.
+      plane_.set_artifact_fetcher(
+          [engines = engines_](
+              const ArtifactHandle& handle,
+              const std::function<Result<std::string>(const ArtifactInfo&)>& destination) {
+            return engines->fetch_artifact(handle, destination);
+          });
     }
     acceptor_ = std::thread([this] { accept_loop(); });
   }
@@ -323,6 +314,7 @@ class ServiceCore {
   // Streams the artifact a download token grants (Content-Length, then the bytes).
   void download(const control::Principal& caller, const std::string& token,
                 platform::TcpStream& stream);
+  void stream_artifact(const Artifact& artifact, platform::TcpStream& stream);
   // Streams `subscription` until the client or the service goes away.
   // Ends when the token stops authenticating `caller` (revoked).
   void stream_events(EventSubscription& subscription, const control::Principal& caller,
@@ -336,8 +328,8 @@ class ServiceCore {
   std::mutex mutex_;
   std::list<std::unique_ptr<Connection>> connections_;
   std::thread acceptor_;
-  // With ServiceOptions::manage.
-  std::unique_ptr<EngineManager> engines_;
+  // With ServiceOptions::manage; shared with the engine's artifact fetcher.
+  std::shared_ptr<EngineManager> engines_;
 };
 
 void ServiceCore::stop() noexcept {
@@ -357,7 +349,8 @@ void ServiceCore::stop() noexcept {
     connection->stream->shutdown();
   }
   if (engines_ != nullptr) {
-    engines_->stop();  // Ends forwarded requests too.
+    plane_.set_artifact_fetcher({});
+    engines_->stop();  // Ends forwarded requests and artifact fetches too.
   }
   for (const auto& connection : connections) {
     connection->thread.join();
@@ -663,8 +656,14 @@ void ServiceCore::forward(const control::Principal& caller, const std::string& n
     return;
   }
   const control::CommandInfo* info = control::find_command(name);
+  // A client that went away (a long poll it aborted) releases the peer's connection at once.
+  const auto abandoned = [&stream] {
+    char byte = 0;
+    const Result<std::size_t> got = stream.read_some(&byte, 1, 0);
+    return got.ok() ? *got == 0 : got.status().code() != StatusCode::DeadlineExceeded;
+  };
   const Result<HttpResponse> answer =
-      engines_->forward(engine, name, compact(args), options_.peer_request_timeout_ns);
+      engines_->forward(engine, name, compact(args), options_.peer_request_timeout_ns, abandoned);
   if (!answer.ok() || answer->status == 401) {
     // A peer's 401 refused the manager's token, not the caller's: never passed on as one.
     std::string reason = "it refused the manager's token";
@@ -681,7 +680,7 @@ void ServiceCore::forward(const control::Principal& caller, const std::string& n
   }
   // Audited like local calls: every command beyond read.
   if (info->permission != control::Permission::Read) {
-    plane_.audit_proxy(caller, name, engine, peer_status(*answer));
+    plane_.audit_proxy(caller, name, engine, response_status(*answer));
   }
   const std::string* type = answer->header("content-type");
   send(stream,
@@ -690,12 +689,21 @@ void ServiceCore::forward(const control::Principal& caller, const std::string& n
 
 void ServiceCore::download(const control::Principal& caller, const std::string& token,
                            platform::TcpStream& stream) {
-  const Result<Artifact> artifact = plane_.redeem_download(caller, token, stream.peer());
-  if (!artifact.ok()) {
-    send(stream, status_response(artifact.status()));
+  const Result<control::RedeemedDownload> redeemed =
+      plane_.redeem_download(caller, token, stream.peer());
+  if (!redeemed.ok()) {
+    send(stream, status_response(redeemed.status()));
     return;
   }
-  const ArtifactInfo& info = artifact->info();
+  stream_artifact(redeemed->artifact, stream);
+  // An export stays referenced until its content was streamed (artifacts.export, D11).
+  if (redeemed->held) {
+    plane_.release_download(redeemed->artifact.info().id);
+  }
+}
+
+void ServiceCore::stream_artifact(const Artifact& artifact, platform::TcpStream& stream) {
+  const ArtifactInfo& info = artifact.info();
   std::ifstream file;
   if (info.storage == StorageDomain::File) {
     file.open(info.uri, std::ios::binary);
@@ -727,7 +735,7 @@ void ServiceCore::download(const control::Principal& caller, const std::string& 
   // A failure after the head ends the connection: the client sees fewer bytes than
   // Content-Length (and can check X-Content-SHA256).
   if (info.storage == StorageDomain::Memory) {
-    const BufferView& data = artifact->data();
+    const BufferView& data = artifact.data();
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): bytes as chars.
     const auto* bytes = reinterpret_cast<const char*>(data.data());
     for (std::size_t at = 0; at < data.length() && !stopping_.load(); at += kDownloadChunk) {

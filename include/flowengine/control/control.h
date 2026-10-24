@@ -423,6 +423,14 @@ struct ArtifactDownload {
   ArtifactListing artifact;
 };
 
+// A download token redeemed for the service to stream (ControlPlane::redeem_download()).
+struct RedeemedDownload {
+  Artifact artifact;
+  // The token came from export_artifact(): the artifact stays referenced until the stream
+  // ended and the service called release_download() with its id.
+  bool held = false;
+};
+
 inline constexpr std::int64_t kDefaultDownloadTtlNs = 60'000'000'000;
 inline constexpr std::int64_t kMaxDownloadTtlNs = 600'000'000'000;
 // Download tokens issued and not used or expired yet, at most.
@@ -699,6 +707,12 @@ struct ControlOptions {
   // is audited with it). Empty: a profile with remotePeers fails there with
   // FailedPrecondition.
   std::function<Status(const std::vector<text::RemotePeerSpec>& peers)> connect_remote_peers;
+  // Called by create() once the engine exists, before the stored deployment profiles connect
+  // their remote peers; its error fails create(). A program creates there what needs the
+  // engine before a peer connects (flowengine-service: its RemoteNodeLoader, so that remote
+  // peers read the engine's artifacts). The engine belongs to the plane and lives as long as
+  // it.
+  std::function<Status(Engine& engine)> engine_ready;
   // The remote peer allow-list (flowengine-service sets it; docs/remote-nodes.md). With
   // restrict_remote_peers, a profile's peers are connected only if each endpoint is loopback
   // or matches an entry of allowed_remote_peers: "<host>" (any port), "<host>:<port>",
@@ -874,8 +888,20 @@ class ControlPlane {
   // record. NotFound for an unknown, used, expired or revoked token (deleting the artifact
   // revokes its tokens), for another principal's token (which stays valid) and for an
   // artifact removed since; FailedPrecondition for one that is no longer Ok.
-  Result<Artifact> redeem_download(const Principal& caller, std::string_view token,
-                                   std::string_view peer);
+  Result<RedeemedDownload> redeem_download(const Principal& caller, std::string_view token,
+                                           std::string_view peer);
+  // Exports artifact `id` to another engine (artifacts.export, D11; docs/control-api.md
+  // "Cross-engine artifacts"): as download_artifact(), and also PermissionDenied unless its
+  // policy says remote_readable and shareable_across_runs. The artifact is leased: it counts
+  // as referenced (no retention sweep or delete removes it) until the token expires, and
+  // while its content streams.
+  Result<ArtifactDownload> export_artifact(const Principal& caller, std::uint64_t id,
+                                           std::int64_t ttl_ns = kDefaultDownloadTtlNs);
+  // Ends the reference a held download (RedeemedDownload::held) keeps on artifact `id`.
+  void release_download(std::uint64_t id);
+  // Resolves the artifact handles of other engines in cross-Run bindings
+  // (ArtifactCatalog::set_fetcher(); an engine manager sets it, an empty function removes it).
+  void set_artifact_fetcher(ArtifactFetcher fetcher);
 
   // ---- Recording (debug; read: recording) ----
 

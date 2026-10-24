@@ -512,11 +512,30 @@ Status validate_artifact_binding(const PhaseOptions& producer, const PhaseBindin
   return {};
 }
 
+// A cross-Run binding's handle (PhaseBinding::handle), when it has one.
+Status validate_handle(const PhaseBinding& binding, const std::string& what) {
+  if (binding.handle.empty()) {
+    return {};
+  }
+  if (!binding.cross_run) {
+    return invalid_argument_error(what + ": only cross-Run bindings take a handle");
+  }
+  const Status parsed = parse_artifact_handle(binding.handle).status();
+  if (!parsed.ok()) {
+    return invalid_argument_error(what + ": " + parsed.message());
+  }
+  if (binding.storage != StorageDomain::File) {
+    return invalid_argument_error(what + ": an artifact bound by handle must be a File");
+  }
+  return {};
+}
+
 Status validate_binding(const RunPlanData& data, const PhaseBinding& binding) {
   const std::string what = binding_text(binding);
   if (planned(data, binding.to) == nullptr) {
     return not_found_error(what + ": the plan has no " + phase_text(binding.to));
   }
+  FE_RETURN_IF_ERROR(validate_handle(binding, what));
   if (binding.cross_run) {
     // Bound from the catalog when the consumer is entered: the producer is another Run's.
     if (binding.kind != BindingKind::Artifact) {

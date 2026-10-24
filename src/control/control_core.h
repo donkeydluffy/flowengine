@@ -460,7 +460,12 @@ class ControlCore {
     std::uint64_t artifact = 0;
     std::int64_t expires_ns = 0;
     std::string principal;
+    // An export (export_artifact()): the artifact is held while its content streams.
+    bool held = false;
   };
+  // Issues a download token (artifacts.download and artifacts.export, audited as `action`).
+  Result<ArtifactDownload> issue_download(const Principal& caller, std::string_view action,
+                                          std::uint64_t id, std::int64_t ttl_ns, bool held);
   std::mutex downloads_mutex_;
   std::vector<DownloadGrant> downloads_;
 

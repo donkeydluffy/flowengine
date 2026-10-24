@@ -39,10 +39,23 @@
 // apart; give each its own ID where handles leave the process). Process plugins and remote
 // nodes read artifacts by handle through their data channel (docs/plugin-sdk.md
 // "Artifacts"), when the artifact's policy says remote_readable.
+//
+// Artifacts of other engines (D11, docs/control-api.md "Cross-engine artifacts"): a cross-Run
+// binding with a handle (PhaseBinding::handle) binds the artifact it names. A handle of
+// another engine is resolved through the catalog's fetcher (ArtifactCatalog::set_fetcher(),
+// which an engine manager, flowengine-service --manage, sets): the other engine exports the
+// artifact (remote_readable and shareable_across_runs only), and the engine keeps a cached
+// copy, a file artifact whose ArtifactInfo::origin is the handle. A cached copy whose SHA-256
+// equals the original's is used again; otherwise the content is fetched into the staging
+// directory, its size and checksums are verified against the original's, and only then is it
+// registered (FR-ART-003). Cached copies are not shareable across Runs, not remote readable,
+// and kept for kCachedArtifactKeepForNs after they were fetched (never while a Run binds them).
+// There is no replication protocol: the other engine's artifact stays its own.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -181,6 +194,9 @@ struct ArtifactInfo {
   // Ok, or what reloading the catalog found; `problem` then says what.
   ArtifactState state = ArtifactState::Ok;
   std::string problem;
+  // A cached copy of another engine's artifact (see "Artifacts of other engines" above): the
+  // original's handle ("artifact://<engine>/<id>"); empty for artifacts produced here.
+  std::string origin;
 };
 
 // An artifact of the catalog with its references (ArtifactCatalog::entries()).
@@ -188,7 +204,8 @@ struct CatalogEntry {
   ArtifactInfo info;
   // User references (pin()); they persist with the catalog.
   std::uint32_t pins = 0;
-  // References held by Runs (bindings, PreparedRunContext).
+  // References held by Runs (bindings, PreparedRunContext) and by exports to other engines
+  // (leases, until their download token expires or its content was streamed).
   std::uint32_t retains = 0;
 };
 
@@ -223,6 +240,23 @@ std::string format_artifact_handle(std::string_view engine, std::uint64_t id);
 // InvalidArgument unless `text` is "artifact://<engine>/<id>" with a valid engine ID and a
 // decimal id >= 1 without leading zeros.
 Result<ArtifactHandle> parse_artifact_handle(std::string_view text);
+
+// How long a cached copy of another engine's artifact is kept after it was fetched
+// (ArtifactPolicy::keep_for_ns of the copy): 24 hours.
+inline constexpr std::int64_t kCachedArtifactKeepForNs = 86'400'000'000'000;
+
+// Fetches the artifact `handle` names from its engine (another engine than the catalog's): asks
+// that engine to export it, then calls `destination` with the artifact as that engine lists it
+// (its id, name, type, schema version, producer, phase, storage, size, checksums, policy and
+// state; `uri` empty). When `destination` returns a path, writes the content to that new file;
+// when it returns an empty path (a cached copy is used), fetches nothing; when it fails, returns
+// its error. Returns the listed artifact. Errors: Unavailable when the engine cannot be reached,
+// NotFound when no engine of that ID is known or it has no such artifact, PermissionDenied when it
+// does not export the artifact, DataLoss when the content ended early. Called on a Run's driver
+// thread; must be thread-safe.
+using ArtifactFetcher = std::function<Result<ArtifactInfo>(
+    const ArtifactHandle& handle,
+    const std::function<Result<std::string>(const ArtifactInfo& listed)>& destination)>;
 
 namespace detail {
 struct ArtifactData;
@@ -263,7 +297,7 @@ class ArtifactCatalog {
   // unpin() fails with FailedPrecondition when the artifact has no pin.
   Status pin(std::uint64_t id);
   Status unpin(std::uint64_t id);
-  // Current references (Run bindings + pins). NotFound for an unknown id.
+  // Current references (Run bindings, export leases and pins). NotFound for an unknown id.
   Result<std::uint32_t> references(std::uint64_t id) const;
   // Unregisters an unreferenced artifact and deletes its file. FailedPrecondition while
   // it is referenced; NotFound for an unknown id; the file deletion error otherwise (the
@@ -286,6 +320,10 @@ class ArtifactCatalog {
   // ("run-3/main/model"); a memory artifact's URI.
   std::string relative_uri(const ArtifactInfo& info) const;
   const CatalogLoadReport& load_report() const noexcept;
+  // Resolves handles of other engines (see "Artifacts of other engines" above); an empty
+  // function (the default) refuses them with FailedPrecondition. Calls in progress finish
+  // with the fetcher they started with.
+  void set_fetcher(ArtifactFetcher fetcher);
 
  private:
   friend struct detail::ArtifactAccess;

@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -93,6 +94,8 @@ struct HttpResponse {
   int status = 0;
   // Header names lowercased, values without surrounding whitespace, in order.
   std::vector<std::pair<std::string, std::string>> headers;
+  // The Content-Length header's value, when there is one.
+  std::optional<std::uint64_t> content_length;
   std::string body;
 
   // The first header named `name` (lowercase), nullptr when absent.
@@ -103,6 +106,12 @@ struct HttpResponse {
 // line, headers, and a body of Content-Length bytes (the rest of `raw` without one).
 // InvalidArgument when malformed, chunked, or shorter than its Content-Length.
 Result<HttpResponse> parse_response(std::string_view raw);
+// The status line and headers of a response: `raw` holds them through their ending blank line
+// (what follows is not read). InvalidArgument as parse_response().
+Result<HttpResponse> parse_response_head(std::string_view raw);
+// The outcome a Control API response reports: Ok for 200, else its error body's code and
+// message (Unknown and the HTTP status when it has none).
+Status response_status(const HttpResponse& response);
 
 std::string_view reason_phrase(int status) noexcept;
 // The HTTP status of a Control API error.

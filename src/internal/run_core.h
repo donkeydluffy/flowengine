@@ -165,8 +165,14 @@ class RunCore {
   // Binds `binding` from `producer` into `inputs`; false when the source is unavailable.
   static bool bind_input(const PhaseBinding& binding, const PhaseResult& producer, Inputs& inputs);
   // Binds a cross-Run artifact binding from the catalog and holds a reference on it until
-  // the Run ends; FailedPrecondition when a required one finds none.
-  Status bind_previous_run(const PhaseBinding& binding, Inputs& inputs);
+  // the Run ends; FailedPrecondition when a required one finds none. A binding by handle
+  // passes what CatalogCore::bind_handle() resolved (its reference is held already).
+  Status bind_previous_run(const PhaseBinding& binding, Inputs& inputs,
+                           const Result<Artifact>* by_handle);
+  // Resolves the cross-Run bindings by handle into phase `kind` (CatalogCore::bind_handle(),
+  // which may fetch another engine's artifact: never with mutex_ held), by target; the
+  // references of those resolved are held until the Run ends.
+  std::map<std::string, Result<Artifact>> bind_handles(PhaseKind kind);
   bool stop_requested() const;
   // Validates, stages and commits the attempt's outputs (Prepare: also deploys the next
   // phase). `graph` holds the collected outputs.

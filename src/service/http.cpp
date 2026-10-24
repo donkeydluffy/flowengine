@@ -6,12 +6,14 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
 
 #include "flowengine/status.h"
+#include "flowengine/text/json.h"
 
 namespace fe::service::detail {
 
@@ -299,7 +301,7 @@ const std::string* HttpResponse::header(std::string_view name) const noexcept {
   return nullptr;
 }
 
-Result<HttpResponse> parse_response(std::string_view raw) {
+Result<HttpResponse> parse_response_head(std::string_view raw) {
   const std::size_t head_end = raw.find("\r\n\r\n");
   if (head_end == std::string_view::npos) {
     return invalid_argument_error("incomplete response head");
@@ -337,21 +339,49 @@ Result<HttpResponse> parse_response(std::string_view raw) {
   if (response.header("transfer-encoding") != nullptr) {
     return invalid_argument_error("chunked responses are not supported");
   }
-  std::string_view body = raw.substr(head_end + 4);
   if (const std::string* length = response.header("content-length")) {
-    std::size_t value = 0;
+    std::uint64_t value = 0;
     const auto [end, code] =
         std::from_chars(length->data(), length->data() + length->size(), value);
     if (code != std::errc() || end != length->data() + length->size()) {
       return invalid_argument_error("malformed Content-Length");
     }
-    if (body.size() < value) {
+    response.content_length = value;
+  }
+  return response;
+}
+
+Result<HttpResponse> parse_response(std::string_view raw) {
+  FE_ASSIGN_OR_RETURN(HttpResponse response, parse_response_head(raw));
+  std::string_view body = raw.substr(raw.find("\r\n\r\n") + 4);
+  if (response.content_length.has_value()) {
+    if (body.size() < *response.content_length) {
       return invalid_argument_error("response shorter than its Content-Length");
     }
-    body = body.substr(0, value);
+    body = body.substr(0, static_cast<std::size_t>(*response.content_length));
   }
   response.body = std::string(body);
   return response;
+}
+
+Status response_status(const HttpResponse& response) {
+  if (response.status == 200) {
+    return {};
+  }
+  const Result<text::JsonValue> body = text::parse_json(response.body);
+  const text::JsonValue* error = body.ok() ? body->find("error") : nullptr;
+  const text::JsonValue* code = error != nullptr ? error->find("code") : nullptr;
+  const text::JsonValue* message = error != nullptr ? error->find("message") : nullptr;
+  StatusCode status = StatusCode::Unknown;
+  constexpr auto kLastCode = static_cast<std::uint32_t>(StatusCode::RequiresNewGraphRevision);
+  for (std::uint32_t c = 1; c <= kLastCode && code != nullptr && code->is_string(); ++c) {
+    if (status_code_name(static_cast<StatusCode>(c)) == code->as_string()) {
+      status = static_cast<StatusCode>(c);
+    }
+  }
+  return {status, message != nullptr && message->is_string()
+                      ? message->as_string()
+                      : "HTTP status " + std::to_string(response.status)};
 }
 
 std::string_view reason_phrase(int status) noexcept {

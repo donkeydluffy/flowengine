@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -19,6 +20,7 @@
 #include "flowengine/run_plan.h"
 #include "flowengine/status.h"
 
+#include "artifact_read_support.h"
 #include "doctest/doctest.h"
 #include "engine_support.h"
 #include "run_support.h"
@@ -401,7 +403,284 @@ TEST_CASE("plan validation of artifact policies and cross-Run bindings") {
   CHECK(build(main, &value).code() == StatusCode::InvalidArgument);
 }
 
+// ---- Artifacts of other engines (D11) ----
+
+// Stands in for an engine manager: lists the artifacts of engine B's catalog and copies their
+// files (corrupted, or not at all when "offline").
+struct FakeFetcher {
+  fe::ArtifactCatalog source;
+  int exports = 0;
+  int transfers = 0;
+  bool offline = false;
+  bool corrupt = false;
+
+  fe::ArtifactFetcher fetcher() {
+    return
+        [this](const fe::ArtifactHandle& handle,
+               const std::function<fe::Result<std::string>(const fe::ArtifactInfo&)>& destination)
+            -> fe::Result<fe::ArtifactInfo> {
+          if (offline) {
+            return fe::Status(StatusCode::Unavailable, "engine 'b' is offline since its last poll");
+          }
+          if (handle.engine != source.engine_id()) {
+            return fe::not_found_error("no peer engine has engine id '" + handle.engine + "'");
+          }
+          FE_ASSIGN_OR_RETURN(const fe::Artifact artifact, source.find(handle.id));
+          ++exports;
+          fe::ArtifactInfo listed = artifact.info();
+          listed.uri.clear();
+          FE_ASSIGN_OR_RETURN(const std::string path, destination(listed));
+          if (!path.empty()) {
+            ++transfers;
+            std::string content = fe_test::read_file(artifact.info().uri);
+            if (corrupt) {
+              content[0] = static_cast<char>(content[0] ^ 1);
+            }
+            fe_test::write_file(path, content);
+          }
+          return listed;
+        };
+  }
+};
+
+// Main does nothing; Finalize reads the artifact bound as "model".
+struct Consumer {
+  fe::NodeRegistry registry;
+  std::string content;
+  std::uint64_t bound = 0;
+  std::uint32_t references = 0;
+  fe::ArtifactCatalog* catalog = nullptr;
+
+  Consumer() {
+    fe_test::add_step_type(registry, "t.main", [](fe::ProcessContext&) { return fe::Status(); });
+    fe_test::add_step_type(registry, "t.read", [this](fe::ProcessContext& ctx) {
+      const fe::Artifact artifact = ctx.phase().input_artifact("model");
+      bound = artifact.valid() ? artifact.info().id : 0;
+      content = artifact.valid() ? fe_test::read_file(artifact.info().uri) : std::string();
+      references = artifact.valid() && catalog != nullptr ? *catalog->references(bound) : 0;
+      return fe::Status();
+    });
+  }
+
+  fe::RunPlan plan(const std::string& handle) {
+    fe::PhaseBinding binding = fe::PhaseBinding::previous_run_artifact(
+        PhaseKind::Main, "model", PhaseKind::Finalize, "model", decl("model", StorageDomain::File));
+    binding.handle = handle;
+    fe::RunPlanBuilder builder("consumer");
+    builder.set_phase(PhaseKind::Main, fe_test::step_graph(registry, "m", "t.main"))
+        .set_phase(PhaseKind::Finalize, fe_test::step_graph(registry, "f", "t.read"))
+        .add_binding(binding);
+    return fe_test::build_plan(builder);
+  }
+};
+
+fe::EngineOptions named(const fe_test::ScratchDir& dir, const std::string& engine_id) {
+  fe::EngineOptions options = persistent(dir);
+  options.engine_id = engine_id;
+  return options;
+}
+
+// Cached copies of `origin` in `catalog`.
+std::vector<fe::CatalogEntry> copies_of(const fe::ArtifactCatalog& catalog,
+                                        const std::string& origin) {
+  std::vector<fe::CatalogEntry> out;
+  for (const fe::CatalogEntry& entry : catalog.entries()) {
+    if (entry.info.origin == origin) {
+      out.push_back(entry);
+    }
+  }
+  return out;
+}
+
 }  // namespace
+
+TEST_CASE("a Finalize binds another engine's artifact by handle: fetched, verified, cached") {
+  fe_test::ScratchDir dir_b;
+  fe_test::ScratchDir dir_a;
+  Producer producer;
+  producer.content = fe_test::artifact_content(300'000);
+  const auto engine_b = fe_test::make_engine(named(dir_b, "site-b"));
+  fe::ArtifactPolicy exported;
+  exported.shareable_across_runs = true;
+  exported.remote_readable = true;
+  const fe::Artifact original = model_of(fe_test::run_to_end(*engine_b, producer.plan(exported)));
+  if (original.info().sha256.empty()) {
+    MESSAGE("no SHA-256 on this platform: artifacts of other engines cannot be verified");
+    return;
+  }
+  const std::string handle = engine_b->artifacts().handle(original.info().id);
+  Consumer consumer;
+  FakeFetcher fake{engine_b->artifacts()};
+  {
+    const auto engine_a = fe_test::make_engine(named(dir_a, "site-a"));
+    fe::ArtifactCatalog catalog = engine_a->artifacts();
+    consumer.catalog = &catalog;
+    // Without a fetcher (an engine that is no engine manager) a foreign handle is refused.
+    const fe::PlanRunResult refused = fe_test::run_to_end(*engine_a, consumer.plan(handle));
+    CHECK(refused.outcome == RunOutcome::MainSucceededFinalizeFailed);
+    CHECK(refused.status.code() == StatusCode::FailedPrecondition);
+    CHECK(refused.status.message().find("cannot fetch artifacts of other engines") !=
+          std::string::npos);
+
+    catalog.set_fetcher(fake.fetcher());
+    const fe::PlanRunResult first = fe_test::run_to_end(*engine_a, consumer.plan(handle));
+    INFO(first.status.to_string());
+    REQUIRE(first.outcome == RunOutcome::Succeeded);
+    CHECK(consumer.content == producer.content);
+    CHECK(consumer.references == 1);
+    CHECK(fake.transfers == 1);
+    const std::vector<fe::CatalogEntry> copies = copies_of(catalog, handle);
+    REQUIRE(copies.size() == 1);
+    const fe::ArtifactInfo& copy = copies[0].info;
+    CHECK(copy.id == consumer.bound);
+    CHECK(copy.name == "model");
+    CHECK(copy.storage == StorageDomain::File);
+    CHECK(copy.run_id == 0);
+    CHECK(copy.sha256 == original.info().sha256);
+    CHECK(copy.size == original.info().size);
+    CHECK(copy.policy.keep_for_ns == fe::kCachedArtifactKeepForNs);
+    CHECK_FALSE(copy.policy.shareable_across_runs);
+    CHECK_FALSE(copy.policy.remote_readable);
+    CHECK(catalog.relative_uri(copy) == "cache/" + std::to_string(copy.id));
+    CHECK(copies[0].retains == 0);
+
+    // The second use takes the cached copy: listed again, not transferred.
+    REQUIRE(fe_test::run_to_end(*engine_a, consumer.plan(handle)).outcome == RunOutcome::Succeeded);
+    CHECK(consumer.bound == copy.id);
+    CHECK(fake.exports == 2);
+    CHECK(fake.transfers == 1);
+    // A cached copy is not this engine's to share: bound by its own handle, it is refused.
+    CHECK(fe_test::run_to_end(*engine_a, consumer.plan(catalog.handle(copy.id)))
+              .status.message()
+              .find("not shareable") != std::string::npos);
+  }
+  // The copy and its origin survive a restart.
+  const auto engine_a = fe_test::make_engine(named(dir_a, "site-a"));
+  fe::ArtifactCatalog catalog = engine_a->artifacts();
+  consumer.catalog = &catalog;
+  catalog.set_fetcher(fake.fetcher());
+  REQUIRE(copies_of(catalog, handle).size() == 1);
+  REQUIRE(fe_test::run_to_end(*engine_a, consumer.plan(handle)).outcome == RunOutcome::Succeeded);
+  CHECK(fake.transfers == 1);
+  CHECK(consumer.content == producer.content);
+}
+
+TEST_CASE("a foreign artifact that is not exported, unreachable or corrupted is not cached") {
+  fe_test::ScratchDir dir_b;
+  fe_test::ScratchDir dir_a;
+  Producer producer;
+  const auto engine_b = fe_test::make_engine(named(dir_b, "site-b"));
+  fe::ArtifactPolicy exported;
+  exported.shareable_across_runs = true;
+  exported.remote_readable = true;
+  const fe::Artifact original = model_of(fe_test::run_to_end(*engine_b, producer.plan(exported)));
+  if (original.info().sha256.empty()) {
+    MESSAGE("no SHA-256 on this platform: artifacts of other engines cannot be verified");
+    return;
+  }
+  fe::ArtifactPolicy local;
+  local.shareable_across_runs = true;
+  const fe::Artifact hidden = model_of(fe_test::run_to_end(*engine_b, producer.plan(local)));
+  const auto engine_a = fe_test::make_engine(named(dir_a, "site-a"));
+  fe::ArtifactCatalog catalog = engine_a->artifacts();
+  FakeFetcher fake{engine_b->artifacts()};
+  catalog.set_fetcher(fake.fetcher());
+  Consumer consumer;
+  const auto failure = [&](const std::string& handle) {
+    const fe::PlanRunResult result = fe_test::run_to_end(*engine_a, consumer.plan(handle));
+    CHECK(result.outcome == RunOutcome::MainSucceededFinalizeFailed);
+    CHECK(result.status.message().find(handle) != std::string::npos);
+    CHECK(result.status.message().find(dir_a.path()) == std::string::npos);
+    return result.status.message();
+  };
+  const std::string handle = engine_b->artifacts().handle(original.info().id);
+
+  // Not remote readable on B: refused before anything is fetched.
+  CHECK(failure(engine_b->artifacts().handle(hidden.info().id)).find("not exported") !=
+        std::string::npos);
+  // B offline: the Run fails like any unavailable required binding.
+  fake.offline = true;
+  CHECK(failure(handle).find("offline") != std::string::npos);
+  fake.offline = false;
+  // An engine no peer has.
+  CHECK(failure("artifact://site-z/1").find("site-z") != std::string::npos);
+  // A copy that does not match the original is rejected and deleted.
+  fake.corrupt = true;
+  CHECK(failure(handle).find("not cached") != std::string::npos);
+  CHECK(fake.transfers == 1);
+  CHECK(copies_of(catalog, handle).empty());
+  for (const std::string& file : dir_a.files()) {
+    CAPTURE(file);
+    CHECK(file.find("cache-") == std::string::npos);
+    CHECK(file.find(std::string(1, fs::path::preferred_separator) + "cache" +
+                    std::string(1, fs::path::preferred_separator)) == std::string::npos);
+  }
+  // A contract that differs: refused, nothing fetched.
+  fake.corrupt = false;
+  fe::PhaseBinding other = fe::PhaseBinding::previous_run_artifact(
+      PhaseKind::Main, "blob", PhaseKind::Finalize, "model", decl("model", StorageDomain::File));
+  other.handle = handle;
+  fe::RunPlanBuilder builder("other");
+  builder.set_phase(PhaseKind::Main, fe_test::step_graph(consumer.registry, "m", "t.main"))
+      .set_phase(PhaseKind::Finalize, fe_test::step_graph(consumer.registry, "f", "t.read"))
+      .add_binding(other);
+  const fe::PlanRunResult mismatched = fe_test::run_to_end(*engine_a, fe_test::build_plan(builder));
+  CHECK(mismatched.status.message().find("is named 'model', not 'blob'") != std::string::npos);
+  CHECK(fake.transfers == 1);
+  CHECK(catalog.entries().empty());
+}
+
+TEST_CASE("a cached copy is no newer version for this engine's keep_last") {
+  fe_test::ScratchDir dir_b;
+  fe_test::ScratchDir dir_a;
+  Producer producer;
+  const auto engine_b = fe_test::make_engine(named(dir_b, "site-b"));
+  fe::ArtifactPolicy exported;
+  exported.shareable_across_runs = true;
+  exported.remote_readable = true;
+  const fe::Artifact original = model_of(fe_test::run_to_end(*engine_b, producer.plan(exported)));
+  if (original.info().sha256.empty()) {
+    MESSAGE("no SHA-256 on this platform: artifacts of other engines cannot be verified");
+    return;
+  }
+  const auto engine_a = fe_test::make_engine(named(dir_a, "site-a"));
+  fe::ArtifactCatalog catalog = engine_a->artifacts();
+  // A's own "model" (same name and type as B's), keep the last one.
+  fe::ArtifactPolicy keep_one;
+  keep_one.keep_last = 1;
+  const std::uint64_t own = model_id(fe_test::run_to_end(*engine_a, producer.plan(keep_one)));
+  FakeFetcher fake{engine_b->artifacts()};
+  catalog.set_fetcher(fake.fetcher());
+  Consumer consumer;
+  REQUIRE(fe_test::run_to_end(*engine_a,
+                              consumer.plan(engine_b->artifacts().handle(original.info().id)))
+              .outcome == RunOutcome::Succeeded);
+  CHECK(catalog.sweep().empty());
+  CHECK(catalog.find(own).ok());
+}
+
+TEST_CASE("plan validation of cross-Run bindings by handle") {
+  Producer producer;
+  const auto build = [&](const fe::PhaseBinding& binding) {
+    fe::RunPlanBuilder builder("p");
+    builder.set_phase(PhaseKind::Main, fe_test::step_graph(producer.registry, "m", "t.produce"))
+        .add_binding(binding);
+    return builder.build().status();
+  };
+  fe::PhaseBinding binding = fe::PhaseBinding::previous_run_artifact(
+      PhaseKind::Main, "model", PhaseKind::Main, "model", decl("model", StorageDomain::File));
+  binding.handle = "artifact://site-b/3";
+  CHECK(build(binding).ok());
+  fe::PhaseBinding malformed = binding;
+  malformed.handle = "artifact://site-b/";
+  CHECK(build(malformed).code() == StatusCode::InvalidArgument);
+  fe::PhaseBinding memory = binding;
+  memory.storage = StorageDomain::Memory;
+  CHECK(build(memory).code() == StatusCode::InvalidArgument);
+  fe::PhaseBinding same_run = binding;
+  same_run.cross_run = false;
+  CHECK(build(same_run).code() == StatusCode::InvalidArgument);
+}
 
 TEST_CASE("artifact handles name an artifact by engine ID and catalog id") {
   CHECK(fe::format_artifact_handle("engine-a", 12) == "artifact://engine-a/12");

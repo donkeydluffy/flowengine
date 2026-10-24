@@ -420,6 +420,7 @@ JsonValue encode_binding(const PhaseBinding& b, bool all) {
   out.put_if("required", JsonValue::boolean(b.required), !b.required);
   out.put_if("crossRun", JsonValue::boolean(b.cross_run), b.cross_run);
   out.put_if("selector", name_of(kArtifactSelectors, b.selector), b.cross_run);
+  out.put_if("handle", JsonValue::string(b.handle), !b.handle.empty());
   return out.take();
 }
 
@@ -438,6 +439,7 @@ PhaseBinding decode_binding(Decoder& decoder, const JsonValue& value, const std:
   b.required = in.boolean("required", b.required);
   b.cross_run = in.boolean("crossRun", b.cross_run);
   b.selector = in.enumeration("selector", b.selector, kArtifactSelectors);
+  b.handle = in.string("handle");
   in.finish();
   return b;
 }

@@ -88,5 +88,6 @@
   {"command": "deployments.delete", "args": {"id": "$17.id"}},
   {"command": "audit.list", "args": {"limit": 1000}},
   {"command": "session"},
-  {"command": "artifacts.download", "args": {"id": 999999}, "expect": "NotFound"}
+  {"command": "artifacts.download", "args": {"id": 999999}, "expect": "NotFound"},
+  {"command": "artifacts.export", "args": {"id": 999999}, "expect": "NotFound"}
 ]

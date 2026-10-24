@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "flowengine/control/control.h"
+#include "flowengine/engine.h"
 #include "flowengine/node_registry.h"
 #include "flowengine/reference_nodes.h"
 #include "flowengine/service/service.h"
@@ -217,8 +218,11 @@ fe::Result<std::vector<fe::service::PeerEngine>> load_engines(
 // Connects the remote peers of a profile (ControlOptions::connect_remote_peers); empty
 // without remote node support.
 using PeerConnector = std::function<fe::Status(const std::vector<fe::text::RemotePeerSpec>& peers)>;
+// Runs once the engine exists (ControlOptions::engine_ready); empty without remote node support.
+using EngineReady = std::function<fe::Status(fe::Engine& engine)>;
 
-int serve(const Options& options, const fe::NodeRegistry& registry, const PeerConnector& peers) {
+int serve(const Options& options, const fe::NodeRegistry& registry, const PeerConnector& peers,
+          const EngineReady& ready) {
   std::error_code error;
   fs::create_directories(options.data_dir, error);
   if (error) {
@@ -229,6 +233,7 @@ int serve(const Options& options, const fe::NodeRegistry& registry, const PeerCo
   fe::control::ControlOptions control;
   control.registry = &registry;
   control.connect_remote_peers = peers;
+  control.engine_ready = ready;
   // Token holders publish profiles: they may make the service connect to loopback peers,
   // the operator's --allow-remote-peer endpoints and those of --profile only.
   control.restrict_remote_peers = true;
@@ -318,6 +323,30 @@ int serve(const Options& options, const fe::NodeRegistry& registry, const PeerCo
   return kOk;
 }
 
+#ifdef FE_SERVICE_WITH_REMOTE
+// Connects the peers of `specs` that `loader` has not connected yet.
+fe::Status connect_remote_peers(fe::RemoteNodeLoader& loader,
+                                const std::vector<fe::text::RemotePeerSpec>& specs) {
+  for (const fe::text::RemotePeerSpec& peer : specs) {
+    if (loader.info(peer.endpoint).ok()) {
+      continue;
+    }
+    fe::RemoteNodeOptions remote;
+    remote.trusted_network = peer.trusted_network;
+    remote.call_timeout_ns = peer.call_timeout_ns;
+    if (peer.max_inflight_bytes != 0) {
+      remote.max_inflight_bytes = static_cast<std::size_t>(peer.max_inflight_bytes);
+    }
+    remote.max_bandwidth_bytes_per_s = peer.max_bandwidth_bytes_per_s;
+    const fe::Result<fe::RemotePeerInfo> connected = loader.connect(peer.endpoint, remote);
+    if (!connected.ok()) {
+      return connected.status();
+    }
+  }
+  return {};
+}
+#endif
+
 int run(int argc, char** argv) {
   std::string error;
   const std::optional<Options> options = parse(argc, argv, error);
@@ -349,7 +378,8 @@ int run(int argc, char** argv) {
     return usage_error("--plugin: this build has no dynamic plugin support (FE_WITH_PLUGINS=OFF)");
   }
 #endif
-  // The remote peers of --profile serve node types of the documents: connected first.
+  // The remote peers of --profile serve node types of the documents: connected first, once
+  // the engine exists.
   std::vector<fe::text::RemotePeerSpec> peers;
   if (!options->profile.empty()) {
     const fe::Result<fe::text::DeploymentDocument> profile = load_profile(options->profile);
@@ -358,44 +388,37 @@ int run(int argc, char** argv) {
     }
   }
 #ifdef FE_SERVICE_WITH_REMOTE
-  // Declared after the registry, like the plugin loader. Profiles the Control API publishes
-  // or deploys connect their peers through it too.
-  fe::RemoteNodeLoader remote_loader(registry);
-  const PeerConnector connect = [&remote_loader](
-                                    const std::vector<fe::text::RemotePeerSpec>& specs) {
-    for (const fe::text::RemotePeerSpec& peer : specs) {
-      if (remote_loader.info(peer.endpoint).ok()) {
-        continue;
-      }
-      fe::RemoteNodeOptions remote;
-      remote.trusted_network = peer.trusted_network;
-      remote.call_timeout_ns = peer.call_timeout_ns;
-      if (peer.max_inflight_bytes != 0) {
-        remote.max_inflight_bytes = static_cast<std::size_t>(peer.max_inflight_bytes);
-      }
-      remote.max_bandwidth_bytes_per_s = peer.max_bandwidth_bytes_per_s;
-      const fe::Result<fe::RemotePeerInfo> connected = remote_loader.connect(peer.endpoint, remote);
-      if (!connected.ok()) {
-        return connected.status();
-      }
+  // Declared after the registry, like the plugin loader, and created with the engine
+  // (ControlOptions::engine_ready) so that the remote peers read its artifacts (D8). The peers
+  // of --profile connect then; profiles the Control API publishes or deploys connect theirs
+  // through it too.
+  std::unique_ptr<fe::RemoteNodeLoader> remote_loader;
+  const PeerConnector connect =
+      [&remote_loader](const std::vector<fe::text::RemotePeerSpec>& specs) -> fe::Status {
+    if (remote_loader == nullptr) {
+      return fe::failed_precondition_error("remote peers connect once the engine exists");
     }
-    return fe::Status();
+    return connect_remote_peers(*remote_loader, specs);
   };
-  const fe::Status connected = connect(peers);
-  if (!connected.ok()) {
-    std::cerr << "flowengine-service: " << options->profile << ": " << connected.to_string()
-              << "\n";
-    return kUsage;
-  }
+  bool profile_failed = false;
+  const EngineReady ready = [&](fe::Engine& engine) {
+    remote_loader = std::make_unique<fe::RemoteNodeLoader>(registry, &engine);
+    const fe::Status connected = connect(peers);
+    profile_failed = !connected.ok();
+    return connected.ok()
+               ? connected
+               : fe::Status(connected.code(), options->profile + ": " + connected.message());
+  };
+  const int served = serve(*options, registry, connect, ready);
+  return profile_failed ? kUsage : served;
 #else
   if (!peers.empty()) {
     return usage_error(
         options->profile +
         ": remote peers: this build has no remote node support (FE_WITH_REMOTE=OFF)");
   }
-  const PeerConnector connect;
+  return serve(*options, registry, PeerConnector(), EngineReady());
 #endif
-  return serve(*options, registry, connect);
 }
 
 }  // namespace

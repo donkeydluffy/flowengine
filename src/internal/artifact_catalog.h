@@ -17,6 +17,7 @@
 #include "flowengine/artifact.h"
 #include "flowengine/buffer_view.h"
 #include "flowengine/log.h"
+#include "flowengine/run_plan.h"
 #include "flowengine/status.h"
 
 namespace fe::detail {
@@ -43,11 +44,13 @@ Result<FileDigest> digest_file(const std::string& path, bool sha256 = true);
 // Removes a file if it exists; OK when it does not exist.
 Status remove_file(const std::string& path);
 
-// Names in the artifact directory: the index, its temporary file and the staging directory
-// of uncommitted file artifacts (whose files are "run-*.tmp").
+// Names in the artifact directory: the index, its temporary file, the staging directory
+// of uncommitted file artifacts (whose files are "run-*.tmp", and "cache-*.tmp" for fetches
+// of other engines' artifacts) and the directory of cached copies ("cache/<id>").
 inline constexpr std::string_view kCatalogIndex = ".catalog";
 inline constexpr std::string_view kCatalogIndexTemp = ".catalog.tmp";
 inline constexpr std::string_view kStagingDirectory = ".staging";
+inline constexpr std::string_view kCacheDirectory = "cache";
 
 // Receives the catalog's log lines (component "artifacts").
 using CatalogLog = std::function<void(LogLevel level, const std::string& message)>;
@@ -74,6 +77,18 @@ class CatalogCore {
   // Run references (FR-ART-004). retain() fails with NotFound for an unknown id.
   Status retain(std::uint64_t id);
   void release(std::uint64_t id) noexcept;
+  // A lease (an export to another engine, D11): the artifact counts as referenced (in
+  // retains) until `until_ns` on the monotonic clock, then the lease lapses by itself.
+  // NotFound for an unknown id.
+  Status lease(std::uint64_t id, std::int64_t until_ns);
+  // The artifact a cross-Run binding with a handle binds (PhaseBinding::handle), with a Run
+  // reference on it: this engine's own from the catalog; another engine's as a cached copy,
+  // fetched first when there is none whose SHA-256 equals the original's (flowengine/
+  // artifact.h "Artifacts of other engines"). Not called with mutex_ held: fetching waits for
+  // the network. FailedPrecondition without a fetcher, for a contract that differs, a copy
+  // that cannot be verified or does not match (DataLoss); the fetcher's error otherwise.
+  Result<Artifact> bind_handle(const PhaseBinding& binding);
+  void set_fetcher(ArtifactFetcher fetcher);
   // The artifact a cross-Run binding binds (PhaseBinding::cross_run): the highest id named
   // `name` from phase `phase` of a Run other than `exclude_run`, with the contract of
   // `expected` (type, schema version, storage), ArtifactState::Ok and shareable across Runs.
@@ -110,7 +125,23 @@ class CatalogCore {
     std::shared_ptr<const ArtifactData> data;
     std::uint32_t pins = 0;
     std::uint32_t retains = 0;
+    // Expiries of the leases (monotonic clock); lapsed ones are dropped when leasing again.
+    std::vector<std::int64_t> leases;
   };
+
+  // Run references plus the leases that have not lapsed at `now_ns` (monotonic).
+  static std::uint32_t holds(const Entry& entry, std::int64_t now_ns) noexcept;
+  // Another engine's artifact (bind_handle()): `listed` as its engine lists it, checked
+  // against the binding; then a cached copy with a Run reference.
+  Result<Artifact> bind_foreign(const PhaseBinding& binding, const ArtifactHandle& handle,
+                                const ArtifactFetcher& fetcher);
+  // The cached copy of `origin` with SHA-256 `sha256` (state Ok), with a Run reference on
+  // it; NotFound when there is none.
+  Result<Artifact> retain_cached(const std::string& origin, const std::string& sha256);
+  // Verifies the fetched file `temporary` against `listed` and registers it as a cached copy
+  // of `origin` (id `id`, Run reference included); deletes the file when it fails.
+  Result<Artifact> register_cached(const ArtifactInfo& listed, const std::string& origin,
+                                   std::uint64_t id, const std::string& temporary);
 
   // Writes the index (temporary file, then rename) from `entries`.
   Status write_index_locked(const std::map<std::uint64_t, Entry>& entries) const;
@@ -122,6 +153,8 @@ class CatalogCore {
   std::string expiry_locked(std::map<std::uint64_t, Entry>::const_iterator it,
                             std::int64_t now_ns) const;
   std::vector<std::uint64_t> sweep_locked(std::int64_t now_ns);
+  // `text` with the directory ("<dir>/" or "<dir>\\") taken out: files named relative to it.
+  std::string relative_text(std::string text) const;
   // Logs at once (no lock held).
   void log(LogLevel level, const std::string& message) const;
   // Queues a log line while mutex_ is held; flush_logs() writes the queued lines after it
@@ -142,6 +175,8 @@ class CatalogCore {
   // them; settle_run() and remove_for_failed_run() remove them): their artifacts are neither
   // counted for keep_last nor bound across Runs until the Run succeeded.
   std::set<std::uint64_t> unsettled_runs_;
+  // Resolves handles of other engines (ArtifactCatalog::set_fetcher()).
+  ArtifactFetcher fetcher_;
   std::uint64_t next_id_ = 1;
   // An index exists or a file artifact was committed: changes are written to the index.
   bool persistent_ = false;
@@ -154,6 +189,7 @@ struct ArtifactAccess {
   static ArtifactCatalog catalog(std::shared_ptr<CatalogCore> core) noexcept {
     return ArtifactCatalog(std::move(core));
   }
+  static CatalogCore& core(const ArtifactCatalog& catalog) noexcept { return *catalog.core_; }
 };
 
 }  // namespace fe::detail

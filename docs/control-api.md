@@ -180,8 +180,9 @@ prints this list from the binary.
 | `artifacts.list` | read | `name`, `type`, `runId`, `storage` (`Memory`, `File`), `state` (`Ok`, `Missing`, `Damaged`), `pinned` (bool), `after` (an id), `limit` (1..1000, default 100) | `{artifacts, next}` (`next`: the `after` of the next page, 0 = last page; see [Artifacts](#artifacts)) |
 | `artifacts.get` | read | `id` | one artifact |
 | `artifacts.pin` / `unpin` | operate | `id` | `{}` (unpin: `FailedPrecondition` when not pinned) |
-| `artifacts.delete` | operate | `id` | `{}` (`FailedPrecondition` while pinned or bound by a running Run); revokes the artifact's download tokens |
+| `artifacts.delete` | operate | `id` | `{}` (`FailedPrecondition` while pinned, bound by a running Run or leased to an export); revokes the artifact's download tokens |
 | `artifacts.download` | debug | `id`, `ttlNs` (1 ns..600 s, default 60 s) | `{token, path, expiresInNs, artifact}`: a single-use download (see [Downloads](#downloads)) |
+| `artifacts.export` | debug | `id`, `ttlNs` (1 ns..600 s, default 60 s) | as `artifacts.download`, for another engine: `remoteReadable` and `shareableAcrossRuns` artifacts only (`403` otherwise), leased until the token expires (see [Cross-engine artifacts](#cross-engine-artifacts)) |
 | `recording.start` | debug | `directory` (service: a name under `<data-dir>/recordings`), `level` (`header`, `metadata`, `payload`), `policy` (optional, see [Recording policy](#recording-policy)) | `{}` |
 | `recording.stop` | debug | — | the recording's final state |
 | `recording.status` | read | — | `{active, name, directory, policy, packetsRecorded, ..., stopReason}` (the policy in its canonical form; `directory` is the recording's directory under the recording root, the `directory` argument of `recording.start`); `active` is false once the recording stopped by itself, `stopReason` says why |
@@ -275,7 +276,7 @@ artifact reads:
  "location": "run-7/main/model", "handle": "artifact://1791775091694506000-1/12",
  "size": 1048576, "checksum": 1234567890123,
  "sha256": "9f86d0...", "configEpoch": 0, "committedWallNs": 1791775091694506000,
- "state": "Ok", "problem": "", "pins": 1, "retains": 0,
+ "state": "Ok", "problem": "", "origin": null, "pins": 1, "retains": 0,
  "policy": {"keepForNs": 0, "keepLast": 3, "shareableAcrossRuns": true,
             "remoteReadable": false, "failureCleanup": "Keep", "encryption": "none"},
  "freeze": null}
@@ -295,7 +296,10 @@ artifact reads:
   its recorded size or checksums at start; `problem` says what. Such entries stay listed
   until deleted; their files are never deleted for it.
 - `pins` persist across restarts of `flowengine-service`; `retains` are the references of
-  running Runs (bindings, PreparedRunContext) and do not.
+  running Runs (bindings, PreparedRunContext) and of exports to other engines (leases), and
+  do not.
+- `origin` is the handle of the original for a cached copy of another engine's artifact
+  ([Cross-engine artifacts](#cross-engine-artifacts)), `null` for artifacts produced here.
 - `policy` comes from the Run Plan (a phase artifact's `policy`, below). A retention sweep
   runs at engine start and after every phase commit; it removes artifacts past `keepForNs`
   or with `keepLast` newer `Ok` artifacts of their name and type, never a referenced (pinned
@@ -341,7 +345,56 @@ In a Run Plan document, an artifact declaration takes an optional `policy` objec
 the members above (`encryption`: `"none"` only), and an `Artifact` binding with
 `"crossRun": true` (and `"selector": "Latest"`, the only selector) binds the latest
 shareable artifact named `source` that phase `from` of an earlier Run committed; the plan
-need not have phase `from`.
+need not have phase `from`. With `"handle": "artifact://<engine>/<id>"` as well, it binds
+that artifact instead (`storage` must be `File`; see
+[Cross-engine artifacts](#cross-engine-artifacts)).
+
+### Cross-engine artifacts
+
+A Run on an [engine manager](#engine-manager) can bind an artifact of a peer engine: an
+`Artifact` binding with `"crossRun": true` and the artifact's `handle` (as the peer's
+`artifacts.list` shows it; `<engine>` is the peer's `engineId`, not the manifest `id`):
+
+```json
+{"kind": "Artifact", "from": "Main", "source": "model", "to": "Finalize", "target": "model",
+ "artifactType": "acme.model", "schemaVersion": 1, "storage": "File",
+ "crossRun": true, "handle": "artifact://1791775091694506000-2/12"}
+```
+
+The artifact must be named `source`, come from phase `from`, have the binding's type, schema
+version and `File` storage, be `Ok`, and its policy must say `shareableAcrossRuns` (a handle of
+the engine itself binds its own artifact on these terms too). Before the consumer phase is
+entered:
+
+1. The manager finds the peer whose last poll reported that `engineId` and calls
+   `artifacts.export {"id": <id>}` there with its peer token (which needs the `debug`
+   permission on the peer, as downloads do: role `debug` or `admin`). The peer refuses an artifact whose policy is not
+   `remoteReadable` and `shareableAcrossRuns` (`403`), and leases the artifact: no retention
+   sweep or delete removes it until the token expires (`ttlNs`, 60 s) and while its content
+   streams.
+2. When the manager's catalog has a cached copy of that handle with the same `sha256`, it is
+   used: nothing is fetched (the unused token expires with its lease).
+3. Otherwise the content comes from `GET /v1/artifacts/download/<token>` of the peer (the
+   data endpoint, never the JSON API) into `<data-dir>/artifacts/.staging/cache-<id>.tmp`.
+   Its size, FNV-1a checksum and SHA-256 must equal those the peer listed: a copy that
+   differs is deleted and never registered. A verified copy is moved to `cache/<id>` and
+   registered with `origin` set to the handle, `runId` 0 and the policy of cached copies:
+   kept for 24 hours after the fetch (`keepForNs`), never while a Run binds it, not shareable
+   across Runs, not remote readable (no re-export).
+
+The Run holds a reference on the copy until it ends. A required binding that cannot be
+resolved fails the consumer phase with `FailedPrecondition`, the message naming the handle and
+the reason: the engine has no fetcher (not an engine manager, `flowengine-service` without
+`--manage`), no peer has that `engineId` (learned once a peer was reached), the peer is offline
+or unreachable, refuses the export or the manager's token, the artifact differs from the
+binding, or the copy does not match. A cached copy is used only while the peer confirms its
+SHA-256: with the peer offline the binding fails. Resolving waits for the transfer on the Run's
+driver thread (a cancel takes effect once it ended; the transfer ends when the peer sends
+nothing for `peer_request_timeout_ns`, 40 s, or the service stops; it has no overall limit, so
+a peer that keeps sending slowly keeps the Run waiting). Cached copies never count as newer
+versions for this engine's `keepLast`. There is no replication or consistency protocol:
+the artifact stays the peer's; the copy is a verified cache. Two Runs that miss the cache at
+the same time each fetch a copy.
 
 ## Engine manager
 
@@ -396,10 +449,15 @@ manager's own engine exactly as on any service. Errors of the manager itself:
 
 | Status | When |
 |---|---|
-| 400 | `engine` is not a string; the command is not forwarded (`session`, `tokens.*`, `audit.list`: the peer's tokens and audit log stay with its operator, and the session there is the manager's; `artifacts.download`: the peer binds its download token to the manager's principal) |
+| 400 | `engine` is not a string; the command is not forwarded (`session`, `tokens.*`, `audit.list`: the peer's tokens and audit log stay with its operator, and the session there is the manager's; `artifacts.download`, `artifacts.export`: the peer binds its download token to the manager's principal) |
 | 403 | the caller lacks the command's permission (checked before the peer is looked up) |
 | 404 | `engine` names no peer of the manifest |
-| 502 | code `Unavailable`, the message names the engine: the peer cannot be reached ("unreachable": nothing was sent); it answers `401` to the manager's token; or the request was sent but no complete answer came within 40 seconds, the connection broke or the manager stopped ("may have run": check the peer's state before retrying a command that changes it). Long polls wait at most 30 seconds; a forwarded `deployments.cutover`, `deployments.membership` or a stop with a long `timeoutNs` can outlast 40. A peer's own `Unavailable` stays `503` |
+| 502 | code `Unavailable`, the message names the engine: the peer cannot be reached ("unreachable": nothing was sent; at once, "offline since its last poll", while the last poll could not connect either, until the next poll is due to end); it answers `401` to the manager's token; or the request was sent but no complete answer came within 40 seconds, the connection broke or the manager stopped ("may have run": check the peer's state before retrying a command that changes it). Long polls wait at most 30 seconds; a forwarded `deployments.cutover`, `deployments.membership` or a stop with a long `timeoutNs` can outlast 40. A peer's own `Unavailable` stays `503` |
+
+A forwarded request ends when its client goes away: the manager checks the client's connection
+between waits of at most 200 ms and then closes the peer connection (a client that half-closes
+its side after sending the request counts as gone). A peer that comes back is forwarded to
+again once a poll reaches it (within 5 seconds).
 
 Forwarded commands that need more than `read` are audited on the manager as `Proxy` (the
 caller, the command, `engine <id>` and the peer's outcome), as are forwarded calls answered
@@ -408,7 +466,8 @@ Without `--manage`, an `engine` member is an unknown argument (`400`), as before
 
 Event streams and downloads are not forwarded: `GET /v1/events?engine=<peer>` is answered
 `501` (long-poll `events.list` with `engine` instead, or poll `snapshot`), and
-`artifacts.download` is not forwarded (fetch a peer's artifact from that peer's own service).
+`artifacts.download` is not forwarded (fetch a peer's artifact from that peer's own service;
+Runs of the manager bind peers' artifacts through [Cross-engine artifacts](#cross-engine-artifacts)).
 
 ## Recording policy
 
@@ -884,7 +943,7 @@ skipped):
 | `Config` | `deployments.config`, `domains.update` |
 | `Operation` | `deployments.operation` |
 | `Debug` | `recording.start` (with a summary of the policy), `recording.stop`, `replay.compare`, `shadow.start`, `shadow.stop`, `debug.open`, `debug.close`, `debug.break`, `debug.unbreak`, `debug.resume`, `debug.step`, `debug.inspect`, `debug.inject`, `debug.replace`, `debug.drop`, `debug.duplicate` (safe-mode refusals included) |
-| `Export` | `diagnostics.export`, `debug.repro`, `artifacts.download`, `artifacts.fetch` (the download itself) |
+| `Export` | `diagnostics.export`, `debug.repro`, `artifacts.download`, `artifacts.export`, `artifacts.fetch` (the download itself) |
 | `Permission` | `tokens.create`, `tokens.revoke` |
 | `Artifact` | `artifacts.pin`, `artifacts.unpin`, `artifacts.delete` (the detail names the deleted artifact) |
 | `Access` | calls refused for lack of permission, failed authentications, remote peers refused by the allow-list |
@@ -952,6 +1011,8 @@ same Control API.
   files. Artifacts are not encrypted at rest (`encryption` accepts `"none"` only).
 - Download tokens live in memory: a service restart drops them.
 - Engine manager: peers are a static manifest (no discovery) reached over plain HTTP (no TLS
-  client); event streams and artifact downloads of peers are not forwarded.
+  client); event streams and artifact downloads of peers are not forwarded. Cross-engine
+  artifacts are cached copies verified by SHA-256, not replicas (no consistency protocol); a
+  platform without SHA-256 cannot bind other engines' artifacts.
 - Repository and token files are replaced by rename without fsync: readers never see half a
   file, but a power loss right after a write can lose that write.

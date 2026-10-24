@@ -190,6 +190,7 @@ TEST_CASE("Every command is allowed or denied per role, and denials are audited"
       {"artifacts.unpin", Permission::Operate},
       {"artifacts.delete", Permission::Operate},
       {"artifacts.download", Permission::Debug},
+      {"artifacts.export", Permission::Debug},
       {"recording.start", Permission::Debug},
       {"recording.stop", Permission::Debug},
       {"recording.status", Permission::Read},
