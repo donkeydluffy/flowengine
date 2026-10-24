@@ -242,6 +242,9 @@ Status ControlCore::init() {
   for (std::string& token : tokens_.values()) {
     secrets_.add(std::move(token));
   }
+  for (const std::string& secret : options_.known_secrets) {
+    secrets_.add(secret);
+  }
   EngineOptions engine = options_.engine;
   // Artifact handles name the engine by the repository's ID, which a repository directory
   // keeps across restarts (D8); one that is no engine ID leaves the default.
@@ -1099,6 +1102,7 @@ Result<Snapshot> ControlPlane::snapshot(const Principal& caller) {
 Result<EngineInfo> ControlPlane::engine_info(const Principal& caller) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "engine.info"));
   EngineInfo info;
+  info.engine_id = core_->engine_->artifacts().engine_id();
   info.capabilities = core_->engine_->capabilities();
   info.domains = core_->engine_->domain_metrics();
   info.topology = cpu_topology();
@@ -1127,6 +1131,11 @@ void ControlPlane::audit_authentication_failure(std::string_view source, std::st
   (void)core_->audit(Principal{"(unauthenticated)", Role::ReadOnly}, AuditClass::Access,
                      "authenticate", std::string(source),
                      Status(StatusCode::PermissionDenied, std::string(reason)));
+}
+
+void ControlPlane::audit_proxy(const Principal& caller, std::string_view command,
+                               std::string_view engine, const Status& outcome) {
+  (void)core_->audit(caller, AuditClass::Proxy, command, "engine " + std::string(engine), outcome);
 }
 
 Result<std::string> ControlPlane::create_token(const Principal& caller, const std::string& name,
