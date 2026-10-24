@@ -402,3 +402,31 @@ TEST_CASE("plan validation of artifact policies and cross-Run bindings") {
 }
 
 }  // namespace
+
+TEST_CASE("artifact handles name an artifact by engine ID and catalog id") {
+  CHECK(fe::format_artifact_handle("engine-a", 12) == "artifact://engine-a/12");
+  const fe::Result<fe::ArtifactHandle> parsed = fe::parse_artifact_handle("artifact://e.1_b/42");
+  REQUIRE(parsed.ok());
+  CHECK(parsed->engine == "e.1_b");
+  CHECK(parsed->id == 42);
+  for (const char* bad :
+       {"", "artifact://", "artifact://e", "artifact://e/", "artifact:///3", "artifact://e/0",
+        "artifact://e/07", "artifact://e/3/", "artifact://e/3x", "artifact://e f/3",
+        "artifact://e/18446744073709551616", "file:///tmp/x", "run-3/main/model"}) {
+    CAPTURE(bad);
+    CHECK(fe::parse_artifact_handle(bad).status().code() == StatusCode::InvalidArgument);
+  }
+  CHECK(fe::valid_engine_id(std::string(64, 'a')));
+  CHECK_FALSE(fe::valid_engine_id(std::string(65, 'a')));
+  CHECK_FALSE(fe::valid_engine_id("a/b"));
+
+  fe_test::ScratchDir dir;
+  fe::EngineOptions options = fe_test::artifact_engine(dir);
+  CHECK(fe_test::make_engine(options)->artifacts().engine_id() == fe::kDefaultEngineId);
+  options.engine_id = "site-7";
+  const auto engine = fe_test::make_engine(options);
+  CHECK(engine->artifacts().engine_id() == "site-7");
+  CHECK(engine->artifacts().handle(3) == "artifact://site-7/3");
+  options.engine_id = "bad id";
+  CHECK(fe::Engine::create(options).status().code() == StatusCode::InvalidArgument);
+}

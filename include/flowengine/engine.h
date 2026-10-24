@@ -131,6 +131,10 @@ struct EngineOptions {
   // engine then owns the directory: it also deletes the temporary files a crashed engine
   // left there. Off: the catalog lives in memory only and nothing is deleted at start.
   bool persist_artifact_catalog = false;
+  // Names the engine in artifact handles ("artifact://<engine_id>/<id>", flowengine/
+  // artifact.h): 1 to 64 letters, digits, '.', '_' and '-'; empty = kDefaultEngineId.
+  // Engine::create() refuses another value with InvalidArgument.
+  std::string engine_id;
   // Resolves the SecretRefs of sensitive parameters (flowengine/config.h). Without it a
   // sensitive parameter fails instantiation with FailedPrecondition. Called from the
   // threads that instantiate graphs and commit transactions; must be thread-safe.

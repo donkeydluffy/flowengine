@@ -31,6 +31,13 @@
 // artifact that is referenced or not ArtifactState::Ok. Artifacts with
 // FailureCleanup::Delete of a Run that has not succeeded yet count as newer, and can be
 // bound across Runs, only once that Run succeeded.
+//
+// Handles (FR-ART-005): "artifact://<engine>/<id>" names an artifact outside the engine's
+// process without its path: <engine> is the engine's ID (EngineOptions::engine_id; "local"
+// when not set; flowengine-service uses its repository ID, which survives restarts) and
+// <id> the catalog id in decimal. Process plugins and remote nodes read artifacts by handle
+// through their data channel (docs/plugin-sdk.md "Artifacts"), when the artifact's policy
+// says remote_readable.
 #pragma once
 
 #include <cstddef>
@@ -92,8 +99,8 @@ struct ArtifactPolicy {
   std::uint32_t keep_last = 0;
   // Later Runs may bind it (PhaseBinding::cross_run).
   bool shareable_across_runs = false;
-  // It may be read from outside the engine's process (recorded for remote access; not
-  // enforced by this version).
+  // It may be read from outside the engine's process: by process plugins and remote nodes
+  // through their data channel (by handle, see "Handles" above).
   bool remote_readable = false;
   FailureCleanup failure_cleanup = FailureCleanup::Keep;
   // Encryption at rest: "none" only (RunPlanBuilder::build() refuses anything else).
@@ -198,6 +205,24 @@ struct CatalogLoadReport {
   std::size_t expired = 0;
 };
 
+// Engine ID of an engine whose EngineOptions::engine_id is empty.
+inline constexpr std::string_view kDefaultEngineId = "local";
+
+// An engine ID: 1 to 64 letters, digits, '.', '_' and '-'.
+bool valid_engine_id(std::string_view engine) noexcept;
+
+// The parts of an artifact handle.
+struct ArtifactHandle {
+  std::string engine;
+  std::uint64_t id = 0;
+};
+
+// "artifact://<engine>/<id>". Precondition: valid_engine_id(engine).
+std::string format_artifact_handle(std::string_view engine, std::uint64_t id);
+// InvalidArgument unless `text` is "artifact://<engine>/<id>" with a valid engine ID and a
+// decimal id >= 1 without leading zeros.
+Result<ArtifactHandle> parse_artifact_handle(std::string_view text);
+
 namespace detail {
 struct ArtifactData;
 struct ArtifactAccess;
@@ -252,6 +277,10 @@ class ArtifactCatalog {
   std::vector<std::uint64_t> sweep();
   // The artifact directory (EngineOptions::artifact_directory, or the one the engine chose).
   const std::string& directory() const noexcept;
+  // The engine ID of handles (see "Handles" above).
+  const std::string& engine_id() const noexcept;
+  // "artifact://<engine_id()>/<id>".
+  std::string handle(std::uint64_t id) const;
   // A file artifact's path relative to directory(), with '/' separators
   // ("run-3/main/model"); a memory artifact's URI.
   std::string relative_uri(const ArtifactInfo& info) const;

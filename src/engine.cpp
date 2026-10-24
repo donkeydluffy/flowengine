@@ -86,7 +86,7 @@ bool remote_nodes_supported() noexcept {
 }
 
 EngineCore::EngineCore(EngineEnvironment environment, std::string artifact_directory,
-                       bool persist_artifact_catalog)
+                       bool persist_artifact_catalog, std::string engine_id)
     : environment_(std::move(environment)),
       artifact_directory_(std::move(artifact_directory)),
       catalog_(std::make_shared<CatalogCore>(
@@ -98,7 +98,8 @@ EngineCore::EngineCore(EngineEnvironment environment, std::string artifact_direc
             record.component = "artifacts";
             record.message = message;
             report(hooks.log_sink_or_default(), events.get(), record, {});
-          })) {}
+          },
+          std::move(engine_id))) {}
 
 EngineCore::~EngineCore() {
   shutdown();
@@ -401,6 +402,10 @@ Result<BufferPool> restore_pool(std::string name, const RuntimeHooks& hooks) {
 }  // namespace detail
 
 Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
+  if (!options.engine_id.empty() && !valid_engine_id(options.engine_id)) {
+    return invalid_argument_error("EngineOptions::engine_id '" + options.engine_id +
+                                  "' must be 1 to 64 letters, digits, '.', '_' and '-'");
+  }
   detail::EngineEnvironment environment;
   environment.hooks = options.hooks;
   environment.events = std::make_shared<detail::EventBus>(options.event_history);
@@ -422,7 +427,8 @@ Result<std::unique_ptr<Engine>> Engine::create(EngineOptions options) {
                                        ? detail::engine_path({}, "fe-artifacts", environment)
                                        : std::move(options.artifact_directory);
   auto core = std::make_shared<detail::EngineCore>(
-      std::move(environment), std::move(artifact_directory), options.persist_artifact_catalog);
+      std::move(environment), std::move(artifact_directory), options.persist_artifact_catalog,
+      std::move(options.engine_id));
   // The persistent catalog: verified, orphans removed, expired artifacts swept; new Runs get
   // ids above those its files use.
   FE_RETURN_IF_ERROR(core->catalog()->open());

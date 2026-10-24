@@ -54,8 +54,10 @@ using CatalogLog = std::function<void(LogLevel level, const std::string& message
 
 class CatalogCore {
  public:
-  // `persistent`: EngineOptions::persist_artifact_catalog.
-  CatalogCore(std::string directory, bool persistent, CatalogLog log = {});
+  // `persistent`: EngineOptions::persist_artifact_catalog; `engine_id`:
+  // EngineOptions::engine_id (empty = kDefaultEngineId).
+  CatalogCore(std::string directory, bool persistent, CatalogLog log = {},
+              std::string engine_id = {});
 
   // Engine start. Persistent: deletes orphaned temporary files, loads and verifies the index
   // (DataLoss for an index this version cannot read) and logs every entry that is not Ok.
@@ -96,6 +98,7 @@ class CatalogCore {
   std::vector<std::uint64_t> sweep();
 
   const std::string& directory() const noexcept { return directory_; }
+  const std::string& engine_id() const noexcept { return engine_id_; }
   std::string relative_uri(const ArtifactInfo& info) const;
   const CatalogLoadReport& load_report() const noexcept { return load_report_; }
   // The highest Run id open() found in the index or as a "run-<id>" directory (0 = none):
@@ -127,6 +130,7 @@ class CatalogCore {
   void flush_logs() const;
 
   const std::string directory_;
+  const std::string engine_id_;
   const bool persistent_option_;
   const CatalogLog log_;
   CatalogLoadReport load_report_;
