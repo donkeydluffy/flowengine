@@ -363,6 +363,14 @@ bool equal_constant_time(std::string_view a, std::string_view b) noexcept {
 
 }  // namespace
 
+std::string random_token() {
+  return generate_token();
+}
+
+bool tokens_equal(std::string_view a, std::string_view b) noexcept {
+  return equal_constant_time(a, b);
+}
+
 Status TokenStore::open(const std::string& path) {
   const std::scoped_lock lock(mutex_);
   path_ = path;

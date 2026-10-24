@@ -45,7 +45,8 @@
 //                                            revision cutover, membership changes)
 //   debug      read, debug                   (recording, version comparison, shadow runs,
 //                                            diagnostic bundle export, debug sessions,
-//                                            packet intervention, repro bundles)
+//                                            packet intervention, repro bundles, artifact
+//                                            downloads)
 //   admin      every permission              (+ tokens, audit log)
 // A call the role does not allow fails with PermissionDenied before its arguments are
 // looked at. Tokens authenticate remote callers (authenticate()); in-process callers such
@@ -58,9 +59,10 @@
 // removed), run start and stop, config transactions and execution domain updates, Operations,
 // artifact pins, unpins and deletions, debugging
 // (recording, version comparison, shadow run start and stop, every debug session call except
-// debug.status), data export (diagnostic and repro bundles) and permission changes (tokens) are
-// recorded with the caller, its role, the target, the outcome and a detail, whether they succeed or
-// fail; calls refused for lack of permission and failed authentications are recorded as Access.
+// debug.status), data export (diagnostic and repro bundles, artifact downloads) and permission
+// changes (tokens) are recorded with the caller, its role, the target, the outcome and a
+// detail, whether they succeed or fail; calls refused for lack of permission and failed
+// authentications are recorded as Access.
 // Records are appended to ControlOptions::audit_log (JSON lines, flushed per record) and the last
 // ones kept in memory.
 //
@@ -155,7 +157,7 @@ enum class AuditClass : std::uint8_t {
   // session calls (breakpoints, steps, inspection, packet intervention; refusals in safe
   // mode included).
   Debug = 6,
-  // Data left the engine (diagnostic bundles, repro bundles).
+  // Data left the engine (diagnostic bundles, repro bundles, artifact downloads).
   Export = 7,
   // Tokens created or revoked.
   Permission = 8,
@@ -391,6 +393,8 @@ struct ArtifactListing {
   // File artifacts: the path relative to the artifact directory ("run-3/main/model");
   // memory artifacts: info.uri.
   std::string location;
+  // "artifact://<engine>/<id>" (flowengine/artifact.h "Handles").
+  std::string handle;
   std::uint32_t pins = 0;
   // References held by running Runs.
   std::uint32_t retains = 0;
@@ -401,6 +405,25 @@ struct ArtifactPage {
   // The id to pass as ArtifactQuery::after for the next page; 0 = this is the last one.
   std::uint64_t next = 0;
 };
+
+// A short-lived, single-use download of an artifact's content (artifacts.download, FR-ART-005,
+// FR-DATA-024): the content is fetched with GET /v1/artifacts/download/<token> from the data
+// endpoint of flowengine-service, not through the JSON API.
+struct ArtifactDownload {
+  // The credential of the download: hex of 24 random bytes, kept by the control plane only
+  // until it is used, expires, or the artifact is deleted.
+  std::string token;
+  // "/v1/artifacts/download/<token>".
+  std::string path;
+  // Time left until the token expires.
+  std::int64_t expires_in_ns = 0;
+  ArtifactListing artifact;
+};
+
+inline constexpr std::int64_t kDefaultDownloadTtlNs = 60'000'000'000;
+inline constexpr std::int64_t kMaxDownloadTtlNs = 600'000'000'000;
+// Download tokens issued and not used or expired yet, at most.
+inline constexpr std::size_t kMaxDownloads = 1024;
 
 // Timeline query over a recording (FR-WEB-061): its header, a page of entries and an
 // overview, read through flowengine/recording/reader.h. Packets appear with their header
@@ -828,6 +851,22 @@ class ControlPlane {
   Status pin_artifact(const Principal& caller, std::uint64_t id);
   Status unpin_artifact(const Principal& caller, std::uint64_t id);
   Status delete_artifact(const Principal& caller, std::uint64_t id);
+
+  // ---- Artifact downloads (debug: data export, audited as Export) ----
+
+  // Issues a download token for artifact `id` that expires after `ttl_ns`. InvalidArgument
+  // for a ttl outside 1 ns..kMaxDownloadTtlNs, NotFound for an unknown id,
+  // FailedPrecondition for an artifact that is not ArtifactState::Ok, ResourceExhausted with
+  // kMaxDownloads tokens outstanding.
+  Result<ArtifactDownload> download_artifact(const Principal& caller, std::uint64_t id,
+                                             std::int64_t ttl_ns = kDefaultDownloadTtlNs);
+  // Takes a download token (single use) for `caller`, which must be the principal it was
+  // issued to, and returns its artifact to stream; `peer` names the client in the audit
+  // record. NotFound for an unknown, used, expired or revoked token (deleting the artifact
+  // revokes its tokens), for another principal's token (which stays valid) and for an
+  // artifact removed since; FailedPrecondition for one that is no longer Ok.
+  Result<Artifact> redeem_download(const Principal& caller, std::string_view token,
+                                   std::string_view peer);
 
   // ---- Recording (debug; read: recording) ----
 

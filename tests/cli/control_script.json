@@ -87,5 +87,6 @@
   {"command": "tokens.revoke", "args": {"name": "viewer"}},
   {"command": "deployments.delete", "args": {"id": "$17.id"}},
   {"command": "audit.list", "args": {"limit": 1000}},
-  {"command": "session"}
+  {"command": "session"},
+  {"command": "artifacts.download", "args": {"id": 999999}, "expect": "NotFound"}
 ]
