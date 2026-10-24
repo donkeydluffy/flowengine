@@ -15,7 +15,7 @@ TOKEN=$(awk '$1 == "admin" {print $3}' flowengine-data/tokens)
 | Path | Contents |
 |---|---|
 | `web/studio/index.html`, `studio.css`, `favicon.svg` | page and styles (derived from the `design/studio/` prototype) |
-| `core.js` | logic without the DOM: SSE parsing, resynchronization, layout, collapsing, culling, rates, paging (tested by `tests/studio/core_test.js` with Node.js) |
+| `core.js` | logic without the DOM: SSE parsing, resynchronization, layout, collapsing, culling, rates, paging, engine selection (tested by `tests/studio/core_test.js` with Node.js) |
 | `dom.js`, `api.js`, `graph.js` | DOM helpers, Control API client and event stream, graph canvas |
 | `studio.js`, `editors.js`, `operations.js` | shell, workspace and access; graph, Run Plan and profile editors; publishing and running |
 | `recording.js`, `timeline.js` | recording policy panel of the graph editor's record mode; recording timeline and the 录制 view |
@@ -96,6 +96,7 @@ in the browser, and at most 120 samples per node or edge are kept. The browser k
 | 录制 | recordings under the service's recording root (`recordings.list`) and the timeline of the chosen one (FR-WEB-061) |
 | 版本对比 | `replay.compare` of a recording into a base and up to 8 candidate revisions; shadow runs of a deployment (FR-WEB-062) |
 | 权限与审计 | role matrix; for admins, tokens (create, shown once; revoke) and the audit log |
+| 引擎总览 | engine manager only: every engine with status, address, last poll, API version, role, last error, deployments and Runs (see [Several engines](#several-engines)) |
 
 **Large graphs.** The layout is layered (longest path, barycenter ordering). Node IDs that
 share a prefix before `-` (`cam1-undistort`, `cam1-detect`) form a group that collapses into
@@ -114,10 +115,51 @@ dims non-matching nodes and Enter centers the first match.
   management and no per-node log stream; the Studio shows what the API offers. The
   `artifacts.*` commands have no Studio view yet, and the Run Plan editor's binding check
   does not know cross-Run bindings (`crossRun`) and flags them.
-- Served by an engine manager (`--manage`), the Studio still shows the manager's own engine:
-  it sends no `engine` member. The commands for other engines (`engines.list`,
-  `engines.health`, `engine` in the arguments; [control-api.md](control-api.md#engine-manager))
-  are there for a multi-engine view, which the Studio does not have yet.
+
+## Several engines
+
+Served by an engine manager (`flowengine-service --manage`, [control-api.md](control-api.md#engine-manager)),
+the Studio reaches the manager's engine and every peer of its manifest with one sign-in. After
+sign-in it calls `engines.list`; a service without `--manage` answers `404` and the Studio is
+the single-engine Studio described above (no switcher, no overview, no `engine` member sent).
+
+- **Switcher.** The top bar names the selected engine in a list of every engine with its status
+  (在线, 离线, 未授权 when the peer refuses the manager's token, 未知 before the first poll).
+  Choosing one selects it in place: the token and the page stay, what was shown of the
+  previous engine (deployments, Runs, forms, debug confirmations, recording policies) is
+  forgotten, and the current view opens again without its argument (deployment IDs and
+  document names belong to an engine).
+- **Forwarding.** With a peer selected every command carries `"engine": "<id>"`, except those a
+  manager never forwards: `session`, `tokens.*` and `audit.list` stay with each engine's
+  service, so 权限与审计 shows the role matrix and, instead of tokens and the audit log, says so
+  and offers the local engine (`artifacts.download` has no Studio view). Controls are gated
+  by what both allow: the caller's permissions on the manager and the role of the manager's
+  token on the peer (`role` in `engines.list`); the services still decide.
+- **Deep link.** The selected engine is the page's `?engine=<id>` (outside the hash, so every
+  route and link keeps it): `http://127.0.0.1:8410/?engine=b#/run/3` opens engine `b`'s
+  deployment 3 after a reload or from a bookmark. An unknown ID, or one on a service without
+  `--manage`, shows the local engine and says so.
+- **Live state of a peer.** A manager answers `GET /v1/events?engine=` with `501`, so for a peer
+  the Studio takes `snapshot` and then long-polls `events.list` from its sequence through the
+  manager (each poll returns at the first event or after 10 s; at most two polls a second).
+  Status changes therefore show within the event's arrival plus the 300 ms refresh debounce,
+  inside the 2-second target (NFR-WEB-001). A `Gap` event or a failed poll starts over from
+  the snapshot with a back-off of 0.5 s to 8 s (FR-WEB-071). The local engine keeps the event
+  stream. Metrics polling is as for one engine.
+- **Offline engines.** The Studio reads `engines.list` every 5 s (the manager polls each peer
+  every 5 s and answers from that), so a stopped peer shows 离线 within about 10 s, in the
+  switcher and the overview. A peer that cannot be read when it is selected shows a page
+  saying the manager cannot reach it (or that it refuses the manager's token) instead of every
+  view but 引擎总览 and 权限与审计; it is read again when the manager reports it online. A
+  peer that goes offline while selected keeps its last state on screen under a banner. A
+  `502` from a command is reported as the engine's connection problem ("may have run" adds:
+  check its state before retrying), distinct from the caller's `401` (sign-out) and `403`
+  (the message names both roles). Other engines are not affected.
+- **引擎总览.** Status, address, last successful poll, API version, the manager token's role
+  and the last poll error come from `engines.list`; the deployments (by state) and Runs (in
+  progress / all) of each engine come from one forwarded `snapshot` per online engine every
+  10 s while the overview is open; offline and unauthorized engines are not asked (their last
+  counts are shown dimmed). 打开 selects an engine.
 
 ## Boundaries in the graph editor (FR-PLUGIN-003)
 
