@@ -376,7 +376,8 @@ TEST_CASE("Host source -> GPU node -> host sink runs on the emulated backend") {
     fe::BufferPoolOptions options;
     options.name = "gpu.out";
     options.memory_domain = fe::MemoryDomain::GpuDevice;
-    options.size_classes.push_back({kPayload, 4, 0});
+    // A block per packet: a source running ahead can have every packet in flight at once.
+    options.size_classes.push_back({kPayload, static_cast<std::uint32_t>(kPackets), 0});
     FE_ASSIGN_OR_RETURN(gpu_state->pool, fe::BufferPool::create(std::move(options)));
     return fe::Status();
   };
