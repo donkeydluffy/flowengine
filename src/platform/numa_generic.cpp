@@ -12,6 +12,10 @@ std::int32_t memory_numa_node(const void* /*address*/) noexcept {
   return -1;
 }
 
+bool numa_placement_api() noexcept {
+  return false;
+}
+
 NumaSupport numa_support() noexcept {
   NumaSupport support;
 #ifdef __APPLE__

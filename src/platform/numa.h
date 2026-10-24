@@ -26,6 +26,9 @@ struct NumaSupport {
   const char* missing = "";
 };
 
+// Whether this build has a placement API (NumaSupport::api), without any system call.
+bool numa_placement_api() noexcept;
+
 // Whether NUMA placement can work in this process. Linux probes get_mempolicy once (the first
 // call); other platforms make no system call.
 NumaSupport numa_support() noexcept;

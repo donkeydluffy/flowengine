@@ -54,6 +54,14 @@ std::int32_t memory_numa_node(const void* address) noexcept {
 #endif
 }
 
+bool numa_placement_api() noexcept {
+#if defined(SYS_get_mempolicy) && defined(SYS_mbind)
+  return true;
+#else
+  return false;
+#endif
+}
+
 NumaSupport numa_support() noexcept {
   NumaSupport support;
 #if defined(SYS_get_mempolicy) && defined(SYS_mbind)

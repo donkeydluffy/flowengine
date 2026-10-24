@@ -467,7 +467,8 @@ EngineCapabilities engine_capabilities() noexcept {
   EngineCapabilities capabilities;
   capabilities.placement_prefer = support.cpu_hints || support.class_hints;
   capabilities.placement_restrict = support.exact_binding;
-  capabilities.numa_placement = platform::numa_support().api;
+  // No probe: what the OS accepts is only checked for a NUMA request.
+  capabilities.numa_placement = platform::numa_placement_api();
   capabilities.restrict_revocable = support.revocable;
   capabilities.cpu_metrics = support.current_cpu;
   capabilities.cpu_topology = std::string_view(support.name) != "generic";

@@ -36,6 +36,10 @@ std::int32_t memory_numa_node(const void* address) noexcept {
   return static_cast<std::int32_t>(info.VirtualAttributes.Node);
 }
 
+bool numa_placement_api() noexcept {
+  return true;
+}
+
 NumaSupport numa_support() noexcept {
   NumaSupport support;
   support.api = true;
