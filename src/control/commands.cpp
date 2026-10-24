@@ -816,6 +816,7 @@ JsonValue artifact_json(const ArtifactListing& listing) {
   out.set("committedWallNs", JsonValue::integer(info.committed_wall_ns));
   out.set("state", detail::string_json(artifact_state_name(info.state)));
   out.set("problem", JsonValue::string(info.problem));
+  out.set("origin", info.origin.empty() ? JsonValue::null() : JsonValue::string(info.origin));
   out.set("pins", JsonValue::unsigned_integer(listing.pins));
   out.set("retains", JsonValue::unsigned_integer(listing.retains));
   const ArtifactPolicy& policy = info.policy;
@@ -890,17 +891,29 @@ Result<JsonValue> artifacts_delete(ControlPlane& plane, const Principal& caller,
   return done(plane.delete_artifact(caller, id));
 }
 
-Result<JsonValue> artifacts_download(ControlPlane& plane, const Principal& caller, Args& args) {
-  const std::uint64_t id = args.u64("id", true);
-  const std::int64_t ttl_ns = args.i64("ttlNs", kDefaultDownloadTtlNs);
-  FE_RETURN_IF_ERROR(args.finish());
-  FE_ASSIGN_OR_RETURN(const ArtifactDownload download, plane.download_artifact(caller, id, ttl_ns));
+JsonValue download_json(const ArtifactDownload& download) {
   JsonValue out = JsonValue::object();
   out.set("token", JsonValue::string(download.token));
   out.set("path", JsonValue::string(download.path));
   out.set("expiresInNs", JsonValue::integer(download.expires_in_ns));
   out.set("artifact", artifact_json(download.artifact));
   return out;
+}
+
+Result<JsonValue> artifacts_download(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  const std::int64_t ttl_ns = args.i64("ttlNs", kDefaultDownloadTtlNs);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const ArtifactDownload download, plane.download_artifact(caller, id, ttl_ns));
+  return download_json(download);
+}
+
+Result<JsonValue> artifacts_export(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  const std::int64_t ttl_ns = args.i64("ttlNs", kDefaultDownloadTtlNs);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const ArtifactDownload download, plane.export_artifact(caller, id, ttl_ns));
+  return download_json(download);
 }
 
 Result<JsonValue> recordings_list(ControlPlane& plane, const Principal& caller, Args& args) {
@@ -1343,6 +1356,10 @@ const std::vector<Command>& command_table() {
       {{"artifacts.download", P::Debug,
         "a single-use token to fetch the content from GET /v1/artifacts/download/<token>"},
        artifacts_download},
+      {{"artifacts.export", P::Debug,
+        "as artifacts.download, for another engine: remoteReadable and shareable artifacts "
+        "only, leased until the token expires"},
+       artifacts_export},
       {{"recording.start", P::Debug, "starts recording new instances and Runs"}, recording_start},
       {{"recording.stop", P::Debug, "stops the recording"}, recording_stop},
       {{"recording.status", P::Read, "the active or last recording"}, recording_status},

@@ -20,13 +20,17 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/artifact.h"
 #include "flowengine/control/control.h"
+#include "flowengine/engine.h"
 #include "flowengine/node_registry.h"
 #include "flowengine/status.h"
 #include "flowengine/text/json.h"
 
+#include "artifact_read_support.h"
 #include "control_support.h"
 #include "doctest/doctest.h"
+#include "internal/artifact_catalog.h"
 #include "internal/endpoint.h"
 #include "platform/socket.h"
 #include "service/http.h"
@@ -1097,6 +1101,402 @@ TEST_CASE("A peer that takes the request but never answers is a 502 that may hav
     const auto started = std::chrono::steady_clock::now();
     manager.service->stop();
     CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(3));
+  }
+  done.store(true);
+  silent.join();
+}
+
+// ---- Artifacts of peer engines (D11) and forwarding follow-ups ----
+
+namespace {
+
+// A service over a persistent artifact catalog seeded with file artifacts as an engine writes
+// them, with its engine (ControlOptions::engine_ready).
+struct EngineService {
+  fe_test::ScratchDir dir;
+  fe::NodeRegistry registry;
+  fe::Engine* engine = nullptr;
+  std::unique_ptr<fe::control::ControlPlane> plane;
+  std::unique_ptr<fe::service::Service> service;
+  std::string admin;
+  std::string index;
+  std::uint16_t port = 0;
+
+  // Artifact `id`: "model" (test.model v1, File) with `content`, committed now; `policy`
+  // holds index tokens ("remote=1 shareable=1 keepFor=..."). The SHA-256 (empty without one
+  // on this platform).
+  std::string seed(std::uint64_t id, const std::string& content, const std::string& policy) {
+    const std::filesystem::path root = std::filesystem::path(dir.path()) / "artifacts";
+    std::error_code error;
+    std::filesystem::create_directories(root / "run-7" / "main", error);
+    REQUIRE_FALSE(error);
+    const std::string relative = "run-7/main/a" + std::to_string(id);
+    fe_test::write_file((root / relative).string(), content);
+    const fe::Result<fe::detail::FileDigest> digest =
+        fe::detail::digest_file((root / relative).string());
+    REQUIRE(digest.ok());
+    index += "id=" + std::to_string(id) +
+             " name=model type=test.model schema=1 run=7 phase=Main storage=File path=" + relative +
+             " size=" + std::to_string(content.size()) + " fnv=" + fnv_hex(content) +
+             " sha256=" + digest->sha256 + " committed=" +
+             std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count()) +
+             " " + policy + "\n";
+    return digest->sha256;
+  }
+
+  void start(fe::service::ServiceOptions options = {}, std::vector<std::string> secrets = {}) {
+    const std::filesystem::path root = std::filesystem::path(dir.path()) / "artifacts";
+    if (!index.empty()) {
+      std::ofstream out(root / ".catalog", std::ios::binary);
+      out << "flowengine-artifact-catalog 1 next_id=100\n" << index;
+    }
+    fe_test::register_control_types(registry);
+    fe::control::ControlOptions control = fe_test::control_options(registry);
+    control.repository_directory = (std::filesystem::path(dir.path()) / "repository").string();
+    control.engine.artifact_directory = root.string();
+    control.engine.persist_artifact_catalog = true;
+    control.known_secrets = std::move(secrets);
+    control.engine_ready = [this](fe::Engine& ready) {
+      engine = &ready;
+      return fe::Status();
+    };
+    plane = fe_test::make_control(std::move(control));
+    REQUIRE(engine != nullptr);
+    admin = *plane->create_token(fe_test::kAdmin, "root", fe::control::Role::Admin);
+    restart(std::move(options));
+  }
+  // Starts the service (again) on the same port.
+  void restart(fe::service::ServiceOptions options = {}) {
+    options.port = port;
+    fe::Result<std::unique_ptr<fe::service::Service>> started =
+        fe::service::Service::start(*plane, std::move(options));
+    INFO(started.status().to_string());
+    REQUIRE(started.ok());
+    service = std::move(started).value();
+    port = service->port();
+  }
+  std::string artifacts_dir() const {
+    return (std::filesystem::path(dir.path()) / "artifacts").string();
+  }
+};
+
+// A Run Plan whose Finalize reads the artifact bound by `handle` as "model".
+struct HandleConsumer {
+  fe::NodeRegistry registry;
+  std::string content;
+
+  HandleConsumer() {
+    fe_test::add_step_type(registry, "t.main", [](fe::ProcessContext&) { return fe::Status(); });
+    fe_test::add_step_type(registry, "t.read", [this](fe::ProcessContext& ctx) {
+      const fe::Artifact artifact = ctx.phase().input_artifact("model");
+      content = artifact.valid() ? fe_test::read_file(artifact.info().uri) : std::string();
+      return fe::Status();
+    });
+  }
+
+  fe::PlanRunResult run(fe::Engine& engine, const std::string& handle) {
+    fe::ArtifactDecl model;
+    model.name = "model";
+    model.type = "test.model";
+    model.storage = fe::StorageDomain::File;
+    fe::PhaseBinding binding = fe::PhaseBinding::previous_run_artifact(
+        fe::PhaseKind::Main, "model", fe::PhaseKind::Finalize, "model", model);
+    binding.handle = handle;
+    fe::RunPlanBuilder builder("consumer");
+    builder.set_phase(fe::PhaseKind::Main, fe_test::step_graph(registry, "m", "t.main"))
+        .set_phase(fe::PhaseKind::Finalize, fe_test::step_graph(registry, "f", "t.read"))
+        .add_binding(binding);
+    content.clear();
+    return fe_test::run_to_end(engine, fe_test::build_plan(builder));
+  }
+};
+
+std::multiset<std::string> export_audit(fe::control::ControlPlane& plane) {
+  std::multiset<std::string> out;
+  const std::vector<fe::control::AuditRecord> records = *plane.audit(fe_test::kAdmin, 0, 1000);
+  for (const fe::control::AuditRecord& record : records) {
+    if (record.audit_class == fe::control::AuditClass::Export) {
+      out.insert(record.action + " " + std::string(fe::status_code_name(record.outcome)));
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_CASE("An engine manager's Finalize binds a peer's artifact by handle: verified and cached") {
+  EngineService b;
+  const std::string content = fe_test::artifact_content(700'000);
+  const std::string sha256 = b.seed(3, content, "remote=1 shareable=1");
+  b.seed(4, "kept on b", "shareable=1");
+  if (sha256.empty()) {
+    MESSAGE("no SHA-256 on this platform: artifacts of other engines cannot be verified");
+    return;
+  }
+  b.start();
+  const std::string b_token =
+      *b.plane->create_token(fe_test::kAdmin, "manager", fe::control::Role::Debug);
+  fe::service::ServiceOptions options;
+  options.manage = true;
+  options.peer_poll_interval_ns = 50 * kMs;
+  fe::service::PeerEngine peer;
+  peer.id = "b";
+  peer.url = "http://127.0.0.1:" + std::to_string(b.port);
+  peer.token = b_token;
+  options.peers = {peer};
+  EngineService a;
+  a.start(options, {b_token});
+  REQUIRE(wait_status(a.port, a.admin, "b", "online"));
+  const std::string engine_b = engine_id_of(b.port, b.admin);
+  const std::string handle = "artifact://" + engine_b + "/3";
+  HandleConsumer consumer;
+
+  const fe::PlanRunResult first = consumer.run(*a.engine, handle);
+  INFO(first.status.to_string());
+  REQUIRE(first.outcome == fe::RunOutcome::Succeeded);
+  CHECK(consumer.content == content);
+  std::vector<fe::CatalogEntry> copies;
+  for (const fe::CatalogEntry& entry : a.engine->artifacts().entries()) {
+    if (entry.info.origin == handle) {
+      copies.push_back(entry);
+    }
+  }
+  REQUIRE(copies.size() == 1);
+  CHECK(copies[0].info.sha256 == sha256);
+  CHECK(copies[0].info.size == content.size());
+  // The listing shows where it came from.
+  const fe::text::JsonValue listed = json_of(post(
+      a.port, "artifacts.get", a.admin, "{\"id\": " + std::to_string(copies[0].info.id) + "}"));
+  CHECK(listed.find("origin")->as_string() == handle);
+  // b leases its artifact for the export's token (the lease shows in retains).
+  CHECK(
+      json_of(post(b.port, "artifacts.get", b.admin, R"({"id": 3})")).find("retains")->as_uint() >=
+      1);
+
+  // The second use takes the cached copy: exported (listed) again, not fetched.
+  REQUIRE(consumer.run(*a.engine, handle).outcome == fe::RunOutcome::Succeeded);
+  CHECK(consumer.content == content);
+  CHECK(export_audit(*b.plane) == std::multiset<std::string>{"artifacts.export Ok",
+                                                             "artifacts.export Ok",
+                                                             "artifacts.fetch Ok"});
+
+  // b refuses to export an artifact that is not remote readable.
+  const fe::PlanRunResult hidden = consumer.run(*a.engine, "artifact://" + engine_b + "/4");
+  CHECK(hidden.outcome == fe::RunOutcome::MainSucceededFinalizeFailed);
+  CHECK(hidden.status.message().find("not exported") != std::string::npos);
+  CHECK(hidden.status.message().find("engine 'b'") != std::string::npos);
+  // The manager forwards neither export nor download (their tokens are the manager's).
+  CHECK(status_of(post(a.port, "artifacts.export", a.admin, R"({"engine": "b", "id": 3})")) == 400);
+
+  // b goes away: the Run fails with the reason, nothing cached.
+  b.service->stop();
+  REQUIRE(wait_status(a.port, a.admin, "b", "offline"));
+  const fe::PlanRunResult offline = consumer.run(*a.engine, "artifact://" + engine_b + "/5");
+  INFO(offline.status.to_string());
+  CHECK(offline.outcome == fe::RunOutcome::MainSucceededFinalizeFailed);
+  CHECK(offline.status.message().find("engine 'b'") != std::string::npos);
+  // Refused at once once a poll could not connect either.
+  CHECK((offline.status.message().find("offline since its last poll") != std::string::npos ||
+         offline.status.message().find("cannot connect") != std::string::npos));
+  CHECK(offline.status.message().find(a.dir.path()) == std::string::npos);
+  CHECK(a.engine->artifacts().size() == 1);
+  a.service->stop();
+}
+
+TEST_CASE(
+    "An export leases the artifact on its engine until the token expires and while it streams") {
+  EngineService b;
+  // Larger than the socket buffers: the stream is still going while the reader pauses.
+  const std::string content = fe_test::artifact_content(std::size_t{32} << 20U);
+  const std::string sha256 = b.seed(3, content, "remote=1 shareable=1 keepFor=1000000000");
+  b.start();
+  const std::string debugger =
+      *b.plane->create_token(fe_test::kAdmin, "debugger", fe::control::Role::Debug);
+  const auto retains = [&] {
+    return json_of(post(b.port, "artifacts.get", b.admin, R"({"id": 3})"))
+        .find("retains")
+        ->as_uint();
+  };
+  // The token's lease lapses after 200 ms, the artifact's keep-for after 1 s: the stream keeps
+  // it while it lasts.
+  const std::string exported =
+      post(b.port, "artifacts.export", debugger, R"({"id": 3, "ttlNs": 200000000})");
+  REQUIRE(status_of(exported) == 200);
+  const std::string path = json_string(body_of(exported), "path");
+  fe::Result<fe::platform::TcpStream> stream =
+      fe::platform::TcpStream::connect("127.0.0.1", b.port, 5 * kSecond);
+  REQUIRE(stream.ok());
+  const std::string request = "GET " + path +
+                              " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + debugger +
+                              "\r\n\r\n";
+  REQUIRE(stream->write_all(request.data(), request.size(), 5 * kSecond).ok());
+  std::string received;
+  std::vector<char> buffer(64 * 1024);
+  while (received.size() < buffer.size()) {
+    const fe::Result<std::size_t> got =
+        stream->read_some(buffer.data(), buffer.size(), 5 * kSecond);
+    REQUIRE(got.ok());
+    REQUIRE(*got > 0);
+    received.append(buffer.data(), *got);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+  CHECK(b.engine->artifacts().sweep().empty());
+  CHECK(retains() == 1);
+  for (;;) {
+    const fe::Result<std::size_t> got =
+        stream->read_some(buffer.data(), buffer.size(), 5 * kSecond);
+    if (!got.ok() || *got == 0) {
+      break;
+    }
+    received.append(buffer.data(), *got);
+  }
+  CHECK(body_of(received) == content);
+  CHECK(header_of(received, "X-Content-SHA256") == sha256);
+  // Released once streamed.
+  for (int i = 0; i < 100 && retains() != 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  CHECK(retains() == 0);
+
+  // A new export leases it again: neither the sweep nor a delete removes it until the token
+  // expires (unused).
+  REQUIRE(status_of(post(b.port, "artifacts.export", debugger,
+                         R"({"id": 3, "ttlNs": 300000000})")) == 200);
+  CHECK(b.engine->artifacts().sweep().empty());
+  const std::string refused = post(b.port, "artifacts.delete", b.admin, R"({"id": 3})");
+  CHECK(status_of(refused) != 200);
+  CHECK(body_of(refused).find("still referenced") != std::string::npos);
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  CHECK(b.engine->artifacts().sweep() == std::vector<std::uint64_t>{3});
+
+  // Only remote readable, shareable artifacts are exported.
+  EngineService c;
+  c.seed(5, "local only", "shareable=1");
+  c.start();
+  const std::string c_debugger =
+      *c.plane->create_token(fe_test::kAdmin, "debugger", fe::control::Role::Debug);
+  const std::string hidden = post(c.port, "artifacts.export", c_debugger, R"({"id": 5})");
+  CHECK(status_of(hidden) == 403);
+  CHECK(body_of(hidden).find("not exported") != std::string::npos);
+}
+
+TEST_CASE(
+    "Forwards to a peer the last poll could not reach fail at once; the peer's return is noticed") {
+  EngineService b;
+  b.start();
+  const std::string b_token =
+      *b.plane->create_token(fe_test::kAdmin, "manager", fe::control::Role::Admin);
+  fe::service::ServiceOptions options;
+  options.manage = true;
+  options.peer_poll_interval_ns = 100 * kMs;
+  fe::service::PeerEngine peer;
+  peer.id = "b";
+  peer.url = "http://127.0.0.1:" + std::to_string(b.port);
+  peer.token = b_token;
+  options.peers = {peer};
+  Fixture manager(options, {b_token});
+  REQUIRE(wait_status(manager.port(), manager.admin, "b", "online"));
+  b.service->stop();
+  REQUIRE(wait_status(manager.port(), manager.admin, "b", "offline"));
+  // The poll that saw it go may still have connected (its listener closing): the next one
+  // cannot connect.
+  const auto refused_fast = [&] {
+    return body_of(post(manager.port(), "deployments.list", manager.admin, R"({"engine": "b"})"))
+               .find("offline since its last poll") != std::string::npos;
+  };
+  for (int i = 0; i < 100 && !refused_fast(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  const auto started = std::chrono::steady_clock::now();
+  const std::string answer =
+      post(manager.port(), "deployments.list", manager.admin, R"({"engine": "b"})");
+  CHECK(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(500));
+  CHECK(status_of(answer) == 502);
+  INFO(answer);
+  CHECK(body_of(answer).find("offline since its last poll") != std::string::npos);
+  // Back on the same port: the next poll finds it and forwards work again.
+  b.restart();
+  REQUIRE(wait_status(manager.port(), manager.admin, "b", "online"));
+  CHECK(status_of(post(manager.port(), "deployments.list", manager.admin, R"({"engine": "b"})")) ==
+        200);
+}
+
+TEST_CASE("A client that aborts a forwarded request releases the peer connection at once") {
+  fe::Result<fe::platform::TcpListener> listener =
+      fe::platform::TcpListener::listen("127.0.0.1", 0, 8);
+  REQUIRE(listener.ok());
+  // Holds every connection without answering; notes when the forwarded one is closed.
+  std::atomic<bool> done{false};
+  std::atomic<bool> forwarded{false};
+  std::atomic<std::int64_t> closed_after_ns{-1};
+  std::thread silent([&] {
+    struct Held {
+      fe::platform::TcpStream stream;
+      std::string request;
+      bool open = true;
+    };
+    std::vector<Held> held;
+    std::chrono::steady_clock::time_point seen;
+    std::vector<char> buffer(4096);
+    while (!done.load()) {
+      fe::Result<fe::platform::TcpStream> accepted = listener->accept(10 * kMs);
+      if (accepted.ok()) {
+        held.push_back({std::move(accepted).value(), {}, true});
+      }
+      for (Held& connection : held) {
+        if (!connection.open) {
+          continue;
+        }
+        const fe::Result<std::size_t> got =
+            connection.stream.read_some(buffer.data(), buffer.size(), 0);
+        if (got.ok() && *got > 0) {
+          connection.request.append(buffer.data(), *got);
+          if (connection.request.find("deployments.list") != std::string::npos &&
+              !forwarded.exchange(true)) {
+            seen = std::chrono::steady_clock::now();
+          }
+          continue;
+        }
+        if (got.ok() || got.status().code() != fe::StatusCode::DeadlineExceeded) {
+          connection.open = false;
+          if (connection.request.find("deployments.list") != std::string::npos) {
+            closed_after_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - seen)
+                                      .count());
+          }
+        }
+      }
+    }
+  });
+  fe::service::ServiceOptions options;
+  options.manage = true;
+  options.peer_poll_interval_ns = 60 * kSecond;
+  options.peer_poll_timeout_ns = 200 * kMs;
+  options.peer_request_timeout_ns = 20 * kSecond;
+  fe::service::PeerEngine peer;
+  peer.id = "silent";
+  peer.url = "http://127.0.0.1:" + std::to_string(listener->port());
+  peer.token = "silent-peer-token";
+  options.peers = {peer};
+  {
+    Fixture manager(options, {peer.token});
+    const std::string body = R"({"engine": "silent"})";
+    const std::string raw =
+        "POST /v1/deployments.list HTTP/1.1\r\nHost: localhost\r\n"
+        "Authorization: Bearer " +
+        manager.admin + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    {
+      fe::Result<fe::platform::TcpStream> client =
+          fe::platform::TcpStream::connect("127.0.0.1", manager.port(), 5 * kSecond);
+      REQUIRE(client.ok());
+      REQUIRE(client->write_all(raw.data(), raw.size(), 5 * kSecond).ok());
+      REQUIRE(fe_test::eventually([&] { return forwarded.load(); }));
+    }  // The client goes away.
+    REQUIRE(fe_test::eventually([&] { return closed_after_ns.load() >= 0; }));
+    CHECK(closed_after_ns.load() < 2 * kSecond);
+    manager.service->stop();
   }
   done.store(true);
   silent.join();

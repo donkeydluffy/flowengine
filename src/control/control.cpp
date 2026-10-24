@@ -533,6 +533,9 @@ ControlPlane::~ControlPlane() = default;
 Result<std::unique_ptr<ControlPlane>> ControlPlane::create(ControlOptions options) {
   auto core = std::make_unique<detail::ControlCore>(std::move(options));
   FE_RETURN_IF_ERROR(core->init());
+  if (core->options_.engine_ready) {
+    FE_RETURN_IF_ERROR(core->options_.engine_ready(*core->engine_));
+  }
   // The current deployment profiles of a stored repository connect their remote peers, as
   // when they were published, so that graphs using their node types load after a restart. A
   // peer that is not reachable now is logged; deploying the profile tries again.

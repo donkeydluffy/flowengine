@@ -16,6 +16,7 @@
 #include "flowengine/status.h"
 
 #include "control/control_core.h"
+#include "internal/artifact_catalog.h"
 #include "internal/clock.h"
 
 namespace fe::control {
@@ -129,60 +130,94 @@ Status ControlPlane::delete_artifact(const Principal& caller, std::uint64_t id) 
       entry.ok() ? "'" + entry->info.name + "' (" + entry->info.type + ")" : std::string());
 }
 
-Result<ArtifactDownload> ControlPlane::download_artifact(const Principal& caller, std::uint64_t id,
-                                                         std::int64_t ttl_ns) {
-  constexpr std::string_view kAction = "artifacts.download";
-  FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
+Result<ArtifactDownload> detail::ControlCore::issue_download(const Principal& caller,
+                                                             std::string_view action,
+                                                             std::uint64_t id, std::int64_t ttl_ns,
+                                                             bool held) {
+  FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, action));
   const auto fail = [&](const Status& status) {
-    return core_->audit(caller, AuditClass::Export, kAction, artifact_target(id), status);
+    return audit(caller, AuditClass::Export, action, artifact_target(id), status);
   };
   if (ttl_ns <= 0 || ttl_ns > kMaxDownloadTtlNs) {
-    return fail(invalid_argument_error("artifacts.download: \"ttlNs\" must be 1.." +
+    return fail(invalid_argument_error(std::string(action) + ": \"ttlNs\" must be 1.." +
                                        std::to_string(kMaxDownloadTtlNs)));
   }
-  const ArtifactCatalog catalog = core_->engine_->artifacts();
+  const ArtifactCatalog catalog = engine_->artifacts();
   Result<CatalogEntry> entry = catalog.entry(id);
   if (!entry.ok()) {
     return fail(entry.status());
   }
-  if (entry->info.state != ArtifactState::Ok) {
+  const ArtifactInfo& info = entry->info;
+  if (info.state != ArtifactState::Ok) {
     return fail(failed_precondition_error(artifact_target(id) + " is " +
-                                          std::string(artifact_state_name(entry->info.state))));
+                                          std::string(artifact_state_name(info.state))));
+  }
+  if (held && (!info.policy.remote_readable || !info.policy.shareable_across_runs)) {
+    return fail(Status(StatusCode::PermissionDenied,
+                       artifact_target(id) +
+                           " is not exported to other engines (its policy needs remoteReadable "
+                           "and shareableAcrossRuns)"));
   }
   ArtifactDownload download;
-  download.token = detail::random_token();
+  download.token = random_token();
   download.path = "/v1/artifacts/download/" + download.token;
   download.expires_in_ns = ttl_ns;
-  download.artifact = artifact_listing(catalog, std::move(entry).value());
+  download.artifact = artifact_listing(catalog, *entry);
   {
-    const std::scoped_lock lock(core_->downloads_mutex_);
-    auto& downloads = core_->downloads_;
+    const std::scoped_lock lock(downloads_mutex_);
     const std::int64_t now = fe::detail::monotonic_ns();
-    downloads.erase(std::remove_if(downloads.begin(), downloads.end(),
-                                   [now](const detail::ControlCore::DownloadGrant& grant) {
-                                     return grant.expires_ns <= now;
-                                   }),
-                    downloads.end());
-    if (downloads.size() >= kMaxDownloads) {
+    downloads_.erase(
+        std::remove_if(downloads_.begin(), downloads_.end(),
+                       [now](const DownloadGrant& grant) { return grant.expires_ns <= now; }),
+        downloads_.end());
+    if (downloads_.size() >= kMaxDownloads) {
       return fail(Status(StatusCode::ResourceExhausted,
                          std::to_string(kMaxDownloads) + " artifact downloads are outstanding"));
     }
-    downloads.push_back({download.token, id, now + ttl_ns, caller.name});
+    // The lease lapses with the token (D11): no sweep or delete removes the artifact before.
+    if (held) {
+      const Status leased = fe::detail::ArtifactAccess::core(catalog).lease(
+          id, fe::detail::saturating_add(now, ttl_ns));
+      if (!leased.ok()) {
+        return fail(leased);
+      }
+    }
+    downloads_.push_back({download.token, id, now + ttl_ns, caller.name, held});
+  }
+  // Listed again with the lease, which shows in `retains`.
+  if (held) {
+    entry = catalog.entry(id);
+    if (entry.ok()) {
+      download.artifact = artifact_listing(catalog, std::move(entry).value());
+    }
   }
   // The token is the credential: never in the audit record.
-  static_cast<void>(core_->audit(
-      caller, AuditClass::Export, kAction, artifact_target(id), {},
-      "'" + download.artifact.info.name + "' (" + std::to_string(download.artifact.info.size) +
-          " bytes), expires in " + std::to_string(ttl_ns / 1'000'000) + " ms"));
+  static_cast<void>(audit(caller, AuditClass::Export, action, artifact_target(id), {},
+                          "'" + download.artifact.info.name + "' (" +
+                              std::to_string(download.artifact.info.size) + " bytes), expires in " +
+                              std::to_string(ttl_ns / 1'000'000) + " ms"));
   return download;
 }
 
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): token, then peer.
-Result<Artifact> ControlPlane::redeem_download(const Principal& caller, std::string_view token,
-                                               std::string_view peer) {
+Result<ArtifactDownload> ControlPlane::download_artifact(const Principal& caller, std::uint64_t id,
+                                                         std::int64_t ttl_ns) {
+  return core_->issue_download(caller, "artifacts.download", id, ttl_ns, false);
+}
+
+Result<ArtifactDownload> ControlPlane::export_artifact(const Principal& caller, std::uint64_t id,
+                                                       std::int64_t ttl_ns) {
+  return core_->issue_download(caller, "artifacts.export", id, ttl_ns, true);
+}
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): token, then peer.
+Result<RedeemedDownload> ControlPlane::redeem_download(const Principal& caller,
+                                                       std::string_view token,
+                                                       std::string_view peer) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
   constexpr std::string_view kAction = "artifacts.fetch";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
   std::uint64_t id = 0;
+  bool held = false;
   {
     const std::scoped_lock lock(core_->downloads_mutex_);
     auto& downloads = core_->downloads_;
@@ -191,6 +226,7 @@ Result<Artifact> ControlPlane::redeem_download(const Principal& caller, std::str
       if (detail::tokens_equal(it->token, token) && it->expires_ns > now &&
           it->principal == caller.name) {
         id = it->artifact;
+        held = it->held;
         downloads.erase(it);
         break;
       }
@@ -201,19 +237,31 @@ Result<Artifact> ControlPlane::redeem_download(const Principal& caller, std::str
     return core_->audit(caller, AuditClass::Export, kAction, "download token",
                         not_found_error("unknown, used or expired download token"), detail);
   }
-  const ArtifactCatalog catalog = core_->engine_->artifacts();
+  ArtifactCatalog catalog = core_->engine_->artifacts();
   Result<Artifact> artifact = catalog.find(id);
   Status status = artifact.status();
   if (artifact.ok() && artifact->info().state != ArtifactState::Ok) {
     status = failed_precondition_error(artifact_target(id) + " is " +
                                        std::string(artifact_state_name(artifact->info().state)));
   }
+  // An export stays referenced while it streams (its lease covers the time until then).
+  if (status.ok() && held) {
+    status = fe::detail::ArtifactAccess::core(catalog).retain(id);
+  }
   FE_RETURN_IF_ERROR(core_->audit(caller, AuditClass::Export, kAction, artifact_target(id), status,
                                   artifact.ok()
                                       ? detail + ", '" + artifact->info().name + "' (" +
                                             std::to_string(artifact->info().size) + " bytes)"
                                       : detail));
-  return artifact;
+  return RedeemedDownload{*std::move(artifact), held};
+}
+
+void ControlPlane::release_download(std::uint64_t id) {
+  fe::detail::ArtifactAccess::core(core_->engine_->artifacts()).release(id);
+}
+
+void ControlPlane::set_artifact_fetcher(ArtifactFetcher fetcher) {
+  core_->engine_->artifacts().set_fetcher(std::move(fetcher));
 }
 
 }  // namespace fe::control

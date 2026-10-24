@@ -1,4 +1,5 @@
-// fe_service's engine manager: manifest, peer polling and forwarding (service/engines.h).
+// fe_service's engine manager: manifest, peer polling, forwarding and the fetcher of peers'
+// artifacts (service/engines.h).
 #include "service/engines.h"
 
 #include <algorithm>
@@ -6,9 +7,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -214,6 +218,9 @@ struct EngineManager::Peer {
   std::string version;
   std::string role;
   std::string error;
+  // The last poll could not connect (nothing was sent), at `polled_ns` (steady clock).
+  bool unreachable = false;
+  std::int64_t polled_ns = 0;
 };
 
 namespace {
@@ -224,14 +231,34 @@ JsonValue string_or_null(const std::string& text) {
 
 }  // namespace
 
+// Trusted until the next poll should have ended; the poller notices the peer's return.
+Status EngineManager::check_reachable(const Peer& peer) const {
+  const std::scoped_lock lock(peer.mutex);
+  if (peer.unreachable &&
+      now_ns() - peer.polled_ns < limits_.poll_interval_ns + limits_.poll_timeout_ns) {
+    return {StatusCode::Unavailable, "offline since its last poll: " + peer.error};
+  }
+  return {};
+}
+
+Result<platform::TcpStream> EngineManager::connect(const Peer& peer,
+                                                   std::int64_t timeout_ns) const {
+  Result<platform::TcpStream> stream = platform::TcpStream::connect(
+      peer.address.host, peer.address.port, std::min(limits_.poll_timeout_ns, timeout_ns));
+  if (!stream.ok() && stream.status().code() != StatusCode::InvalidArgument) {
+    // A connect that timed out sent nothing either.
+    return Status(StatusCode::Unavailable, "cannot connect: " + stream.status().message());
+  }
+  return stream;
+}
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the command, then its arguments.
 Result<HttpResponse> EngineManager::post(const Peer& peer, std::string_view command,
-                                         const std::string& body, std::int64_t timeout_ns) const {
+                                         const std::string& body, std::int64_t timeout_ns,
+                                         const Abandoned& abandoned) const {
   const PeerAddress& address = peer.address;
   const std::int64_t deadline = now_ns() + timeout_ns;
-  FE_ASSIGN_OR_RETURN(const platform::TcpStream stream,
-                      platform::TcpStream::connect(address.host, address.port,
-                                                   std::min(limits_.poll_timeout_ns, timeout_ns)));
+  FE_ASSIGN_OR_RETURN(const platform::TcpStream stream, connect(peer, timeout_ns));
   std::string request = "POST /v1/";
   request += command;
   request +=
@@ -239,7 +266,7 @@ Result<HttpResponse> EngineManager::post(const Peer& peer, std::string_view comm
       "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
       "\r\nConnection: close\r\n\r\n" + body;
   // Once bytes went out, the peer may have run the command whatever happens next.
-  Result<HttpResponse> answer = exchange(stream, request, deadline);
+  Result<HttpResponse> answer = exchange(stream, request, deadline, abandoned);
   if (!answer.ok()) {
     return Status(answer.status().code() == StatusCode::DeadlineExceeded
                       ? StatusCode::DeadlineExceeded
@@ -249,10 +276,13 @@ Result<HttpResponse> EngineManager::post(const Peer& peer, std::string_view comm
   return answer;
 }
 
-// Bounded by the deadline as a whole and by stop(), not per write or read.
-Result<std::int64_t> EngineManager::slice(std::int64_t deadline) const {
+// Bounded by the deadline as a whole, by stop() and by the client, not per write or read.
+Result<std::int64_t> EngineManager::slice(std::int64_t deadline, const Abandoned& abandoned) const {
   if (stopping_.load()) {
     return Status(StatusCode::Cancelled, "the service is stopping");
+  }
+  if (abandoned && abandoned()) {
+    return Status(StatusCode::Cancelled, "the client went away");
   }
   const std::int64_t remaining = deadline - now_ns();
   if (remaining <= 0) {
@@ -277,13 +307,13 @@ Status EngineManager::send(const platform::TcpStream& stream, const std::string&
 }
 
 Result<HttpResponse> EngineManager::exchange(const platform::TcpStream& stream,
-                                             const std::string& request,
-                                             std::int64_t deadline) const {
+                                             const std::string& request, std::int64_t deadline,
+                                             const Abandoned& abandoned) const {
   FE_RETURN_IF_ERROR(send(stream, request, deadline));
   std::string raw;
   std::array<char, kReadBuffer> buffer{};
   for (;;) {
-    FE_ASSIGN_OR_RETURN(const std::int64_t wait, slice(deadline));
+    FE_ASSIGN_OR_RETURN(const std::int64_t wait, slice(deadline, abandoned));
     Result<std::size_t> got = stream.read_some(buffer.data(), buffer.size(), wait);
     if (!got.ok() && got.status().code() == StatusCode::DeadlineExceeded) {
       continue;
@@ -348,13 +378,197 @@ const EngineManager::Peer* EngineManager::find(std::string_view id) const noexce
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the engine, then the command.
 Result<HttpResponse> EngineManager::forward(std::string_view id, std::string_view command,
-                                            const std::string& body,
-                                            std::int64_t timeout_ns) const {
+                                            const std::string& body, std::int64_t timeout_ns,
+                                            const Abandoned& abandoned) const {
   const Peer* peer = find(id);
   if (peer == nullptr) {
     return not_found_error("unknown engine '" + std::string(id) + "'");
   }
-  return post(*peer, command, body, timeout_ns);
+  FE_RETURN_IF_ERROR(check_reachable(*peer));
+  return post(*peer, command, body, timeout_ns, abandoned);
+}
+
+namespace {
+
+// The value of `name` among `count` enumerators named by `name_of`; nullopt when none is.
+template <typename E>
+std::optional<E> enumerator(const JsonValue* value, std::size_t count,
+                            std::string_view (*name_of)(E) noexcept) {
+  for (std::size_t i = 0; value != nullptr && value->is_string() && i < count; ++i) {
+    if (name_of(static_cast<E>(i)) == value->as_string()) {
+      return static_cast<E>(i);
+    }
+  }
+  return std::nullopt;
+}
+
+// An artifact as a peer's artifacts.export lists it (docs/control-api.md "Artifacts").
+Result<ArtifactInfo> artifact_of(const JsonValue& json) {
+  const auto text = [&json](std::string_view key) {
+    const JsonValue* value = json.find(key);
+    return value != nullptr && value->is_string() ? value->as_string() : std::string();
+  };
+  const auto number = [&json](std::string_view key) -> std::uint64_t {
+    const JsonValue* value = json.find(key);
+    return value != nullptr && value->is_integer() ? value->as_uint() : 0;
+  };
+  ArtifactInfo info;
+  info.id = number("id");
+  info.name = text("name");
+  info.type = text("type");
+  info.schema_version = static_cast<std::uint32_t>(number("schemaVersion"));
+  info.run_id = number("runId");
+  info.attempt = static_cast<std::uint32_t>(number("attempt"));
+  info.producer_node = text("producer");
+  info.size = number("size");
+  info.checksum = number("checksum");
+  info.sha256 = text("sha256");
+  info.config_epoch = number("configEpoch");
+  const std::optional<PhaseKind> phase =
+      enumerator(json.find("phase"), kPhaseCount, phase_kind_name);
+  const std::optional<StorageDomain> storage =
+      enumerator(json.find("storage"), 2, storage_domain_name);
+  const std::optional<ArtifactState> state = enumerator(json.find("state"), 3, artifact_state_name);
+  const JsonValue* policy = json.find("policy");
+  if (info.id == 0 || !phase || !storage || !state || policy == nullptr || !policy->is_object()) {
+    return Status(StatusCode::DataLoss, "the peer's export lists a malformed artifact");
+  }
+  info.phase = *phase;
+  info.storage = *storage;
+  info.state = *state;
+  const JsonValue* remote = policy->find("remoteReadable");
+  const JsonValue* shareable = policy->find("shareableAcrossRuns");
+  info.policy.remote_readable = remote != nullptr && remote->is_bool() && remote->as_bool();
+  info.policy.shareable_across_runs =
+      shareable != nullptr && shareable->is_bool() && shareable->as_bool();
+  return info;
+}
+
+}  // namespace
+
+Result<std::size_t> EngineManager::receive(const platform::TcpStream& stream, char* data,
+                                           std::size_t size) const {
+  const std::int64_t idle_deadline = now_ns() + limits_.request_timeout_ns;
+  for (;;) {
+    FE_ASSIGN_OR_RETURN(const std::int64_t wait, slice(idle_deadline));
+    Result<std::size_t> got = stream.read_some(data, size, wait);
+    if (got.ok() || got.status().code() != StatusCode::DeadlineExceeded) {
+      return got;
+    }
+  }
+}
+
+Result<std::string> EngineManager::receive_head(const platform::TcpStream& stream,
+                                                std::uint64_t size) const {
+  std::string head;
+  std::array<char, kReadBuffer> buffer{};
+  std::size_t end = std::string::npos;
+  while (end == std::string::npos) {
+    FE_ASSIGN_OR_RETURN(const std::size_t got, receive(stream, buffer.data(), buffer.size()));
+    if (got == 0 || head.size() > kReadBuffer * 2) {
+      return Status(StatusCode::DataLoss, "no complete answer head");
+    }
+    head.append(buffer.data(), got);
+    end = head.find("\r\n\r\n");
+  }
+  const Result<HttpResponse> response = parse_response_head(head);
+  if (!response.ok()) {
+    return Status(StatusCode::DataLoss, "malformed answer: " + response.status().message());
+  }
+  if (response->status != 200) {
+    // Its error body may not be complete: the status alone tells what happened.
+    return Status(response->status == 404 ? StatusCode::NotFound : StatusCode::Unavailable,
+                  "the download was refused with HTTP status " + std::to_string(response->status));
+  }
+  if (response->content_length != size) {
+    return Status(StatusCode::DataLoss, "the download's length differs from the artifact's");
+  }
+  return head.substr(end + 4);
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the token's path, then the file.
+Status EngineManager::download(const Peer& peer, const std::string& path, const std::string& file,
+                               std::uint64_t size) const {
+  FE_ASSIGN_OR_RETURN(const platform::TcpStream stream, connect(peer, limits_.request_timeout_ns));
+  const std::string request = "GET " + path + " HTTP/1.1\r\nHost: " + peer.address.authority +
+                              "\r\nAuthorization: Bearer " + peer.token +
+                              "\r\nConnection: close\r\n\r\n";
+  FE_RETURN_IF_ERROR(send(stream, request, now_ns() + limits_.request_timeout_ns));
+  FE_ASSIGN_OR_RETURN(const std::string first, receive_head(stream, size));
+  std::ofstream out(file, std::ios::binary | std::ios::trunc);
+  std::uint64_t written = std::min<std::uint64_t>(first.size(), size);
+  out.write(first.data(), static_cast<std::streamsize>(written));
+  std::array<char, kReadBuffer> buffer{};
+  while (out && written < size) {
+    FE_ASSIGN_OR_RETURN(const std::size_t got, receive(stream, buffer.data(), buffer.size()));
+    if (got == 0) {
+      return {StatusCode::DataLoss, "the content ended early (" + std::to_string(written) + " of " +
+                                        std::to_string(size) + " bytes)"};
+    }
+    const auto take = static_cast<std::size_t>(std::min<std::uint64_t>(got, size - written));
+    out.write(buffer.data(), static_cast<std::streamsize>(take));
+    written += take;
+  }
+  out.close();
+  return out ? Status() : internal_error("cannot write the fetched copy");
+}
+
+Result<ArtifactInfo> EngineManager::fetch_artifact(
+    const ArtifactHandle& handle,
+    const std::function<Result<std::string>(const ArtifactInfo&)>& destination) const {
+  const Peer* peer = nullptr;
+  for (const std::unique_ptr<Peer>& candidate : peers_) {
+    const std::scoped_lock lock(candidate->mutex);
+    if (candidate->engine_id != handle.engine) {
+      continue;
+    }
+    if (peer != nullptr) {
+      return failed_precondition_error("engines '" + peer->id + "' and '" + candidate->id +
+                                       "' both have engine id '" + handle.engine + "'");
+    }
+    peer = candidate.get();
+  }
+  if (peer == nullptr) {
+    return not_found_error("no peer engine of this engine manager has engine id '" + handle.engine +
+                           "' (learned when a peer is reached)");
+  }
+  const std::string name = "engine '" + peer->id + "'";
+  const auto failed = [&name](const Status& status) {
+    return Status(status.code(), name + ": " + status.message());
+  };
+  const Status reachable = check_reachable(*peer);
+  if (!reachable.ok()) {
+    return failed(reachable);
+  }
+  JsonValue args = JsonValue::object();
+  args.set("id", JsonValue::unsigned_integer(handle.id));
+  Result<HttpResponse> answer =
+      post(*peer, "artifacts.export", text::write_json(args), limits_.request_timeout_ns);
+  if (!answer.ok()) {
+    return failed(Status(StatusCode::Unavailable, answer.status().message()));
+  }
+  if (answer->status == 401) {
+    return failed(Status(StatusCode::Unavailable, "it refused the manager's token"));
+  }
+  if (answer->status != 200) {
+    return failed(response_status(*answer));
+  }
+  const Result<JsonValue> body = text::parse_json(answer->body);
+  const JsonValue* path = body.ok() ? body->find("path") : nullptr;
+  const JsonValue* listed = body.ok() ? body->find("artifact") : nullptr;
+  if (path == nullptr || !path->is_string() || listed == nullptr || !listed->is_object()) {
+    return failed(Status(StatusCode::DataLoss, "malformed artifacts.export answer"));
+  }
+  FE_ASSIGN_OR_RETURN(const ArtifactInfo info, artifact_of(*listed));
+  // A cached copy (empty path) leaves the token unused: it expires with its lease.
+  FE_ASSIGN_OR_RETURN(const std::string file, destination(info));
+  if (!file.empty()) {
+    const Status fetched = download(*peer, path->as_string(), file, info.size);
+    if (!fetched.ok()) {
+      return failed(fetched);
+    }
+  }
+  return info;
 }
 
 void EngineManager::poll_loop(Peer& peer) {
@@ -373,6 +587,9 @@ void EngineManager::poll(Peer& peer) const {
   std::string engine_id;
   std::string version;
   std::string role;
+  // Unavailable / InvalidArgument: no connection was made (forwards then fail at once).
+  const bool unreachable = !info.ok() && (info.status().code() == StatusCode::Unavailable ||
+                                          info.status().code() == StatusCode::InvalidArgument);
   if (!info.ok()) {
     status = "offline";
     error = info.status().message();
@@ -396,6 +613,8 @@ void EngineManager::poll(Peer& peer) const {
   const std::scoped_lock lock(peer.mutex);
   peer.status = std::move(status);
   peer.error = std::move(error);
+  peer.unreachable = unreachable;
+  peer.polled_ns = now_ns();
   if (peer.status == "online") {
     peer.last_seen_ns = wall_ns();
     peer.engine_id = std::move(engine_id);
