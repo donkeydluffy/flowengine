@@ -327,8 +327,12 @@ Result<HttpResponse> parse_response(std::string_view raw) {
     if (colon == std::string_view::npos || colon == 0) {
       return invalid_argument_error("malformed header line");
     }
-    response.headers.emplace_back(lowercase(header.substr(0, colon)),
-                                  std::string(trim(header.substr(colon + 1))));
+    const std::string_view value = trim(header.substr(colon + 1));
+    if (!std::all_of(value.begin(), value.end(), is_value_char) ||
+        !std::all_of(header.begin(), header.begin() + colon, is_tchar)) {
+      return invalid_argument_error("control character in a header");
+    }
+    response.headers.emplace_back(lowercase(header.substr(0, colon)), std::string(value));
   }
   if (response.header("transfer-encoding") != nullptr) {
     return invalid_argument_error("chunked responses are not supported");

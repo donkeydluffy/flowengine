@@ -58,9 +58,10 @@ constexpr std::size_t kDownloadChunk = std::size_t{64} * 1024;
 constexpr std::string_view kEnginesList = "engines.list";
 constexpr std::string_view kEnginesHealth = "engines.health";
 // Commands never forwarded to a peer: the peer's tokens, audit log and the session of the
-// manager's own token there stay with the peer's operator.
-constexpr std::array<std::string_view, 5> kNotForwarded = {
-    "session", "tokens.list", "tokens.create", "tokens.revoke", "audit.list"};
+// manager's own token there stay with the peer's operator; a download token the peer issues
+// is bound to the manager's principal, so the caller could not redeem it.
+constexpr std::array<std::string_view, 6> kNotForwarded = {
+    "session", "tokens.list", "tokens.create", "tokens.revoke", "audit.list", "artifacts.download"};
 // A forwarded response may carry a diagnostic bundle: larger than a request.
 constexpr std::size_t kMaxPeerResponse = std::size_t{64} * 1024 * 1024;
 
@@ -638,6 +639,12 @@ bool ServiceCore::manage(const control::Principal& caller, const std::string& na
   if (id == kLocalEngine) {
     return false;
   }
+  // The caller needs the command's permission here; the peer then checks the manager's token.
+  const Status allowed = plane_.authorize(caller, control::find_command(name)->permission, name);
+  if (!allowed.ok()) {
+    send(stream, status_response(allowed));
+    return true;
+  }
   if (!engines_->has_peer(id)) {
     send(stream, status_response(not_found_error("unknown engine '" + id + "'")));
     return true;
@@ -655,19 +662,18 @@ void ServiceCore::forward(const control::Principal& caller, const std::string& n
              name + " is not forwarded to peer engines; call engine '" + engine + "' directly")));
     return;
   }
-  // The caller needs the command's permission here; the peer then checks the manager's token.
   const control::CommandInfo* info = control::find_command(name);
-  const Status allowed = plane_.authorize(caller, info->permission, name);
-  if (!allowed.ok()) {
-    send(stream, status_response(allowed));
-    return;
-  }
   const Result<HttpResponse> answer =
       engines_->forward(engine, name, compact(args), options_.peer_request_timeout_ns);
   if (!answer.ok() || answer->status == 401) {
     // A peer's 401 refused the manager's token, not the caller's: never passed on as one.
-    const std::string reason = answer.ok() ? "it refused the manager's token"
-                                           : "it is unreachable: " + answer.status().message();
+    std::string reason = "it refused the manager's token";
+    if (!answer.ok()) {
+      reason = answer.status().code() == StatusCode::Unavailable ||
+                       answer.status().code() == StatusCode::InvalidArgument
+                   ? "it is unreachable: " + answer.status().message()
+                   : "the command may have run: " + answer.status().message();
+    }
     const Status failed(StatusCode::Unavailable, "engine '" + engine + "': " + reason);
     plane_.audit_proxy(caller, name, engine, failed);
     send(stream, error_response(502, "Unavailable", failed.message()));

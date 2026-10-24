@@ -18,6 +18,7 @@
 #include "flowengine/status.h"
 #include "flowengine/text/json.h"
 
+#include "platform/socket.h"
 #include "service/http.h"
 
 namespace fe::service::detail {
@@ -53,9 +54,10 @@ class EngineManager {
 
   bool has_peer(std::string_view id) const noexcept { return find(id) != nullptr; }
   // POSTs `body` to /v1/<command> of peer `id` with the peer's token, waiting up to
-  // `timeout_ns` for the whole response. Unavailable when the peer cannot be reached,
-  // DeadlineExceeded when it does not answer in time, Cancelled when stop() was called,
-  // ResourceExhausted for an oversized response.
+  // `timeout_ns` for the whole response. Unavailable (or InvalidArgument for a host that does
+  // not resolve) when no connection was made; once the request was sent, DeadlineExceeded
+  // when no complete answer came in time and Aborted for any other failure (stop(), a reset,
+  // an oversized or malformed response): the peer may have run the command.
   Result<HttpResponse> forward(std::string_view id, std::string_view command,
                                const std::string& body, std::int64_t timeout_ns) const;
   // The peers' entries of engines.list and engines.health, in manifest order.
@@ -70,6 +72,15 @@ class EngineManager {
   // closes the connection (connecting takes at most the poll timeout).
   Result<HttpResponse> post(const Peer& peer, std::string_view command, const std::string& body,
                             std::int64_t timeout_ns) const;
+  // The next wait of a request ending at `deadline`: Cancelled after stop(),
+  // DeadlineExceeded past the deadline.
+  Result<std::int64_t> slice(std::int64_t deadline) const;
+  // Writes all of `request`.
+  Status send(const platform::TcpStream& stream, const std::string& request,
+              std::int64_t deadline) const;
+  // Writes `request` and reads the response until the peer closes the connection.
+  Result<HttpResponse> exchange(const platform::TcpStream& stream, const std::string& request,
+                                std::int64_t deadline) const;
   void poll_loop(Peer& peer);
   void poll(Peer& peer) const;
 

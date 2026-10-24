@@ -238,19 +238,53 @@ Result<HttpResponse> EngineManager::post(const Peer& peer, std::string_view comm
       " HTTP/1.1\r\nHost: " + address.authority + "\r\nAuthorization: Bearer " + peer.token +
       "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
       "\r\nConnection: close\r\n\r\n" + body;
-  FE_RETURN_IF_ERROR(stream.write_all(request.data(), request.size(), timeout_ns));
+  // Once bytes went out, the peer may have run the command whatever happens next.
+  Result<HttpResponse> answer = exchange(stream, request, deadline);
+  if (!answer.ok()) {
+    return Status(answer.status().code() == StatusCode::DeadlineExceeded
+                      ? StatusCode::DeadlineExceeded
+                      : StatusCode::Aborted,
+                  "request sent, no complete answer: " + answer.status().message());
+  }
+  return answer;
+}
+
+// Bounded by the deadline as a whole and by stop(), not per write or read.
+Result<std::int64_t> EngineManager::slice(std::int64_t deadline) const {
+  if (stopping_.load()) {
+    return Status(StatusCode::Cancelled, "the service is stopping");
+  }
+  const std::int64_t remaining = deadline - now_ns();
+  if (remaining <= 0) {
+    return Status(StatusCode::DeadlineExceeded, "no answer in time");
+  }
+  return std::min(remaining, kReadSliceNs);
+}
+
+Status EngineManager::send(const platform::TcpStream& stream, const std::string& request,
+                           std::int64_t deadline) const {
+  for (std::size_t sent = 0; sent < request.size();) {
+    FE_ASSIGN_OR_RETURN(const std::int64_t wait, slice(deadline));
+    Result<std::size_t> wrote =
+        stream.write_some(request.data() + sent, request.size() - sent, wait);
+    if (!wrote.ok() && wrote.status().code() == StatusCode::DeadlineExceeded) {
+      continue;
+    }
+    FE_RETURN_IF_ERROR(wrote.status());
+    sent += *wrote;
+  }
+  return {};
+}
+
+Result<HttpResponse> EngineManager::exchange(const platform::TcpStream& stream,
+                                             const std::string& request,
+                                             std::int64_t deadline) const {
+  FE_RETURN_IF_ERROR(send(stream, request, deadline));
   std::string raw;
   std::array<char, kReadBuffer> buffer{};
   for (;;) {
-    if (stopping_.load()) {
-      return Status(StatusCode::Cancelled, "the service is stopping");
-    }
-    const std::int64_t remaining = deadline - now_ns();
-    if (remaining <= 0) {
-      return Status(StatusCode::DeadlineExceeded, "no answer in time");
-    }
-    Result<std::size_t> got =
-        stream.read_some(buffer.data(), buffer.size(), std::min(remaining, kReadSliceNs));
+    FE_ASSIGN_OR_RETURN(const std::int64_t wait, slice(deadline));
+    Result<std::size_t> got = stream.read_some(buffer.data(), buffer.size(), wait);
     if (!got.ok() && got.status().code() == StatusCode::DeadlineExceeded) {
       continue;
     }

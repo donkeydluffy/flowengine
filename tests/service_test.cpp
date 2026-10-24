@@ -896,6 +896,9 @@ TEST_CASE("HTTP responses of peer services parse with their Content-Length") {
   CHECK_FALSE(parse_response("HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n").ok());
   CHECK_FALSE(parse_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").ok());
   CHECK_FALSE(parse_response("SSH-2.0\r\n\r\n").ok());
+  // A lone LF or CR would let a peer add header lines to the manager's response.
+  CHECK_FALSE(parse_response("HTTP/1.1 200 OK\r\nContent-Type: a\nSet-Cookie: x\r\n\r\n").ok());
+  CHECK_FALSE(parse_response("HTTP/1.1 200 OK\r\nContent-Type: a\rX: y\r\n\r\n").ok());
   CHECK_FALSE(parse_response("HTTP/1.1 200 OK\r\n").ok());
 }
 
@@ -988,6 +991,7 @@ TEST_CASE("An engine manager lists, polls and forwards commands to peer services
                        R"({"engine": "b", "graph": "scan"})")) == 403);
   CHECK(status_of(call("tokens.create", manager.admin,
                        R"({"engine": "c", "name": "x", "role": "admin"})")) == 400);
+  CHECK(status_of(call("artifacts.download", manager.admin, R"({"engine": "b", "id": 1})")) == 400);
   CHECK(status_of(call("deployments.list", manager.admin, R"({"engine": "z"})")) == 404);
   CHECK(status_of(call("deployments.list", manager.admin, R"({"engine": 7})")) == 400);
   CHECK(status_of(round_trip(port,
@@ -1057,4 +1061,43 @@ TEST_CASE("An engine manager lists, polls and forwards commands to peer services
     }
   }
   manager.service->stop();
+}
+
+TEST_CASE("A peer that takes the request but never answers is a 502 that may have run") {
+  fe::Result<fe::platform::TcpListener> listener =
+      fe::platform::TcpListener::listen("127.0.0.1", 0, 4);
+  REQUIRE(listener.ok());
+  std::atomic<bool> done{false};
+  std::thread silent([&] {
+    std::vector<fe::platform::TcpStream> held;
+    while (!done.load()) {
+      fe::Result<fe::platform::TcpStream> accepted = listener->accept(50 * kMs);
+      if (accepted.ok()) {
+        held.push_back(std::move(accepted).value());
+      }
+    }
+  });
+  fe::service::ServiceOptions options;
+  options.manage = true;
+  options.peer_poll_interval_ns = kSecond;
+  options.peer_poll_timeout_ns = 200 * kMs;
+  options.peer_request_timeout_ns = 300 * kMs;
+  fe::service::PeerEngine peer;
+  peer.id = "silent";
+  peer.url = "http://127.0.0.1:" + std::to_string(listener->port());
+  peer.token = "silent-peer-token";
+  options.peers = {peer};
+  {
+    Fixture manager(options, {peer.token});
+    const std::string answer = post(manager.port(), "deployments.create", manager.admin,
+                                    R"({"engine": "silent", "graph": "scan"})");
+    CHECK(status_of(answer) == 502);
+    CHECK(body_of(answer).find("may have run") != std::string::npos);
+    CHECK(answer.find(peer.token) == std::string::npos);
+    const auto started = std::chrono::steady_clock::now();
+    manager.service->stop();
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(3));
+  }
+  done.store(true);
+  silent.join();
 }

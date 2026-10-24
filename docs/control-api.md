@@ -396,19 +396,19 @@ manager's own engine exactly as on any service. Errors of the manager itself:
 
 | Status | When |
 |---|---|
-| 400 | `engine` is not a string; the command is not forwarded (`session`, `tokens.*`, `audit.list`: the peer's tokens and audit log stay with its operator, and the session there is the manager's) |
+| 400 | `engine` is not a string; the command is not forwarded (`session`, `tokens.*`, `audit.list`: the peer's tokens and audit log stay with its operator, and the session there is the manager's; `artifacts.download`: the peer binds its download token to the manager's principal) |
+| 403 | the caller lacks the command's permission (checked before the peer is looked up) |
 | 404 | `engine` names no peer of the manifest |
-| 502 | the peer cannot be reached, does not answer within 40 seconds (long polls wait at most 30), or answers `401` to the manager's token; code `Unavailable`, the message names the engine. A peer's own `Unavailable` stays `503` |
+| 502 | code `Unavailable`, the message names the engine: the peer cannot be reached ("unreachable": nothing was sent); it answers `401` to the manager's token; or the request was sent but no complete answer came within 40 seconds, the connection broke or the manager stopped ("may have run": check the peer's state before retrying a command that changes it). Long polls wait at most 30 seconds; a forwarded `deployments.cutover`, `deployments.membership` or a stop with a long `timeoutNs` can outlast 40. A peer's own `Unavailable` stays `503` |
 
 Forwarded commands that need more than `read` are audited on the manager as `Proxy` (the
-caller, the command, `engine <id>` and the peer's outcome), as are forwarded calls that could
-not reach the peer; the peer audits them as usual under the principal of the manager's token.
+caller, the command, `engine <id>` and the peer's outcome), as are forwarded calls answered
+`502`; the peer audits them as usual under the principal of the manager's token.
 Without `--manage`, an `engine` member is an unknown argument (`400`), as before.
 
 Event streams and downloads are not forwarded: `GET /v1/events?engine=<peer>` is answered
 `501` (long-poll `events.list` with `engine` instead, or poll `snapshot`), and
-`artifacts.download` tokens of a peer are redeemed only at that peer's own
-`/v1/artifacts/download/`.
+`artifacts.download` is not forwarded (fetch a peer's artifact from that peer's own service).
 
 ## Recording policy
 
@@ -888,7 +888,7 @@ skipped):
 | `Permission` | `tokens.create`, `tokens.revoke` |
 | `Artifact` | `artifacts.pin`, `artifacts.unpin`, `artifacts.delete` (the detail names the deleted artifact) |
 | `Access` | calls refused for lack of permission, failed authentications, remote peers refused by the allow-list |
-| `Proxy` | commands an engine manager forwarded to a peer engine that need more than `read`, and forwarded calls that could not reach the peer (target `engine <id>`) |
+| `Proxy` | commands an engine manager forwarded to a peer engine that need more than `read`, and forwarded calls answered `502` (target `engine <id>`) |
 
 Successful and failed attempts are both recorded (`outcome` is the status code). Details
 show parameter values the way `param_value_to_string` does (SecretRefs by name) and are
