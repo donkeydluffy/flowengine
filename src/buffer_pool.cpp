@@ -7,8 +7,11 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
+#include "flowengine/allocator.h"
 #include "flowengine/buffer.h"
 #include "flowengine/copy_stats.h"
 #include "flowengine/log.h"
@@ -40,6 +43,9 @@ constexpr std::size_t round_up(std::size_t value, std::size_t alignment) noexcep
   return (value + alignment - 1) & ~(alignment - 1);
 }
 
+// The largest payload alignment of a NUMA-placed pool: its blocks start on a page boundary.
+constexpr std::size_t kMaxNumaAlignment = 4096;
+
 #ifdef FE_WITH_SHM_IPC
 // The largest payload alignment of a SharedMemory pool: segments start on a page boundary.
 constexpr std::size_t kMaxSharedAlignment = 4096;
@@ -64,6 +70,17 @@ bool supported(MemoryDomain domain) noexcept {
 #endif
 
 Status validate(BufferPoolOptions& options) {
+  FE_RETURN_IF_ERROR(normalize_numa_placement(options.numa, "pool '" + options.name + "'"));
+  if (options.numa.policy != NumaPolicy::Any) {
+    if (options.memory_domain != MemoryDomain::HostHeap) {
+      return invalid_argument_error("pool '" + options.name +
+                                    "': only HostHeap pools can be placed on NUMA nodes");
+    }
+    if (options.alignment > kMaxNumaAlignment) {
+      return invalid_argument_error("a NUMA-placed pool's alignment must be at most " +
+                                    std::to_string(kMaxNumaAlignment));
+    }
+  }
   if (!supported(options.memory_domain)) {
     return {StatusCode::Unimplemented, "buffer pool memory domain '" +
                                            std::string(memory_domain_name(options.memory_domain)) +
@@ -107,21 +124,123 @@ Status validate(BufferPoolOptions& options) {
   return {};
 }
 
+void warn(LogSink& log, std::string_view message) noexcept {
+  LogRecord record;
+  record.level = LogLevel::Warn;
+  record.component = "buffer_pool";
+  record.message = message;
+  log.write(record);
+}
+
+std::string numa_subject(const BufferPoolOptions& options) {
+  return "NUMA placement of pool '" + options.name + "' (" +
+         std::string(numa_policy_name(options.numa.policy)) + ", node(s) " +
+         numa_nodes_text(options.numa.nodes) + ")";
+}
+
+// The pool's NUMA state, or the error of a request that cannot be honoured under Fail.
+Result<PoolNuma> plan_numa(const BufferPoolOptions& options) {
+  PoolNuma state;
+  state.request = options.numa;
+  if (options.numa.policy == NumaPolicy::Any) {
+    return state;
+  }
+  bool platform_gap = false;
+  std::string problem = numa_problem(options.numa.nodes, platform_gap);
+  if (problem.empty() && &options.hooks.allocator_or_default() != &default_allocator()) {
+    problem = "the pool has a custom Allocator, which cannot place memory on NUMA nodes";
+  }
+  if (problem.empty()) {
+    state.binding = numa_binding(options.numa.on_failure);
+    state.os_blocks = true;
+    return state;
+  }
+  const std::string what = numa_subject(options) + " cannot be honoured: " + problem;
+  switch (options.numa.on_failure) {
+    case NumaFailurePolicy::Fail:
+      return Status(platform_gap ? StatusCode::Unimplemented : StatusCode::FailedPrecondition,
+                    what);
+    case NumaFailurePolicy::DegradeToPrefer:
+      state.reason = what + "; degraded to Any (DegradeToPrefer)";
+      break;
+    case NumaFailurePolicy::IgnoreWithWarning:
+      state.reason = what + "; ignored, running Any (IgnoreWithWarning)";
+      break;
+  }
+  state.degradations = 1;
+  warn(options.hooks.log_sink_or_default(), state.reason);
+  return state;
+}
+
 }  // namespace
 
 bool pool_domain_supported(MemoryDomain domain) noexcept {
   return supported(domain);
 }
 
+Status normalize_numa_placement(NumaPlacement& placement, std::string_view subject) {
+  std::vector<std::int32_t>& nodes = placement.nodes;
+  for (const std::int32_t node : nodes) {
+    if (node < 0 || node > kMaxNumaNode) {
+      return invalid_argument_error(std::string(subject) + ": NUMA node " + std::to_string(node) +
+                                    " is outside [0, " + std::to_string(kMaxNumaNode) + "]");
+    }
+  }
+  std::sort(nodes.begin(), nodes.end());
+  nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
+  if (placement.policy == NumaPolicy::Any && !nodes.empty()) {
+    return invalid_argument_error(std::string(subject) + ": NUMA policy Any takes no nodes");
+  }
+  if (placement.policy == NumaPolicy::Node && nodes.size() != 1) {
+    return invalid_argument_error(std::string(subject) +
+                                  ": NUMA policy Node needs exactly one node");
+  }
+  return {};
+}
+
+std::string numa_problem(const std::vector<std::int32_t>& nodes, bool& platform_gap) {
+  const platform::NumaSupport support = platform::numa_support();
+  platform_gap = !support.api;
+  if (!support.api) {
+    return support.missing;
+  }
+  if (nodes.empty()) {
+    return "there is no NUMA node to follow (no execution domain, or its CPUs have no known "
+           "NUMA node)";
+  }
+  if (support.error != 0) {
+    return "the OS refuses NUMA memory policy calls here: get_mempolicy failed with " +
+           platform::numa_error_text(support.error);
+  }
+  return {};
+}
+
+NumaBinding numa_binding(NumaFailurePolicy policy) noexcept {
+  return policy == NumaFailurePolicy::Fail ? NumaBinding::Bound : NumaBinding::Preferred;
+}
+
+std::string numa_nodes_text(const std::vector<std::int32_t>& nodes) {
+  if (nodes.empty()) {
+    return "none";
+  }
+  std::string text;
+  for (const std::int32_t node : nodes) {
+    text += (text.empty() ? "" : ",") + std::to_string(node);
+  }
+  return text;
+}
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): private, single call site.
-PoolCore::PoolCore(BufferPoolOptions options, std::size_t alignment, std::size_t header_size)
+PoolCore::PoolCore(BufferPoolOptions options, std::size_t alignment, std::size_t header_size,
+                   PoolNuma numa)
     : name_(std::move(options.name)),
       domain_(options.memory_domain),
       allocator_(&options.hooks.allocator_or_default()),
       log_sink_(&options.hooks.log_sink_or_default()),
       copy_stats_(&options.hooks.copy_stats_or_default()),
       alignment_(alignment),
-      header_size_(header_size) {
+      header_size_(header_size),
+      numa_(std::move(numa)) {
   classes_.reserve(options.size_classes.size());
   for (const SizeClassOptions& size_class : options.size_classes) {
     SizeClass entry;
@@ -155,6 +274,7 @@ Result<PoolCore*> PoolCore::create(BufferPoolOptions options) {
   if (largest > SIZE_MAX - header_size) {
     return invalid_argument_error("size class block_size too large");
   }
+  FE_ASSIGN_OR_RETURN(PoolNuma numa, plan_numa(options));
 
   Allocator& allocator = options.hooks.allocator_or_default();
   // Non-const pointee: placement new below constructs into it.
@@ -168,7 +288,7 @@ Result<PoolCore*> PoolCore::create(BufferPoolOptions options) {
   for (const SizeClassOptions& size_class : options.size_classes) {
     preallocate.push_back(size_class.preallocate);
   }
-  auto* core = new (memory) PoolCore(std::move(options), alignment, header_size);
+  auto* core = new (memory) PoolCore(std::move(options), alignment, header_size, std::move(numa));
 #ifdef FE_WITH_SHM_IPC
   if (core->shared()) {
     const Status segments = core->create_segments();
@@ -181,10 +301,13 @@ Result<PoolCore*> PoolCore::create(BufferPoolOptions options) {
 
   for (std::uint32_t index = 0; index < preallocate.size(); ++index) {
     for (std::uint32_t n = 0; n < preallocate[index]; ++n) {
-      BufferBlock* block = core->allocate_block(index);
+      bool numa_refused = false;
+      BufferBlock* block = core->allocate_block(index, numa_refused);
       if (block == nullptr) {
-        Status error =
-            resource_exhausted_error("cannot preallocate buffers for pool '" + core->name_ + "'");
+        Status error = numa_refused
+                           ? failed_precondition_error(core->numa_failure_text())
+                           : resource_exhausted_error("cannot preallocate buffers for pool '" +
+                                                      core->name_ + "'");
         core->release_facade();
         return error;
       }
@@ -196,13 +319,15 @@ Result<PoolCore*> PoolCore::create(BufferPoolOptions options) {
   return core;
 }
 
-BufferBlock* PoolCore::allocate_block(std::uint32_t class_index) noexcept {
+BufferBlock* PoolCore::allocate_block(std::uint32_t class_index, bool& numa_refused) noexcept {
+  numa_refused = false;
 #ifdef FE_WITH_SHM_IPC
   if (shared()) {
     return allocate_shared_block(class_index);
   }
 #endif
   std::size_t block_size = 0;
+  NumaBinding binding = NumaBinding::None;
   {
     const std::scoped_lock lock(mutex_);
     SizeClass& size_class = classes_[class_index];
@@ -211,9 +336,17 @@ BufferBlock* PoolCore::allocate_block(std::uint32_t class_index) noexcept {
     }
     ++size_class.allocated;  // Reserve the slot; the allocator runs without the lock.
     block_size = size_class.block_size;
+    binding = numa_.binding;
   }
   const std::size_t bytes = allocation_size(block_size);
-  void* memory = allocator_->allocate(bytes, alignment_);
+  int refused = 0;
+  // NUMA-placed pools: placed before the header and the payload are first written.
+  void* memory =
+      !numa_.os_blocks
+          ? allocator_->allocate(bytes, alignment_)
+          : platform::numa_allocate(bytes, numa_.request.nodes.data(),
+                                    binding == NumaBinding::None ? 0 : numa_.request.nodes.size(),
+                                    binding == NumaBinding::Bound, refused);
   if (memory == nullptr) {
     const std::scoped_lock lock(mutex_);
     --classes_[class_index].allocated;
@@ -229,9 +362,79 @@ BufferBlock* PoolCore::allocate_block(std::uint32_t class_index) noexcept {
   // yet. Queried once per block, outside the lock; a reused block costs nothing.
   *static_cast<volatile std::byte*>(block->data) = std::byte{0};
   block->numa_node = platform::memory_numa_node(block->data);
+  if (numa_.os_blocks && !check_numa_block(block, binding, refused)) {
+    block->~BufferBlock();
+    platform::numa_free(memory, bytes);
+    const std::scoped_lock lock(mutex_);
+    --classes_[class_index].allocated;
+    numa_refused = true;
+    return nullptr;
+  }
   const std::scoped_lock lock(mutex_);
   allocated_bytes_ += bytes;
   return block;
+}
+
+bool PoolCore::check_numa_block(const BufferBlock* block, NumaBinding binding,
+                                int refused) noexcept {
+  const std::int32_t node = block->numa_node;
+  const std::vector<std::int32_t>& nodes = numa_.request.nodes;
+  const bool off_node = node >= 0 && !std::binary_search(nodes.begin(), nodes.end(), node);
+  const bool mismatch = binding != NumaBinding::None && (refused != 0 || off_node);
+  const NumaFailurePolicy policy = numa_.request.on_failure;
+  bool first = false;
+  bool stopped = false;
+  {
+    const std::scoped_lock lock(mutex_);
+    if (mismatch) {
+      first = numa_.mismatched_blocks == 0;
+      ++numa_.mismatched_blocks;
+      numa_.last_refusal = refused;
+      numa_.last_off_node = refused != 0 ? -1 : node;
+      if (policy == NumaFailurePolicy::Fail) {
+        return false;
+      }
+      if (policy == NumaFailurePolicy::IgnoreWithWarning && numa_.binding != NumaBinding::None) {
+        numa_.binding = NumaBinding::None;
+        ++numa_.degradations;
+        stopped = true;
+      }
+    }
+    if (node >= 0 && node <= kMaxNumaNode) {
+      numa_.effective[static_cast<std::size_t>(node)] = true;
+    }
+  }
+  if (first || stopped) {
+    FixedText<256> text;
+    text.append("pool '").append(name_).append("': a block was not placed on its NUMA node(s): ");
+    if (refused != 0) {
+      text.append("the OS refused the placement (error ")
+          .append(static_cast<std::uint64_t>(refused))
+          .append(")");
+    } else {
+      text.append("found on node ").append(static_cast<std::uint64_t>(node));
+    }
+    text.append(stopped ? "; placement stopped, running Any (IgnoreWithWarning)"
+                        : "; kept (DegradeToPrefer)");
+    warn(*log_sink_, text.view());
+  }
+  return true;
+}
+
+std::string PoolCore::numa_failure_text() const {
+  int refused = 0;
+  std::int32_t node = -1;
+  {
+    const std::scoped_lock lock(mutex_);
+    refused = numa_.last_refusal;
+    node = numa_.last_off_node;
+  }
+  std::string text = "NUMA placement of pool '" + name_ + "' on node(s) " +
+                     numa_nodes_text(numa_.request.nodes) + " failed: ";
+  return text +
+         (refused != 0 ? "the OS refused it: " + platform::numa_error_text(refused)
+                       : "a new block was found on node " + std::to_string(node)) +
+         " (NumaFailurePolicy Fail)";
 }
 
 void PoolCore::free_block(BufferBlock* block) noexcept {
@@ -245,6 +448,10 @@ void PoolCore::free_block(BufferBlock* block) noexcept {
 #endif
   const std::size_t bytes = allocation_size(block->capacity);
   block->~BufferBlock();
+  if (numa_.os_blocks) {
+    platform::numa_free(block, bytes);
+    return;
+  }
   allocator_->deallocate(block, bytes, alignment_);
 }
 
@@ -276,8 +483,15 @@ Result<BufferBlock*> PoolCore::acquire(std::size_t size) {
       block->next_free = nullptr;
     }
   }
+  bool numa_refused = false;
   if (block == nullptr) {
-    block = allocate_block(class_index);
+    block = allocate_block(class_index, numa_refused);
+  }
+  if (numa_refused) {
+    std::string text = numa_failure_text();
+    const std::scoped_lock lock(mutex_);
+    ++acquire_failures_;
+    return failed_precondition_error(std::move(text));
   }
 
   const std::scoped_lock lock(mutex_);
@@ -536,6 +750,33 @@ BufferPoolStats PoolCore::stats() const {
   result.allocated_bytes = allocated_bytes_;
   result.acquisitions = acquisitions_;
   result.acquire_failures = acquire_failures_;
+  NumaMetrics& numa = result.numa;
+  numa.policy = numa_.request.policy;
+  numa.on_failure = numa_.request.on_failure;
+  numa.requested = numa_.request.nodes;
+  numa.effective_binding = numa_.binding;
+  for (std::size_t node = 0; node < numa_.effective.size(); ++node) {
+    if (numa_.effective.test(node)) {
+      numa.effective.push_back(static_cast<std::int32_t>(node));
+    }
+  }
+  numa.mismatched_blocks = numa_.mismatched_blocks;
+  numa.degradations = numa_.degradations;
+  if (!numa_.reason.empty()) {
+    numa.reasons.push_back(numa_.reason);
+  }
+  if (numa_.mismatched_blocks != 0) {
+    numa.reasons.push_back(
+        std::to_string(numa_.mismatched_blocks) + " block(s) not placed on node(s) " +
+        numa_nodes_text(numa_.request.nodes) + ", the last one " +
+        (numa_.last_refusal != 0
+             ? "refused by the OS: " + platform::numa_error_text(numa_.last_refusal)
+             : "found on node " + std::to_string(numa_.last_off_node)) +
+        (numa_.binding == NumaBinding::None &&
+                 numa_.request.on_failure == NumaFailurePolicy::IgnoreWithWarning
+             ? "; placement stopped (IgnoreWithWarning)"
+             : ""));
+  }
   return result;
 }
 
