@@ -142,7 +142,7 @@ TEST_CASE("The emulated device backend allocates, copies, imports and counts") {
 
   std::vector<std::byte> host = pattern(64, 3);
   fe::ExternalDeviceMemory external;
-  external.handle = reinterpret_cast<std::uint64_t>(host.data());  // NOLINT(*-reinterpret-cast)
+  external.handle = reinterpret_cast<std::uintptr_t>(host.data());  // NOLINT(*-reinterpret-cast)
   external.size = host.size();
   const fe::Result<fe::DeviceMemory> imported = backend.import_external(external);
   REQUIRE(imported.ok());
@@ -265,7 +265,7 @@ TEST_CASE("Imported device memory is a buffer released through its deleter") {
   std::vector<std::byte> owned = pattern(100, 9);
   std::atomic<int> released{0};
   fe::ExternalDeviceMemory external;
-  external.handle = reinterpret_cast<std::uint64_t>(owned.data());  // NOLINT(*-reinterpret-cast)
+  external.handle = reinterpret_cast<std::uintptr_t>(owned.data());  // NOLINT(*-reinterpret-cast)
   external.size = owned.size();
   external.deleter = [&released] { released.fetch_add(1); };
   fe::Result<fe::BufferHandle> imported = pool->import_device_memory(std::move(external));

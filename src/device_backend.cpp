@@ -21,6 +21,16 @@ namespace {
 
 constexpr std::size_t kEmulatedAlignment = 64;
 
+// An emulated device handle is the host address of the memory.
+std::byte* address(std::uint64_t handle) noexcept {
+  // NOLINTNEXTLINE(*-reinterpret-cast, performance-no-int-to-ptr): the handle is an address.
+  return reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(handle));
+}
+
+std::uint64_t handle_of(const void* memory) noexcept {
+  return reinterpret_cast<std::uintptr_t>(memory);  // NOLINT(*-reinterpret-cast)
+}
+
 // The registered backend. `registration` serializes register/unregister (which call into the
 // converter registry, whose checks read `backend` under `mutex`).
 struct Registration {
@@ -168,7 +178,7 @@ EmulatedDeviceBackend::~EmulatedDeviceBackend() {
   // Memory still allocated is a caller's leak; give it back rather than lose it.
   for (const Allocation& allocation : allocations_) {
     if (!allocation.imported) {
-      default_allocator().deallocate(reinterpret_cast<void*>(allocation.handle),  // NOLINT
+      default_allocator().deallocate(address(allocation.handle),
                                      std::max<std::size_t>(allocation.size, 1), kEmulatedAlignment);
     }
   }
@@ -203,7 +213,7 @@ Result<DeviceMemory> EmulatedDeviceBackend::allocate(std::uint32_t device, std::
     return resource_exhausted_error("emulated device backend: cannot allocate " +
                                     std::to_string(size) + " bytes");
   }
-  const auto handle = reinterpret_cast<std::uint64_t>(memory);  // NOLINT(*-reinterpret-cast)
+  const std::uint64_t handle = handle_of(memory);
   const std::scoped_lock lock(mutex_);
   allocations_.push_back(Allocation{handle, size, false});
   ++stats_.allocations;
@@ -242,8 +252,8 @@ void EmulatedDeviceBackend::deallocate(const DeviceMemory& memory) noexcept {
     }
   }
   if (!found.imported) {
-    default_allocator().deallocate(reinterpret_cast<void*>(found.handle),  // NOLINT
-                                   std::max<std::size_t>(found.size, 1), kEmulatedAlignment);
+    default_allocator().deallocate(address(found.handle), std::max<std::size_t>(found.size, 1),
+                                   kEmulatedAlignment);
   }
 }
 
@@ -303,8 +313,7 @@ Result<DeviceFence> EmulatedDeviceBackend::copy_to_device(const DeviceQueue& que
   FE_RETURN_IF_ERROR(check_queue(queue));
   FE_RETURN_IF_ERROR(check_range(target, offset, size));
   if (size != 0) {
-    // NOLINTNEXTLINE(*-reinterpret-cast, performance-no-int-to-ptr): the handle is an address.
-    std::memcpy(reinterpret_cast<std::byte*>(target.handle) + offset, source, size);
+    std::memcpy(address(target.handle) + offset, source, size);
   }
   ++stats_.uploads;
   stats_.upload_bytes += size;
@@ -319,8 +328,7 @@ Result<DeviceFence> EmulatedDeviceBackend::copy_to_host(const DeviceQueue& queue
   FE_RETURN_IF_ERROR(check_queue(queue));
   FE_RETURN_IF_ERROR(check_range(source, offset, size));
   if (size != 0) {
-    // NOLINTNEXTLINE(*-reinterpret-cast, performance-no-int-to-ptr): the handle is an address.
-    std::memcpy(target, reinterpret_cast<const std::byte*>(source.handle) + offset, size);
+    std::memcpy(target, address(source.handle) + offset, size);
   }
   ++stats_.downloads;
   stats_.download_bytes += size;
