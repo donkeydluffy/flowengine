@@ -144,6 +144,12 @@
   const cutState = { dep: 0 };
   const memState = { dep: 0 };
   const freshCut = id => ({ dep: id, rev: -1, target: '', allow: false, busy: false, result: null, error: '', offer: null });
+  // Deployment IDs, documents and forms of the selected engine.
+  App.resets.push(() => {
+    Object.assign(cutState, { dep: 0 }); Object.assign(memState, { dep: 0 });
+    pubState.key = ''; pubState.steps = {};
+    Object.assign(runState, { nodePage: 0, edgePage: 0, evPage: 0, evKind: '', nodeQ: '' });
+  });
   const freshMem = id => ({ dep: id, key: '', doc: null, loadError: '', template: '', remove: new Set(), add: [{ key: '', params: '' }], allow: false, busy: false, result: null, error: '', offer: null });
 
   // Shown under the run controls of a deployment; `redraw` redraws the run view.

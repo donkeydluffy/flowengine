@@ -4,7 +4,7 @@
 'use strict';
 
 (function (root) {
-  const { h, clear, replace, icon, pill, toast, select, field, kv } = root.FEDom;
+  const { h, clear, replace, icon, pill, toast, select, field, kv, STATE_ZH } = root.FEDom;
   const C = root.FECore;
   const Api = root.FEApi;
 
@@ -19,17 +19,33 @@
     deployments: new Map(), runs: new Map(), recording: null,
     conn: { state: 'offline', seq: 0, snapshotAt: 0, offlineSince: 0, reason: '' },
     events: [], route: 'workspace', arg: '', query: {},
+    // Served by an engine manager: engines.list (null = a single engine), the selected engine
+    // ('local' = the manager's own) and why the selected engine could not be read.
+    engines: null, engine: 'local', engineDown: null,
   };
-  const App = { S, PERM_ZH, KIND_ZH, views: {}, live: null };
+  // `resets`: functions that forget what views keep of the selected engine (deployment IDs,
+  // forms, confirmations) when another engine is selected.
+  const App = { S, PERM_ZH, KIND_ZH, views: {}, live: null, resets: [] };
 
   /* ---------- helpers ---------- */
 
-  const can = p => !!S.session && S.session.permissions.includes(p);
+  const peer = () => (S.engines && S.engine !== 'local' ? S.engines.find(e => e.id === S.engine) || null : null);
+  // A peer allows the caller what the manager allows and the manager's token there allows.
+  const perms = () => {
+    if (!S.session) return [];
+    const p = peer();
+    return p ? C.effectivePerms(S.session.permissions, p.role) : S.session.permissions;
+  };
+  const can = p => perms().includes(p);
+  const roleText = () => {
+    const p = peer();
+    return `当前角色 ${S.session ? S.session.role : '—'}${p ? `，管理端在 ${p.id} 上的角色 ${p.role || '—'}` : ''}`;
+  };
   // Disables `el` when the role lacks `perm` and says which permission it needs (FR-WEB-072).
   function gate(el, perm) {
     if (perm && !can(perm)) {
       el.disabled = true;
-      el.title = `需要「${PERM_ZH[perm]}」权限（当前角色 ${S.session ? S.session.role : '—'}）`;
+      el.title = `需要「${PERM_ZH[perm]}」权限（${roleText()}）`;
       el.classList.add('gated');
     }
     return el;
@@ -56,7 +72,12 @@
   }
   function report(e, what) {
     const msg = e && e.code ? `${e.code}: ${e.message}` : String(e && e.message || e);
-    if (e && e.status === 403) toast(`${what}被拒绝 — ${msg}（当前角色 ${S.session ? S.session.role : '—'}）`, 'err');
+    const scope = C.errorScope(e && e.status);
+    // 502: the manager cannot reach the selected peer, or the peer refused the manager's
+    // token: the engine's problem, not the caller's permission.
+    if (scope === 'engine') {
+      toast(`${what}失败：引擎 ${S.engine} 不可达 — ${e.message}。这是该引擎的连接问题，不是你的权限；其他引擎不受影响。${/may have run/.test(e.message) ? '命令可能已执行，重试前先查看该引擎的状态。' : ''}`, 'err');
+    } else if (e && e.status === 403) toast(`${what}被拒绝 — ${msg}（${roleText()}）`, 'err');
     else toast(`${what}失败 — ${msg}`, 'err');
   }
   // Runs a command; reports and rethrows failures.
@@ -80,38 +101,54 @@
   }
   const empty = text => h('p', { class: 'muted empty' }, text);
 
-  Object.assign(App, { can, gate, btn, report, call, fmtTime, fmtClock, docsOf, docInfo, go, pager, empty });
+  Object.assign(App, { peer, can, gate, btn, report, call, fmtTime, fmtClock, docsOf, docInfo, go, pager, empty });
 
   /* ---------- live state ---------- */
 
+  // Bumped when another engine is selected: answers of the previous engine are dropped.
+  let gen = 0;
   async function refreshDocs() {
-    try { S.docs = await Api.call('documents.list'); } catch (_) { /* reported by the caller's view */ }
+    const g = gen;
+    try {
+      const docs = await Api.call('documents.list');
+      if (g === gen) S.docs = docs;
+    } catch (_) { /* reported by the caller's view */ }
   }
   async function refreshDeployment(id) {
+    const g = gen;
     try {
       const d = await Api.call('deployments.get', { id });
-      S.deployments.set(d.id, d);
+      if (g === gen) S.deployments.set(d.id, d);
     } catch (e) {
-      if (e.status === 404) S.deployments.delete(id);
+      if (e.status === 404 && g === gen) S.deployments.delete(id);
     }
     liveChanged();
   }
   async function refreshRun(id) {
+    const g = gen;
     try {
       const r = await Api.call('runs.get', { id });
-      S.runs.set(r.id, r);
+      if (g === gen) S.runs.set(r.id, r);
     } catch (_) { /* gone */ }
     liveChanged();
   }
   // recording.status after a Recording event: started, stopped or stopped by itself
   // elsewhere (another client, the CLI, an overflow or a full disk).
   async function refreshRecording() {
-    try { S.recording = await Api.call('recording.status'); } catch (_) { /* the next resync */ }
+    const g = gen;
+    try {
+      const rec = await Api.call('recording.status');
+      if (g === gen) S.recording = rec;
+    } catch (_) { /* the next resync */ }
     liveChanged();
   }
   // engine.info after a DomainUpdated event: the domains' workers, placement and CPU sets.
   async function refreshInfo() {
-    try { S.info = await Api.call('engine.info'); } catch (_) { /* the next resync */ }
+    const g = gen;
+    try {
+      const info = await Api.call('engine.info');
+      if (g === gen) S.info = info;
+    } catch (_) { /* the next resync */ }
     liveChanged();
   }
   App.refreshDocs = refreshDocs;
@@ -142,7 +179,8 @@
         pending.add('list');
         setTimeout(() => {
           pending.delete('list');
-          Api.call('deployments.list').then(list => { S.deployments = new Map(list.map(d => [d.id, d])); liveChanged(); }).catch(() => {});
+          const g = gen;
+          Api.call('deployments.list').then(list => { if (g === gen) S.deployments = new Map(list.map(d => [d.id, d])); liveChanged(); }).catch(() => {});
         }, 300);
       }
       for (const d of S.deployments.values()) {
@@ -188,6 +226,7 @@
     if (state === 'offline' && S.conn.state !== 'offline') S.conn.offlineSince = Date.now();
     S.conn.state = state;
     S.conn.reason = reason && reason.message ? reason.message : String(reason || '');
+    S.conn.status = reason && reason.status;
     updateTop();
     renderBanner();
   }
@@ -219,20 +258,97 @@
 
   async function signIn() {
     S.session = await Api.call('session');
-    S.info = await Api.call('engine.info');
-    S.types = new Map(S.info.nodeTypes.map(t => [t.type, t]));
-    await refreshDocs();
-    S.events = [];
-    App.live = new Api.Live({ snapshot: onSnapshot, event: onEvent, state: onState });
-    App.live.start();
+    // engines.list exists only on an engine manager; elsewhere (404) a single engine.
+    let err = null, list = null;
+    try { list = await Api.call('engines.list'); } catch (e) { err = e; }
+    try { S.engines = C.enginesFrom(err, list); } catch (e) {
+      S.engines = null;
+      toast(`读取引擎列表失败 — ${e.message}；只显示本机引擎`, 'warn');
+    }
+    // The deep link's engine (?engine=<id>), when the manager has it.
+    const want = C.engineFromSearch(location.search);
+    S.engine = want && S.engines && S.engines.some(e => e.id === want) ? want : 'local';
+    if (want && S.engine !== want) {
+      toast(S.engines ? `没有 ID 为 ${want} 的引擎，显示本机引擎` : `此服务只有一个引擎（未以 --manage 启动），忽略 engine=${want}`, 'warn');
+    }
+    history.replaceState(null, '', location.pathname + C.engineSearch(location.search, S.engine) + location.hash);
+    await loadEngine();
     mountShell();
     route();
+    if (S.engines) pollEngines();
   }
-  function signOut(message) {
+  // Reads the selected engine (engine.info, documents) and follows its live state: the event
+  // stream for the local engine, long polls for a peer. A peer the manager cannot reach (502)
+  // leaves S.engineDown set and the views show it offline; the poller retries.
+  async function loadEngine() {
+    const g = gen;
+    Api.setEngine(S.engine);
+    S.engineDown = null;
+    S.info = null;
+    S.types = new Map();
+    try {
+      const info = await Api.call('engine.info');
+      if (g !== gen) return;
+      S.info = info;
+      S.types = new Map(info.nodeTypes.map(t => [t.type, t]));
+      await refreshDocs();
+    } catch (e) {
+      if (g !== gen || !peer()) throw e;
+      S.engineDown = e;
+    }
+    S.events = [];
+    App.live = S.engine === 'local' ? new Api.Live({ snapshot: onSnapshot, event: onEvent, state: onState })
+      : new Api.PollLive({ snapshot: onSnapshot, event: onEvent, state: onState });
+    App.live.start();
+  }
+  // Selects engine `id` in place (the page and the token stay): what was shown of the previous
+  // engine is forgotten, the URL's ?engine= follows (deep link), the current view reloads.
+  async function selectEngine(id) {
+    if (!S.engines || id === S.engine || !S.engines.some(e => e.id === id)) return;
+    gen++;
     if (App.live) App.live.stop();
     App.live = null;
     if (App.onLeave) App.onLeave();
     App.onLeave = null; App.onLive = null;
+    S.engine = id;
+    // The view stays; its argument (a deployment ID, a document name) was the other engine's.
+    history.replaceState(null, '', location.pathname + C.engineSearch(location.search, id) + `#/${S.route}`);
+    S.deployments = new Map(); S.runs = new Map(); S.recording = null; S.docs = []; S.events = [];
+    S.conn = { state: 'syncing', seq: 0, snapshotAt: 0, offlineSince: 0, reason: '' };
+    pending.clear();
+    for (const reset of App.resets) reset();
+    const g = gen;
+    try { await loadEngine(); } catch (e) { report(e, '切换引擎'); }
+    if (g === gen) route();
+  }
+  App.selectEngine = selectEngine;
+  // engines.list every 5 s (the manager polls each peer every 5 s and answers from that; it
+  // never waits for a peer): the switcher's and overview's status. A selected peer that comes
+  // back online is read again.
+  let enginesTimer = 0;
+  async function pollEngines() {
+    clearTimeout(enginesTimer);
+    try {
+      const r = await Api.call('engines.list');
+      if (!S.session) return;
+      S.engines = r.engines;
+      if (S.engineDown && peer() && peer().status === 'online') {
+        const g = gen;
+        if (App.live) App.live.stop();
+        await loadEngine();
+        if (g === gen) route();
+      }
+      updateTop();
+      if (App.onEngines) App.onEngines();
+    } catch (_) { /* the manager itself: the connection banner says so */ }
+    if (S.session) enginesTimer = setTimeout(pollEngines, 5000);
+  }
+  function signOut(message) {
+    clearTimeout(enginesTimer);
+    if (App.live) App.live.stop();
+    App.live = null;
+    if (App.onLeave) App.onLeave();
+    App.onLeave = null; App.onLive = null; App.onEngines = null;
     Api.setToken(null);
     S.session = null;
     replace(document.getElementById('app'), loginView(message));
@@ -248,6 +364,7 @@
     ['deploy', '部署与 CPU', 'cpu'], ['publish', '发布', 'pub'], ['run', '运行', 'run'], ['recordings', '录制', 'rec'], ['compare', '版本对比', 'cmp'],
     ['access', '权限与审计', 'shield'],
   ];
+  const ENGINES_NAV = ['engines', '引擎总览', 'hosts'];
   let topEl, navEl, mainEl, bannerEl, viewEl;
   function mountShell() {
     topEl = h('header', { class: 'top' });
@@ -258,29 +375,53 @@
     replace(document.getElementById('app'), h('div', { class: 'shell' }, topEl, navEl, mainEl));
     updateTop();
   }
+  // The engine switcher (only on an engine manager): every engine with its status from the
+  // manager's last poll; the status dot is the selected engine's.
+  function engineSwitcher() {
+    const cur = S.engines.find(e => e.id === S.engine) || S.engines[0];
+    const [cls, zh] = C.ENGINE_STATUS[cur.local ? 'online' : cur.status] || C.ENGINE_STATUS.unknown;
+    const sel = select(S.engines.map(e => [e.id, `${e.name || e.id}${e.local ? '（本机）' : ''} · ${(C.ENGINE_STATUS[e.local ? 'online' : e.status] || C.ENGINE_STATUS.unknown)[1]}`]), S.engine,
+      { class: 'eng-sel', 'aria-label': '引擎', title: '切换引擎：所有视图随之切换（链接中的 ?engine= 记住所选引擎）' });
+    sel.addEventListener('change', () => selectEngine(sel.value));
+    sel.addEventListener('blur', () => updateTop());
+    return h('span', { class: `eng ${cls}`, title: cur.error || zh }, h('i', { class: 'dot' }), sel);
+  }
   function updateTop() {
     if (!topEl || !S.session) return;
+    // Redrawing would close the switcher's open list: wait until it loses focus.
+    if (document.activeElement && document.activeElement.classList.contains('eng-sel')) return;
     const c = S.conn;
     const label = { live: '实时', syncing: '同步中', offline: '重连中' }[c.state] || c.state;
+    const polled = S.engine !== 'local';
     replace(topEl,
       h('div', { class: 'brand' }, h('b', null, 'Fe'), h('span', null, 'FlowEngine Studio')),
       h('nav', { class: 'crumbs', 'aria-label': '上下文' }, h('span', null, location.host), h('span', { class: 'sep' }, '/'),
-        h('span', { class: 'mono' }, `API ${S.info.apiVersion}`)),
+        S.engines ? [engineSwitcher(), h('span', { class: 'sep' }, '/')] : null,
+        h('span', { class: 'mono' }, `API ${S.info ? S.info.apiVersion : '—'}`)),
       h('div', { class: 'grow' }),
-      h('span', { class: 'sample', title: '浏览器只轮询所选部署的聚合指标（1 s），事件按序号增量同步，不接收逐帧数据（FR-WEB-070）' }, '指标聚合 1 s · 事件增量'),
-      h('button', { class: `conn ${c.state === 'live' ? '' : 'off'}`, type: 'button', title: c.state === 'live' ? '点击断开事件流并重新同步（FR-WEB-071）' : '正在重连', onclick: () => App.live && App.live.drop() },
+      polled ? h('span', { class: 'sample', title: '管理端不转发对等引擎的事件流：浏览器经管理端长轮询 events.list（每次至多等 10 s，每秒至多 2 次），只轮询所选部署的聚合指标（1 s）（FR-WEB-070）' }, '指标聚合 1 s · 事件长轮询')
+        : h('span', { class: 'sample', title: '浏览器只轮询所选部署的聚合指标（1 s），事件按序号增量同步，不接收逐帧数据（FR-WEB-070）' }, '指标聚合 1 s · 事件增量'),
+      h('button', { class: `conn ${c.state === 'live' ? '' : 'off'}`, type: 'button', title: c.state === 'live' ? `点击断开${polled ? '轮询' : '事件流'}并重新同步（FR-WEB-071）` : '正在重连', onclick: () => App.live && App.live.drop() },
         h('span', { class: `dot ${c.state === 'live' ? 'good' : 'warn'}` }), `${label} · seq `, h('span', { class: 'mono', 'data-live': 'seq' }, String(c.seq))),
       h('div', { class: 'who' }, h('span', { class: 'av', 'aria-hidden': 'true' }, S.session.name.slice(0, 2).toUpperCase()),
         h('span', { class: 'nm' }, S.session.name, h('span', { class: 'muted' }, ` · ${S.session.role}`))),
       btn('', { icon: 'out', cls: 'sm icon ghost', title: '退出登录', on: () => signOut() }));
-    replace(navEl, NAV.map(([id, label, ic]) => h('a', { href: `#/${id}`, 'aria-current': S.route === id ? 'page' : null }, icon(ic), h('span', null, label))),
-      h('div', { class: 'foot' }, `${S.session.name} · ${S.session.permissions.map(p => PERM_ZH[p]).join(' / ')}`, h('br'), 'Web 断开不影响引擎运行'));
+    replace(navEl, (S.engines ? [ENGINES_NAV, ...NAV] : NAV).map(([id, label, ic]) => h('a', { href: `#/${id}`, 'aria-current': S.route === id ? 'page' : null }, icon(ic), h('span', null, label))),
+      h('div', { class: 'foot' }, `${S.session.name} · ${perms().map(p => PERM_ZH[p]).join(' / ')}`, h('br'), 'Web 断开不影响引擎运行'));
   }
   function renderBanner() {
     if (!bannerEl) return;
     const c = S.conn;
     if (c.state === 'live') { clear(bannerEl); return; }
     const at = c.snapshotAt ? fmtClock(c.snapshotAt) : '—';
+    // A peer the manager cannot reach (502), not the browser's link to the manager.
+    if (c.state === 'offline' && C.errorScope(c.status) === 'engine') {
+      replace(bannerEl, h('div', { class: 'banner warn', role: 'status' }, h('span', { class: 'ico-warn' }, icon('wifi')),
+        h('span', null, `管理端无法连接引擎 ${S.engine}（${c.reason}）。`, h('b', null, '该引擎可能仍在运行'),
+          c.snapshotAt ? `，界面显示的是 ${at} 的快照；恢复后按快照 + 增量事件重新同步。其他引擎不受影响。` : '；恢复后自动读取。其他引擎不受影响。'),
+        h('span', { class: 'grow' })));
+      return;
+    }
     replace(bannerEl, h('div', { class: 'banner warn', role: 'status' }, h('span', { class: 'ico-warn' }, icon('wifi')),
       h('span', null, c.state === 'syncing' ? '正在重新同步：读取快照后从序号 ' : `与服务的连接中断（${c.reason || '事件流结束'}）。`,
         c.state === 'syncing' ? h('b', { class: 'mono' }, String(c.seq)) : h('b', null, '引擎继续运行'),
@@ -295,7 +436,7 @@
     const raw = location.hash.replace(/^#\/?/, '');
     const [path, qs] = raw.split('?');
     const [name, ...rest] = path.split('/');
-    const next = App.views[name] ? name : 'workspace';
+    const next = App.views[name] && (name !== 'engines' || S.engines) ? name : 'workspace';
     if (App.onLeave) App.onLeave();
     App.onLeave = null; App.onLive = null;
     S.route = next;
@@ -305,6 +446,8 @@
     renderBanner();
     clear(viewEl);
     viewEl.className = `view v-${next}`;
+    // The selected peer could not be read: every view but the overview and access says so.
+    if (!S.info && next !== 'engines' && next !== 'access') { engineDownView(viewEl); return; }
     Promise.resolve(App.views[next](viewEl)).catch(e => report(e, '加载视图'));
   }
   App.rerender = route;
@@ -392,7 +535,7 @@
               h('td', null, r.currentPhase || '—'), h('td', null, pill(r.done ? r.outcome : 'Running'), r.debugTainted ? [' ', App.taintPill()] : null))))) : empty('没有 Run Plan 运行。')),
         h('div', { class: 'sect two' },
           h('div', { class: 'panel pad' }, h('h3', null, '引擎端点（FR-WEB-002）'),
-            kv([['地址', h('span', { class: 'mono' }, location.origin)], ['API', h('span', { class: 'mono' }, S.info.apiVersion)],
+            kv([['地址', h('span', { class: 'mono' }, peer() ? peer().url : location.origin)], S.engines ? ['引擎', h('span', { class: 'mono' }, S.engine)] : null, ['API', h('span', { class: 'mono' }, S.info.apiVersion)],
               ['事件序号', h('span', { class: 'mono' }, String(S.conn.seq))], ['连接', h('span', { class: `pill ${S.conn.state === 'live' ? 'st-run' : 'st-warn'}` }, h('i', { class: 'dot' }), S.conn.state === 'live' ? '实时' : '重连中')],
               ['重新同步', h('span', { class: 'mono' }, String(S.conn.resyncs || 0))]]),
             h('div', { class: 'chips' }, Object.entries(caps).map(([k, v]) => h('span', { class: `chip${v ? '' : ' x'}` }, k)))),
@@ -410,6 +553,112 @@
     draw();
     drawLive();
     App.onLive = drawLive;
+  };
+
+  /* ---------- several engines (engine manager) ---------- */
+
+  const engineStatus = e => {
+    const [cls, zh] = C.ENGINE_STATUS[e.local ? 'online' : e.status] || C.ENGINE_STATUS.unknown;
+    return h('span', { class: `pill ${cls}` }, h('i', { class: 'dot' }), zh);
+  };
+  const ago = ns => {
+    if (!ns) return '—';
+    const s = Math.max(0, Math.round((Date.now() - Number(ns) / 1e6) / 1000));
+    return s < 60 ? `${s} s 前` : s < 3600 ? `${Math.round(s / 60)} min 前` : fmtTime(ns);
+  };
+
+  // The selected peer engine could not be read (offline, or it refuses the manager's token).
+  function engineDownView(el) {
+    const p = peer();
+    const e = S.engineDown;
+    replace(el, h('div', { class: 'page' },
+      h('div', { class: 'phead' }, h('div', null, h('h1', null, `引擎 ${p ? p.name || p.id : S.engine}`),
+        h('div', { class: 'meta' }, p ? engineStatus(p) : null, p ? h('span', { class: 'mono' }, p.url) : null, p ? h('span', null, `最近探测 ${ago(p.lastSeenNs)}`) : null))),
+      h('div', { class: 'panel pad down' },
+        h('p', { class: 'warnline' }, h('span', { class: 'ico-warn' }, icon('wifi')),
+          h('span', null, p && p.status === 'unauthorized' ? '该引擎拒绝了管理端的 Token：' : '管理端无法连接该引擎：', h('b', null, '这是该引擎的问题，不是你的权限'), '。引擎本身可能仍在运行。')),
+        kv([['原因', h('span', { class: 'mono wrap' }, (e && e.message) || (p && p.error) || '—')], ['状态', p ? engineStatus(p) : '—'],
+          ['恢复', '管理端每 5 s 探测一次；引擎恢复在线后自动读取']]),
+        h('div', { class: 'inline' }, btn('重试', { icon: 'retry', on: async () => { await selectEngineAgain(); } }),
+          btn('切换到本机引擎', { on: () => selectEngine('local') }), h('a', { href: '#/engines' }, '引擎总览')))));
+  }
+  async function selectEngineAgain() {
+    const g = gen;
+    if (App.live) App.live.stop();
+    await loadEngine();
+    if (g === gen) route();
+  }
+
+  // Per-engine deployment and Run counts for the overview: one forwarded snapshot per online
+  // engine every 10 s while the overview is open, nothing to engines the manager reports
+  // offline or unauthorized (FR-WEB-070). Kept while the page lives.
+  const fleet = new Map();
+  let fleetBusy = false;
+  async function refreshFleet() {
+    if (fleetBusy || !S.engines) return;
+    fleetBusy = true;
+    try {
+      await Promise.all(S.engines.map(async e => {
+        if (!e.local && e.status !== 'online') return;
+        try {
+          const snap = await Api.callOn(e.id, 'snapshot');
+          fleet.set(e.id, { summary: C.engineSummary(snap), at: Date.now(), error: null });
+        } catch (x) {
+          const old = fleet.get(e.id);
+          fleet.set(e.id, { summary: old ? old.summary : null, at: old ? old.at : 0, error: x });
+        }
+      }));
+    } finally { fleetBusy = false; }
+  }
+
+  App.views.engines = function (el) {
+    const body = h('div');
+    const draw = () => {
+      const list = S.engines || [];
+      const online = list.filter(e => e.local || e.status === 'online').length;
+      const rows = list.map(e => {
+        const f = fleet.get(e.id);
+        const sm = f && f.summary;
+        const live = e.local || e.status === 'online';
+        const counts = (...c) => h('span', live ? null : { class: 'muted', title: f && f.at ? `最近一次读取：${fmtClock(f.at)}` : null }, ...c);
+        const running = sm ? sm.states.Running || 0 : 0;
+        const other = sm ? Object.entries(sm.states).filter(([k]) => k !== 'Running').map(([k, n]) => `${n} ${STATE_ZH[k] || k}`).join(' · ') : '';
+        return h('tr', { class: e.id === S.engine ? 'sel' : '' },
+          h('td', null, h('b', null, e.name || e.id), ' ', h('span', { class: 'mono muted' }, e.id), e.local ? [' ', h('span', { class: 'chip' }, '本机')] : null),
+          h('td', null, engineStatus(e)),
+          h('td', { class: 'mono muted' }, e.local ? location.host : e.url),
+          h('td', { class: 'muted' }, e.local ? '—' : ago(e.lastSeenNs)),
+          h('td', { class: 'mono' }, e.version || '—'),
+          h('td', null, e.role || '—'),
+          h('td', { class: 'r' }, sm ? counts(h('span', { class: 'mono' }, String(sm.deployments)), running ? h('span', { class: 'muted' }, ` · ${running} 运行中`) : null) : h('span', { class: 'muted' }, live ? '…' : '—'),
+            other ? h('div', { class: 'muted sub' }, other) : null),
+          h('td', { class: 'r' }, sm ? counts(h('span', { class: 'mono' }, `${sm.activeRuns} / ${sm.runs}`)) : h('span', { class: 'muted' }, live ? '…' : '—')),
+          h('td', { class: 'muted wrap' }, e.error || (f && f.error ? `${f.error.code}: ${f.error.message}` : '')),
+          h('td', { class: 'r' }, e.id === S.engine ? h('span', { class: 'muted' }, '当前') : btn('打开', { cls: 'sm', on: () => selectEngine(e.id).then(() => go('workspace')) })));
+      });
+      replace(body,
+        h('div', { class: 'phead' }, h('div', null, h('h1', null, '引擎总览'),
+          h('div', { class: 'meta' }, h('span', null, `${list.length} 个引擎`), h('span', null, `${online} 个在线`),
+            h('span', { title: 'FR-WEB-070：状态取自管理端的探测，计数只读在线引擎' }, '状态来自管理端每 5 s 的探测 · 部署与 Run 计数每 10 s 读取一次在线引擎的快照')))),
+        h('div', { class: 'tscroll' }, h('table', { class: 't engines' },
+          h('thead', null, h('tr', null, h('th', null, '引擎'), h('th', null, '状态'), h('th', null, '地址'), h('th', null, '最近探测'), h('th', null, 'API'),
+            h('th', { title: '管理端 Token 在该引擎上的角色（本机：你的角色）；你在该引擎上的权限不超过它' }, '角色'),
+            h('th', { class: 'r' }, '部署'), h('th', { class: 'r', title: '进行中 / 全部' }, 'Run'), h('th', null, '问题'), h('th', { class: 'r' }, ''))),
+          h('tbody', null, rows))),
+        h('p', { class: 'muted' }, '离线或拒绝管理端 Token 的引擎不影响其他引擎；选中它时各视图显示其离线状态。Token 与审计日志不经管理端转发，属于各引擎自己的服务。'));
+    };
+    let timer = 0, alive = true;
+    const tick = async () => {
+      await refreshFleet();
+      if (!alive) return;
+      draw();
+      timer = setTimeout(tick, 10000);
+    };
+    replace(el, h('div', { class: 'page' }, body));
+    draw();
+    tick();
+    App.onEngines = draw;
+    App.onLeave = () => { alive = false; clearTimeout(timer); App.onEngines = null; };
   };
 
   /* ---------- a document as JSON (Run Config, or any kind) ---------- */
@@ -485,6 +734,14 @@
       h('div', { class: 'sect' }, h('header', null, h('h2', null, 'Token')), tokens),
       h('div', { class: 'sect' }, h('header', null, h('h2', null, '审计日志')), audit));
     replace(el, page);
+    // Not forwarded by a manager: each engine's tokens and audit log stay with its service.
+    if (peer()) {
+      const note = what => h('div', null, empty(`${what}不经管理端转发，属于各引擎自己的服务：请在引擎 ${S.engine} 自己的服务上管理。`),
+        btn('切换到本机引擎', { cls: 'sm', on: () => selectEngine('local') }));
+      replace(tokens, note('Token '));
+      replace(audit, note('审计日志'));
+      return;
+    }
     if (!can('admin')) {
       replace(tokens, empty('管理 Token 需要「管理员」权限。'));
       replace(audit, empty('查看审计日志需要「管理员」权限。'));
