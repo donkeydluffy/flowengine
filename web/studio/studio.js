@@ -293,9 +293,12 @@
       S.types = new Map(info.nodeTypes.map(t => [t.type, t]));
       await refreshDocs();
     } catch (e) {
-      if (g !== gen || !peer()) throw e;
+      if (g !== gen) return;
+      if (!peer()) throw e;
       S.engineDown = e;
     }
+    // Another engine was selected while this one was read: that selection follows its own.
+    if (g !== gen) return;
     S.events = [];
     App.live = S.engine === 'local' ? new Api.Live({ snapshot: onSnapshot, event: onEvent, state: onState })
       : new Api.PollLive({ snapshot: onSnapshot, event: onEvent, state: onState });
@@ -322,6 +325,14 @@
     if (g === gen) route();
   }
   App.selectEngine = selectEngine;
+  // Reads the selected engine again (it was down): one live follower at a time.
+  async function reloadEngine() {
+    const g = ++gen;
+    if (App.live) App.live.stop();
+    App.live = null;
+    await loadEngine();
+    if (g === gen) route();
+  }
   // engines.list every 5 s (the manager polls each peer every 5 s and answers from that; it
   // never waits for a peer): the switcher's and overview's status. A selected peer that comes
   // back online is read again.
@@ -332,12 +343,7 @@
       const r = await Api.call('engines.list');
       if (!S.session) return;
       S.engines = r.engines;
-      if (S.engineDown && peer() && peer().status === 'online') {
-        const g = gen;
-        if (App.live) App.live.stop();
-        await loadEngine();
-        if (g === gen) route();
-      }
+      if (S.engineDown && peer() && peer().status === 'online') await reloadEngine();
       updateTop();
       if (App.onEngines) App.onEngines();
     } catch (_) { /* the manager itself: the connection banner says so */ }
@@ -580,14 +586,8 @@
           h('span', null, p && p.status === 'unauthorized' ? '该引擎拒绝了管理端的 Token：' : '管理端无法连接该引擎：', h('b', null, '这是该引擎的问题，不是你的权限'), '。引擎本身可能仍在运行。')),
         kv([['原因', h('span', { class: 'mono wrap' }, (e && e.message) || (p && p.error) || '—')], ['状态', p ? engineStatus(p) : '—'],
           ['恢复', '管理端每 5 s 探测一次；引擎恢复在线后自动读取']]),
-        h('div', { class: 'inline' }, btn('重试', { icon: 'retry', on: async () => { await selectEngineAgain(); } }),
+        h('div', { class: 'inline' }, btn('重试', { icon: 'retry', on: () => reloadEngine() }),
           btn('切换到本机引擎', { on: () => selectEngine('local') }), h('a', { href: '#/engines' }, '引擎总览')))));
-  }
-  async function selectEngineAgain() {
-    const g = gen;
-    if (App.live) App.live.stop();
-    await loadEngine();
-    if (g === gen) route();
   }
 
   // Per-engine deployment and Run counts for the overview: one forwarded snapshot per online
