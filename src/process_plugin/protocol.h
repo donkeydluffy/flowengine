@@ -37,6 +37,23 @@
 // call's ID. Credits are frame_cost() units (head, payload and a per-payload charge).
 // Ping/Pong carry heartbeats both ways; Cancel asks the host to cancel an instance's work;
 // Shutdown ends the host.
+//
+// Artifact reads (D8, FR-ART-005; with kTransportArtifactRead on both ends). During a Process
+// or Flush call the host may read committed artifacts of the engine by handle, under that
+// call's ID and on its channel (a remote session's data channel), pulling the content in
+// chunks:
+//   ArtifactOpen   transfer u32, handle text
+//   ArtifactOpened transfer u32, Status, then when OK: id u64, storage u8, size u64,
+//                  checksum u64, sha256 text, name text, type text
+//   ArtifactRead   transfer u32, offset u64, length u32 (1..kArtifactReadMax)
+//   ArtifactData   transfer u32, offset u64, Status; one payload: the bytes (at most the
+//                  length asked for; fewer only at the end of the content)
+//   ArtifactClose  transfer u32 (no answer; frames of the transfer still on the way are
+//                  dropped)
+// The host chooses transfer IDs per call. Credit: at most kArtifactReadsInFlight reads of a
+// call are unanswered at once, each at most kArtifactReadMax bytes (and the negotiated
+// message limit); the engine treats more as a protocol violation. The host verifies the
+// checksums when it reached the end. No message carries a path.
 #pragma once
 
 #include <atomic>
@@ -79,6 +96,10 @@ inline constexpr std::uint32_t kSessionFieldsVersion = 3;
 // The end can share payload memory with its peer instead of copying (C13, FE_WITH_SHM_IPC:
 // set by an engine and a plugin host built with it, over a local transport only).
 inline constexpr std::uint32_t kTransportSharedMemory = 1U << 0U;
+// The end reads artifacts by handle over the data channel (D8, FR-ART-005): an engine that
+// can serve them from its catalog, a plugin or remote host of this version. Only then may
+// the host send ArtifactOpen, ArtifactRead and ArtifactClose.
+inline constexpr std::uint32_t kTransportArtifactRead = 1U << 1U;
 
 // The role of a connection in a session (Hello, version 3). A process plugin has one Control
 // connection that carries everything. A remote node session has two (C2, FR-REMOTE-001): the
@@ -102,6 +123,12 @@ inline constexpr std::uint32_t kMaxPayloadsPerFrame = 4096;
 inline constexpr std::uint16_t kFrameShared = 1U << 0U;
 // Bytes of one location table entry.
 inline constexpr std::size_t kLocationSize = 21;
+// Artifact reads (D8): the largest ArtifactRead, and the unanswered ArtifactReads a call
+// may have at once (the read-ahead credit).
+inline constexpr std::uint32_t kArtifactReadMax = std::uint32_t{256} << 10U;
+inline constexpr std::uint32_t kArtifactReadsInFlight = 4;
+// Transfers a call may have open at once.
+inline constexpr std::uint32_t kArtifactTransfersPerCall = 16;
 
 // Sent as u16 on the wire.
 enum class MessageType : std::uint8_t {
@@ -116,6 +143,9 @@ enum class MessageType : std::uint8_t {
   // withdraws it when the pool ended.
   ShmAttach = 7,
   ShmDetach = 8,
+  // Artifact reads (D8), only when negotiated: the answers to ArtifactOpen and ArtifactRead.
+  ArtifactOpened = 9,
+  ArtifactData = 10,
   // Host -> engine.
   HelloReply = 32,
   Reply = 33,
@@ -128,6 +158,10 @@ enum class MessageType : std::uint8_t {
   // answers a ShmAttach.
   ShmRelease = 39,
   ShmAttached = 40,
+  // Artifact reads (D8), only when negotiated, during an activation and under its call.
+  ArtifactOpen = 41,
+  ArtifactRead = 42,
+  ArtifactClose = 43,
 };
 
 bool known_message_type(std::uint16_t type) noexcept;

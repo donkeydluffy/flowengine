@@ -603,6 +603,54 @@ typedef struct fe_host_api {
                                    fe_error* error);
 } fe_host_api;
 
+/* ---- Host extension: artifacts (FR-ART-005) ----
+ * Reads a committed artifact by its handle, "artifact://<engine>/<id>" (flowengine/
+ * artifact.h), during process() or flush(). Every host of this version offers the
+ * extension; open() returns UNIMPLEMENTED where the activation cannot read artifacts: a
+ * plugin loaded into the engine process, or a plugin host whose engine did not negotiate
+ * artifact reads. The engine decides what may be read: the artifact's policy must allow
+ * remote reads (remote_readable), and it must belong to the activation's Run or be
+ * shareable across Runs (otherwise PERMISSION_DENIED); NOT_FOUND for an unknown artifact
+ * or one of another engine, FAILED_PRECONDITION for a missing or damaged file.
+ * A reader is an owned handle: close() it exactly once. It reads only while the activation
+ * that opened it runs (later reads fail with FAILED_PRECONDITION). */
+#define FE_HOST_EXT_ARTIFACTS "fe.host.artifacts.v1"
+
+typedef struct fe_artifact_reader fe_artifact_reader;
+
+#define FE_ARTIFACT_STORAGE_MEMORY 0u
+#define FE_ARTIFACT_STORAGE_FILE 1u
+
+/* Set struct_size to sizeof(fe_artifact_info) before info() fills it. Strings are borrowed
+ * from the reader (valid until close()). */
+typedef struct fe_artifact_info {
+  uint32_t struct_size;
+  uint32_t storage; /* FE_ARTIFACT_STORAGE_* */
+  uint64_t id;
+  uint64_t size;
+  uint64_t checksum; /* 64-bit FNV-1a of the content */
+  const char* name;
+  const char* type;
+  const char* sha256; /* 64 lowercase hex digits; "" when the engine has none */
+} fe_artifact_info;
+
+typedef struct fe_host_artifacts_ext {
+  uint32_t struct_size;
+  uint32_t reserved;
+  /* Opens the artifact `handle` names for the activation of `ctx`. */
+  uint32_t (*open)(fe_process_ctx* ctx, const char* handle, fe_artifact_reader** reader,
+                   fe_error* error);
+  void (*info)(const fe_artifact_reader* reader, fe_artifact_info* out);
+  /* Reads the next bytes of the content, in order, into `data` (at most `capacity`);
+   * `*size` receives how many, 0 at the end. Reaching the end verifies the content against
+   * the artifact's checksums (SHA-256 where both sides have it): DATA_LOSS when it
+   * differs. UNAVAILABLE when the activation was stopped or the engine went away,
+   * DEADLINE_EXCEEDED when the engine did not answer in time. */
+  uint32_t (*read)(fe_artifact_reader* reader, uint8_t* data, size_t capacity, size_t* size,
+                   fe_error* error);
+  void (*close)(fe_artifact_reader* reader);
+} fe_host_artifacts_ext;
+
 /* ---- Node types provided by the plugin ----
  * `instance` is the plugin's object created by create(). Every function returning a status
  * may be NULL (OK without doing anything), except create, destroy and process. */

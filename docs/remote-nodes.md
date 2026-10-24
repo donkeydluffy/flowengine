@@ -87,7 +87,7 @@ set of credit and cancellation semantics:
 | Connection | Carries |
 |---|---|
 | control | the handshake (protocol version, capabilities, message limit, node descriptors; FR-PLUGIN-002), lifecycle and configuration calls, Operations, parameter validation, heartbeats, cancellation, errors |
-| data | activations: Process and Flush requests with packet header, metadata and payload chunks, and every frame of those calls (Emits and their acknowledgements, Log, SourceDone, Position, Reply) |
+| data | activations: Process and Flush requests with packet header, metadata and payload chunks, and every frame of those calls (Emits and their acknowledgements, Log, SourceDone, Position, artifact reads, Reply) |
 
 The engine opens the control connection first. Its `Hello` states the role `Control`, and the
 host's `HelloReply` carries a random session token. The engine then opens the data connection
@@ -101,6 +101,30 @@ never overtake each other. A cancel travels on the control connection and does n
 behind large payloads. Payloads are copied in chunks of `chunk_bytes`. Every payload the engine
 sends or receives counts as one copy with `CopyReason::Ipc` (`copy_stats`).
 
+**Artifact reads** (D8, FR-ART-005). During an activation the plugin can read a committed
+artifact of the engine by its handle, `artifact://<engine>/<id>`, through the artifacts host
+extension ([plugin-sdk.md](plugin-sdk.md#artifacts)). The reads travel on the data connection
+under the activation's call. The engine serves them only from the catalog of the engine given
+to `RemoteNodeLoader`, and only when both sides set the artifact capability bit in their
+handshake (below). The artifact's policy must say `remote_readable`, and the artifact must
+belong to the activation's Run or be shareable across Runs. No message carries a path. The
+host verifies the content against the artifact's checksums. When the session is lost in the
+middle of a read, the read fails with `UNAVAILABLE` and the run fails like any activation of a
+lost session ("remote peer '…' disconnected"). The host's bandwidth limit also paces the
+artifact bytes that its plugin takes.
+
+**Capability bits** (`HelloReply` transport capabilities, protocol version 2 and later). A
+capability is used only when both ends set it. Unknown bits are ignored, so a host or engine
+of an older build simply does not use the capability:
+
+| Bit | Name | Set by |
+|---|---|---|
+| `1 << 0` | shared memory (C13) | process plugin hosts and engines built with `FE_WITH_SHM_IPC`, over a local transport only; never for remote nodes |
+| `1 << 1` | artifact read (D8) | every host of this version; an engine whose loader was given an engine (`ProcessPluginLoader` / `RemoteNodeLoader` with `engine`) |
+
+With the artifact bit on both ends, `RemotePeerInfo::capabilities` (and
+`ProcessPluginInfo::capabilities`) list `"artifact-read"`.
+
 ## Flow control, timeouts and failures
 
 | Bound | Option | Behaviour |
@@ -112,6 +136,7 @@ sends or receives counts as one copy with `CopyReason::Ipc` (`copy_stats`).
 | handshake | `handshake_timeout_ns` | `DeadlineExceeded` |
 | each call | `call_timeout_ns` (0 = none) | the call fails with `DeadlineExceeded`; the node is cancelled until the next run starts (parameter validation just fails) |
 | heartbeats | `heartbeat_interval_ns`, `heartbeat_timeout_ns` | both sides ping on both connections; silence on either one ends the session (`DeadlineExceeded`) |
+| artifact reads per activation | fixed: 4 reads of at most 256 KiB (and `max_message_bytes`) unanswered at once, 16 artifacts open | the host reads ahead within this credit; more is a protocol violation. A read the engine does not answer within `heartbeat_timeout_ns` fails with `DEADLINE_EXCEEDED` |
 
 If a cancelled call (a run cancel, an activation or lifecycle timeout, or a call timeout) has
 not returned `heartbeat_timeout_ns` later, the engine ends the session. A remote host therefore
@@ -265,3 +290,6 @@ the traffic:
 - Disk limits per session (a remote host has no per-session disk; its plugins' files are the
   operator's).
 - Zero-copy transfer (`ExternalAsync` node types are not available, as for plugins).
+- Artifact reads for the remote peers of `flowengine-service`: the service creates its
+  `RemoteNodeLoader` before its engine, so it offers no artifact reads to them yet.
+- Artifacts of another engine (`artifact://<other engine>/…` is `NOT_FOUND`).

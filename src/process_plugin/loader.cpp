@@ -6,12 +6,14 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
 
+#include "flowengine/artifact.h"
 #include "flowengine/cpu.h"
 #include "flowengine/engine.h"
 #include "flowengine/node_registry.h"
@@ -54,10 +56,17 @@ namespace {
 }  // namespace process_plugin
 
 struct ProcessPluginLoader::Impl {
-  Impl(NodeRegistry& r, std::shared_ptr<detail::EventBus> b) : registry(r), bus(std::move(b)) {}
+  Impl(NodeRegistry& r, const Engine* engine)
+      : registry(r), bus(engine != nullptr ? detail::EngineAccess::events(*engine) : nullptr) {
+    if (engine != nullptr) {
+      artifacts = engine->artifacts();
+    }
+  }
 
   NodeRegistry& registry;
   std::shared_ptr<detail::EventBus> bus;
+  // The engine's catalog: plugin hosts read its artifacts (D8).
+  std::optional<ArtifactCatalog> artifacts;
   mutable std::mutex mutex;
   std::vector<std::shared_ptr<process_plugin::Plugin>> plugins;  // guarded by mutex
 
@@ -81,8 +90,7 @@ struct ProcessPluginLoader::Impl {
 };
 
 ProcessPluginLoader::ProcessPluginLoader(NodeRegistry& registry, const Engine* engine)
-    : impl_(std::make_unique<Impl>(
-          registry, engine != nullptr ? detail::EngineAccess::events(*engine) : nullptr)) {
+    : impl_(std::make_unique<Impl>(registry, engine)) {
   detail::set_process_plugins_supported(true);
 }
 
@@ -126,7 +134,8 @@ Result<ProcessPluginInfo> ProcessPluginLoader::load(const std::string& path,
       absolute.u8string(), absolute.stem().u8string(), std::move(options), impl_->bus,
       process_plugin::ProcessConnection::launch,
       process_plugin::Plugin::Labels{"plugin host", "plugin host for '" + absolute.u8string() + "'",
-                                     "plugin-host"});
+                                     "plugin-host"},
+      process_plugin::RemoteSettings{}, impl_->artifacts);
   FE_RETURN_IF_ERROR(plugin->start());
   const std::scoped_lock lock(impl_->mutex);
   if (impl_->find(plugin->name()) != nullptr) {

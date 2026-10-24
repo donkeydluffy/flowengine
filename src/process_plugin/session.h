@@ -26,10 +26,12 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
 
+#include "flowengine/artifact.h"
 #include "flowengine/buffer.h"
 #include "flowengine/copy_stats.h"
 #include "flowengine/log.h"
@@ -64,8 +66,10 @@ struct PendingCall {
   std::uint64_t unacked = 0;
   // Log lines dropped because the inbox was full.
   std::uint64_t dropped_logs = 0;
-  // Process/Flush: Emit, SourceDone and Position are allowed.
+  // Process/Flush: Emit, SourceDone, Position and the artifact reads are allowed.
   bool activation = false;
+  // ArtifactReads received and not answered yet (at most kArtifactReadsInFlight).
+  std::uint32_t artifact_reads = 0;
   // The Reply arrived (nothing more may come for this call).
   bool replied = false;
   // The connection ended before the Reply.
@@ -100,9 +104,13 @@ class Connection {
   Result<std::shared_ptr<PendingCall>> begin(Outgoing& request, bool activation);
   // Forgets a call (after its Reply or the connection's end).
   void finish(std::uint64_t call) noexcept;
-  // Sends a message outside of begin(): EmitAck on the data channel when there is one,
-  // everything else on the control channel.
+  // Sends a message outside of begin(): EmitAck and the answers to artifact reads on the data
+  // channel when there is one, everything else on the control channel.
   Status send(const Outgoing& message);
+  // Both ends offered kTransportArtifactRead: the host may read artifacts (D8).
+  bool artifact_reads() const noexcept { return artifact_reads_; }
+  // The pool received payloads are copied into; also holds the chunks of artifact reads.
+  const BufferPool& pool() const noexcept { return pool_; }
 
   bool alive() const noexcept { return !dead_.load(); }
   // Why it died (OK while alive).
@@ -145,8 +153,10 @@ class Connection {
   // malformed HelloReply).
   Result<HelloReply> exchange_hello(Channel& channel, const Hello& hello, std::int64_t deadline,
                                     bool& answered);
-  // Takes the channels (data may be null) and starts the readers and the heartbeat.
-  void serve(std::unique_ptr<Channel> control, std::unique_ptr<Channel> data);
+  // Takes the channels (data may be null) and starts the readers and the heartbeat. Artifact
+  // reads are allowed when `reply` (the negotiated HelloReply) has kTransportArtifactRead.
+  void serve(std::unique_ptr<Channel> control, std::unique_ptr<Channel> data,
+             const HelloReply& reply);
   // Destructor steps, in this order: stop_heartbeat(); say_shutdown() (true when the live
   // host was asked to end); close_channels(); join_readers().
   void stop_heartbeat() noexcept;
@@ -174,6 +184,7 @@ class Connection {
   BufferPool pool_;
   FrameLimits limits_;
   std::uint64_t emit_window_ = 0;
+  bool artifact_reads_ = false;
   std::unique_ptr<Channel> channel_;
   std::unique_ptr<Channel> data_;
 
@@ -249,9 +260,11 @@ class Plugin {
 
   // `library`: the plugin library (process plugins) or the endpoint (remote peers); `name`:
   // the name until the first handshake reports the plugin's.
+  // `artifacts`: the catalog the plugin's hosts may read artifacts from (D8; the engine given
+  // to the loader), none when absent.
   Plugin(std::string library, std::string name, ProcessPluginOptions options,
          std::shared_ptr<detail::EventBus> bus, Launcher launcher, Labels labels,
-         RemoteSettings remote = {});
+         RemoteSettings remote = {}, std::optional<ArtifactCatalog> artifacts = std::nullopt);
   Plugin(const Plugin&) = delete;
   Plugin& operator=(const Plugin&) = delete;
   Plugin(Plugin&&) = delete;
@@ -284,6 +297,10 @@ class Plugin {
 
   const ProcessPluginOptions& options() const noexcept { return options_; }
   const RemoteSettings& remote() const noexcept { return remote_; }
+  // The catalog artifact reads are served from; nullptr when the hosts may not read any.
+  const ArtifactCatalog* artifacts() const noexcept {
+    return artifacts_.has_value() ? &*artifacts_ : nullptr;
+  }
   const std::string& library() const noexcept { return library_; }
   const std::string& host_executable() const noexcept { return host_; }
   const std::string& noun() const noexcept { return labels_.noun; }
@@ -325,6 +342,7 @@ class Plugin {
   const Launcher launcher_;
   const Labels labels_;
   const RemoteSettings remote_;
+  const std::optional<ArtifactCatalog> artifacts_;
   HelloReply first_;
   std::atomic<std::int64_t> instances_{0};
 

@@ -9,7 +9,9 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -17,6 +19,8 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/artifact.h"
+#include "flowengine/buffer.h"
 #include "flowengine/buffer_view.h"
 #include "flowengine/config.h"
 #include "flowengine/log.h"
@@ -24,6 +28,7 @@
 #include "flowengine/node_registry.h"
 #include "flowengine/operation.h"
 #include "flowengine/packet.h"
+#include "flowengine/phase_context.h"
 #include "flowengine/process_plugin.h"
 #include "flowengine/source.h"
 #include "flowengine/state.h"
@@ -49,6 +54,45 @@ using LogFn = std::function<void(LogLevel, std::string_view)>;
 void put_config(ByteWriter& out, const ConfigSnapshot& config) {
   out.put(config.epoch);
   put_params(out, config.values);
+}
+
+// An artifact a host reads during an activation (D8): its handle and, for a file artifact,
+// the open file. Closed when the host closes it or the call ends, however it ends.
+struct ArtifactTransfer {
+  Artifact artifact;
+  std::ifstream file;
+};
+using ArtifactTransfers = std::map<std::uint32_t, ArtifactTransfer>;
+
+// The artifact `handle` names in `catalog`, if the activation `ctx` may read it: the policy
+// allows remote reads, and it belongs to the activation's Run or is shareable across Runs
+// (what a binding of the Run could bind). Messages name no path.
+Result<Artifact> readable_artifact(const ArtifactCatalog& catalog, std::string_view handle,
+                                   const ProcessContext& ctx) {
+  FE_ASSIGN_OR_RETURN(const ArtifactHandle parsed, parse_artifact_handle(handle));
+  if (parsed.engine != catalog.engine_id()) {
+    return not_found_error("artifact handle '" + std::string(handle) + "' names engine '" +
+                           parsed.engine + "', not this engine ('" + catalog.engine_id() + "')");
+  }
+  FE_ASSIGN_OR_RETURN(Artifact artifact, catalog.find(parsed.id));
+  const ArtifactInfo& info = artifact.info();
+  const std::string what = "artifact " + std::to_string(info.id) + " ('" + info.name + "')";
+  if (!info.policy.remote_readable) {
+    return Status(StatusCode::PermissionDenied,
+                  what + " may not be read outside the engine's process (remote_readable)");
+  }
+  const PhaseContext phase = ctx.phase();
+  const std::uint64_t run = phase.valid() ? phase.run_id() : 0;
+  if ((run == 0 || info.run_id != run) && !info.policy.shareable_across_runs) {
+    return Status(StatusCode::PermissionDenied, what + " belongs to Run " +
+                                                    std::to_string(info.run_id) +
+                                                    " and is not shareable across Runs");
+  }
+  if (info.state != ArtifactState::Ok) {
+    return failed_precondition_error(what + " is " + std::string(artifact_state_name(info.state)) +
+                                     ": " + info.problem);
+  }
+  return artifact;
 }
 
 // What a call ended with: the host's reply, or `lost` when the host went away first.
@@ -681,6 +725,8 @@ class ProxyNode final : public Node {
     CallClock clock;
     clock.started = detail::monotonic_ns();
     Status emit_error;
+    // Artifacts the host reads during the activation; closed on every way out.
+    ArtifactTransfers transfers;
     for (;;) {
       Incoming message;
       {
@@ -716,7 +762,8 @@ class ProxyNode final : public Node {
         answer.reply = std::move(message);
         return answer;
       }
-      const char* problem = serve(connection, *pending, message, activation, log, emit_error);
+      const char* problem =
+          serve(connection, *pending, message, activation, log, emit_error, transfers);
       if (problem != nullptr) {
         return broken(connection, problem);
       }
@@ -727,11 +774,145 @@ class ProxyNode final : public Node {
     }
   }
 
+  // ArtifactOpen: answers with the artifact's metadata, or why it cannot be read.
+  const char* open_artifact(Connection& connection, const Incoming& message,
+                            const ProcessContext& activation, ArtifactTransfers& transfers) const {
+    ByteReader in = message.reader();
+    std::uint32_t transfer = 0;
+    std::string handle;
+    if (!in.get(transfer) || !in.get_text(handle) || !in.at_end()) {
+      return "malformed ArtifactOpen";
+    }
+    if (transfers.count(transfer) != 0) {
+      return "ArtifactOpen for a transfer that is open";
+    }
+    const ArtifactCatalog* catalog = plugin_->artifacts();
+    Result<Artifact> artifact =
+        catalog == nullptr
+            ? Result<Artifact>(Status(StatusCode::Unimplemented, "this engine serves no artifacts"))
+            : readable_artifact(*catalog, handle, activation);
+    Status status = artifact.status();
+    if (status.ok() && transfers.size() >= kArtifactTransfersPerCall) {
+      status = Status(StatusCode::ResourceExhausted, "an activation reads at most " +
+                                                         std::to_string(kArtifactTransfersPerCall) +
+                                                         " artifacts at once");
+    }
+    ArtifactTransfer opened;
+    if (status.ok()) {
+      opened.artifact = std::move(artifact).value();
+      const ArtifactInfo& info = opened.artifact.info();
+      if (info.storage == StorageDomain::File) {
+        opened.file.open(info.uri, std::ios::binary);
+        if (!opened.file) {
+          status = Status(StatusCode::FailedPrecondition, "cannot open artifact " +
+                                                              std::to_string(info.id) + " ('" +
+                                                              catalog->relative_uri(info) + "')");
+        }
+      }
+    }
+    Outgoing answer;
+    answer.type = MessageType::ArtifactOpened;
+    answer.call = message.call;
+    answer.head.put(transfer);
+    put_status(answer.head, status);
+    if (status.ok()) {
+      const ArtifactInfo& info = opened.artifact.info();
+      answer.head.put(info.id);
+      answer.head.put(static_cast<std::uint8_t>(info.storage));
+      answer.head.put(info.size);
+      answer.head.put(info.checksum);
+      answer.head.put_text(info.sha256);
+      answer.head.put_text(info.name);
+      answer.head.put_text(info.type);
+      transfers.emplace(transfer, std::move(opened));
+    }
+    static_cast<void>(connection.send(answer));
+    return nullptr;
+  }
+
+  // ArtifactRead: answers with the next chunk of an open transfer (a credit is given back).
+  static const char* read_artifact(Connection& connection, PendingCall& pending,
+                                   const Incoming& message, ArtifactTransfers& transfers) {
+    {
+      const std::scoped_lock lock(pending.mutex);
+      pending.artifact_reads -= std::min<std::uint32_t>(pending.artifact_reads, 1);
+    }
+    ByteReader in = message.reader();
+    std::uint32_t transfer = 0;
+    std::uint64_t offset = 0;
+    std::uint32_t length = 0;
+    if (!in.get(transfer) || !in.get(offset) || !in.get(length) || !in.at_end() || length == 0 ||
+        length > kArtifactReadMax) {
+      return "malformed ArtifactRead";
+    }
+    const auto it = transfers.find(transfer);
+    if (it == transfers.end()) {
+      return "ArtifactRead for a transfer that is not open";
+    }
+    ArtifactTransfer& open = it->second;
+    const ArtifactInfo& info = open.artifact.info();
+    if (offset > info.size) {
+      return "ArtifactRead beyond the end of the artifact";
+    }
+    const auto size = static_cast<std::size_t>(std::min<std::uint64_t>(length, info.size - offset));
+    Status status;
+    BufferView chunk;
+    if (info.storage == StorageDomain::Memory) {
+      Result<BufferView> slice = open.artifact.data().slice(static_cast<std::size_t>(offset), size);
+      status = slice.status();
+      if (slice.ok()) {
+        chunk = std::move(slice).value();
+      }
+    } else if (size != 0) {
+      Result<WritableLease> lease = connection.pool().acquire(size);
+      status = lease.status();
+      if (lease.ok()) {
+        open.file.clear();
+        open.file.seekg(static_cast<std::streamoff>(offset));
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): bytes as chars.
+        open.file.read(reinterpret_cast<char*>(lease->data()), static_cast<std::streamsize>(size));
+        if (static_cast<std::size_t>(open.file.gcount()) != size) {
+          status = Status(StatusCode::DataLoss, "artifact " + std::to_string(info.id) +
+                                                    " is shorter than its recorded size");
+        } else {
+          chunk = BufferView(std::move(*lease).publish());
+        }
+      }
+    }
+    Outgoing answer;
+    answer.type = MessageType::ArtifactData;
+    answer.call = message.call;
+    answer.head.put(transfer);
+    answer.head.put(offset);
+    put_status(answer.head, status);
+    if (status.ok() && chunk.length() != 0) {
+      answer.payloads.push_back(std::move(chunk));
+    }
+    if (!connection.check_size(answer).ok()) {
+      return "ArtifactRead beyond the message limit";
+    }
+    static_cast<void>(connection.send(answer));
+    return nullptr;
+  }
+
   // A frame the host sent during a call, before its Reply: nullptr, or what is malformed.
   const char* serve(Connection& connection, PendingCall& pending, const Incoming& message,
-                    ProcessContext* activation, const LogFn& log, Status& emit_error) const {
+                    ProcessContext* activation, const LogFn& log, Status& emit_error,
+                    ArtifactTransfers& transfers) const {
     ByteReader in = message.reader();
     switch (message.type) {
+      case MessageType::ArtifactOpen:
+        return open_artifact(connection, message, *activation, transfers);
+      case MessageType::ArtifactRead:
+        return read_artifact(connection, pending, message, transfers);
+      case MessageType::ArtifactClose: {
+        std::uint32_t transfer = 0;
+        if (!in.get(transfer) || !in.at_end()) {
+          return "malformed ArtifactClose";
+        }
+        transfers.erase(transfer);
+        return nullptr;
+      }
       case MessageType::Log: {
         std::uint8_t level = 0;
         std::string component;

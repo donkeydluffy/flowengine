@@ -297,6 +297,7 @@ class PluginNode final : public Node {
     }
     fe_process_ctx c;
     c.sink = &sink;
+    c.host = module_->host();
     c.instance_id = instance_id_.c_str();
     c.config.set = &config.values;
     c.group_id = std::string(sink.match().group_id);

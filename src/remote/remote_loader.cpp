@@ -6,11 +6,13 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "flowengine/artifact.h"
 #include "flowengine/cpu.h"
 #include "flowengine/engine.h"
 #include "flowengine/node_registry.h"
@@ -83,6 +85,10 @@ RemotePeerInfo peer_info(const Peer& peer) {
   info.pid = reply.pid;
   info.protocol_version = reply.version;
   info.capabilities = reply.capabilities;
+  if ((reply.transport_capabilities & process_plugin::kTransportArtifactRead) != 0) {
+    // The remote host's plugin reads artifacts by handle (D8).
+    info.capabilities.emplace_back("artifact-read");
+  }
   info.limits_applied = reply.limits_applied;
   info.limits_unsupported = reply.limits_unsupported;
   info.host_cpu = reply.cpu;
@@ -107,10 +113,17 @@ RemotePeerInfo peer_info(const Peer& peer) {
 }  // namespace
 
 struct RemoteNodeLoader::Impl {
-  Impl(NodeRegistry& r, std::shared_ptr<detail::EventBus> b) : registry(r), bus(std::move(b)) {}
+  Impl(NodeRegistry& r, const Engine* engine)
+      : registry(r), bus(engine != nullptr ? detail::EngineAccess::events(*engine) : nullptr) {
+    if (engine != nullptr) {
+      artifacts = engine->artifacts();
+    }
+  }
 
   NodeRegistry& registry;
   std::shared_ptr<detail::EventBus> bus;
+  // The engine's catalog: remote hosts read its artifacts (D8).
+  std::optional<ArtifactCatalog> artifacts;
   mutable std::mutex mutex;
   std::vector<Peer> peers;  // guarded by mutex
 
@@ -125,8 +138,7 @@ struct RemoteNodeLoader::Impl {
 };
 
 RemoteNodeLoader::RemoteNodeLoader(NodeRegistry& registry, const Engine* engine)
-    : impl_(std::make_unique<Impl>(
-          registry, engine != nullptr ? detail::EngineAccess::events(*engine) : nullptr)) {
+    : impl_(std::make_unique<Impl>(registry, engine)) {
   detail::set_remote_nodes_supported(true);
 }
 
@@ -183,7 +195,7 @@ Result<RemotePeerInfo> RemoteNodeLoader::connect(const std::string& endpoint,
       endpoint, endpoint, session_options(options), impl_->bus,
       remote::RemoteConnection::launcher(std::move(target)),
       process_plugin::Plugin::Labels{"remote peer", "remote peer '" + endpoint + "'", "remote"},
-      settings);
+      settings, impl_->artifacts);
   FE_RETURN_IF_ERROR(plugin->start());
   const std::scoped_lock lock(impl_->mutex);
   if (impl_->find(endpoint) != nullptr) {

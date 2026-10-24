@@ -130,6 +130,8 @@ if(TARGET fe_process_plugins)
   endfunction()
 
   fe_add_process_plugin_test(process_plugin_test)
+  # Artifact reads by handle across the process boundary (D8).
+  fe_add_process_plugin_test(artifact_read_test)
   # The protocol over each transport and against version 1 peers (internal headers).
   fe_add_process_plugin_test(process_transport_test)
   target_include_directories(process_transport_test PRIVATE ${PROJECT_SOURCE_DIR}/src)

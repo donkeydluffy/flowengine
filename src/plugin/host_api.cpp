@@ -764,6 +764,67 @@ std::uint32_t op_set_result(fe_operation_ctx* ctx, const char* id, const fe_valu
   return FE_STATUS_OK;
 }
 
+// ---- Artifacts (FE_HOST_EXT_ARTIFACTS) ----
+
+std::uint32_t artifact_open(fe_process_ctx* ctx, const char* handle, fe_artifact_reader** reader,
+                            fe_error* error) noexcept {
+  if (ctx == nullptr || handle == nullptr || reader == nullptr) {
+    return invalid(error, "artifacts open: null argument");
+  }
+  *reader = nullptr;
+  Result<std::unique_ptr<ArtifactReader>> opened = ctx->sink->open_artifact(handle);
+  if (!opened.ok()) {
+    return report(opened.status(), error);
+  }
+  *reader = new (std::nothrow) fe_artifact_reader{std::move(opened).value(), ctx->host};
+  if (*reader == nullptr) {
+    write_error(error, "artifacts open: out of memory");
+    return FE_STATUS_RESOURCE_EXHAUSTED;
+  }
+  if (ctx->host != nullptr) {
+    ctx->host->readers.fetch_add(1);
+  }
+  return FE_STATUS_OK;
+}
+
+void artifact_info(const fe_artifact_reader* reader, fe_artifact_info* out) noexcept {
+  if (reader == nullptr || out == nullptr || out->struct_size < sizeof(fe_artifact_info)) {
+    return;
+  }
+  const ArtifactMeta& meta = reader->reader->meta();
+  out->storage = meta.storage;
+  out->id = meta.id;
+  out->size = meta.size;
+  out->checksum = meta.checksum;
+  out->name = meta.name.c_str();
+  out->type = meta.type.c_str();
+  out->sha256 = meta.sha256.c_str();
+}
+
+std::uint32_t artifact_read(fe_artifact_reader* reader, std::uint8_t* data, std::size_t capacity,
+                            std::size_t* size, fe_error* error) noexcept {
+  if (reader == nullptr || size == nullptr || (data == nullptr && capacity != 0)) {
+    return invalid(error, "artifacts read: null argument");
+  }
+  *size = 0;
+  Result<std::size_t> read = reader->reader->read(data, capacity);
+  if (!read.ok()) {
+    return report(read.status(), error);
+  }
+  *size = *read;
+  return FE_STATUS_OK;
+}
+
+void artifact_close(fe_artifact_reader* reader) noexcept {
+  if (reader != nullptr) {
+    const fe_host* host = reader->host;
+    delete reader;
+    if (host != nullptr) {
+      host->readers.fetch_sub(1);
+    }
+  }
+}
+
 }  // namespace
 
 const fe_host_api& host_api() noexcept {
@@ -841,9 +902,20 @@ const fe_host_api& host_api() noexcept {
   return kApi;
 }
 
-const void* host_extension(const char* /*id*/) noexcept {
-  // ABI version 1 offers everything through the core table; extensions such as deferred
-  // (ExternalAsync) activations are added here as they become available to plugins.
+const void* host_extension(const char* id) noexcept {
+  // Offered by every host: whether an activation can read artifacts is known only when it
+  // runs (a plugin host's engine negotiates it per connection), so open() says.
+  static const fe_host_artifacts_ext kArtifacts = {
+      sizeof(fe_host_artifacts_ext),
+      0,
+      &artifact_open,
+      &artifact_info,
+      &artifact_read,
+      &artifact_close,
+  };
+  if (id != nullptr && std::strcmp(id, FE_HOST_EXT_ARTIFACTS) == 0) {
+    return &kArtifacts;
+  }
   return nullptr;
 }
 

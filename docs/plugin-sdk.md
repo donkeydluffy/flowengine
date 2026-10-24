@@ -132,8 +132,9 @@ limit, chunk size and credit window, and the capabilities the node types need (c
 checkpoint, operations, config updates, freeze), and reports the plugin, its descriptors,
 the resource limits in effect and the host's CPU placement. From protocol version 2 both
 sides also state the transport (Unix socket, named pipe or TCP), transport capability bits
-(shared memory: offered only by builds with `FE_WITH_SHM_IPC`, see below) and the message
-limit the host
+(shared memory: offered only by builds with `FE_WITH_SHM_IPC`, see below; artifact reads, see
+[Artifacts](#artifacts); the bit table is in [remote-nodes.md](remote-nodes.md#session-and-protocol))
+and the message limit the host
 accepts (for now the engine's). Protocol version 3 adds the session fields: the role of the
 connection (control or data) and a session token, which bind the two connections of a
 [remote node](remote-nodes.md) session. A plugin host has only one connection, so it states
@@ -203,6 +204,51 @@ stops reading its channel is killed the same way.
 Not available out of process: `ExternalAsync` node types (as in process). A plugin's emit
 errors other than `Cancelled` surface when its activation completes.
 
+## Artifacts
+
+A plugin in a plugin host process or a remote host can read a committed artifact of the
+engine by its handle, `artifact://<engine>/<id>` (`include/flowengine/artifact.h`, FR-ART-005).
+It gets the handle from a parameter or packet metadata; the engine's catalog lists it
+(`ArtifactCatalog::handle()`, `handle` in the Control API). The reads use the host extension
+`FE_HOST_EXT_ARTIFACTS` ("fe.host.artifacts.v1"), during `process()` or `flush()`:
+
+```c
+const fe_host_artifacts_ext* ext = api->get_extension(host, FE_HOST_EXT_ARTIFACTS);
+fe_artifact_reader* reader = NULL;
+fe_error error = {0};
+if (ext != NULL && ext->open(ctx, handle, &reader, &error) == FE_STATUS_OK) {
+  uint8_t chunk[65536];
+  size_t got = 0;
+  while (ext->read(reader, chunk, sizeof chunk, &got, &error) == FE_STATUS_OK && got != 0) {
+    /* use chunk[0..got) */
+  }
+  ext->close(reader);
+}
+```
+
+- The engine decides what can be read: the artifact's policy must say `remote_readable` (a
+  plugin host is outside the engine's process, even on the same machine, FR-SEC-006), and the
+  artifact must belong to the activation's Run or be `shareable_across_runs` (what a binding
+  of that Run could bind). Otherwise `open()` returns `PERMISSION_DENIED`. It returns
+  `NOT_FOUND` for an unknown artifact or another engine's handle, `FAILED_PRECONDITION` for
+  a missing or damaged file and `INVALID_ARGUMENT` for a malformed handle. Messages name
+  artifacts by id and name, never by path.
+- The content comes through the data channel in chunks. The host reads ahead at most four
+  reads of at most 256 KiB each (the credit), and the engine treats more as a protocol
+  violation. When the plugin reaches the end, the host checks the 64-bit FNV-1a checksum and,
+  where both sides have it, the SHA-256 of the content. A mismatch makes `read()` return
+  `DATA_LOSS`.
+- `read()` returns `UNAVAILABLE` when the activation was stopped or the engine went away, and
+  `DEADLINE_EXCEEDED` when the engine does not answer a read within the heartbeat timeout.
+- A reader is an owned handle. Close it with `close()` (the host counts it like the other
+  owned handles). It reads only while the activation that opened it runs.
+- Every host of this version offers the extension. `open()` returns `UNIMPLEMENTED` where the
+  activation cannot read artifacts: a plugin loaded into the engine process (native code reads
+  bound artifacts through `fe::PhaseContext`), or a host whose engine did not negotiate the
+  artifact capability bit (an older engine, or a loader created without an engine).
+- Artifacts are not delivered as `MemoryDomain::RemoteBlob` buffers that load lazily; the
+  plugin reads them explicitly. RemoteBlob stays unused.
+
 ## Versioning (NFR-COMP-002)
 
 `FE_PLUGIN_ABI_VERSION` (`fe::kPluginAbiVersion`) is independent of the SDK version. The
@@ -218,7 +264,10 @@ policy is:
 - `fe_plugin_entry` and the first two manifest members (`struct_size`, `abi_version`) never
   change. A loader can therefore always read a plugin's ABI version.
 
-Version 1 is the first ABI, so there is no previous version yet.
+Version 1 is the first ABI, so there is no previous version yet. The host extension
+`fe.host.artifacts.v1` (D8) was added to version 1 under this policy: a plugin that uses it
+checks for NULL, and a plugin that lists it in `required_host_extensions` is refused by older
+hosts at load time.
 
 ## Not in ABI version 1
 

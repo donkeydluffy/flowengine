@@ -177,9 +177,11 @@ Status Connection::make_pool(const std::string& name) {
   return {};
 }
 
-void Connection::serve(std::unique_ptr<Channel> control, std::unique_ptr<Channel> data) {
+void Connection::serve(std::unique_ptr<Channel> control, std::unique_ptr<Channel> data,
+                       const HelloReply& reply) {
   channel_ = std::move(control);
   data_ = std::move(data);
+  artifact_reads_ = (reply.transport_capabilities & kTransportArtifactRead) != 0;
   const ProcessPluginOptions& options = plugin_.options();
   limits_.max_head = options.max_message_bytes;
   limits_.max_payload = options.max_message_bytes;
@@ -240,7 +242,11 @@ Status Connection::send(const Outgoing& message) {
   if (!alive()) {
     return failure();
   }
-  Channel& channel = message.type == MessageType::EmitAck && data_ != nullptr ? *data_ : *channel_;
+  // A call's frames travel on its Request's channel: the data channel for activations.
+  const bool data = message.type == MessageType::EmitAck ||
+                    message.type == MessageType::ArtifactOpened ||
+                    message.type == MessageType::ArtifactData;
+  Channel& channel = data && data_ != nullptr ? *data_ : *channel_;
   const Status sent = channel.send(message);
   if (!sent.ok()) {
     lost(sent.message());
@@ -406,6 +412,9 @@ void Connection::route(Incoming message) {
     case MessageType::Emit:
     case MessageType::SourceDone:
     case MessageType::Position:
+    case MessageType::ArtifactOpen:
+    case MessageType::ArtifactRead:
+    case MessageType::ArtifactClose:
       break;
     default:
       violation(std::string("unexpected ") + message_type_name(message.type) + " message");
@@ -448,11 +457,24 @@ const char* Connection::admit(PendingCall& call, Incoming& message) const {
   if (call.replied) {
     return "it already replied";
   }
-  const bool activation_only = message.type == MessageType::Emit ||
+  const bool artifact = message.type == MessageType::ArtifactOpen ||
+                        message.type == MessageType::ArtifactRead ||
+                        message.type == MessageType::ArtifactClose;
+  const bool activation_only = artifact || message.type == MessageType::Emit ||
                                message.type == MessageType::SourceDone ||
                                message.type == MessageType::Position;
   if (activation_only && !call.activation) {
     return "not allowed outside of an activation";
+  }
+  if (artifact && !artifact_reads_) {
+    return "artifact reads were not negotiated";
+  }
+  if (message.type == MessageType::ArtifactRead) {
+    // The read-ahead credit: the calling thread answers each read and gives it back.
+    if (call.artifact_reads >= kArtifactReadsInFlight) {
+      return "beyond the artifact read credit";
+    }
+    ++call.artifact_reads;
   }
   if (message.type != MessageType::Emit && !message.payloads.empty()) {
     return "only Emit carries payloads";
@@ -537,7 +559,7 @@ void Connection::heartbeat() {
 
 Plugin::Plugin(std::string library, std::string name, ProcessPluginOptions options,
                std::shared_ptr<detail::EventBus> bus, Launcher launcher, Labels labels,
-               RemoteSettings remote)
+               RemoteSettings remote, std::optional<ArtifactCatalog> artifacts)
     : library_(std::move(library)),
       options_(std::move(options)),
       host_(options_.host_executable),
@@ -545,7 +567,8 @@ Plugin::Plugin(std::string library, std::string name, ProcessPluginOptions optio
       bus_(std::move(bus)),
       launcher_(std::move(launcher)),
       labels_(std::move(labels)),
-      remote_(remote) {
+      remote_(remote),
+      artifacts_(std::move(artifacts)) {
   if (remote_.bandwidth_bytes_per_s != 0) {
     send_rate_ = std::make_unique<RateLimiter>(remote_.bandwidth_bytes_per_s);
     receive_rate_ = std::make_unique<RateLimiter>(remote_.bandwidth_bytes_per_s);
@@ -908,6 +931,10 @@ ProcessPluginInfo Plugin::info() const {
   if ((current_.transport_capabilities & kTransportSharedMemory) != 0) {
     // Payloads of SharedMemory pools travel without a copy (C13).
     info.capabilities.emplace_back("shared-memory");
+  }
+  if ((current_.transport_capabilities & kTransportArtifactRead) != 0) {
+    // The host's plugins read artifacts by handle (D8).
+    info.capabilities.emplace_back("artifact-read");
   }
   info.limits_applied = current_.limits_applied;
   info.limits_unsupported = current_.limits_unsupported;

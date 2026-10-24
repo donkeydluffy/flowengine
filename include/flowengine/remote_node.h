@@ -165,7 +165,8 @@ struct RemotePeerInfo {
   std::int64_t pid = 0;
   std::uint32_t protocol_version = 0;
   // Negotiated capabilities: "cancel", "checkpoint", "operations", "config-update",
-  // "freeze".
+  // "freeze", and "artifact-read" when the plugin can read the engine's artifacts by handle
+  // (D8).
   std::vector<std::string> capabilities;
   // The limits the remote host applies (FR-SEC-009), each with whether it holds per host or
   // per session ("bandwidth: 4194304 bytes/s each way (per session)"), and requested or
@@ -199,8 +200,9 @@ struct RemotePeerInfo {
 // loader: a session lasts until nothing references its peer any more.
 class RemoteNodeLoader {
  public:
-  // `engine` (optional) receives EventKind::PluginProcess events; it may be destroyed before
-  // the loader (events are then dropped).
+  // `engine` (optional) receives EventKind::PluginProcess events, and its artifact catalog
+  // serves the artifact reads of the remote hosts' plugins (docs/plugin-sdk.md "Artifacts";
+  // none without it). It may be destroyed before the loader (events are then dropped).
   explicit RemoteNodeLoader(NodeRegistry& registry, const Engine* engine = nullptr);
   ~RemoteNodeLoader();
   RemoteNodeLoader(const RemoteNodeLoader&) = delete;

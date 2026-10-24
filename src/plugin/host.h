@@ -27,6 +27,33 @@
 
 namespace fe::plugin_host {
 
+// An artifact a plugin reads through the artifacts host extension (fe_host_artifacts_ext):
+// its metadata, then its content in order.
+struct ArtifactMeta {
+  std::uint64_t id = 0;
+  std::uint32_t storage = FE_ARTIFACT_STORAGE_MEMORY;
+  std::uint64_t size = 0;
+  std::uint64_t checksum = 0;
+  std::string name;
+  std::string type;
+  std::string sha256;
+};
+
+class ArtifactReader {
+ public:
+  ArtifactReader() = default;
+  ArtifactReader(const ArtifactReader&) = delete;
+  ArtifactReader& operator=(const ArtifactReader&) = delete;
+  ArtifactReader(ArtifactReader&&) = delete;
+  ArtifactReader& operator=(ArtifactReader&&) = delete;
+  virtual ~ArtifactReader() = default;
+
+  virtual const ArtifactMeta& meta() const noexcept = 0;
+  // The next bytes into `data` (at most `capacity`); 0 at the end, once the content was
+  // verified (DataLoss when it differs from the checksums).
+  virtual Result<std::size_t> read(std::uint8_t* data, std::size_t capacity) = 0;
+};
+
 // What an activation offers a plugin's process()/flush() besides its inputs: the engine's
 // ProcessContext for a plugin loaded into the engine, or the IPC side of an activation
 // forwarded to a plugin host process. Same semantics as the ProcessContext members.
@@ -48,6 +75,12 @@ class ActivationSink {
   virtual bool cancelled() const noexcept = 0;
   virtual void source_done() noexcept = 0;
   virtual Status report_position(const SourcePosition& position) = 0;
+  // The artifact `handle` names (fe_host_artifacts_ext::open). Only an activation forwarded
+  // to a plugin host process can read artifacts, through its engine.
+  virtual Result<std::unique_ptr<ArtifactReader>> open_artifact(std::string_view /*handle*/) {
+    return Status(StatusCode::Unimplemented,
+                  "artifacts are read by plugins in a plugin host process or remote host only");
+  }
 };
 
 }  // namespace fe::plugin_host
@@ -66,9 +99,11 @@ struct fe_host {
   mutable std::atomic<std::int64_t> builders{0};
   mutable std::atomic<std::int64_t> pools{0};
   mutable std::atomic<std::int64_t> leases{0};
+  mutable std::atomic<std::int64_t> readers{0};
 
   std::int64_t handles() const noexcept {
-    return packets.load() + buffers.load() + builders.load() + pools.load() + leases.load();
+    return packets.load() + buffers.load() + builders.load() + pools.load() + leases.load() +
+           readers.load();
   }
 };
 
@@ -98,6 +133,11 @@ struct fe_lease {
   const fe_host* host = nullptr;
 };
 
+struct fe_artifact_reader {
+  std::unique_ptr<fe::plugin_host::ArtifactReader> reader;
+  const fe_host* host = nullptr;
+};
+
 // A borrowed view of parameter values. String-array values need a pointer array that lives
 // as long as the view: it is kept in `scratch`.
 struct fe_params {
@@ -120,6 +160,7 @@ struct fe_process_ctx {
   // The activation: the engine's ProcessContext in the engine process, a remote activation
   // in a plugin host process (flowengine-plugin-host).
   fe::plugin_host::ActivationSink* sink = nullptr;
+  const fe_host* host = nullptr;
   const char* instance_id = "";
   // Inputs as borrowed packets: port p's packets start at first_input[p].
   std::vector<fe_packet> inputs;
@@ -175,7 +216,7 @@ std::uint32_t desc_add_operation(fe_descriptor_builder* builder, const fe_operat
 std::uint32_t desc_add_input_group(fe_descriptor_builder* builder, const fe_input_group_desc* group,
                                    fe_error* error) noexcept;
 
-// Host extension IDs this host offers (none in ABI version 1 beyond the core table).
+// Host extension IDs this host offers: FE_HOST_EXT_ARTIFACTS.
 const void* host_extension(const char* id) noexcept;
 
 // The Status a plugin call reported: OK, or its code with the message (codes the ABI does

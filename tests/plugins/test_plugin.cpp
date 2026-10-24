@@ -13,6 +13,12 @@
 //   fe.test.slow      forwards its input after `delay_ms` (returning early once cancelled);
 //                     aborts the process on the packet whose sequence is `crash_at` (for
 //                     plugin host crash tests only) and logs every packet when `verbose`
+//   fe.test.read-artifact  per input packet, reads the artifact named by `handle` (or the
+//                     input's "handle" metadata) through the artifacts host extension,
+//                     `read_bytes` per read (with `delay_ms`, it logs "read <bytes so far>"
+//                     and waits after each read), and emits one packet: the content as its
+//                     payload, metadata "code" and "message" (the status of open or read),
+//                     "size" and "sha256" (from the artifact's info)
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -39,6 +45,7 @@ constexpr std::uint32_t kReentrant = 0;
 constexpr std::uint32_t kMaxConcurrency = 3;
 constexpr std::uint32_t kCheckpointable = 2;
 constexpr std::uint32_t kParamInt = 1;
+constexpr std::uint32_t kParamString = 3;
 constexpr std::uint32_t kHot = 0;
 constexpr std::uint32_t kMatcherZip = 0;
 constexpr std::uint32_t kMatcherExactKey = 1;
@@ -685,9 +692,140 @@ class SlowIdempotent : public Slow {
   }
 };
 
+// ---- fe.test.read-artifact ----
+
+class ReadArtifact : public sdk::Node {
+ public:
+  static Status describe(const fe_host_api& api, fe_descriptor_builder* b) {
+    Status s = set_info(b, sdk::node_info("fe.test.read-artifact", 1, 0, 0));
+    if (s.ok()) {
+      s = add_port(b, FE_PORT_INPUT, "in");
+    }
+    if (s.ok()) {
+      s = add_port(b, FE_PORT_OUTPUT, "out");
+    }
+    if (s.ok()) {
+      fe_param_desc p = sdk::param("handle", kParamString);
+      const fe_value fallback = sdk::string_value("");
+      p.default_value = &fallback;
+      fe_error error{};
+      s = sdk::check(api.desc_add_param(b, &p, &error), error);
+    }
+    for (const char* id : {"read_bytes", "delay_ms"}) {
+      if (s.ok()) {
+        fe_param_desc p = sdk::param(id, kParamInt);
+        const fe_value fallback = sdk::int_value(std::strcmp(id, "read_bytes") == 0 ? 65536 : 0);
+        p.default_value = &fallback;
+        fe_error error{};
+        s = sdk::check(api.desc_add_param(b, &p, &error), error);
+      }
+    }
+    return s;
+  }
+
+  Status configure(const char* /*id*/, const fe_params* values, std::uint64_t /*epoch*/) override {
+    handle_ = sdk::get_string(values, "handle", "");
+    read_bytes_ = static_cast<std::size_t>(sdk::get_int(values, "read_bytes", 65536));
+    delay_ms_ = sdk::get_int(values, "delay_ms", 0);
+    return {};
+  }
+
+  Status prepare(fe_lifecycle_ctx* ctx) override {
+    const fe_pool_size_class size_class{kMaxContent, 4, 0};
+    fe_pool_options options{};
+    options.struct_size = sizeof(options);
+    options.name = "fe.test.read-artifact";
+    options.classes = &size_class;
+    options.class_count = 1;
+    fe_error error{};
+    pool_.reset(sdk::api().pool_create(ctx, &options, &error));
+    return pool_ ? Status{} : sdk::error(FE_STATUS_RESOURCE_EXHAUSTED, error.message);
+  }
+
+  Status process(fe_process_ctx* ctx) override {
+    const fe_host_api& api = sdk::api();
+    std::string content;
+    fe_artifact_info info{};
+    info.struct_size = sizeof(info);
+    std::string sha256;
+    fe_error error{};
+    std::uint32_t code = FE_STATUS_UNIMPLEMENTED;
+    const auto* ext = static_cast<const fe_host_artifacts_ext*>(
+        api.get_extension(sdk::host(), FE_HOST_EXT_ARTIFACTS));
+    if (ext != nullptr) {
+      // A "handle" metadata string of the input overrides the parameter.
+      std::string handle = handle_;
+      fe_value given{};
+      const fe_packet* in = api.proc_input(ctx, 0, 0);
+      if (in != nullptr && api.packet_metadata_get(in, "handle", &given) == FE_STATUS_OK &&
+          given.type == FE_VALUE_STRING) {
+        handle.assign(given.string, given.string_size);
+      }
+      fe_artifact_reader* reader = nullptr;
+      code = ext->open(ctx, handle.c_str(), &reader, &error);
+      if (code == FE_STATUS_OK) {
+        ext->info(reader, &info);
+        sha256 = info.sha256 != nullptr ? info.sha256 : "";
+        std::string buffer(read_bytes_, '\0');
+        while (content.size() <= kMaxContent) {
+          std::size_t got = 0;
+          // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): bytes as chars.
+          code = ext->read(reader, reinterpret_cast<std::uint8_t*>(&buffer[0]), buffer.size(), &got,
+                           &error);
+          if (code != FE_STATUS_OK || got == 0) {
+            break;
+          }
+          content.append(buffer, 0, got);
+          if (delay_ms_ > 0) {
+            const std::string line = "read " + std::to_string(content.size());
+            api.proc_log(ctx, 2, line.c_str());
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms_));
+          }
+        }
+        ext->close(reader);
+      }
+    }
+    sdk::OwnedBuilder builder(api.builder_create(sdk::host()));
+    if (!content.empty()) {
+      sdk::OwnedLease lease(api.pool_acquire(pool_.get(), content.size(), &error));
+      if (!lease) {
+        return sdk::error(FE_STATUS_RESOURCE_EXHAUSTED, error.message);
+      }
+      std::memcpy(api.lease_data(lease.get()), content.data(), content.size());
+      const sdk::OwnedBuffer buffer(api.lease_publish(lease.release()));
+      const Status s = sdk::check(api.builder_add_payload(builder.get(), buffer.get(), 0,
+                                                          content.size(), nullptr, 0, &error),
+                                  error);
+      if (!s.ok()) {
+        return s;
+      }
+    }
+    fe_value value = sdk::int_value(static_cast<std::int64_t>(code));
+    api.builder_set_metadata(builder.get(), "code", &value, nullptr);
+    const std::string message = code == FE_STATUS_OK ? std::string() : std::string(error.message);
+    value = sdk::string_value(message.c_str());
+    api.builder_set_metadata(builder.get(), "message", &value, nullptr);
+    value = sdk::int_value(static_cast<std::int64_t>(info.size));
+    api.builder_set_metadata(builder.get(), "size", &value, nullptr);
+    value = sdk::string_value(sha256.c_str());
+    api.builder_set_metadata(builder.get(), "sha256", &value, nullptr);
+    const sdk::OwnedPacket packet(api.builder_finish(builder.release()));
+    return emit(ctx, 0, packet.get());
+  }
+
+ private:
+  // The largest content emitted (larger ones fail the pool acquire).
+  static constexpr std::size_t kMaxContent = std::size_t{8} << 20U;
+
+  std::string handle_;
+  std::size_t read_bytes_ = 65536;
+  std::int64_t delay_ms_ = 0;
+  sdk::OwnedPool pool_;
+};
+
 }  // namespace
 
 FE_PLUGIN_ENTRY {
   return fe::plugin::manifest<Forward, Hold, Annotate, Produce, Counter, Throw, Join, Stash, Slow,
-                              SlowIdempotent>("fe.test", "1.0.0", "FlowEngine tests");
+                              SlowIdempotent, ReadArtifact>("fe.test", "1.0.0", "FlowEngine tests");
 }
