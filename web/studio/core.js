@@ -166,6 +166,13 @@
     if (!QOS.includes(f.qos)) return { error: `未知 QoS ${f.qos}` };
     const out = { name: domain.name, workers: Number(workers), qos: f.qos };
     if (domain.lowLatency) out.lowLatency = true;
+    // The memory hint cannot change in a live update: send the domain's own back.
+    const m = domain.memory;
+    if (m && m.numa !== 'Any') {
+      out.memory = { numa: m.numa };
+      if (m.numa === 'Node') out.memory.node = m.requested[0];
+      if (m.onFailure !== 'Fail') out.memory.onFailure = m.onFailure;
+    }
     if (domain.name !== 'default') {
       if (!PLACEMENTS.includes(f.placement)) return { error: `未知放置方式 ${f.placement}` };
       if (!PLACEMENT_FAILURE.includes(f.onPlacementFailure)) return { error: `未知失败策略 ${f.onPlacementFailure}` };

@@ -495,6 +495,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // plus node `node` (kNoIndex = none) and graph run `run_id`.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then run id.
   LogContext log_context(std::size_t node, std::uint64_t run_id) const noexcept;
+  // The memory hint of the domain node `id` runs on (LifecycleContext::numa_placement()).
+  NumaPlacement numa_placement(std::string_view id) const;
   // Writes `record` with `context` to the engine's log sink and publishes it: as `typed`
   // when given, else as an Alert when it is Warn or above (internal/event_bus.h report()).
   void report(const LogRecord& record, const LogContext& context,

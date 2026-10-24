@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/allocator.h"
 #include "flowengine/artifact.h"
 #include "flowengine/buffer.h"
 #include "flowengine/cpu.h"
@@ -31,8 +32,10 @@
 #include "internal/identifiers.h"
 #include "internal/instance.h"
 #include "internal/phase_services.h"
+#include "internal/pool_core.h"
 #include "internal/run_core.h"
 #include "platform/cpu.h"
+#include "platform/numa.h"
 
 namespace fe {
 namespace detail {
@@ -218,6 +221,24 @@ std::string engine_path(const std::string& directory, const std::string& stem,
   return (base / (stem + "-" + std::to_string(stamp) + "-" + std::to_string(serial))).string();
 }
 
+// A domain's placement and memory hint (plan_placement(), plan_memory()); a dropped memory
+// hint is logged and published as an Alert.
+Result<PlacementPlan> plan_domain(const ExecutionDomainOptions& domain, const CpuTopology& topology,
+                                  const platform::CpuSupport& support, const RuntimeHooks& hooks,
+                                  LogSink& log, EventBus* events) {
+  FE_ASSIGN_OR_RETURN(PlacementPlan plan, plan_placement(domain, topology, support));
+  const bool custom_allocator = &hooks.allocator_or_default() != &default_allocator();
+  FE_RETURN_IF_ERROR(plan_memory(domain, topology, custom_allocator, plan));
+  for (const std::string& reason : plan.memory.metrics.reasons) {
+    LogRecord record;
+    record.level = LogLevel::Warn;
+    record.component = "numa";
+    record.message = reason;
+    report(log, events, record, {}, nullptr);
+  }
+  return plan;
+}
+
 // Validates and plans the engine's domains (EngineOptions::domains plus the built-in
 // default one) and creates them, not started yet.
 Status create_domains(EngineOptions& options, EngineEnvironment& environment) {
@@ -231,6 +252,7 @@ Status create_domains(EngineOptions& options, EngineEnvironment& environment) {
       return invalid_argument_error("duplicate execution domain '" + domain.name + "'");
     }
     has_default = has_default || domain.name == kDefaultDomain;
+    // FollowDomain needs the topology too (it is only valid on placed domains).
     placed = placed || domain.placement != PlacementMode::Automatic;
   }
   if (!has_default) {
@@ -245,8 +267,9 @@ Status create_domains(EngineOptions& options, EngineEnvironment& environment) {
   const platform::CpuSupport support = platform::cpu_support();
   LogSink& log = options.hooks.log_sink_or_default();
   for (ExecutionDomainOptions& domain : options.domains) {
-    FE_ASSIGN_OR_RETURN(detail::PlacementPlan plan,
-                        detail::plan_placement(domain, topology, support));
+    FE_ASSIGN_OR_RETURN(
+        detail::PlacementPlan plan,
+        plan_domain(domain, topology, support, options.hooks, log, environment.events.get()));
     if (plan.degradations != 0) {
       std::string message = "execution domain '" + domain.name + "':";
       for (const std::string& reason : plan.reasons) {
@@ -444,6 +467,8 @@ EngineCapabilities engine_capabilities() noexcept {
   EngineCapabilities capabilities;
   capabilities.placement_prefer = support.cpu_hints || support.class_hints;
   capabilities.placement_restrict = support.exact_binding;
+  // No probe: what the OS accepts is only checked for a NUMA request.
+  capabilities.numa_placement = platform::numa_placement_api();
   capabilities.restrict_revocable = support.revocable;
   capabilities.cpu_metrics = support.current_cpu;
   capabilities.cpu_topology = std::string_view(support.name) != "generic";
@@ -462,6 +487,15 @@ Status validate_execution_domain(const ExecutionDomainOptions& options) {
     return invalid_argument_error("execution domain '" + options.name +
                                   "': workers must be in [1, " +
                                   std::to_string(detail::kMaxWorkers) + "]");
+  }
+  NumaPlacement memory = options.memory;
+  FE_RETURN_IF_ERROR(
+      detail::normalize_numa_placement(memory, "execution domain '" + options.name + "' memory"));
+  if (memory.policy == NumaPolicy::FollowDomain &&
+      (!memory.nodes.empty() || options.placement == PlacementMode::Automatic)) {
+    return invalid_argument_error("execution domain '" + options.name +
+                                  "': memory FollowDomain takes no nodes and needs Prefer or "
+                                  "Restrict placement (it follows the domain's CPUs)");
   }
   if (options.placement == PlacementMode::Automatic) {
     if (!options.cpus.empty()) {

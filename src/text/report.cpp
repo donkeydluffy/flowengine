@@ -356,6 +356,13 @@ class GraphReporter {
             " placement the target platform does not support (" +
             std::string(cpu_failure_policy_name(defined->on_placement_failure)) + ")");
       }
+      if (defined->memory.policy != NumaPolicy::Any && !caps.numa_placement) {
+        report.domain_conflicts.push_back(
+            "node '" + node.id + "' runs on domain '" + name + "', whose NUMA memory hint (" +
+            std::string(numa_policy_name(defined->memory.policy)) +
+            ") the target platform does not support (" +
+            std::string(numa_failure_policy_name(defined->memory.on_failure)) + ")");
+      }
     }
   }
 

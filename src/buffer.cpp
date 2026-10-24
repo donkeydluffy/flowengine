@@ -60,6 +60,42 @@ std::string_view memory_domain_name(MemoryDomain domain) noexcept {
   return "Unknown";
 }
 
+std::string_view numa_policy_name(NumaPolicy policy) noexcept {
+  switch (policy) {
+    case NumaPolicy::Any:
+      return "Any";
+    case NumaPolicy::FollowDomain:
+      return "FollowDomain";
+    case NumaPolicy::Node:
+      return "Node";
+  }
+  return "Unknown";
+}
+
+std::string_view numa_failure_policy_name(NumaFailurePolicy policy) noexcept {
+  switch (policy) {
+    case NumaFailurePolicy::Fail:
+      return "Fail";
+    case NumaFailurePolicy::DegradeToPrefer:
+      return "DegradeToPrefer";
+    case NumaFailurePolicy::IgnoreWithWarning:
+      return "IgnoreWithWarning";
+  }
+  return "Unknown";
+}
+
+std::string_view numa_binding_name(NumaBinding binding) noexcept {
+  switch (binding) {
+    case NumaBinding::None:
+      return "None";
+    case NumaBinding::Preferred:
+      return "Preferred";
+    case NumaBinding::Bound:
+      return "Bound";
+  }
+  return "Unknown";
+}
+
 // ---- BufferHandle ----
 
 BufferHandle::BufferHandle(const BufferHandle& other) noexcept : block_(other.block_) {

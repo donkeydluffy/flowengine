@@ -177,6 +177,18 @@ inline constexpr EnumTable<CpuFailurePolicy, 3> kCpuFailurePolicies{{
     {CpuFailurePolicy::IgnoreWithWarning, "IgnoreWithWarning"},
 }};
 
+inline constexpr EnumTable<NumaPolicy, 3> kNumaPolicies{{
+    {NumaPolicy::Any, "Any"},
+    {NumaPolicy::FollowDomain, "FollowDomain"},
+    {NumaPolicy::Node, "Node"},
+}};
+
+inline constexpr EnumTable<NumaFailurePolicy, 3> kNumaFailurePolicies{{
+    {NumaFailurePolicy::Fail, "Fail"},
+    {NumaFailurePolicy::DegradeToPrefer, "DegradeToPrefer"},
+    {NumaFailurePolicy::IgnoreWithWarning, "IgnoreWithWarning"},
+}};
+
 inline constexpr EnumTable<ThreadQos, 4> kThreadQos{{
     {ThreadQos::Default, "Default"},
     {ThreadQos::Background, "Background"},

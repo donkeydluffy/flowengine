@@ -471,6 +471,13 @@ test('Domain update forms become domains.update arguments', () => {
     { domain: { name: 'capture', workers: 3, qos: 'Default', placement: 'Automatic', onPlacementFailure: 'Fail' }, timeoutNs: 5e9 });
   // lowLatency cannot change: it is sent as the domain has it.
   assert.strictEqual(C.domainUpdateArgs({ workers: '1', qos: 'Default', placement: 'Automatic', onPlacementFailure: 'Fail' }, { ...capture, lowLatency: true }).domain.lowLatency, true);
+  // So is the memory hint (engine.info reports it as `memory`).
+  const follow = { numa: 'FollowDomain', onFailure: 'DegradeToPrefer', requested: [0], effectiveBinding: 'Preferred', reasons: [] };
+  assert.deepStrictEqual(plain(C.domainUpdateArgs({ workers: '1', qos: 'Default', placement: 'Prefer', onPlacementFailure: 'Fail', cpus: '0' }, { ...capture, memory: follow }).domain.memory),
+    { numa: 'FollowDomain', onFailure: 'DegradeToPrefer' });
+  assert.deepStrictEqual(plain(C.domainUpdateArgs({ workers: '1', qos: 'Default', placement: 'Automatic', onPlacementFailure: 'Fail' }, { ...capture, memory: { ...follow, numa: 'Node', onFailure: 'Fail', requested: [1] } }).domain.memory),
+    { numa: 'Node', node: 1 });
+  assert.strictEqual(C.domainUpdateArgs({ workers: '1', qos: 'Default', placement: 'Automatic', onPlacementFailure: 'Fail' }, { ...capture, memory: { ...follow, numa: 'Any' } }).domain.memory, undefined);
   // The default domain takes worker count and QoS only.
   const def = { name: 'default', workers: 4, placement: 'Automatic', qos: 'Default' };
   assert.deepStrictEqual(plain(C.domainUpdateArgs({ workers: '2', qos: 'Low', placement: 'Automatic' }, def)), { domain: { name: 'default', workers: 2, qos: 'Low' }, timeoutNs: 30e9 });

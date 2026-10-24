@@ -2,10 +2,12 @@
 #pragma once
 
 #include <atomic>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "flowengine/buffer.h"
@@ -54,6 +56,26 @@ inline constexpr bool kBufferTracking =
 #else
     false;
 #endif
+
+// NUMA placement of the pool's blocks (flowengine/buffer.h, NumaPolicy). Fixed at create(),
+// except that an IgnoreWithWarning pool may stop placing (`binding` -> None).
+struct PoolNuma {
+  NumaPlacement request;
+  // Applied to new blocks; guarded by the pool's mutex, as the counters below.
+  NumaBinding binding = NumaBinding::None;
+  // Blocks come from platform::numa_allocate() instead of the Allocator.
+  bool os_blocks = false;
+  // The create-time degradation, if any.
+  std::string reason;
+  std::uint64_t degradations = 0;
+  std::uint64_t mismatched_blocks = 0;
+  // The last refused placement (OS error) or the last block found off the request (its
+  // node), for reasons.
+  int last_refusal = 0;
+  std::int32_t last_off_node = -1;
+  // Nodes the placed blocks were found on (kMaxNumaNode + 1 bits).
+  std::bitset<static_cast<std::size_t>(kMaxNumaNode) + 1> effective;
+};
 
 class PoolCore {
  public:
@@ -104,13 +126,20 @@ class PoolCore {
   };
 
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): private, single call site.
-  PoolCore(BufferPoolOptions options, std::size_t alignment, std::size_t header_size);
+  PoolCore(BufferPoolOptions options, std::size_t alignment, std::size_t header_size,
+           PoolNuma numa);
   ~PoolCore();
 
   void add_ref() noexcept;
   void release_ref() noexcept;
   void recycle(BufferBlock* block) noexcept;
-  BufferBlock* allocate_block(std::uint32_t class_index) noexcept;
+  // nullptr when the class is full, the allocator fails or (`numa_refused` set) a NUMA Fail
+  // pool cannot place the block.
+  BufferBlock* allocate_block(std::uint32_t class_index, bool& numa_refused) noexcept;
+  // A placed block's node against the request (outside the lock); false when a Fail pool
+  // must not keep it.
+  bool check_numa_block(const BufferBlock* block, NumaBinding binding, int refused) noexcept;
+  std::string numa_failure_text() const;
   void free_block(BufferBlock* block) noexcept;
   void report_leaks() const noexcept;
 #ifdef FE_WITH_SHM_IPC
@@ -131,6 +160,7 @@ class PoolCore {
   CopyStats* copy_stats_;
   std::size_t alignment_;
   std::size_t header_size_;
+  PoolNuma numa_;
 
   std::atomic<std::uint32_t> refs_{1};
   std::atomic<std::uint32_t> facades_{1};
@@ -152,5 +182,17 @@ class PoolCore {
 
 // Whether BufferPool::create() accepts pools of `domain` in this build.
 bool pool_domain_supported(MemoryDomain domain) noexcept;
+
+// NUMA requests, shared by pools and execution domains (ExecutionDomainOptions::memory).
+// InvalidArgument when `placement` breaks NumaPlacement's rules (`subject` names its owner);
+// sorts its nodes and removes duplicates.
+Status normalize_numa_placement(NumaPlacement& placement, std::string_view subject);
+// Why a request for `nodes` cannot be honoured in this process, empty when it can.
+// `platform_gap` is set when the platform has no placement API.
+std::string numa_problem(const std::vector<std::int32_t>& nodes, bool& platform_gap);
+// How blocks are placed under `policy` when the request can be honoured.
+NumaBinding numa_binding(NumaFailurePolicy policy) noexcept;
+// "0,2", "none".
+std::string numa_nodes_text(const std::vector<std::int32_t>& nodes);
 
 }  // namespace fe::detail

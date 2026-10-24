@@ -93,6 +93,27 @@ JsonValue cpu_metrics_json(const CpuMetrics& cpu) {
   return out;
 }
 
+JsonValue numa_nodes_json(const std::vector<std::int32_t>& nodes) {
+  JsonValue out = JsonValue::array();
+  for (const std::int32_t node : nodes) {
+    out.push_back(i64(node));
+  }
+  return out;
+}
+
+JsonValue numa_metrics_json(const NumaMetrics& numa) {
+  JsonValue out = JsonValue::object();
+  out.set("numa", string_json(numa_policy_name(numa.policy)));
+  out.set("onFailure", string_json(numa_failure_policy_name(numa.on_failure)));
+  out.set("requested", numa_nodes_json(numa.requested));
+  out.set("effectiveBinding", string_json(numa_binding_name(numa.effective_binding)));
+  out.set("effective", numa_nodes_json(numa.effective));
+  out.set("mismatchedBlocks", u64(numa.mismatched_blocks));
+  out.set("degradations", u64(numa.degradations));
+  out.set("reasons", strings(numa.reasons));
+  return out;
+}
+
 // The lowercase words of a key: split at '_', '-', '.', ' ' and camelCase boundaries
 // ("maxTokens" -> max, tokens; "APIKey" -> api, key).
 std::vector<std::string> key_words(std::string_view key) {
@@ -160,6 +181,7 @@ JsonValue capabilities_json(const EngineCapabilities& capabilities) {
   out.set("placementPrefer", JsonValue::boolean(capabilities.placement_prefer));
   out.set("placementRestrict", JsonValue::boolean(capabilities.placement_restrict));
   out.set("restrictRevocable", JsonValue::boolean(capabilities.restrict_revocable));
+  out.set("numaPlacement", JsonValue::boolean(capabilities.numa_placement));
   out.set("cpuMetrics", JsonValue::boolean(capabilities.cpu_metrics));
   out.set("cpuTopology", JsonValue::boolean(capabilities.cpu_topology));
   out.set("threadQos", JsonValue::boolean(capabilities.thread_qos));
@@ -184,6 +206,7 @@ JsonValue domain_metrics_json(const DomainMetrics& domain) {
   out.set("maxQueueLatencyNs", u64(domain.max_queue_latency_ns));
   out.set("maxExecLatencyNs", u64(domain.max_exec_latency_ns));
   out.set("cpu", cpu_metrics_json(domain.cpu));
+  out.set("memory", numa_metrics_json(domain.memory));
   return out;
 }
 

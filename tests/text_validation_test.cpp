@@ -372,6 +372,38 @@ TEST_CASE("CPU placement in deployments: degradation warnings, QoS and selector 
   CHECK(find(report, "platform.qos-unsupported") == nullptr);
 }
 
+TEST_CASE("NUMA memory hints in deployments: errors under Fail, warnings when degraded") {
+  Fixture f;
+  fe::text::DeploymentDocument deployment;
+  fe::ExecutionDomainOptions strict =
+      fe_test::domain_spec("strict", 1, false, 0, fe::PlacementMode::Prefer);
+  strict.cpus.logical_cpus = {0};
+  strict.memory.policy = fe::NumaPolicy::FollowDomain;
+  fe::ExecutionDomainOptions degraded =
+      fe_test::domain_spec("degraded", 1, false, 0, fe::PlacementMode::Automatic);
+  degraded.memory = {fe::NumaPolicy::Node, {1}, fe::NumaFailurePolicy::DegradeToPrefer};
+  fe::ExecutionDomainOptions automatic =
+      fe_test::domain_spec("automatic", 1, false, 0, fe::PlacementMode::Automatic);
+  automatic.memory.policy = fe::NumaPolicy::FollowDomain;
+  deployment.domains = {strict, degraded, automatic};
+  f.options.capabilities.placement_prefer = true;
+  f.options.capabilities.numa_placement = false;
+
+  fe::text::ValidationReport report = f.validate(*fe::text::save_deployment(deployment));
+  INFO(dump(report));
+  expect(report, "platform.numa-unsupported", "$.executionDomains[0].memory", Severity::Error);
+  expect(report, "platform.numa-degraded", "$.executionDomains[1].memory", Severity::Warning);
+  CHECK(find(report, "platform.numa-degraded")->message.find("DegradeToPrefer") !=
+        std::string::npos);
+  // FollowDomain on an Automatic domain has no CPUs to follow.
+  expect(report, "domain.invalid", "$.executionDomains[2]");
+
+  f.options.capabilities.numa_placement = true;
+  report = f.validate(*fe::text::save_deployment(deployment));
+  CHECK(find(report, "platform.numa-unsupported") == nullptr);
+  CHECK(find(report, "platform.numa-degraded") == nullptr);
+}
+
 TEST_CASE("Run Plans: graph references, phases, bindings and inputs") {
   Fixture f;
   const std::string graph_a = graph_doc(kValidNodes, kValidEdges);
@@ -494,6 +526,10 @@ TEST_CASE("the compile report covers boundaries, copies, budgets, bottlenecks an
   fe::text::DeploymentDocument deployment;
   deployment.domains.push_back(
       fe_test::domain_spec("rt", 4, true, 0, fe::PlacementMode::Automatic));
+  // A memory hint a target without a NUMA placement API cannot place.
+  deployment.domains.back().memory = {
+      fe::NumaPolicy::Node, {0}, fe::NumaFailurePolicy::DegradeToPrefer};
+  f.options.capabilities.numa_placement = false;
   f.options.deployment = &deployment;
   const std::string text = graph_doc(
       R"({"id": "a", "type": "t.source"}, {"id": "p", "type": "t.pass"},
@@ -544,6 +580,11 @@ TEST_CASE("the compile report covers boundaries, copies, budgets, bottlenecks an
   }));
   CHECK(std::any_of(g.domain_conflicts.begin(), g.domain_conflicts.end(), [](const std::string& c) {
     return c.find("'d' is DedicatedThread") != std::string::npos;
+  }));
+  CHECK(std::any_of(g.domain_conflicts.begin(), g.domain_conflicts.end(), [](const std::string& c) {
+    return c.find(
+               "'b' runs on domain 'rt', whose NUMA memory hint (Node) the target platform "
+               "does not support (DegradeToPrefer)") != std::string::npos;
   }));
   REQUIRE(g.non_hot_params.size() == 1);
   CHECK(g.non_hot_params[0].param == "mode");

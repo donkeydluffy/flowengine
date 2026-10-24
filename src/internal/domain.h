@@ -76,6 +76,8 @@ class Domain {
   ExecutionDomainOptions options() const;
   PlacementPlan plan() const;
   const std::string& name() const noexcept { return name_; }
+  // The memory hint for the pools of the domain's nodes (PlacementPlan::memory).
+  NumaPlacement numa_placement() const;
   // Per-node cap for Reentrant/KeySerial nodes.
   std::uint32_t max_inflight_per_node() const;
   DomainMetrics metrics() const;

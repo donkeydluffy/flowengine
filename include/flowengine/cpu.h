@@ -62,6 +62,10 @@
 // RLIMIT_NICE: refused, it stays Default and the reason is reported. Real-time scheduling
 // classes, process priority classes and machine-wide policies are never touched.
 //
+// Memory placement (PRD §12.3 Memory/NUMA Hints) uses the same vocabulary: a domain's
+// ExecutionDomainOptions::memory and a pool's BufferPoolOptions::numa (NumaPolicy,
+// flowengine/buffer.h), with their own failure policy and Requested / Effective nodes.
+//
 // CPU affinity is not hard real time (FR-CPU-010): scheduling priority, memory and NUMA
 // placement, interrupts, frequency scaling and thermal throttling all affect latency.
 #pragma once

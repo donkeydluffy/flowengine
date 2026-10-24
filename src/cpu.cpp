@@ -13,10 +13,12 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/buffer.h"
 #include "flowengine/engine.h"
 #include "flowengine/status.h"
 
 #include "internal/cpu_placement.h"
+#include "internal/pool_core.h"
 #include "platform/cpu.h"
 
 namespace fe {
@@ -711,6 +713,56 @@ Result<PlacementPlan> plan_placement(const ExecutionDomainOptions& options,
     hint_class_as_qos(options, plan);
   }
   return plan;
+}
+
+Status plan_memory(const ExecutionDomainOptions& options, const CpuTopology& topology,
+                   bool custom_allocator, PlacementPlan& plan) {
+  MemoryPlan& memory = plan.memory;
+  memory = MemoryPlan{};
+  const NumaPlacement& hint = options.memory;
+  memory.metrics.policy = hint.policy;
+  memory.metrics.on_failure = hint.on_failure;
+  if (hint.policy == NumaPolicy::Any) {
+    return {};
+  }
+  std::vector<std::int32_t> nodes = hint.nodes;
+  if (hint.policy == NumaPolicy::FollowDomain) {
+    for (const std::uint32_t id : plan.resolved) {
+      const LogicalCpu* cpu = topology.find(id);
+      if (cpu != nullptr && cpu->numa_node >= 0) {
+        nodes.push_back(cpu->numa_node);
+      }
+    }
+    std::sort(nodes.begin(), nodes.end());
+    nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
+  }
+  memory.metrics.requested = nodes;
+  bool platform_gap = false;
+  std::string problem = numa_problem(nodes, platform_gap);
+  if (problem.empty() && custom_allocator) {
+    problem = "the engine has a custom Allocator, which cannot place memory on NUMA nodes";
+  }
+  if (problem.empty()) {
+    memory.pools = {hint.policy, std::move(nodes), hint.on_failure};
+    memory.metrics.effective_binding = numa_binding(hint.on_failure);
+    return {};
+  }
+  const std::string what = "memory hint of execution domain '" + options.name + "' (" +
+                           std::string(numa_policy_name(hint.policy)) + ", node(s) " +
+                           numa_nodes_text(memory.metrics.requested) +
+                           ") cannot be honoured: " + problem;
+  switch (hint.on_failure) {
+    case NumaFailurePolicy::Fail:
+      return {platform_gap ? StatusCode::Unimplemented : StatusCode::FailedPrecondition, what};
+    case NumaFailurePolicy::DegradeToPrefer:
+      memory.metrics.reasons.push_back(what + "; degraded to Any (DegradeToPrefer)");
+      break;
+    case NumaFailurePolicy::IgnoreWithWarning:
+      memory.metrics.reasons.push_back(what + "; ignored, running Any (IgnoreWithWarning)");
+      break;
+  }
+  memory.metrics.degradations = 1;
+  return {};
 }
 
 }  // namespace detail

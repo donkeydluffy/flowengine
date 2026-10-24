@@ -2305,6 +2305,7 @@ int cmd_capabilities(const Args& args) {
     out.set("placementPrefer", text::JsonValue::boolean(caps.placement_prefer));
     out.set("placementRestrict", text::JsonValue::boolean(caps.placement_restrict));
     out.set("restrictRevocable", text::JsonValue::boolean(caps.restrict_revocable));
+    out.set("numaPlacement", text::JsonValue::boolean(caps.numa_placement));
     out.set("cpuMetrics", text::JsonValue::boolean(caps.cpu_metrics));
     out.set("cpuTopology", text::JsonValue::boolean(caps.cpu_topology));
     out.set("threadQos", text::JsonValue::boolean(caps.thread_qos));
@@ -2329,6 +2330,7 @@ int cmd_capabilities(const Args& args) {
               << " prefer=" << support(caps.placement_prefer)
               << " restrict=" << support(caps.placement_restrict)
               << (caps.restrict_revocable ? " (best effort, revocable)" : "") << "\n"
+              << "numa memory placement: " << support(caps.numa_placement) << "\n"
               << "cpu metrics: " << support(caps.cpu_metrics) << "\n"
               << "thread qos: " << support(caps.thread_qos) << "\n"
               << "dynamic plugins: " << support(caps.dynamic_plugins) << "\n"

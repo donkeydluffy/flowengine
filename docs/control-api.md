@@ -160,7 +160,7 @@ prints this list from the binary.
 | `deployments.watchOperation` | read | `id`, `operation`, `timeoutNs` (≤ 30 s) | the Operation record (`504` while it runs) |
 | `deployments.cutover` | publish | `id`, `revision` (of the deployment's graph; 0 = current), `allowStopStart` (default false), `timeoutNs` (per step, 1 ns..30 s; default 30 s) | the cutover report (see [Revision cutover](#revision-cutover)) |
 | `deployments.membership` | publish | `id`, `instance` (a device template of the deployment's graph), `add` (`[{key, params}]`), `remove` (item keys), `allowStopStart` (default false), `timeoutNs` (per step, 1 ns..30 s; default 30 s) | `{instance, added, removed, fromRevision, revision, previousMembershipEpoch, membershipEpoch, cutover}` (see [Membership changes](#membership-changes)) |
-| `domains.update` | configure | `domain` (an `executionDomains` item of a deployment document: `name`, `workers`, `lowLatency`, `maxInflightPerNode`, `placement`, `cpus`, `onPlacementFailure`, `qos`), `timeoutNs` (1 ns..30 s; default 30 s) | `{before, after, instances, heldNs}` (see [Execution domains](#execution-domains)) |
+| `domains.update` | configure | `domain` (an `executionDomains` item of a deployment document: `name`, `workers`, `lowLatency`, `maxInflightPerNode`, `placement`, `cpus`, `onPlacementFailure`, `qos`, `memory`), `timeoutNs` (1 ns..30 s; default 30 s) | `{before, after, instances, heldNs}` (see [Execution domains](#execution-domains)) |
 | `runs.start` | operate | `plan`, `revision`, `profile`, `runConfig` (a name or a run config document) | `{id}` |
 | `runs.cancel` | operate | `id` | `{}` |
 | `runs.stopPhase` | operate | `id`, `timeoutNs` | `{}` |
@@ -517,13 +517,26 @@ are restarted with the new placement, the Effective CPU Set is queried, and the 
 ```
 
 The result has `before` and `after` (the domain's metrics as in `engine.info`: `workers`,
-`placement`, `cpu.requested`, `cpu.resolved`, `cpu.effective`, `cpu.reasons`, ...),
-`instances` (graph instances held) and `heldNs`. `lowLatency` cannot change (`400`); the
+`placement`, `cpu.requested`, `cpu.resolved`, `cpu.effective`, `cpu.reasons`, `memory`, ...),
+`instances` (graph instances held) and `heldNs`. `lowLatency` and `memory` cannot change (`400`); the
 `default` domain takes worker count and QoS only; a placement the platform cannot honour fails
 under `onPlacementFailure: "Fail"` with nothing changed (macOS and iOS cannot bind:
 `Unimplemented`); runs that do not drain within `timeoutNs` fail it with `DeadlineExceeded`.
-Moving a node to another domain is a graph change: publish a revision and cut over to it. The
-command needs `configure` and is audited as `Config` (target `domain <name>`); the engine
+Moving a node to another domain is a graph change: publish a revision and cut over to it.
+
+A domain's memory/NUMA hint (`ExecutionDomainOptions::memory`, `NumaPolicy` in
+`include/flowengine/buffer.h`) is an `executionDomains` item's `memory`:
+`{"numa": "FollowDomain"}` (the NUMA nodes of the CPUs the domain resolved to; Prefer or
+Restrict placement only) or `{"numa": "Node", "node": 1}`, with `onFailure` (`Fail`, the
+default, `DegradeToPrefer` or `IgnoreWithWarning`). It applies to the pools the engine creates
+for the domain's nodes (`fe.transfer`) and to pools nodes create from
+`LifecycleContext::numa_placement()`. A domain's metrics report it as `memory`: `numa`,
+`onFailure`, `requested` (nodes), `effectiveBinding` (`Bound`, `Preferred` or `None` when the
+hint was dropped), `effective` (empty: each pool reports its own nodes in `BufferPoolStats`),
+`mismatchedBlocks`, `degradations` and `reasons`. `capabilities.numaPlacement` says whether
+the platform has a NUMA placement API (Linux, Windows); a container or a kernel without NUMA
+may still refuse it, which is reported in `reasons` (or fails `Engine::create()` under `Fail`).
+The command needs `configure` and is audited as `Config` (target `domain <name>`); the engine
 publishes a `DomainUpdated` event.
 
 ## Events
