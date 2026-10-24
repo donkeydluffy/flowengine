@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/artifact.h"
 #include "flowengine/config.h"
 #include "flowengine/control/control.h"
 #include "flowengine/engine.h"
@@ -791,6 +792,102 @@ Result<JsonValue> recording_validate(ControlPlane& plane, const Principal& calle
   return plane.validate_recording_policy(caller, policy != nullptr ? *policy : JsonValue(), level);
 }
 
+// An artifact as the Control API shows it: the location relative to the artifact directory,
+// never info.uri (an absolute path for file artifacts).
+JsonValue artifact_json(const ArtifactListing& listing) {
+  const ArtifactInfo& info = listing.info;
+  JsonValue out = JsonValue::object();
+  out.set("id", JsonValue::unsigned_integer(info.id));
+  out.set("name", JsonValue::string(info.name));
+  out.set("type", JsonValue::string(info.type));
+  out.set("schemaVersion", JsonValue::unsigned_integer(info.schema_version));
+  out.set("runId", JsonValue::unsigned_integer(info.run_id));
+  out.set("phase", detail::string_json(phase_kind_name(info.phase)));
+  out.set("attempt", JsonValue::unsigned_integer(info.attempt));
+  out.set("producer", JsonValue::string(info.producer_node));
+  out.set("storage", detail::string_json(storage_domain_name(info.storage)));
+  out.set("location", JsonValue::string(listing.location));
+  out.set("size", JsonValue::unsigned_integer(info.size));
+  out.set("checksum", JsonValue::unsigned_integer(info.checksum));
+  out.set("sha256", JsonValue::string(info.sha256));
+  out.set("configEpoch", JsonValue::unsigned_integer(info.config_epoch));
+  out.set("committedWallNs", JsonValue::integer(info.committed_wall_ns));
+  out.set("state", detail::string_json(artifact_state_name(info.state)));
+  out.set("problem", JsonValue::string(info.problem));
+  out.set("pins", JsonValue::unsigned_integer(listing.pins));
+  out.set("retains", JsonValue::unsigned_integer(listing.retains));
+  const ArtifactPolicy& policy = info.policy;
+  JsonValue policy_json = JsonValue::object();
+  policy_json.set("keepForNs", JsonValue::integer(policy.keep_for_ns));
+  policy_json.set("keepLast", JsonValue::unsigned_integer(policy.keep_last));
+  policy_json.set("shareableAcrossRuns", JsonValue::boolean(policy.shareable_across_runs));
+  policy_json.set("remoteReadable", JsonValue::boolean(policy.remote_readable));
+  policy_json.set("failureCleanup",
+                  detail::string_json(failure_cleanup_name(policy.failure_cleanup)));
+  policy_json.set("encryption", JsonValue::string(policy.encryption));
+  out.set("policy", std::move(policy_json));
+  if (info.freeze.has_value()) {
+    JsonValue freeze = JsonValue::object();
+    freeze.set("barrierId", JsonValue::unsigned_integer(info.freeze->barrier_id));
+    freeze.set("graph", JsonValue::string(info.freeze->graph));
+    freeze.set("graphRevision", JsonValue::unsigned_integer(info.freeze->graph_revision));
+    freeze.set("configEpoch", JsonValue::unsigned_integer(info.freeze->config_epoch));
+    freeze.set("membershipEpoch", JsonValue::unsigned_integer(info.freeze->membership_epoch));
+    out.set("freeze", std::move(freeze));
+  } else {
+    out.set("freeze", JsonValue::null());
+  }
+  return out;
+}
+
+Result<JsonValue> artifacts_list(ControlPlane& plane, const Principal& caller, Args& args) {
+  ArtifactQuery query;
+  query.name = args.string("name", false);
+  query.type = args.string("type", false);
+  query.run_id = args.u64("runId", false, 0);
+  if (args.member("storage") != nullptr) {
+    query.storage = args.enumeration("storage", StorageDomain::Memory, 2, storage_domain_name);
+  }
+  if (args.member("state") != nullptr) {
+    query.state = args.enumeration("state", ArtifactState::Ok, 3, artifact_state_name);
+  }
+  query.pinned = args.boolean("pinned", false);
+  query.after = args.u64("after", false, 0);
+  query.limit = static_cast<std::size_t>(
+      std::min<std::uint64_t>(args.u64("limit", false, query.limit), kMaxArtifactPage + 1));
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const ArtifactPage page, plane.artifacts(caller, query));
+  JsonValue out = JsonValue::object();
+  out.set("artifacts", list_json(page.artifacts, artifact_json));
+  out.set("next", JsonValue::unsigned_integer(page.next));
+  return out;
+}
+
+Result<JsonValue> artifacts_get(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const ArtifactListing listing, plane.artifact(caller, id));
+  return artifact_json(listing);
+}
+
+Result<JsonValue> artifacts_pin(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.pin_artifact(caller, id));
+}
+
+Result<JsonValue> artifacts_unpin(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.unpin_artifact(caller, id));
+}
+
+Result<JsonValue> artifacts_delete(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  return done(plane.delete_artifact(caller, id));
+}
+
 Result<JsonValue> recordings_list(ControlPlane& plane, const Principal& caller, Args& args) {
   FE_RETURN_IF_ERROR(args.finish());
   FE_ASSIGN_OR_RETURN(const std::vector<RecordingListing> list, plane.recordings(caller));
@@ -1220,6 +1317,14 @@ const std::vector<Command>& command_table() {
       {{"runs.list", P::Read, "every kept Run"}, runs_list},
       {{"runs.get", P::Read, "one Run"}, runs_get},
       {{"runs.wait", P::Read, "waits for a Run's result"}, runs_wait},
+      {{"artifacts.list", P::Read, "artifacts of the catalog, filtered, page by page"},
+       artifacts_list},
+      {{"artifacts.get", P::Read, "one artifact"}, artifacts_get},
+      {{"artifacts.pin", P::Operate, "adds a user reference (kept across restarts)"},
+       artifacts_pin},
+      {{"artifacts.unpin", P::Operate, "removes a user reference"}, artifacts_unpin},
+      {{"artifacts.delete", P::Operate, "removes an unreferenced artifact and its file"},
+       artifacts_delete},
       {{"recording.start", P::Debug, "starts recording new instances and Runs"}, recording_start},
       {{"recording.stop", P::Debug, "stops the recording"}, recording_stop},
       {{"recording.status", P::Read, "the active or last recording"}, recording_status},

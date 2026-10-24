@@ -7,8 +7,9 @@
 //                      [--no-debug]
 //
 // <dir> (default ./flowengine-data) holds the token file (tokens), the audit log
-// (audit.jsonl), the document repository (repository/) and recordings (recordings/). On
-// the first start an admin token is created in the token file. Stops on SIGINT / SIGTERM.
+// (audit.jsonl), the document repository (repository/), recordings (recordings/) and file
+// artifacts with their persistent catalog (artifacts/). On the first start an admin token is
+// created in the token file. Stops on SIGINT / SIGTERM.
 #include <atomic>
 #include <cctype>
 #include <charconv>
@@ -57,7 +58,8 @@ constexpr std::string_view kUsageText =
     R"(usage: flowengine-service [options]
 
 options:
-  --data-dir <dir>              tokens, audit log and repository (default ./flowengine-data)
+  --data-dir <dir>              tokens, audit log, repository, recordings and file artifacts
+                                (default ./flowengine-data)
   --host <address>              address to listen on (default 127.0.0.1)
   --port <n>                    port (default 8410; 0 = any free port)
   --allow-remote                allows a non-loopback --host; put a trusted gateway that
@@ -211,6 +213,9 @@ int serve(const Options& options, const fe::NodeRegistry& registry, const PeerCo
   control.audit_log = (fs::path(options.data_dir) / "audit.jsonl").string();
   control.token_file = (fs::path(options.data_dir) / "tokens").string();
   control.recording_root = (fs::path(options.data_dir) / "recordings").string();
+  // File artifacts and their catalog survive restarts (the service owns its data dir).
+  control.engine.artifact_directory = (fs::path(options.data_dir) / "artifacts").string();
+  control.engine.persist_artifact_catalog = true;
   control.engine.secret_resolver = environment_secret;
   control.engine.debug.safe_mode = options.safe_mode;
   control.engine.debug.enabled = options.debug;

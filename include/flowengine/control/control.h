@@ -19,6 +19,9 @@
 //   Domains      the engine's execution domains: worker count, CPU placement and QoS
 //                updated on the Warm path (Engine::update_domain()).
 //   Runs       executions of published Run Plans (Engine::start_run).
+//   Artifacts    the engine's Artifact Catalog (flowengine/artifact.h): listed, pinned,
+//                unpinned and deleted; file locations are given relative to the artifact
+//                directory, never as absolute paths.
 //   Recording    one recording at a time (with fe_recording), of the graph instances and
 //                Runs created while it is active (a tap is chosen per edge when an
 //                instance is created, so instances created before it are not recorded),
@@ -34,7 +37,8 @@
 // Access control. Every call names its caller (Principal) with one of six roles; each call
 // needs one Permission and a role grants a fixed set of them:
 //   read-only  read                          (documents, status, metrics, events)
-//   operate    read, operate                 (run control, Operations, Run Plan runs)
+//   operate    read, operate                 (run control, Operations, Run Plan runs,
+//                                            artifact pin, unpin and delete)
 //   configure  read, operate, configure      (+ runtime config transactions, execution
 //                                            domain updates)
 //   publish    read, operate, configure, publish (+ drafts, publish, rollback, deploy,
@@ -52,7 +56,7 @@
 //
 // Audit (FR-SEC-007). Publish, rollback, deployments (created, cut over, membership changed,
 // removed), run start and stop, config transactions and execution domain updates, Operations,
-// debugging
+// artifact pins, unpins and deletions, debugging
 // (recording, version comparison, shadow run start and stop, every debug session call except
 // debug.status), data export (diagnostic and repro bundles) and permission changes (tokens) are
 // recorded with the caller, its role, the target, the outcome and a detail, whether they succeed or
@@ -157,9 +161,11 @@ enum class AuditClass : std::uint8_t {
   Permission = 8,
   // A call refused for lack of permission, or a failed authentication.
   Access = 9,
+  // Artifacts pinned, unpinned or deleted.
+  Artifact = 10,
 };
 
-inline constexpr std::size_t kAuditClassCount = 10;
+inline constexpr std::size_t kAuditClassCount = 11;
 
 std::string_view audit_class_name(AuditClass audit_class) noexcept;
 
@@ -360,6 +366,40 @@ struct RecordingListing {
   bool active = false;
   std::uint64_t segments = 0;
   std::uint64_t bytes = 0;
+};
+
+// Filters and page of artifacts.list (empty / 0 / nullopt = any).
+struct ArtifactQuery {
+  std::string name;
+  std::string type;
+  std::uint64_t run_id = 0;
+  std::optional<StorageDomain> storage;
+  std::optional<ArtifactState> state;
+  // Only pinned artifacts.
+  bool pinned = false;
+  // Artifacts with an id greater than this one, at most `limit` (1..kMaxArtifactPage).
+  std::uint64_t after = 0;
+  std::size_t limit = 100;
+};
+
+inline constexpr std::size_t kMaxArtifactPage = 1000;
+
+// An artifact as the Control API shows it.
+struct ArtifactListing {
+  // info.uri is the absolute path of a file artifact: never sent to callers.
+  ArtifactInfo info;
+  // File artifacts: the path relative to the artifact directory ("run-3/main/model");
+  // memory artifacts: info.uri.
+  std::string location;
+  std::uint32_t pins = 0;
+  // References held by running Runs.
+  std::uint32_t retains = 0;
+};
+
+struct ArtifactPage {
+  std::vector<ArtifactListing> artifacts;
+  // The id to pass as ArtifactQuery::after for the next page; 0 = this is the last one.
+  std::uint64_t next = 0;
 };
 
 // Timeline query over a recording (FR-WEB-061): its header, a page of entries and an
@@ -774,6 +814,20 @@ class ControlPlane {
   // Run::wait; DeadlineExceeded on timeout.
   Result<PlanRunResult> wait_run(const Principal& caller, std::uint64_t id,
                                  std::int64_t timeout_ns = kWaitForever);
+
+  // ---- Artifacts (read: list, get; operate: pin, unpin, delete; audited as Artifact) ----
+  //
+  // Errors name artifacts by id and name; paths in them are relative to the artifact
+  // directory.
+
+  // InvalidArgument for a limit outside 1..kMaxArtifactPage.
+  Result<ArtifactPage> artifacts(const Principal& caller, const ArtifactQuery& query);
+  // NotFound for an unknown id.
+  Result<ArtifactListing> artifact(const Principal& caller, std::uint64_t id);
+  // ArtifactCatalog::pin / unpin / remove (delete: FailedPrecondition while referenced).
+  Status pin_artifact(const Principal& caller, std::uint64_t id);
+  Status unpin_artifact(const Principal& caller, std::uint64_t id);
+  Status delete_artifact(const Principal& caller, std::uint64_t id);
 
   // ---- Recording (debug; read: recording) ----
 

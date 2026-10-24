@@ -364,6 +364,7 @@ endif()
 if(FE_WITH_TEXT AND (FE_BUILD_CLI OR FE_WITH_SERVICE))
   add_library(fe_control
     src/control/access.cpp
+    src/control/artifact_control.cpp
     src/control/commands.cpp
     src/control/control.cpp
     src/control/cutover_control.cpp

@@ -34,7 +34,8 @@ flowengine-service --data-dir ./flowengine-data --port 8410 [--profile deploymen
 ```
 
 The data directory holds `tokens` (owner read/write only), `audit.jsonl`,
-`repository/` and `recordings/`. On the first start an `admin` token is written to `tokens`:
+`repository/`, `recordings/` and `artifacts/` (file artifacts with their persistent catalog,
+see [Artifacts](#artifacts)). On the first start an `admin` token is written to `tokens`:
 
 ```bash
 TOKEN=$(awk '$1 == "admin" {print $3}' flowengine-data/tokens)
@@ -167,6 +168,10 @@ prints this list from the binary.
 | `runs.list` | read | — | runs |
 | `runs.get` | read | `id` | `{id, plan, planRevision, outcome, currentPhase, done, status, debugTainted}` |
 | `runs.wait` | read | `id`, `timeoutNs` (≤ 30 s) | `{runId, outcome, status, debugTainted, phases}` (`504` while it runs) |
+| `artifacts.list` | read | `name`, `type`, `runId`, `storage` (`Memory`, `File`), `state` (`Ok`, `Missing`, `Damaged`), `pinned` (bool), `after` (an id), `limit` (1..1000, default 100) | `{artifacts, next}` (`next`: the `after` of the next page, 0 = last page; see [Artifacts](#artifacts)) |
+| `artifacts.get` | read | `id` | one artifact |
+| `artifacts.pin` / `unpin` | operate | `id` | `{}` (unpin: `FailedPrecondition` when not pinned) |
+| `artifacts.delete` | operate | `id` | `{}` (`FailedPrecondition` while pinned or bound by a running Run) |
 | `recording.start` | debug | `directory` (service: a name under `<data-dir>/recordings`), `level` (`header`, `metadata`, `payload`), `policy` (optional, see [Recording policy](#recording-policy)) | `{}` |
 | `recording.stop` | debug | — | the recording's final state |
 | `recording.status` | read | — | `{active, name, directory, policy, packetsRecorded, ..., stopReason}` (the policy in its canonical form; `directory` is the recording's directory under the recording root, the `directory` argument of `recording.start`); `active` is false once the recording stopped by itself, `stopReason` says why |
@@ -248,6 +253,47 @@ Notes:
   `recording.start` starts the new recording.
 - Config transactions use optimistic concurrency: read `progress.configEpoch` from
   `deployments.get`, then commit with `expectedEpoch`; a stale epoch is `409 EpochConflict`.
+
+## Artifacts
+
+`artifacts.*` show the engine's Artifact Catalog (`include/flowengine/artifact.h`). An
+artifact reads:
+
+```json
+{"id": 12, "name": "model", "type": "acme.model", "schemaVersion": 1, "runId": 7,
+ "phase": "Main", "attempt": 1, "producer": "train", "storage": "File",
+ "location": "run-7/main/model", "size": 1048576, "checksum": 1234567890123,
+ "sha256": "9f86d0...", "configEpoch": 0, "committedWallNs": 1791775091694506000,
+ "state": "Ok", "problem": "", "pins": 1, "retains": 0,
+ "policy": {"keepForNs": 0, "keepLast": 3, "shareableAcrossRuns": true,
+            "remoteReadable": false, "failureCleanup": "Keep", "encryption": "none"},
+ "freeze": null}
+```
+
+- No response carries an absolute path: `location` is a file artifact's path relative to the
+  artifact directory (a memory artifact's `memory://` URI), and error messages name files
+  relative to it too.
+- `checksum` is the 64-bit FNV-1a of the content; `sha256` its SHA-256 for file artifacts
+  (empty for memory artifacts and where the platform has no SHA-256).
+- `state` is `Missing` or `Damaged` when the engine found the file gone or different from
+  its recorded size or checksums at start; `problem` says what. Such entries stay listed
+  until deleted; their files are never deleted for it.
+- `pins` persist across restarts of `flowengine-service`; `retains` are the references of
+  running Runs (bindings, PreparedRunContext) and do not.
+- `policy` comes from the Run Plan (a phase artifact's `policy`, below). A retention sweep
+  runs at engine start and after every phase commit; it removes artifacts past `keepForNs`
+  or with `keepLast` newer artifacts of their name and type, never a referenced (pinned or
+  retained) or non-`Ok` one.
+
+`flowengine-service` keeps file artifacts and the catalog's index in `<data-dir>/artifacts`
+(`EngineOptions::persist_artifact_catalog`); the CLI and embedders without that option keep
+the catalog in memory. An artifact directory belongs to one engine at a time.
+
+In a Run Plan document, an artifact declaration takes an optional `policy` object with
+the members above (`encryption`: `"none"` only), and an `Artifact` binding with
+`"crossRun": true` (and `"selector": "Latest"`, the only selector) binds the latest
+shareable artifact named `source` that phase `from` of an earlier Run committed; the plan
+need not have phase `from`.
 
 ## Recording policy
 
@@ -725,6 +771,7 @@ skipped):
 | `Debug` | `recording.start` (with a summary of the policy), `recording.stop`, `replay.compare`, `shadow.start`, `shadow.stop`, `debug.open`, `debug.close`, `debug.break`, `debug.unbreak`, `debug.resume`, `debug.step`, `debug.inspect`, `debug.inject`, `debug.replace`, `debug.drop`, `debug.duplicate` (safe-mode refusals included) |
 | `Export` | `diagnostics.export`, `debug.repro` |
 | `Permission` | `tokens.create`, `tokens.revoke` |
+| `Artifact` | `artifacts.pin`, `artifacts.unpin`, `artifacts.delete` (the detail names the deleted artifact) |
 | `Access` | calls refused for lack of permission, failed authentications, remote peers refused by the allow-list |
 
 Successful and failed attempts are both recorded (`outcome` is the status code). Details
@@ -785,5 +832,9 @@ same Control API.
   (the control plane redacts what it forwards, not what a recorder writes).
 - Windows sockets (`src/platform/socket_windows.cpp`) are built by the Windows CI job only.
 - Failed authentications are audited without a rate limit; the audit log grows with them.
+- The artifact index is replaced by rename without fsync, like the repository and token
+  files. Artifacts are not encrypted at rest (`encryption` accepts `"none"` only), and
+  `remoteReadable` is recorded but not enforced yet (remote artifact access is a later
+  slice).
 - Repository and token files are replaced by rename without fsync: readers never see half a
   file, but a power loss right after a write can lose that write.
