@@ -154,7 +154,11 @@ Setting setting_of(const Wanted& wanted) {
     s.value = value;
     s.line = "processes " + value + " (cgroup pids.max, threads included)";
   } else {
-    const std::uint64_t quota = std::max(kMinCpuQuotaUs, wanted.value * kCpuPeriodUs / 1000);
+    // Saturates instead of wrapping for an absurd request.
+    const std::uint64_t per_period = wanted.value > UINT64_MAX / kCpuPeriodUs
+                                         ? UINT64_MAX / 1000
+                                         : wanted.value * kCpuPeriodUs / 1000;
+    const std::uint64_t quota = std::max(kMinCpuQuotaUs, per_period);
     s.file = "cpu.max";
     s.value = std::to_string(quota) + " " + std::to_string(kCpuPeriodUs);
     s.line = "cpu bandwidth " + value + " millicores (cgroup cpu.max " + s.value + ")";

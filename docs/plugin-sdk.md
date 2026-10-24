@@ -195,7 +195,8 @@ them, and listed in `ProcessPluginInfo::limits_applied`; the others are reported
   (`EMFILE`), which the plugin reports as its own error.
 - A write past `max_file_bytes` raises `SIGXFSZ`, which ends the host; the failure policy
   below handles it like any crash (`last_failure`: "signal 25 (SIGXFSZ)"). It bounds each
-  file, not the sum of all files.
+  file, not the sum of all files; on Linux a shared memory segment the host creates
+  (`FE_WITH_SHM_IPC`) counts as a file too.
 - `RLIMIT_NPROC` is not used for `max_processes`: it counts every process of the user, not
   the host's.
 - Linux cgroup v2: the engine puts each plugin host in a cgroup of its own,
