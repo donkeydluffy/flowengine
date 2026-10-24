@@ -720,6 +720,7 @@ JsonValue packet_view_json(const PacketView& view) {
     item.set("index", u64(payload.index));
     item.set("length", u64(payload.length));
     item.set("domain", string_json(memory_domain_name(payload.domain)));
+    item.set("numaNode", i64(payload.numa_node));
     item.set("plane", u64(payload.plane));
     item.set("elementSize", u64(payload.element_size));
     JsonValue shape = JsonValue::array();

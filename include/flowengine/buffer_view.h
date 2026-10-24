@@ -66,6 +66,7 @@ class BufferView {
   const ViewLayout& layout() const noexcept { return layout_; }
   std::uint32_t plane() const noexcept { return plane_; }
   MemoryDomain memory_domain() const noexcept { return buffer_.memory_domain(); }
+  std::int32_t numa_node() const noexcept { return buffer_.numa_node(); }
 
   // First byte of the view (read-only); nullptr when empty.
   const std::byte* data() const noexcept;

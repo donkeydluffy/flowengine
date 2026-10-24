@@ -129,6 +129,16 @@ else()
   target_sources(fe_core PRIVATE src/platform/cpu_generic.cpp)
 endif()
 
+# NUMA node of buffer memory (src/platform/numa.h). Android keeps the generic one: an app's
+# seccomp filter may not allow get_mempolicy.
+if(WIN32)
+  target_sources(fe_core PRIVATE src/platform/numa_windows.cpp)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources(fe_core PRIVATE src/platform/numa_linux.cpp)
+else()
+  target_sources(fe_core PRIVATE src/platform/numa_generic.cpp)
+endif()
+
 target_include_directories(fe_core
   PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>

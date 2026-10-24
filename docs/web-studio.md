@@ -202,6 +202,7 @@ and resumes every stop.
   u16, i32, u32, f32 or f64 chosen by the user (a packet carries no element type). It states
   how many of the payload's bytes the service returned, and for a sampled preview the stride
   (offsets are positions in the payload). Payloads in device memory are listed as unreadable.
+  A payload's NUMA node (`numaNode`) is shown next to its memory domain when it is known.
 - **Packet intervention and repro bundles.** 丢弃, 复制 and 替换 act on the packet an Edge or
   Packet ID breakpoint holds in its edge; 注入 appends a packet (header numbers, metadata JSON,
   payload hex) to an input edge of the held node. Unavailable actions are disabled with the

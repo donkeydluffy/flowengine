@@ -117,6 +117,10 @@ std::uint64_t BufferHandle::buffer_id() const noexcept {
   return block_ != nullptr ? block_->id : 0;
 }
 
+std::int32_t BufferHandle::numa_node() const noexcept {
+  return block_ != nullptr ? block_->numa_node : -1;
+}
+
 std::uint32_t BufferHandle::use_count() const noexcept {
   return block_ != nullptr ? block_->refs.load(std::memory_order_acquire) : 0;
 }
@@ -189,6 +193,10 @@ MemoryDomain WritableLease::memory_domain() const noexcept {
 
 std::uint64_t WritableLease::buffer_id() const noexcept {
   return block_ != nullptr ? block_->id : 0;
+}
+
+std::int32_t WritableLease::numa_node() const noexcept {
+  return block_ != nullptr ? block_->numa_node : -1;
 }
 
 Status WritableLease::resize(std::size_t size) {

@@ -141,7 +141,12 @@ Each packet shows its header, metadata and payload previews. `PreviewOptions` bo
 returned: `max_packets` per collection (≤ 256) and `max_bytes` per payload (≤ 4096), from the
 start of the payload or (`sample`) at an even stride over it. Payload bytes are read only from
 host-accessible buffers (`HostHeap`, `HostPinned`, `SharedMemory`, `MappedFile`) and never
-copied beyond the preview; other domains report `readable: false`. Metadata values whose key
+copied beyond the preview; other domains report `readable: false`. Each preview carries the
+payload's NUMA node (`numa_node`, JSON `numaNode`; FR-DATA-012): the node of the buffer's
+first payload page, read once when the pool allocated the block, on Linux (`get_mempolicy`)
+and Windows (`QueryWorkingSetEx`). It is -1 when unknown: always on macOS, iOS and Android,
+where a seccomp filter or a kernel without NUMA support refuses the query, and for
+`SharedMemory` buffers. Metadata values whose key
 contains one of `DebugPolicy::redact_metadata_keys` (`secret`, `password`, `token`,
 `credential`, `apikey`, ...) are `"[REDACTED]"`; the Control API additionally replaces every
 known secret (resolved secrets, tokens) in metadata strings and payload bytes.

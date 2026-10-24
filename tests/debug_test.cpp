@@ -666,6 +666,11 @@ TEST_CASE("inspection shows bounded payload previews, redacts secrets and lists 
   const fe::PayloadPreview& payload = view.payloads[0];
   CHECK(payload.length == kPayloadBytes);
   CHECK(payload.readable);
+#ifdef __APPLE__
+  CHECK(payload.numa_node == -1);  // No NUMA query on Apple platforms.
+#else
+  CHECK(payload.numa_node >= -1);
+#endif
   CHECK(payload.stride == 1);
   REQUIRE(payload.bytes.size() == 16);
   for (std::size_t i = 0; i < 16; ++i) {

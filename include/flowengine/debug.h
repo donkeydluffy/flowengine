@@ -215,6 +215,8 @@ struct PayloadPreview {
   std::size_t index = 0;
   std::size_t length = 0;
   MemoryDomain domain = MemoryDomain::HostHeap;
+  // NUMA node of the payload memory, -1 when unknown (BufferHandle::numa_node()).
+  std::int32_t numa_node = -1;
   std::uint32_t plane = 0;
   // Element size and shape of the view's layout (rank 0 = plain bytes).
   std::size_t element_size = 0;

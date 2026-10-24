@@ -698,6 +698,7 @@ PayloadPreview preview(const BufferView& view, std::size_t index, const PreviewO
   out.index = index;
   out.length = view.length();
   out.domain = view.memory_domain();
+  out.numa_node = view.numa_node();
   out.plane = view.plane();
   out.element_size = view.layout().element_size;
   const ViewLayout& layout = view.layout();

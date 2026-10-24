@@ -66,6 +66,13 @@ class BufferHandle {
   MemoryDomain memory_domain() const noexcept;
   // Diagnostic identifier of the underlying storage block, stable while the block is pooled.
   std::uint64_t buffer_id() const noexcept;
+  // NUMA node of the payload memory (FR-DATA-012), -1 when unknown. The pool touches the
+  // first payload page when it allocates the block and reads that page's node once (Linux
+  // get_mempolicy, Windows QueryWorkingSetEx); later pages and kernel page migration are not
+  // tracked. -1 on other platforms (macOS, iOS, Android), when the query is refused (a
+  // seccomp filter, a kernel without NUMA support), for SharedMemory pools and for bytes
+  // adopted from a peer's segment. Reading it costs no system call.
+  std::int32_t numa_node() const noexcept;
   // Number of handles/leases sharing the storage. Exact when it is 1 for the caller's own
   // handle; otherwise a snapshot that may change concurrently.
   std::uint32_t use_count() const noexcept;
@@ -113,6 +120,8 @@ class WritableLease {
   std::size_t capacity() const noexcept;
   MemoryDomain memory_domain() const noexcept;
   std::uint64_t buffer_id() const noexcept;
+  // As BufferHandle::numa_node().
+  std::int32_t numa_node() const noexcept;
 
   // Sets the logical payload size; fails with OutOfRange above capacity().
   Status resize(std::size_t size);
@@ -164,6 +173,8 @@ struct OutstandingBuffer {
   std::uint32_t use_count = 0;
   // Time since the buffer was acquired from the pool.
   std::int64_t held_ns = 0;
+  // BufferHandle::numa_node().
+  std::int32_t numa_node = -1;
 };
 
 struct BufferTrackingReport {
