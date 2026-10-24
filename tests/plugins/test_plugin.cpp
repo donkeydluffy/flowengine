@@ -12,7 +12,10 @@
 //                     operation release_stash frees (holds the library loaded meanwhile)
 //   fe.test.slow      forwards its input after `delay_ms` (returning early once cancelled);
 //                     aborts the process on the packet whose sequence is `crash_at` (for
-//                     plugin host crash tests only) and logs every packet when `verbose`
+//                     plugin host crash tests only) and logs every packet when `verbose`;
+//                     per packet, holds `open_files` more open files meanwhile (failing
+//                     when one cannot be opened) and first writes `write_bytes` bytes to
+//                     the file at `path` (resource limit tests)
 //   fe.test.read-artifact  per input packet, reads the artifact named by `handle` (or the
 //                     input's "handle" metadata) through the artifacts host extension,
 //                     `read_bytes` per read (with `delay_ms`, it logs "read <bytes so far>"
@@ -20,7 +23,9 @@
 //                     artifact reads interleaved and must read the same bytes), and emits
 //                     one packet: the content as its payload, metadata "code" and "message"
 //                     (the status of open or read), "size" and "sha256" (from the info)
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +38,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "flowengine/plugin/abi.h"
 #include "flowengine/plugin_sdk.h"
@@ -618,7 +624,7 @@ class Slow : public sdk::Node {
     if (s.ok()) {
       s = add_port(b, FE_PORT_OUTPUT, "out");
     }
-    for (const char* id : {"delay_ms", "crash_at", "verbose"}) {
+    for (const char* id : {"delay_ms", "crash_at", "verbose", "open_files", "write_bytes"}) {
       if (s.ok()) {
         fe_param_desc p = sdk::param(id, kParamInt);
         const fe_value fallback = sdk::int_value(std::string(id) == "crash_at" ? -1 : 0);
@@ -628,6 +634,14 @@ class Slow : public sdk::Node {
         s = sdk::check(api.desc_add_param(b, &p, &error), error);
       }
     }
+    if (s.ok()) {
+      fe_param_desc p = sdk::param("path", kParamString);
+      const fe_value fallback = sdk::string_value("");
+      p.default_value = &fallback;
+      p.update_mode = kHot;
+      fe_error error{};
+      s = sdk::check(api.desc_add_param(b, &p, &error), error);
+    }
     return s;
   }
 
@@ -636,6 +650,9 @@ class Slow : public sdk::Node {
     delay_ms_ = sdk::get_int(values, "delay_ms", 0);
     crash_at_ = sdk::get_int(values, "crash_at", -1);
     verbose_ = sdk::get_int(values, "verbose", 0) != 0;
+    open_files_ = sdk::get_int(values, "open_files", 0);
+    write_bytes_ = sdk::get_int(values, "write_bytes", 0);
+    path_ = sdk::get_string(values, "path", "");
     return {};
   }
 
@@ -664,6 +681,20 @@ class Slow : public sdk::Node {
       const std::string line = "packet " + std::to_string(header.sequence);
       api.proc_log(ctx, 2, line.c_str());
     }
+    Status written = write_file();
+    if (!written.ok()) {
+      return written;
+    }
+    OpenFiles files;
+    for (std::int64_t i = 0; i < open_files_; ++i) {
+      std::FILE* file = std::fopen(kNullDevice, "rb");
+      if (file == nullptr) {
+        const std::string message = "opened " + std::to_string(i) + " of " +
+                                    std::to_string(open_files_) + " files: " + std::strerror(errno);
+        return sdk::error(FE_STATUS_RESOURCE_EXHAUSTED, message);
+      }
+      files.held.push_back(file);
+    }
     for (std::int64_t waited = 0; waited < delay_ms_; ++waited) {
       if (cancelled_.load() || api.proc_cancelled(ctx) != 0) {
         return {};
@@ -674,9 +705,60 @@ class Slow : public sdk::Node {
   }
 
  private:
+#ifdef _WIN32
+  static constexpr const char* kNullDevice = "NUL";
+#else
+  static constexpr const char* kNullDevice = "/dev/null";
+#endif
+
+  // Files held open during one activation.
+  struct OpenFiles {
+    std::vector<std::FILE*> held;
+    OpenFiles() = default;
+    OpenFiles(const OpenFiles&) = delete;
+    OpenFiles& operator=(const OpenFiles&) = delete;
+    OpenFiles(OpenFiles&&) = delete;
+    OpenFiles& operator=(OpenFiles&&) = delete;
+    ~OpenFiles() {
+      for (std::FILE* file : held) {
+        std::fclose(file);
+      }
+    }
+  };
+
+  // `write_bytes` bytes to `path` (a file size limit ends the host with SIGXFSZ on the way).
+  Status write_file() const {
+    if (write_bytes_ <= 0) {
+      return {};
+    }
+    std::FILE* file = std::fopen(path_.c_str(), "wb");
+    if (file == nullptr) {
+      const std::string message = "cannot create '" + path_ + "': " + std::strerror(errno);
+      return sdk::error(FE_STATUS_FAILED_PRECONDITION, message);
+    }
+    const std::vector<char> chunk(65536, 'x');
+    std::int64_t left = write_bytes_;
+    bool ok = true;
+    while (left > 0 && ok) {
+      const std::size_t n = static_cast<std::size_t>(
+          std::min<std::int64_t>(left, static_cast<std::int64_t>(chunk.size())));
+      ok = std::fwrite(chunk.data(), 1, n, file) == n && std::fflush(file) == 0;
+      left -= static_cast<std::int64_t>(n);
+    }
+    std::fclose(file);
+    if (!ok) {
+      const std::string message = "cannot write '" + path_ + "': " + std::strerror(errno);
+      return sdk::error(FE_STATUS_RESOURCE_EXHAUSTED, message);
+    }
+    return {};
+  }
+
   std::int64_t delay_ms_ = 0;
   std::int64_t crash_at_ = -1;
   bool verbose_ = false;
+  std::int64_t open_files_ = 0;
+  std::int64_t write_bytes_ = 0;
+  std::string path_;
   std::atomic<bool> cancelled_{false};
 };
 

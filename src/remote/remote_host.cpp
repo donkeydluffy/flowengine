@@ -63,6 +63,8 @@ struct Arguments {
   std::uint64_t max_concurrent = 1;
   std::uint64_t max_memory_bytes = 0;
   std::uint64_t max_cpu_seconds = 0;
+  std::uint64_t max_open_files = 0;
+  std::uint64_t max_file_bytes = 0;
   // Per session:
   std::uint64_t resume_window_ms = 30'000;
   std::uint64_t bandwidth = 0;
@@ -75,7 +77,8 @@ int usage(const std::string& problem) {
   std::fputs(
       "usage: flowengine-remote-host --listen <host>:<port> --plugin <library>\n"
       "         [--trusted-network] [--max-sessions <n>] [--max-concurrent-sessions <n>]\n"
-      "         [--max-memory <bytes>] [--max-cpu-seconds <s>] [--resume-window-ms <ms>]\n"
+      "         [--max-memory <bytes>] [--max-cpu-seconds <s>] [--max-open-files <n>]\n"
+      "         [--max-file-bytes <bytes>] [--resume-window-ms <ms>]\n"
       "         [--max-bandwidth <bytes/s>] [--max-call-ms <ms>] [--idle-timeout-ms <ms>]\n"
       "Serves the node types of a plugin library to FlowEngine engines that connect to it\n"
       "(remote nodes). Port 0 picks a free port. A non-loopback address needs\n"
@@ -93,11 +96,13 @@ struct NumberOption {
   std::uint64_t min;
 };
 
-constexpr std::array<NumberOption, 8> kNumbers = {{
+constexpr std::array<NumberOption, 10> kNumbers = {{
     {"--max-sessions", &Arguments::max_sessions, 0},
     {"--max-concurrent-sessions", &Arguments::max_concurrent, 1},
     {"--max-memory", &Arguments::max_memory_bytes, 0},
     {"--max-cpu-seconds", &Arguments::max_cpu_seconds, 0},
+    {"--max-open-files", &Arguments::max_open_files, 0},
+    {"--max-file-bytes", &Arguments::max_file_bytes, 0},
     {"--resume-window-ms", &Arguments::resume_window_ms, 0},
     {"--max-bandwidth", &Arguments::bandwidth, 0},
     {"--max-call-ms", &Arguments::max_call_ms, 0},
@@ -247,11 +252,15 @@ class Server {
 };
 
 bool Server::prepare() {
-  // Per host (every session shares the process): memory and CPU time.
-  if (arguments_.max_memory_bytes != 0 || arguments_.max_cpu_seconds != 0) {
+  // Per host (every session shares the process): memory, CPU time, open files and file size.
+  // Processes and CPU bandwidth are the operator's (a cgroup the host runs in).
+  if (arguments_.max_memory_bytes != 0 || arguments_.max_cpu_seconds != 0 ||
+      arguments_.max_open_files != 0 || arguments_.max_file_bytes != 0) {
     platform::ProcessLimits limits;
     limits.memory_bytes = arguments_.max_memory_bytes;
     limits.cpu_time_ns = arguments_.max_cpu_seconds * 1'000'000'000ULL;
+    limits.open_files = arguments_.max_open_files;
+    limits.file_bytes = arguments_.max_file_bytes;
     const platform::LimitReport report = platform::apply_limits_to_self(limits);
     for (const std::string& line : report.applied) {
       host_limits_.push_back(line + " (per host, all sessions)");

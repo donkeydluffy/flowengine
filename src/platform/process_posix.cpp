@@ -1,4 +1,5 @@
-// POSIX: posix_spawn, waitpid, kill, setrlimit.
+// POSIX: posix_spawn, waitpid, kill, setrlimit; the Linux cgroup of a child through
+// platform/cgroup.h.
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -14,6 +15,7 @@
 #include "flowengine/status.h"
 
 #include "internal/clock.h"
+#include "platform/cgroup.h"
 #include "platform/ipc.h"
 #include "platform/process.h"
 #include <fcntl.h>
@@ -51,6 +53,8 @@ const char* signal_name(int signal) noexcept {
       return "SIGTERM";
     case SIGXCPU:
       return "SIGXCPU";
+    case SIGXFSZ:
+      return "SIGXFSZ";
     case SIGILL:
       return "SIGILL";
     case SIGFPE:
@@ -85,6 +89,21 @@ void close_fd(int& fd) noexcept {
 
 std::string rlimit_text(std::uint64_t value) {
   return value == RLIM_INFINITY ? std::string("unlimited") : std::to_string(value);
+}
+
+// Sets soft and hard limit `resource` to `value` and reports it as "<what> <value><unit>
+// (<name>)".
+void set_rlimit(int resource, const char* name, std::uint64_t value, const std::string& what,
+                const std::string& unit, LimitReport& report) {
+  rlimit limit{};
+  limit.rlim_cur = limit.rlim_max = static_cast<rlim_t>(value);
+  if (setrlimit(resource, &limit) == 0 && getrlimit(resource, &limit) == 0) {
+    report.applied.push_back(what + " " + rlimit_text(limit.rlim_cur) + unit + " (" + name + ")");
+  } else {
+    const int code = errno;
+    report.unsupported.push_back(
+        what + " limit: " + os_error((std::string("setrlimit(") + name + ")").c_str(), code));
+  }
 }
 
 }  // namespace
@@ -127,6 +146,14 @@ LimitReport apply_limits_to_self(const ProcessLimits& limits) {
       report.unsupported.push_back("cpu time limit: " + os_error("setrlimit(RLIMIT_CPU)", errno));
     }
   }
+  if (limits.open_files != 0) {
+    set_rlimit(RLIMIT_NOFILE, "RLIMIT_NOFILE", limits.open_files, "open files", "", report);
+  }
+  if (limits.file_bytes != 0) {
+    // A write past it raises SIGXFSZ, which ends the process (the default action is kept).
+    set_rlimit(RLIMIT_FSIZE, "RLIMIT_FSIZE", limits.file_bytes, "file size", " bytes", report);
+  }
+  // Processes and CPU bandwidth: the parent's (ChildProcess::spawn).
   return report;
 }
 
@@ -137,7 +164,9 @@ ChildProcess::ChildProcess(ChildProcess&& other) noexcept
       reaped_(other.reaped_),
       exit_(other.exit_),
       out_(std::move(other.out_)),
-      err_(std::move(other.err_)) {}
+      err_(std::move(other.err_)),
+      limits_(std::move(other.limits_)),
+      cgroup_(std::exchange(other.cgroup_, std::string())) {}
 
 // NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
 ChildProcess& ChildProcess::operator=(ChildProcess&& other) noexcept {
@@ -146,11 +175,14 @@ ChildProcess& ChildProcess::operator=(ChildProcess&& other) noexcept {
       kill();
       static_cast<void>(wait(-1));
     }
+    remove_limit_cgroup(cgroup_);
     pid_ = std::exchange(other.pid_, 0);
     reaped_ = other.reaped_;
     exit_ = other.exit_;
     out_ = std::move(other.out_);
     err_ = std::move(other.err_);
+    limits_ = std::move(other.limits_);
+    cgroup_ = std::exchange(other.cgroup_, std::string());
   }
   return *this;
 }
@@ -161,6 +193,7 @@ ChildProcess::~ChildProcess() {
     kill();
     static_cast<void>(wait(-1));
   }
+  remove_limit_cgroup(cgroup_);
 }
 
 Result<ChildProcess> ChildProcess::spawn(const SpawnOptions& options) {
@@ -196,6 +229,9 @@ Result<ChildProcess> ChildProcess::spawn(const SpawnOptions& options) {
     argv.push_back(word.data());
   }
   argv.push_back(nullptr);
+  // The child joins it before the engine says Hello, so before the plugin's code runs.
+  LimitReport limits;
+  LimitCgroup group = make_limit_cgroup(options.limits, limits);
   pid_t pid = 0;
   const int spawned =
       posix_spawn(&pid, options.executable.c_str(), &actions, &attributes, argv.data(), environ);
@@ -206,11 +242,15 @@ Result<ChildProcess> ChildProcess::spawn(const SpawnOptions& options) {
   if (spawned != 0) {
     close_fd(out[0]);
     close_fd(err[0]);
+    remove_limit_cgroup(group.path);
     return Status(StatusCode::Unavailable,
                   os_error(("cannot start '" + options.executable + "'").c_str(), spawned));
   }
+  join_limit_cgroup(group, pid, limits);
   ChildProcess child;
   child.pid_ = pid;
+  child.limits_ = std::move(limits);
+  child.cgroup_ = std::move(group.path);
   child.out_ = IpcStream::adopt(out[0], false);
   child.err_ = IpcStream::adopt(err[0], false);
   return child;
@@ -219,6 +259,7 @@ Result<ChildProcess> ChildProcess::spawn(const SpawnOptions& options) {
 void ChildProcess::kill() const noexcept {
   if (pid_ > 0 && !reaped_) {
     ::kill(static_cast<pid_t>(pid_), SIGKILL);
+    kill_limit_cgroup(cgroup_);
   }
 }
 
@@ -240,6 +281,7 @@ Result<ExitStatus> ChildProcess::wait(std::int64_t timeout_ns) {
       } else {
         exit_.code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
       }
+      remove_limit_cgroup(cgroup_);
       break;
     }
     if (result < 0 && errno != EINTR) {
