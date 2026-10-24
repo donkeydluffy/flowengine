@@ -45,6 +45,11 @@ struct NodeOrigin {
   // RemoteHost: the endpoint is outside the loopback interface and was declared trusted
   // (RemoteNodeOptions::trusted_network).
   bool trusted_network = false;
+  // ProcessHost: limits of the plugin host process (ProcessPluginOptions of the same names;
+  // 0 = none), which a deployment's resource budget adds up (text::ResourceBudget).
+  std::uint64_t max_memory_bytes = 0;
+  std::uint64_t max_cpu_millicores = 0;
+  std::uint64_t max_processes = 0;
 };
 
 // Registry of node types. Thread-safe. GraphBuilder resolves type IDs against a registry

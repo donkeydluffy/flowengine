@@ -66,7 +66,9 @@
 //   "defaultDomainWorkers": 0,
 //   "remotePeers": [ {"endpoint": "10.0.0.5:7000", "trustedNetwork": true,
 //                     "callTimeoutNs": 0, "maxInflightBytes": 0,
-//                     "maxBandwidthBytesPerS": 0} ] }
+//                     "maxBandwidthBytesPerS": 0} ],
+//   "resourceBudget": {"memoryBytes": 0, "cpuMillicores": 0, "processes": 0,
+//                      "bandwidthBytesPerS": 0} }
 //   Exact CPU numbers live only here (FR-CPU-006): graphs name domains, never CPUs. Remote
 //   peers live here for the same reason (FR-REMOTE-006: the graph model has no transport
 //   concepts): a graph names node types, and the deployment says which remote host serves
@@ -77,6 +79,9 @@
 //   "remotePeers" is optional and was added without a schemaVersion change: documents without
 //   it read as before, and an older release refuses a document that has it as an unknown
 //   field. "maxBandwidthBytesPerS" (C3) is the declared rate the compile report uses.
+//   "resourceBudget" (D12, optional, added the same way; 0 or absent = no budget for that
+//   resource) bounds what the engine's plugin hosts and the deployment's remote sessions
+//   request together on the host (ResourceBudget).
 //
 // Run config document: { ..., "kind": "flowengine.runconfig",
 //   "params": {"<node>": {"<param>": <value>}},
@@ -202,14 +207,29 @@ struct RemotePeerSpec {
   std::uint64_t max_bandwidth_bytes_per_s = 0;
 };
 
+// What a deployment may request together on its host (D12, FR-SEC-009); 0 = no budget for
+// that resource. The requests are the limits of every plugin host the engine runs
+// (ProcessPluginOptions: max_memory_bytes, max_cpu_millicores, max_processes) and the
+// bandwidth of the deployment's remote peers (maxBandwidthBytesPerS, each way). A request
+// without a limit cannot be counted: under a budget for its resource it is an error, as is a
+// sum above the budget (check_resource_budget() in flowengine/text/validation.h).
+struct ResourceBudget {
+  std::uint64_t memory_bytes = 0;
+  std::uint64_t cpu_millicores = 0;
+  std::uint64_t processes = 0;
+  std::uint64_t bandwidth_bytes_per_s = 0;
+};
+
 // A deployment profile with the execution domains it deploys onto (EngineOptions::domains
 // and default_domain_workers), which the static validation checks against the target's
-// capabilities (PRD §21.1), and the remote peers that serve some of its node types.
+// capabilities (PRD §21.1), the remote peers that serve some of its node types, and its
+// resource budget.
 struct DeploymentDocument {
   DeploymentProfile profile;
   std::vector<ExecutionDomainOptions> domains;
   std::uint32_t default_domain_workers = 0;
   std::vector<RemotePeerSpec> remote_peers;
+  ResourceBudget budget;
 };
 
 // The per-Run inputs of a Run Plan execution: the Run Config layer and the input packets

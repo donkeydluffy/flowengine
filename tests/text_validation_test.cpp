@@ -880,3 +880,80 @@ TEST_CASE("process and remote boundaries: validation and the compile report") {
                                             "remote.untrusted-endpoint $.remotePeers[3].endpoint"});
   }
 }
+
+TEST_CASE("the resource budget of a deployment against plugin hosts and remote peers") {
+  Fixture f;
+  const auto add = [&f](const char* type, const char* library, std::uint64_t memory,
+                        std::uint64_t cpu, std::uint64_t processes) {
+    fe::NodeOrigin origin{fe::NodeHosting::ProcessHost, library, false};
+    origin.max_memory_bytes = memory;
+    origin.max_cpu_millicores = cpu;
+    origin.max_processes = processes;
+    REQUIRE(f.registry
+                .register_node(
+                    describe(type, {"in"}, {"out"}), [] { return std::unique_ptr<fe::Node>(); },
+                    std::move(origin))
+                .ok());
+  };
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
+  // Two types of one host count once.
+  add("t.a1", "/opt/a/liba.so", kGiB, 1000, 64);
+  add("t.a2", "/opt/a/liba.so", kGiB, 1000, 64);
+  add("t.b", "/opt/b/libb.so", 2 * kGiB, 0, 32);
+  fe::text::DeploymentDocument deployment;
+  f.options.deployment = &deployment;
+  const std::string graph = graph_doc(kValidNodes, kValidEdges);
+
+  SUBCASE("no budget, or one the requests fit: no diagnostics") {
+    fe::text::ValidationReport report = f.validate(graph);
+    INFO(dump(report));
+    CHECK(report.diagnostics.empty());
+    deployment.budget.memory_bytes = 3 * kGiB;
+    deployment.budget.processes = 96;
+    report = f.validate(graph);
+    INFO(dump(report));
+    CHECK(report.diagnostics.empty());
+    CHECK(fe::text::check_resource_budget(deployment, f.registry).empty());
+  }
+  SUBCASE("a sum above the budget lists every contributor") {
+    deployment.budget.memory_bytes = 2 * kGiB;
+    const fe::text::ValidationReport report = f.validate(graph);
+    expect(report, "budget.resource-exceeded", "$.resourceBudget.memoryBytes", Severity::Error,
+           "deployment");
+    const std::string& message = find(report, "budget.resource-exceeded")->message;
+    CHECK(message.find("memory budget of 2147483648 bytes") != std::string::npos);
+    CHECK(message.find("request 3221225472 bytes together") != std::string::npos);
+    CHECK(message.find("plugin host for '/opt/a/liba.so' 1073741824 bytes") != std::string::npos);
+    CHECK(message.find("plugin host for '/opt/b/libb.so' 2147483648 bytes") != std::string::npos);
+  }
+  SUBCASE("a host without a limit cannot be counted under a budget") {
+    deployment.budget.cpu_millicores = 8000;
+    const std::vector<Diagnostic> issues = fe::text::check_resource_budget(deployment, f.registry);
+    REQUIRE(issues.size() == 1);
+    CHECK(issues[0].code == "budget.resource-unbounded");
+    CHECK(issues[0].path == "$.resourceBudget.cpuMillicores");
+    CHECK(issues[0].message.find("plugin host for '/opt/b/libb.so' set(s) no cpu limit") !=
+          std::string::npos);
+    CHECK(issues[0].message.find("liba") == std::string::npos);
+  }
+  SUBCASE("remote peers count against the bandwidth budget; the document itself validates") {
+    fe::text::RemotePeerSpec fast;
+    fast.endpoint = "127.0.0.1:7000";
+    fast.max_bandwidth_bytes_per_s = 80'000'000;
+    fe::text::RemotePeerSpec slow = fast;
+    slow.endpoint = "127.0.0.1:7001";
+    slow.max_bandwidth_bytes_per_s = 40'000'000;
+    deployment.remote_peers = {fast, slow};
+    deployment.budget.bandwidth_bytes_per_s = 100'000'000;
+    f.options.deployment = nullptr;
+    const fe::Result<std::string> text = fe::text::save_deployment(deployment);
+    REQUIRE(text.ok());
+    fe::text::ValidationReport report = f.validate(*text);
+    expect(report, "budget.resource-exceeded", "$.resourceBudget.bandwidthBytesPerS");
+    CHECK(find(report, "budget.resource-exceeded")
+              ->message.find("remote peer '127.0.0.1:7001' 40000000 bytes/s") != std::string::npos);
+    deployment.remote_peers[1].max_bandwidth_bytes_per_s = 0;
+    report = f.validate(*fe::text::save_deployment(deployment));
+    expect(report, "budget.resource-unbounded", "$.resourceBudget.bandwidthBytesPerS");
+  }
+}

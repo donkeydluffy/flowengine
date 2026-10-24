@@ -1,6 +1,7 @@
 #include "flowengine/text/validation.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -75,6 +76,110 @@ std::string check_code(GraphCheck check) {
       return "graph.cycle";
   }
   return "graph.invalid";
+}
+
+// One contributor to a budgeted resource; `amount` 0 = no limit.
+struct Request {
+  std::string who;
+  std::uint64_t amount = 0;
+};
+
+// A budgeted resource and what is requested of it.
+struct BudgetedResource {
+  std::uint64_t budget = 0;
+  const char* key = "";
+  const char* name = "";
+  const char* unit = "";
+  // Where a contributor sets its limit.
+  const char* limit = "";
+  std::vector<Request> requests;
+};
+
+// The plugin hosts of `registry`, each once however many node types it serves.
+std::map<std::string, NodeOrigin> plugin_hosts(const NodeRegistry& registry) {
+  std::map<std::string, NodeOrigin> hosts;
+  for (const std::string& type : registry.type_ids()) {
+    const Result<NodeOrigin> origin = registry.origin(type);
+    if (origin.ok() && origin->hosting == NodeHosting::ProcessHost) {
+      hosts.emplace(origin->location, *origin);
+    }
+  }
+  return hosts;
+}
+
+std::vector<Request> host_requests(const std::map<std::string, NodeOrigin>& hosts,
+                                   std::uint64_t NodeOrigin::* limit) {
+  std::vector<Request> requests;
+  requests.reserve(hosts.size());
+  for (const auto& [library, origin] : hosts) {
+    requests.push_back({"plugin host for '" + library + "'", origin.*limit});
+  }
+  return requests;
+}
+
+// budget.resource-unbounded when a contributor has no limit, else budget.resource-exceeded
+// when the sum is above the budget.
+void check_resource(const BudgetedResource& resource, std::string_view document,
+                    std::vector<Diagnostic>& out) {
+  if (resource.budget == 0 || resource.requests.empty()) {
+    return;
+  }
+  const std::string path = member_path("$.resourceBudget", resource.key);
+  std::string head = resource.name;
+  head.append(" budget of ").append(std::to_string(resource.budget)).append(resource.unit);
+  head += ": ";
+  std::string unbounded;
+  std::string listed;
+  std::uint64_t total = 0;
+  for (const Request& request : resource.requests) {
+    if (request.amount == 0) {
+      unbounded.append(unbounded.empty() ? "" : ", ").append(request.who);
+    }
+    listed.append(listed.empty() ? "" : ", ").append(request.who).append(" ");
+    listed.append(std::to_string(request.amount)).append(resource.unit);
+    total = request.amount > UINT64_MAX - total ? UINT64_MAX : total + request.amount;
+  }
+  if (!unbounded.empty()) {
+    out.push_back({Severity::Error, "budget.resource-unbounded", std::string(document), path,
+                   head + unbounded + " set(s) no " + resource.name + " limit (" + resource.limit +
+                       "), so the request cannot be counted"});
+  } else if (total > resource.budget) {
+    out.push_back({Severity::Error, "budget.resource-exceeded", std::string(document), path,
+                   head + "the plugin hosts and remote peers request " + std::to_string(total) +
+                       resource.unit + " together: " + listed});
+  }
+}
+
+std::vector<Diagnostic> budget_issues(const DeploymentDocument& deployment,
+                                      const NodeRegistry& registry, std::string_view document) {
+  std::vector<Diagnostic> out;
+  const ResourceBudget& budget = deployment.budget;
+  if (budget.memory_bytes == 0 && budget.cpu_millicores == 0 && budget.processes == 0 &&
+      budget.bandwidth_bytes_per_s == 0) {
+    return out;
+  }
+  const std::map<std::string, NodeOrigin> hosts = plugin_hosts(registry);
+  std::vector<Request> peers;
+  peers.reserve(deployment.remote_peers.size());
+  for (const RemotePeerSpec& peer : deployment.remote_peers) {
+    peers.push_back({"remote peer '" + peer.endpoint + "'", peer.max_bandwidth_bytes_per_s});
+  }
+  const std::array<BudgetedResource, 4> resources{{
+      {budget.memory_bytes, "memoryBytes", "memory", " bytes",
+       "ProcessPluginOptions::max_memory_bytes",
+       host_requests(hosts, &NodeOrigin::max_memory_bytes)},
+      {budget.cpu_millicores, "cpuMillicores", "cpu", " millicores",
+       "ProcessPluginOptions::max_cpu_millicores",
+       host_requests(hosts, &NodeOrigin::max_cpu_millicores)},
+      {budget.processes, "processes", "processes", "", "ProcessPluginOptions::max_processes",
+       host_requests(hosts, &NodeOrigin::max_processes)},
+      {budget.bandwidth_bytes_per_s, "bandwidthBytesPerS", "bandwidth", " bytes/s",
+       "the peer's maxBandwidthBytesPerS", std::move(peers)},
+  }};
+  for (const BudgetedResource& resource : resources) {
+    check_resource(resource, document, out);
+  }
+  return out;
 }
 
 bool ends_with(std::string_view text, std::string_view suffix) {
@@ -359,6 +464,13 @@ class Checker {
                   "(stunnel, SSH)",
               document);
       }
+    }
+  }
+
+  // The deployment's resource budget (check_resource_budget()).
+  void check_budget(const DeploymentDocument& deployment, std::string_view document) {
+    for (Diagnostic& issue : budget_issues(deployment, *registry_, document)) {
+      report_->diagnostics.push_back(std::move(issue));
     }
   }
 
@@ -799,6 +911,7 @@ Validated validate(const JsonValue& document, const ValidationOptions& options) 
   if (options.deployment != nullptr) {
     checker.check_domains(*options.deployment, kDeploymentDocument);
     checker.check_peers(*options.deployment, kDeploymentDocument);
+    checker.check_budget(*options.deployment, kDeploymentDocument);
   }
   switch (kind) {
     case DocumentKind::Graph:
@@ -815,6 +928,7 @@ Validated validate(const JsonValue& document, const ValidationOptions& options) 
       } else {
         checker.check_domains(deployment, {});
         checker.check_peers(deployment, {});
+        checker.check_budget(deployment, {});
       }
       break;
     }
@@ -861,6 +975,11 @@ std::size_t ValidationReport::count(Severity severity) const noexcept {
   return static_cast<std::size_t>(
       std::count_if(diagnostics.begin(), diagnostics.end(),
                     [severity](const Diagnostic& d) { return d.severity == severity; }));
+}
+
+std::vector<Diagnostic> check_resource_budget(const DeploymentDocument& deployment,
+                                              const NodeRegistry& registry) {
+  return budget_issues(deployment, registry, {});
 }
 
 ValidationReport validate_document(std::string_view json, const ValidationOptions& options) {

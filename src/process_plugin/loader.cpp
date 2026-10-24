@@ -80,8 +80,11 @@ struct ProcessPluginLoader::Impl {
   }
 
   Status register_types(const std::shared_ptr<process_plugin::Plugin>& plugin) {
-    return process_plugin::register_types(
-        registry, plugin, NodeOrigin{NodeHosting::ProcessHost, plugin->library(), false});
+    NodeOrigin origin{NodeHosting::ProcessHost, plugin->library(), false};
+    origin.max_memory_bytes = plugin->options().max_memory_bytes;
+    origin.max_cpu_millicores = plugin->options().max_cpu_millicores;
+    origin.max_processes = plugin->options().max_processes;
+    return process_plugin::register_types(registry, plugin, origin);
   }
 
   void unregister_types(const process_plugin::Plugin& plugin) {

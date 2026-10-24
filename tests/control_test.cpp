@@ -637,6 +637,60 @@ TEST_CASE("Deployments run, pause, drain and stop; runs report their outcome") {
   call(*plane, kAdmin, "runs.cancel", R"({"id": )" + std::to_string(run) + "}");
 }
 
+TEST_CASE("A profile over its resource budget is refused for deployments and runs") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  // A plugin host as ProcessPluginLoader registers it, with its limits.
+  fe::NodeOrigin origin{fe::NodeHosting::ProcessHost, "/opt/acme/libacme.so", false};
+  origin.max_memory_bytes = std::uint64_t{1} << 30U;
+  REQUIRE(registry
+              .register_node(
+                  fe_test::describe("c.hosted", {"in"}, {"out"}),
+                  [] { return std::unique_ptr<fe::Node>(); }, origin)
+              .ok());
+  auto plane = fe_test::make_control(fe_test::control_options(registry));
+  fe_test::publish_control_documents(*plane);
+  const auto profile = [&](const char* name, std::uint64_t memory) {
+    const std::string json = R"({"schemaVersion": 1, "kind": "flowengine.deployment", "name": ")" +
+                             std::string(name) + R"(", "resourceBudget": {"memoryBytes": )" +
+                             std::to_string(memory) + "}}";
+    REQUIRE(plane->put_draft(kAdmin, DocumentKind::Deployment, name, json).ok());
+    REQUIRE(plane->publish(kAdmin, DocumentKind::Deployment, name).ok());
+  };
+  profile("small", std::uint64_t{512} << 20U);
+  profile("large", std::uint64_t{2} << 30U);
+
+  fe::control::DeployRequest request;
+  request.graph = "scan";
+  request.profile = "small";
+  const fe::Result<std::uint64_t> refused = plane->deploy(kAdmin, request);
+  INFO(refused.status().to_string());
+  CHECK(refused.status().code() == fe::StatusCode::FailedPrecondition);
+  CHECK(refused.status().message().find("does not fit its resource budget") != std::string::npos);
+  CHECK(refused.status().message().find("plugin host for '/opt/acme/libacme.so' 1073741824") !=
+        std::string::npos);
+  fe::control::PlanRunRequest run;
+  run.plan = "batch";
+  run.profile = "small";
+  CHECK(plane->start_run(kAdmin, run).status().code() == fe::StatusCode::FailedPrecondition);
+  // The compile report shows the same diagnostic.
+  const fe::Result<fe::text::CompileReport> report =
+      plane->compile_report(kAdmin, DocumentKind::Graph, "scan", 0, "small");
+  REQUIRE(report.ok());
+  CHECK(std::any_of(report->validation.diagnostics.begin(), report->validation.diagnostics.end(),
+                    [](const fe::text::Diagnostic& d) {
+                      return d.code == "budget.resource-exceeded" && d.document == "deployment";
+                    }));
+
+  // Within the budget, and without a profile, deployments go on as before.
+  request.profile = "large";
+  const fe::Result<std::uint64_t> deployed = plane->deploy(kAdmin, request);
+  INFO(deployed.status().to_string());
+  CHECK(deployed.ok());
+  request.profile.clear();
+  CHECK(plane->deploy(kAdmin, request).ok());
+}
+
 TEST_CASE("A snapshot's event sequence lets a subscriber resume without losing events") {
   fe::NodeRegistry registry;
   fe_test::register_control_types(registry);

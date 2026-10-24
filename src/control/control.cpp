@@ -423,6 +423,20 @@ Status ControlCore::connect_peers(const Principal* caller, std::string_view acti
   return options_.connect_remote_peers(profile.remote_peers);
 }
 
+Status ControlCore::check_budget(const text::DeploymentDocument& profile) const {
+  const std::vector<text::Diagnostic> issues = text::check_resource_budget(
+      profile, options_.registry != nullptr ? *options_.registry : NodeRegistry::global());
+  if (issues.empty()) {
+    return {};
+  }
+  std::string message =
+      "deployment profile '" + profile.profile.name + "' does not fit its resource budget";
+  for (const text::Diagnostic& issue : issues) {
+    message += "; " + issue.message;
+  }
+  return failed_precondition_error(message);
+}
+
 Result<text::DeploymentDocument> ControlCore::load_profile(const std::string& name) const {
   if (name.empty()) {
     return text::DeploymentDocument{};
@@ -714,6 +728,10 @@ Result<std::uint64_t> ControlPlane::deploy(const Principal& caller, const Deploy
   if (!profile.ok()) {
     return fail(profile.status());
   }
+  const Status fits = core_->check_budget(*profile);
+  if (!fits.ok()) {
+    return fail(fits);
+  }
   const Status connected = core_->connect_peers(&caller, kAction, *profile, detail);
   if (!connected.ok()) {
     return fail(connected);
@@ -974,6 +992,10 @@ Result<std::uint64_t> ControlPlane::start_run(const Principal& caller,
   Result<text::DeploymentDocument> profile = core_->load_profile(request.profile);
   if (!profile.ok()) {
     return fail(profile.status());
+  }
+  const Status fits = core_->check_budget(*profile);
+  if (!fits.ok()) {
+    return fail(fits);
   }
   const Status connected = core_->connect_peers(&caller, kAction, *profile, detail);
   if (!connected.ok()) {
