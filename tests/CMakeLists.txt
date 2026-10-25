@@ -313,6 +313,10 @@ if(TARGET fe_service)
                        -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
       set_tests_properties(service_safe_mode_unsigned_plugin service_safe_mode_pinned_plugin
                            PROPERTIES TIMEOUT 30)
+      # Hashing the plugin needs SHA-256, which Linux takes from the kernel crypto API: where
+      # AF_ALG is refused (e.g. Docker) the start fails before --manage; skip there.
+      set_tests_properties(service_safe_mode_pinned_plugin
+                           PROPERTIES SKIP_REGULAR_EXPRESSION "SHA-256 is unavailable")
     endif()
   endif()
   # Web Studio (web/studio): the browser-free logic and the syntax of every script, when
