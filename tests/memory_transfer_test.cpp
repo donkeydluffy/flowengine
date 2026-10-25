@@ -325,10 +325,12 @@ TEST_CASE("An explicit fe.transfer node works like an inserted one") {
   Seen seen;
   fe::NodeRegistry registry;
   add_types(registry, pool, fe::MemoryDomain::ExternalDevice, fe::MemoryDomain::HostHeap, seen);
+  // Unlike an inserted node's, this node's output edge queues up to 16 packets, so a slow sink
+  // can hold every converted buffer at once; a pool at max_blocks fails the run.
   fe::NodeOptions transfer;
   transfer.config.set("from", fe::ParamValue{std::string("ExternalDevice")})
       .set("to", fe::ParamValue{std::string("HostHeap")})
-      .set("max_blocks", fe::ParamValue{std::int64_t{4}});
+      .set("max_blocks", fe::ParamValue{static_cast<std::int64_t>(kPackets)});
   fe::GraphBuilder builder("g", registry);
   builder.add_node("src", "t.source")
       .add_node("move", std::string(fe::kTransferNodeType), transfer)
