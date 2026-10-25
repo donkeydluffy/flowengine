@@ -583,6 +583,36 @@ TEST_CASE("The handshake rejects incompatible hosts and libraries") {
   }
 }
 
+TEST_CASE("The engine checks a required code signature before it starts a host") {
+  fe::NodeRegistry registry;
+  fe::ProcessPluginLoader loader(registry);
+  {
+    // By default nothing is checked.
+    const auto loaded = loader.load(FE_TEST_PLUGIN_PATH, fe_test::process_options());
+    INFO(loaded.status().to_string());
+    REQUIRE(loaded.ok());
+    CHECK(loaded->plugin.signature.status == fe::PluginSignatureStatus::Unchecked);
+    const auto origin = registry.origin("fe.test.forward");
+    REQUIRE(origin.ok());
+    CHECK(origin->signature == "unchecked");
+    REQUIRE(loader.unload("fe.test").ok());
+  }
+  // The test plugin is ad-hoc signed by the linker (macOS) or unsigned (Windows); Linux has no
+  // code signatures.
+  fe::ProcessPluginOptions required = fe_test::process_options();
+  required.loader.require_signature = true;
+  const auto refused = loader.load(FE_TEST_PLUGIN_PATH, required);
+  INFO(refused.status().to_string());
+#if defined(__APPLE__) || defined(_WIN32)
+  CHECK(refused.status().code() == fe::StatusCode::PermissionDenied);
+  CHECK(refused.status().message().find("lacks the required code signature") != std::string::npos);
+#else
+  CHECK(refused.status().code() == fe::StatusCode::Unimplemented);
+#endif
+  CHECK(registry.type_ids().empty());
+  CHECK(loader.plugins().empty());
+}
+
 TEST_CASE("Malformed or oversized messages from the host are rejected") {
   for (const char* mode : {"oversized", "malformed", "badport"}) {
     CAPTURE(mode);

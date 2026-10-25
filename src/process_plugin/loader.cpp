@@ -140,7 +140,9 @@ struct ProcessPluginLoader::Impl {
     origin.max_memory_bytes = plugin->options().max_memory_bytes;
     origin.max_cpu_millicores = plugin->options().max_cpu_millicores;
     origin.max_processes = plugin->options().max_processes;
-    origin.sandbox = process_plugin::describe_sandbox(plugin->info(), plugin->options().sandbox);
+    const ProcessPluginInfo info = plugin->info();
+    origin.sandbox = process_plugin::describe_sandbox(info, plugin->options().sandbox);
+    origin.signature = info.plugin.signature.to_string();
     return process_plugin::register_types(registry, plugin, origin);
   }
 

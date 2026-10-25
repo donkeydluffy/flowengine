@@ -942,6 +942,7 @@ ProcessPluginInfo Plugin::info() const {
   info.plugin.vendor = current_.vendor;
   info.plugin.path = current_.path;
   info.plugin.sha256 = current_.sha256;
+  info.plugin.signature = current_.signature;
   info.plugin.abi_version = current_.abi_version;
   for (const RemoteType& type : current_.types) {
     info.plugin.node_types.push_back(type.descriptor.type_id);

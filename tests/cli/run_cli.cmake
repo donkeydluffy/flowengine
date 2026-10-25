@@ -4,8 +4,13 @@
 #   [-DEXPECT_JSON=<member.member.index=value|...>]: standard output parses as JSON and each
 #   member (dot-separated object keys and array indices) has the value given.
 #   [-DCLEAN=<path|path|...>]: removed before the run (outputs of a previous run).
+#   [-DSHA256_FILE=<file>]: "@SHA256@" in ARGS becomes the file's SHA-256.
 # Arguments and regexes are '|'-separated (CMake lists cannot cross the command line).
 string(REPLACE "|" ";" args "${ARGS}")
+if(DEFINED SHA256_FILE)
+  file(SHA256 "${SHA256_FILE}" digest)
+  string(REPLACE "@SHA256@" "${digest}" args "${args}")
+endif()
 if(DEFINED CLEAN)
   string(REPLACE "|" ";" clean "${CLEAN}")
   file(REMOVE_RECURSE ${clean})

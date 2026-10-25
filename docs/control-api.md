@@ -30,6 +30,8 @@ neither module.
 
 ```bash
 flowengine-service --data-dir ./flowengine-data --port 8410 [--profile deployment.json] \
+                   [--plugin <library>]... [--plugin-sha256 <digest>]... \
+                   [--plugin-requirement <text>] \
                    [--allow-remote-peer <host>[:<port>]]... [--safe-mode] [--no-debug] \
                    [--manage engines.json]
 ```
@@ -50,7 +52,9 @@ non-loopback remote peers that profiles published through the API may connect
 ([remote peer allow-list](remote-nodes.md#remote-peer-allow-list)).
 Secrets referenced as `{"secretRef": "a/b"}` resolve from the environment variable
 `FLOWENGINE_SECRET_A_B`. `--safe-mode` is production safe mode for debugging: breakpoints and
-stepping are refused, read-only inspection stays ([Debugging](#debugging)); `--no-debug`
+stepping are refused, read-only inspection stays ([Debugging](#debugging)); it also refuses
+`--plugin` libraries without a valid code signature unless `--plugin-sha256` pins them
+([plugin-sdk.md](plugin-sdk.md#signatures)); `--no-debug`
 refuses debug sessions altogether. `--manage` makes the service an engine manager for the peer
 services of a manifest ([Engine manager](#engine-manager)).
 
@@ -152,7 +156,7 @@ prints this list from the binary.
 | `documents.get` | read | `kind`, `name`, `revision` | `{kind, name, document}` |
 | `documents.put` | publish | `kind`, `name`, `document` (object or text) | `{}` |
 | `documents.validate` | read | `kind`, `name`, `profile` (optional, a deployment profile to check against) | the draft's diagnostics (`ok`, `errors`, `diagnostics`) |
-| `documents.report` | read | `kind`, `name`, `revision` (default the draft), `profile` (optional) | the compile report: per graph `boundaries` (process, network, serialization and trust boundaries of plugin, plugin host and remote nodes, with crossing edges and expected bandwidth), `remoteBandwidth`, `copies`, `placements`, budgets, bottlenecks, `validation` |
+| `documents.report` | read | `kind`, `name`, `revision` (default the draft), `profile` (optional) | the compile report: per graph `boundaries` (process, network, serialization and trust boundaries of plugin, plugin host and remote nodes, with crossing edges and expected bandwidth; a plugin host's `sandbox`, and a plugin's or plugin host's code `signature`: `unchecked`, `signed (<signer>)`), `remoteBandwidth`, `copies`, `placements`, budgets, bottlenecks, `validation` |
 | `documents.publish` | publish | `kind`, `name` | `{revision}` |
 | `documents.rollback` | publish | `kind`, `name`, `revision` | `{}` |
 | `documents.diff` | read | `kind`, `name`, `from`, `to` | semantic diff entries |

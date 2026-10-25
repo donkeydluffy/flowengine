@@ -75,20 +75,68 @@ runs (`plugin_loader.h` lists the status code of each):
    the kernel crypto API (`AF_ALG`) on Linux. FlowEngine has no cryptography of its own. If
    the platform cannot hash, a configured allowlist refuses every load with
    `Unimplemented`; it is never skipped.
-3. The OS loader, then the `fe_plugin_entry` export and the manifest: ABI version,
+3. Code signature, if required (FR-SEC-005, see [Signatures](#signatures)), also before the
+   library is opened.
+4. The OS loader, then the `fe_plugin_entry` export and the manifest: ABI version,
    platform, architecture, pointer size, build mode (debug or release, see
    `FE_PLUGIN_BUILD_CURRENT`), host table size and required host extensions (FR-PLUGIN-012).
-4. `init()`, then every node type's descriptor, which is validated exactly like a local
+5. `init()`, then every node type's descriptor, which is validated exactly like a local
    node type's.
 
-The library is hashed and then opened by path, so the allowlist holds only while nobody
+The library is hashed and checked and then opened by path, so the allowlist and the signature
+hold only while nobody
 less trusted than the process can write the plugin directory. A library serves one
 `PluginLoader` at a time: a second loader in the same process refuses it with
 `AlreadyExists`, because every load of a library shares its static state.
 
-The library's static initializers run when the OS loader opens it, before step 3. Dynamic
+The library's static initializers run when the OS loader opens it, before step 4. Dynamic
 libraries are trusted in-process code (FR-SEC-006). Run untrusted plugins in a separate
 process ([Process plugins](#process-plugins)).
+
+### Signatures
+
+`PluginLoaderOptions::require_signature` makes the loader verify the library's platform code
+signature before it opens it (FR-SEC-005, FR-PLUGIN-012). `signature_requirement` names what the
+signature must meet and implies the check. Nothing is checked by default
+(`PluginInfo::signature` is then `Unchecked`).
+
+| Platform | API | Default requirement | `signature_requirement` |
+|---|---|---|---|
+| macOS | Security.framework: `SecStaticCodeCheckValidityWithErrors`, all architectures, strict validation | `anchor apple generic` (a certificate issued by Apple: Developer ID, Apple Development) | a code requirement, e.g. `anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345"` to pin a team ID |
+| Windows | `WinVerifyTrust` (Authenticode, `WINTRUST_ACTION_GENERIC_VERIFY_V2`), no UI | a certificate chain to a trusted root | the SHA-256 of the signer certificate (64 hex digits, of the DER encoding, e.g. `certutil -hashfile signer.cer SHA256` on a DER `.cer`) |
+| Linux, Android, iOS | none | — | — |
+
+`PluginInfo::signature` reports the result: `signed` with the signer (macOS the certificate's
+subject and team ID, Windows its subject and SHA-256), or the reason for a refusal
+(`PermissionDenied`): `unsigned`; `invalid` (the file changed after signing, or a malformed
+signature); `untrusted` (a valid signature that does not meet the requirement: an ad-hoc or
+self-signed signature, an untrusted chain, another team or publisher). Rules:
+
+- An ad-hoc signature (`codesign -s -`, and the signature the linker adds to every arm64
+  binary) has no certificate and never passes, whatever the requirement says.
+- Revocation is not checked over the network (macOS `kSecCSNoNetworkAccess`; Windows
+  `WTD_REVOKE_NONE` with cached URL retrieval only), so a machine without network access
+  verifies the same way. A revoked certificate passes until the platform learns of it offline.
+- The allowlist and the signature are independent: when both are configured, both must pass.
+- Linux, Android and iOS have no code signing API: a required signature refuses every load
+  with `Unimplemented`; pin the library with `sha256_allowlist` instead.
+- An invalid `signature_requirement` (macOS: not a code requirement; Windows: not 64 hex
+  digits) fails the load with `InvalidArgument`.
+- Process plugins: the engine checks the signature before every start of a plugin host
+  (restarts too), since the platform's verification needs system services a sandboxed host may
+  not reach; the host still checks the allowlist itself. Only the allowlist makes a process
+  plugin trusted for the [sandbox](#process-plugins) rule; a signature does not.
+- The compile report shows the result per plugin and plugin host (`signature` of the boundary:
+  `unchecked`, `signed (<signer>)`).
+
+`flowengine-service --safe-mode` (production safe mode, FR-SEC-010) requires signed plugins:
+it sets `require_signature` unless `--plugin-sha256` pins the plugins, in which case the pin
+governs (a pin names the exact library, and it is the only way on Linux). It does not set
+`allow_dynamic_loading = false`. `--plugin-sha256 <digest>` (repeatable) sets the allowlist and
+`--plugin-requirement <text>` the requirement. `flowengine-remote-host` takes
+`--plugin-sha256`, `--require-signed-plugin` and `--plugin-requirement` for the library it
+serves ([remote-nodes.md](remote-nodes.md#running-a-remote-host)); an engine does not see a
+remote plugin's signature.
 
 `unload(name)` refuses while node instances, graph revisions (they keep copies of the
 node factories) or plugin-owned handles exist, and reports what remains (FR-PLUGIN-013).

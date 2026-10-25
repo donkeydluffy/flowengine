@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -56,6 +57,10 @@ constexpr std::size_t kMaxPendingHellos = 16;
 struct Arguments {
   std::string listen;
   std::string plugin;
+  // Checks of the plugin library (PluginLoaderOptions; FR-SEC-005).
+  std::vector<std::string> plugin_sha256;
+  bool require_signature = false;
+  std::string plugin_requirement;
   bool trusted_network = false;
   // 0 = serve until killed.
   std::uint64_t max_sessions = 0;
@@ -80,10 +85,16 @@ int usage(const std::string& problem) {
       "         [--max-memory <bytes>] [--max-cpu-seconds <s>] [--max-open-files <n>]\n"
       "         [--max-file-bytes <bytes>] [--resume-window-ms <ms>]\n"
       "         [--max-bandwidth <bytes/s>] [--max-call-ms <ms>] [--idle-timeout-ms <ms>]\n"
+      "         [--plugin-sha256 <digest>]... [--require-signed-plugin]\n"
+      "         [--plugin-requirement <text>]\n"
       "Serves the node types of a plugin library to FlowEngine engines that connect to it\n"
       "(remote nodes). Port 0 picks a free port. A non-loopback address needs\n"
       "--trusted-network: connections are not encrypted (use a gateway such as WireGuard or\n"
-      "stunnel across untrusted networks).\n",
+      "stunnel across untrusted networks).\n"
+      "--plugin-sha256 pins the library by its SHA-256 (64 hex digits). --require-signed-plugin\n"
+      "needs a valid code signature (macOS, Windows; Linux has none); --plugin-requirement\n"
+      "(implies it) is what the signature must meet: macOS a code requirement, Windows the\n"
+      "signer certificate's SHA-256.\n",
       stderr);
   return pp::kExitProtocol;
 }
@@ -109,20 +120,54 @@ constexpr std::array<NumberOption, 10> kNumbers = {{
     {"--idle-timeout-ms", &Arguments::idle_timeout_ms, 0},
 }};
 
+// The options that take a text and where it goes.
+struct TextOption {
+  std::string_view name;
+  std::string Arguments::* field;
+};
+
+constexpr std::array<TextOption, 3> kTexts = {{
+    {"--listen", &Arguments::listen},
+    {"--plugin", &Arguments::plugin},
+    {"--plugin-requirement", &Arguments::plugin_requirement},
+}};
+
+template <typename Option, std::size_t N>
+const Option* find_option(const std::array<Option, N>& options, std::string_view word) {
+  for (const Option& option : options) {
+    if (word == option.name) {
+      return &option;
+    }
+  }
+  return nullptr;
+}
+
+// --plugin-sha256 values: 64 hex digits each.
+bool valid_digests(const std::vector<std::string>& digests, std::string& problem) {
+  for (const std::string& digest : digests) {
+    if (digest.size() != 64 ||
+        digest.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
+      problem = "--plugin-sha256 '" + digest + "' is not 64 hex digits";
+      return false;
+    }
+  }
+  return true;
+}
+
 bool parse(int argc, char** argv, Arguments& out, std::string& problem) {
   for (int i = 1; i < argc; ++i) {
     const std::string_view word = argv[i];  // NOLINT(*-pointer-arithmetic)
     const bool has_value = i + 1 < argc;
-    const NumberOption* number = nullptr;
-    for (const NumberOption& option : kNumbers) {
-      if (word == option.name) {
-        number = &option;
-      }
-    }
+    const NumberOption* number = find_option(kNumbers, word);
+    const TextOption* text = find_option(kTexts, word);
     if (word == "--trusted-network") {
       out.trusted_network = true;
-    } else if ((word == "--listen" || word == "--plugin") && has_value) {
-      (word == "--listen" ? out.listen : out.plugin) = argv[++i];  // NOLINT(*-pointer-arithmetic)
+    } else if (word == "--require-signed-plugin") {
+      out.require_signature = true;
+    } else if (text != nullptr && has_value) {
+      out.*(text->field) = argv[++i];  // NOLINT(*-pointer-arithmetic)
+    } else if (word == "--plugin-sha256" && has_value) {
+      out.plugin_sha256.emplace_back(argv[++i]);  // NOLINT(*-pointer-arithmetic)
     } else if (number != nullptr && has_value) {
       const std::string value = argv[++i];  // NOLINT(*-pointer-arithmetic)
       if (value.empty() || value.size() > 15 ||
@@ -142,7 +187,7 @@ bool parse(int argc, char** argv, Arguments& out, std::string& problem) {
     problem = "--listen and --plugin are required";
     return false;
   }
-  return true;
+  return valid_digests(out.plugin_sha256, problem);
 }
 
 // Why a session ended, for the log.
@@ -272,7 +317,13 @@ bool Server::prepare() {
   }
   host_limits_.push_back("sessions: at most " + std::to_string(arguments_.max_concurrent) +
                          " at once (per host)");
-  loader_ = std::make_unique<PluginLoader>(registry_);
+  PluginLoaderOptions options;
+  if (!arguments_.plugin_sha256.empty()) {
+    options.sha256_allowlist = arguments_.plugin_sha256;
+  }
+  options.require_signature = arguments_.require_signature;
+  options.signature_requirement = arguments_.plugin_requirement;
+  loader_ = std::make_unique<PluginLoader>(registry_, std::move(options));
   Result<PluginInfo> loaded = loader_->load(arguments_.plugin);
   if (!loaded.ok()) {
     pp::say("cannot load plugin '" + arguments_.plugin + "': " + loaded.status().to_string());

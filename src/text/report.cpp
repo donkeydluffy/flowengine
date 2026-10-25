@@ -165,6 +165,9 @@ class GraphReporter {
     b.type = node.type_id;
     b.hosting = origin->hosting;
     b.location = origin->location;
+    if (origin->hosting != NodeHosting::RemoteHost) {
+      b.signature = origin->signature;
+    }
     if (origin->hosting == NodeHosting::Plugin) {
       b.crosses = {"trust"};
       b.bandwidth = "in the engine's process: packets are shared, not copied";
@@ -424,6 +427,9 @@ void format_boundaries(const GraphReport& g, std::string& out) {
            (b.network.empty() ? std::string() : " [" + b.network + "]") +
            (b.sandbox.empty() || b.sandbox == "none" ? std::string()
                                                      : " [sandbox: " + printable(b.sandbox) + "]") +
+           (b.signature.empty() || b.signature == "unchecked"
+                ? std::string()
+                : " [signature: " + printable(b.signature) + "]") +
            ": " + crosses;
     if (!b.crossings.empty()) {
       std::string edges;
@@ -605,6 +611,9 @@ JsonValue graph_json(const GraphReport& g) {
     item.set("network", str(b.network));
     if (b.hosting == NodeHosting::ProcessHost) {
       item.set("sandbox", str(b.sandbox));
+    }
+    if (b.hosting != NodeHosting::RemoteHost) {
+      item.set("signature", str(b.signature));
     }
     JsonValue crossings = JsonValue::array();
     for (const std::string& c : b.crossings) {

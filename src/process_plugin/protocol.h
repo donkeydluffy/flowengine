@@ -74,6 +74,7 @@
 #include "flowengine/input_group.h"
 #include "flowengine/node.h"
 #include "flowengine/packet.h"
+#include "flowengine/plugin_loader.h"
 #include "flowengine/state.h"
 #include "flowengine/status.h"
 
@@ -510,6 +511,9 @@ struct HelloReply {
   std::uint8_t sandbox_level = 0;
   std::vector<std::string> sandbox_applied;
   std::vector<std::string> sandbox_unsupported;
+  // Not on the wire: the library's code signature as the engine checked it before it started
+  // the host (D14; Unchecked unless the loader options require one, and for remote hosts).
+  PluginSignature signature;
 };
 
 void put_hello_reply(detail::ByteWriter& out, const HelloReply& reply);

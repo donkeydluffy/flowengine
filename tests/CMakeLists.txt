@@ -107,6 +107,9 @@ if(TARGET fe_plugins)
   fe_add_plugin_test(plugin_loader_test)
   fe_add_plugin_test(plugin_node_test)
   fe_add_plugin_test(plugin_stress_test)
+  # Code signatures (D14, FR-SEC-005): the ad-hoc and unsigned variants on macOS.
+  fe_add_plugin_test(plugin_signature_test)
+  target_include_directories(plugin_signature_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
 
 # Process plugin tests (optional module fe_process_plugins): the test plugins run in the
@@ -287,6 +290,25 @@ if(TARGET fe_service)
                      -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
     set_tests_properties(service_manage_plaintext_token service_manage_missing_secret
                          PROPERTIES TIMEOUT 30)
+    # --safe-mode refuses a plugin without a valid code signature (D14, FR-SEC-010): the
+    # test plugin is unsigned or ad-hoc signed (macOS) and Linux has no code signatures. A
+    # --plugin-sha256 pin governs instead: the plugin loads and the start goes on to --manage.
+    if(TARGET fe_test_plugin)
+      add_test(NAME service_safe_mode_unsigned_plugin
+               COMMAND ${fe_service_run}
+                       "-DARGS=--port|0|--safe-mode|--plugin|$<TARGET_FILE:fe_test_plugin>"
+                       -DEXPECT_CODE=2 "-DEXPECT_OUTPUT=the required code signature"
+                       -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
+      add_test(NAME service_safe_mode_pinned_plugin
+               COMMAND ${fe_service_run}
+                       "-DARGS=--data-dir|service_manage_data|--port|0|--safe-mode|--plugin-sha256|@SHA256@|--plugin|$<TARGET_FILE:fe_test_plugin>|--manage|${CMAKE_CURRENT_SOURCE_DIR}/cli/engines_plaintext.json"
+                       -DSHA256_FILE=$<TARGET_FILE:fe_test_plugin>
+                       -DEXPECT_CODE=1 "-DEXPECT_OUTPUT=never written in plain text"
+                       "-DREJECT_OUTPUT=signature"
+                       -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
+      set_tests_properties(service_safe_mode_unsigned_plugin service_safe_mode_pinned_plugin
+                           PROPERTIES TIMEOUT 30)
+    endif()
   endif()
   # Web Studio (web/studio): the browser-free logic and the syntax of every script, when
   # Node.js is installed (no packages needed).

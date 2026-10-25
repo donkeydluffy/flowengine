@@ -204,6 +204,9 @@ struct ReportBoundary {
   // ProcessHost: the OS sandbox of the plugin host (NodeOrigin::sandbox: "none",
   // "strict, network none", ...).
   std::string sandbox;
+  // Plugin and ProcessHost: the library's code signature (NodeOrigin::signature: "unchecked",
+  // "signed (<signer>)").
+  std::string signature;
   // Process and remote hosts: the edge IDs and graph ports ("input:<name>", "output:<name>")
   // whose packets cross into or out of the node, serialized and copied each way.
   std::vector<std::string> crossings;

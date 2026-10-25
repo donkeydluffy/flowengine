@@ -25,6 +25,7 @@
 
 #include "internal/capabilities.h"
 #include "internal/immortal.h"
+#include "platform/codesign.h"
 #include "platform/dynamic_library.h"
 #include "platform/sha256.h"
 #include "plugin/host.h"
@@ -313,6 +314,57 @@ Result<std::string> check_allowlist(const std::string& resolved,
 
 }  // namespace
 
+std::string_view plugin_signature_status_name(PluginSignatureStatus status) noexcept {
+  switch (status) {
+    case PluginSignatureStatus::Unchecked:
+      return "unchecked";
+    case PluginSignatureStatus::Unsupported:
+      return "unsupported";
+    case PluginSignatureStatus::Unsigned:
+      return "unsigned";
+    case PluginSignatureStatus::Invalid:
+      return "invalid";
+    case PluginSignatureStatus::Untrusted:
+      return "untrusted";
+    case PluginSignatureStatus::Signed:
+      return "signed";
+  }
+  return "unknown";
+}
+
+std::string PluginSignature::to_string() const {
+  std::string out(plugin_signature_status_name(status));
+  return signer.empty() ? out : out + " (" + signer + ")";
+}
+
+namespace plugin_host {
+
+Result<PluginSignature> check_signature(const std::string& resolved,
+                                        const PluginLoaderOptions& options) {
+  if (!options.require_signature && options.signature_requirement.empty()) {
+    return PluginSignature{};
+  }
+  FE_ASSIGN_OR_RETURN(const platform::CodeSignature verified,
+                      platform::verify_code_signature(resolved, options.signature_requirement));
+  PluginSignature signature;
+  signature.status = static_cast<PluginSignatureStatus>(verified.status);
+  signature.signer = verified.signer;
+  signature.detail = verified.detail;
+  if (signature.status == PluginSignatureStatus::Signed) {
+    return signature;
+  }
+  if (signature.status == PluginSignatureStatus::Unsupported) {
+    return Status(StatusCode::Unimplemented,
+                  "plugin '" + resolved +
+                      "' cannot be checked for the required code signature: " + signature.detail);
+  }
+  return Status(StatusCode::PermissionDenied, "plugin '" + resolved +
+                                                  "' lacks the required code signature: " +
+                                                  signature.to_string() + ": " + signature.detail);
+}
+
+}  // namespace plugin_host
+
 struct PluginLoader::Impl {
   Impl(NodeRegistry& r, PluginLoaderOptions o) : registry(r), options(std::move(o)) {}
 
@@ -328,10 +380,11 @@ struct PluginLoader::Impl {
     }
     std::size_t registered = 0;
     for (const auto& entry : module->types()) {
+      NodeOrigin origin{NodeHosting::Plugin, module->info().path, false};
+      origin.signature = module->info().signature.to_string();
       const Status status =
           registry.register_node(plugin_host::make_descriptor(module, entry.get()),
-                                 plugin_host::make_factory(module, entry.get()),
-                                 NodeOrigin{NodeHosting::Plugin, module->info().path, false});
+                                 plugin_host::make_factory(module, entry.get()), std::move(origin));
       if (!status.ok()) {
         for (std::size_t i = 0; i < registered; ++i) {
           static_cast<void>(registry.unregister_node(module->types()[i]->descriptor.type_id));
@@ -419,9 +472,11 @@ Result<PluginInfo> PluginLoader::load(const std::string& path) {
   }
   const std::string resolved = absolute.u8string();
 
-  // The allowlist is checked before the library is opened: a library that is not allowed
-  // never runs any code (FR-SEC-005).
+  // The allowlist and the signature are checked before the library is opened: a library that
+  // is not allowed never runs any code (FR-SEC-005).
   FE_ASSIGN_OR_RETURN(const std::string digest, check_allowlist(resolved, impl_->options));
+  FE_ASSIGN_OR_RETURN(PluginSignature signature,
+                      plugin_host::check_signature(resolved, impl_->options));
 
   const std::scoped_lock lock(impl_->mutex);
   FE_ASSIGN_OR_RETURN(platform::DynamicLibrary library, platform::DynamicLibrary::open(resolved));
@@ -457,6 +512,7 @@ Result<PluginInfo> PluginLoader::load(const std::string& path) {
   module->info().vendor = text(manifest->vendor);
   module->info().path = resolved;
   module->info().sha256 = digest;
+  module->info().signature = std::move(signature);
   module->info().abi_version = manifest->abi_version;
 
   fe_error error{};

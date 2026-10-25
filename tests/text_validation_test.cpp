@@ -779,7 +779,9 @@ TEST_CASE("process and remote boundaries: validation and the compile report") {
   };
   add("t.remote", {fe::NodeHosting::RemoteHost, "10.0.0.5:7000", true});
   add("t.hosted", {fe::NodeHosting::ProcessHost, "/opt/acme/libacme.so", false});
-  add("t.plugin", {fe::NodeHosting::Plugin, "/opt/acme/libplugin.so", false});
+  fe::NodeOrigin signed_plugin{fe::NodeHosting::Plugin, "/opt/acme/libplugin.so", false};
+  signed_plugin.signature = "signed (Acme, team ABCDE12345)";
+  add("t.plugin", std::move(signed_plugin));
   const std::string text = graph_doc(
       R"({"id": "a", "type": "t.source"}, {"id": "r", "type": "t.remote"},
          {"id": "h", "type": "t.hosted"}, {"id": "g", "type": "t.plugin"},
@@ -811,6 +813,9 @@ TEST_CASE("process and remote boundaries: validation and the compile report") {
     CHECK(plugin.hosting == fe::NodeHosting::Plugin);
     CHECK(plugin.crosses == std::vector<std::string>{"trust"});
     CHECK(plugin.crossings.empty());
+    CHECK(plugin.signature == "signed (Acme, team ABCDE12345)");
+    CHECK(hosted.signature == "unchecked");
+    CHECK(remote.signature.empty());
     // Every crossing of a process or remote boundary is a serialization point.
     const auto serialized = [&g](const std::string& where) {
       return std::count_if(g.copies.begin(), g.copies.end(), [&](const fe::text::ReportCopy& c) {
@@ -830,6 +835,12 @@ TEST_CASE("process and remote boundaries: validation and the compile report") {
     const fe::text::JsonValue& graph = json.find("graphs")->items()[0];
     CHECK(graph.find("boundaries")->size() == 3);
     CHECK(graph.find("boundaries")->items()[0].find("hosting")->as_string() == "remote");
+    CHECK(graph.find("boundaries")->items()[0].find("signature") == nullptr);
+    CHECK(graph.find("boundaries")->items()[1].find("signature")->as_string() == "unchecked");
+    CHECK(graph.find("boundaries")->items()[2].find("signature")->as_string() ==
+          "signed (Acme, team ABCDE12345)");
+    CHECK(rendered.find("g (t.plugin) plugin /opt/acme/libplugin.so [signature: signed (Acme, team "
+                        "ABCDE12345)]: trust") != std::string::npos);
     CHECK(graph.find("remoteBandwidth")->size() == 1);
   }
 

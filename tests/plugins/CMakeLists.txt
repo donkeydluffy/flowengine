@@ -30,6 +30,24 @@ endfunction()
 fe_add_test_plugin(fe_test_plugin test_plugin.cpp)
 fe_add_test_plugin(fe_test_c_plugin c_plugin.c)
 
+# Code signature variants of the test plugin on macOS (tests/plugin_signature_test.cpp): one
+# with its signature removed, one ad-hoc signed by codesign (the linker already signs every
+# arm64 binary ad-hoc). A Developer ID signature needs a certificate the build does not have.
+if(APPLE AND NOT IOS AND NOT CMAKE_SYSTEM_NAME MATCHES "^(iOS|tvOS|watchOS|visionOS)$")
+  find_program(FE_CODESIGN codesign)
+  if(FE_CODESIGN)
+    set(fe_plugin_dir $<TARGET_FILE_DIR:fe_test_plugin>)
+    add_custom_command(TARGET fe_test_plugin POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:fe_test_plugin>
+              ${fe_plugin_dir}/fe_test_plugin_unsigned.so
+      COMMAND ${FE_CODESIGN} --remove-signature ${fe_plugin_dir}/fe_test_plugin_unsigned.so
+      COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:fe_test_plugin>
+              ${fe_plugin_dir}/fe_test_plugin_adhoc.so
+      COMMAND ${FE_CODESIGN} --force --sign - ${fe_plugin_dir}/fe_test_plugin_adhoc.so
+      VERBATIM)
+  endif()
+endif()
+
 # Incompatible or malformed variants (tests/plugins/bad_plugin.cpp).
 fe_add_test_plugin(fe_bad_abi bad_plugin.cpp FE_BAD_VARIANT="abi" FE_BAD_ABI_VERSION=99)
 fe_add_test_plugin(fe_bad_old_abi bad_plugin.cpp FE_BAD_VARIANT="old_abi" FE_BAD_ABI_VERSION=0)

@@ -2,10 +2,12 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "flowengine/plugin/abi.h"
 #include "flowengine/plugin_loader.h"
+#include "flowengine/status.h"
 
 #include "platform/dynamic_library.h"
 #include "plugin/host.h"
@@ -16,6 +18,14 @@ namespace fe::plugin_host {
 // this process holds it. Module's destructor releases the claim.
 bool claim_library(const fe_plugin_manifest* manifest);
 void release_library(const fe_plugin_manifest* manifest) noexcept;
+
+// The code signature check of PluginLoader::load() for the library at `resolved` (absolute):
+// Unchecked when options require none; the library's signature when it is Signed; otherwise
+// the refusal (PermissionDenied, Unimplemented where signatures are unsupported,
+// InvalidArgument for a requirement the platform cannot parse). The process plugin loader
+// runs it in the engine before it starts a plugin host.
+Result<PluginSignature> check_signature(const std::string& resolved,
+                                        const PluginLoaderOptions& options);
 
 // Shared by the loader, every registry entry, graph revision and node instance of the
 // plugin (they hold std::shared_ptr<Module>): the library stays loaded while any exists.
