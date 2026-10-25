@@ -4,10 +4,12 @@
 #include "flowengine/recording/shadow.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -448,6 +450,30 @@ TEST_CASE("a fed port without an edge in production does not keep the shadow run
   const rec::ShadowReport report = finish(*shadow);
   CHECK(report.state == rec::ShadowState::Finished);
   CHECK(report.pairs == 50);
+}
+
+TEST_CASE("production outputs still in flight when the fed ports end are compared") {
+  auto engine = fe_test::make_engine();
+  auto production = engine->instantiate(line({5, 2, true})).value();
+  gate().reset();
+  auto shadow = start_shadow(*production, line({5, 2, false}), roomy());
+  // The production gated node holds every packet: gen ends (End-of-Stream on the fed port)
+  // and the shadow run completes before production emits its first output.
+  std::thread run([&production] { CHECK(run_production(*production) == 5); });
+  // CHECK, not REQUIRE: the gate opens and the production thread is joined in any case.
+  CHECK(eventually([&shadow] {
+    const rec::ShadowReport live = shadow->report();
+    return live.run.state == fe::RunState::Completed || live.state != rec::ShadowState::Running;
+  }));
+  // The driver looks at the shadow run every 10 ms: it would have ended the shadow by now.
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  CHECK(shadow->report().state == rec::ShadowState::Running);
+  gate().open();
+  run.join();
+  const rec::ShadowReport report = finish(*shadow);
+  CHECK(report.state == rec::ShadowState::Finished);
+  CHECK(report.pairs == 5);
+  CHECK(output(report, "out").unpaired_shadow == 0);
 }
 
 TEST_CASE("the production instance may end before its shadow") {

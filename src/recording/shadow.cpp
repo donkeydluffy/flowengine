@@ -649,17 +649,21 @@ class ShadowCore final : public PacketTap, public std::enable_shared_from_this<S
       }
       feed_locked(lock);
       compare_locked(lock);
-      const bool watch = !source_finished_ && !input_closed_;
+      // Production is watched after the source ended too: its outputs downstream of the fed
+      // ports may still be on their way when the fed ports end.
+      const bool watch = !input_closed_;
       lock.unlock();
       const bool production_ended = watch && check_production_ended(next_production_check);
-      const bool ended = is_terminal(instance_->state());
+      const RunState state = instance_->state();
       lock.lock();
       if (production_ended) {
-        // Its run ended without an End-of-Stream on every fed port (stopped, cancelled,
-        // failed): nothing more comes; the source ends once the queue is empty.
+        // Its run ended (without an End-of-Stream on every fed port when it was stopped,
+        // cancelled or failed): nothing more comes; the source ends once the queue is empty.
         input_closed_ = true;
       }
-      if (ended) {
+      // A completed shadow run waits for the production outputs until nothing more comes
+      // (the production run ended, or stop()); a failed or cancelled one ends at once.
+      if (is_terminal(state) && (input_closed_ || state != RunState::Completed)) {
         break;
       }
     }
