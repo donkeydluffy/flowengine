@@ -795,7 +795,7 @@
         h('div', { class: 'ph-h' }, h('span', { class: 'ph-name' }, k), h('span', { class: 'grow' }), h('span', { class: 'mono muted' }, o.mode || 'FiniteBatch')),
         kv([['Graph', h('span', { class: 'mono' }, p.graph || '未选择')], ['超时', o.timeoutNs ? C.fmtNs(o.timeoutNs) : '无'],
           ['重试', `${o.maxRetries || 0} 次`], o.skipIf ? ['跳过条件', `${o.skipIf.length} 条`] : null,
-          k === 'Cleanup' ? ['触发', o.cleanupTrigger || 'OnFailure'] : null, k === 'Finalize' && o.freeze ? ['冻结', 'Barrier 冻结'] : null]));
+          k === 'Cleanup' ? ['触发', o.cleanupTrigger || 'OnFailure'] : null, k === 'Main' && o.freeze ? ['冻结', 'Barrier 冻结'] : null, k === 'Main' && o.deviceTemplate ? ['设备模板', h('span', { class: 'mono' }, o.deviceTemplate)] : null]));
     }
     function draw() {
       const ta = h('textarea', { class: 'inp json', spellcheck: 'false', 'aria-label': 'Run Plan JSON' });
@@ -854,6 +854,14 @@
       const gSel = select([['', '（选择 Graph）'], ...docsOf('graph').map(d => [d.name, `${d.name}${d.current ? ` r${d.current}` : '（未发布）'}`])], p.graph || '', { 'aria-label': 'Graph' });
       gSel.addEventListener('change', () => { useGraph(p, gSel.value); dirty(); });
       const chk = (key, label) => { const c = h('input', { type: 'checkbox', checked: !!o[key] }); c.addEventListener('change', () => { if (c.checked) o[key] = true; else delete o[key]; upd(); }); return h('label', { class: 'chk' }, c, label); };
+      // Main's deviceTemplate: a device template of its graph (read once per graph).
+      if (st.sel === 'Main' && p.graph && st.tplGraph !== p.graph) {
+        const g = p.graph;
+        st.tplGraph = g; st.tplDoc = null;
+        loadDoc('graph', g, 0).then(r => { if (st.tplGraph === g) { st.tplDoc = r.doc; drawSide(); } }).catch(() => {});
+      }
+      const tplSel = select([['', '（无：按 Graph 文档的设备运行）'], ...C.deviceTemplateChoices(st.tplDoc, o.deviceTemplate).map(id => [id, id])], o.deviceTemplate || '', { 'aria-label': '设备模板' });
+      tplSel.addEventListener('change', () => { if (tplSel.value) o.deviceTemplate = tplSel.value; else delete o.deviceTemplate; upd(); });
       replace(side, h('header', null, h('h2', null, `${st.sel} 策略`), h('p', { class: 'muted' }, 'FR-WEB-012：超时、重试、跳过条件、异步 Finalize 与 Cleanup 规则')),
         h('div', { class: 'ibody' },
           h('div', { class: 'fields' },
@@ -864,7 +872,8 @@
             h('label', { class: 'field' }, h('span', { class: 'lbl' }, '重试间隔 ns'), numIn(o, 'retryDelayNs', upd)),
             h('label', { class: 'field' }, h('span', { class: 'lbl' }, '最多输出 Packet'), numIn(o, 'maxOutputPackets', upd)),
             st.sel === 'Cleanup' ? h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'Cleanup 触发'), selIn(o, 'cleanupTrigger', ['OnFailure', 'Always'], upd, 'OnFailure')) : null,
-            h('div', { class: 'field full' }, chk('repeatable', '可重复执行（允许重试）'), st.sel === 'Finalize' ? chk('freeze', 'Barrier 冻结（两阶段冻结后导出 Artifact）') : null),
+            st.sel === 'Main' ? h('label', { class: 'field' }, h('span', { class: 'lbl' }, '设备模板（Prepare 提供设备）'), tplSel) : null,
+            h('div', { class: 'field full' }, chk('repeatable', '可重复执行（允许重试）'), st.sel === 'Main' ? chk('freeze', 'Barrier 冻结（两阶段冻结后导出 Artifact）') : null),
             h('label', { class: 'field full' }, h('span', { class: 'lbl' }, '跳过条件 skipIf（JSON 数组）'), jsonIn(o, 'skipIf', upd, 3)),
             h('label', { class: 'field full' }, h('span', { class: 'lbl' }, '声明的值 values（JSON 数组）'), jsonIn(o, 'values', upd, 3)),
             h('label', { class: 'field full' }, h('span', { class: 'lbl' }, '声明的 Artifact（JSON 数组）'), jsonIn(o, 'artifacts', upd, 3))),
@@ -983,12 +992,12 @@
       t.notes.length ? h('p', { class: 'muted' }, t.notes.join('；')) : null);
     }
     // What the update form starts from: the domain's current settings.
-    const domainKey = d => JSON.stringify([d.workers, d.placement, d.qos, d.cpu.requested]);
+    const domainKey = d => JSON.stringify([d.workers, d.placement, d.qos, d.onPlacementFailure, d.cpu.requested]);
     function drawUpdate() {
       const d = info.domains.find(x => x.name === st.dom);
       if (!d) { replace(updHost, empty('没有 Domain。')); return; }
       if (!st.upd) {
-        st.upd = { workers: String(d.workers), placement: d.placement, qos: d.qos, onPlacementFailure: 'Fail', cpus: d.placement === 'Automatic' ? '' : d.cpu.requested.join(','), timeoutS: '30' };
+        st.upd = C.domainUpdateForm(d);
         st.updKey = domainKey(d);
       }
       const f = st.upd;

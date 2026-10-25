@@ -753,7 +753,7 @@ are restarted with the new placement, the Effective CPU Set is queried, and the 
 ```
 
 The result has `before` and `after` (the domain's metrics as in `engine.info`: `workers`,
-`placement`, `cpu.requested`, `cpu.resolved`, `cpu.effective`, `cpu.reasons`, `memory`, ...),
+`placement`, `onPlacementFailure`, `cpu.requested`, `cpu.resolved`, `cpu.effective`, `cpu.reasons`, `memory`, ...),
 `instances` (graph instances held) and `heldNs`. `lowLatency` and `memory` cannot change (`400`); the
 `default` domain takes worker count and QoS only; a placement the platform cannot honour fails
 under `onPlacementFailure: "Fail"` with nothing changed (macOS and iOS cannot bind:

@@ -286,8 +286,9 @@ struct CpuMetrics {
 // Execution domain metrics (FR-EXEC-005).
 struct DomainMetrics {
   std::string name;
-  // Requested placement and QoS (CpuMetrics holds what is in effect).
+  // Requested placement, its failure policy and QoS (CpuMetrics holds what is in effect).
   PlacementMode placement = PlacementMode::Automatic;
+  CpuFailurePolicy on_placement_failure = CpuFailurePolicy::Fail;
   ThreadQos qos = ThreadQos::Default;
   std::uint32_t workers = 0;
   bool low_latency = false;
