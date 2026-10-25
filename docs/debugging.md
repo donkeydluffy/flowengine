@@ -26,7 +26,8 @@ One session per instance or Run at a time (`FailedPrecondition` for a second one
 | `safe_mode = true` (production safe mode) | yes (read-only session) | `FailedPrecondition` naming safe mode (packet intervention too) | no stop can exist | yes |
 | `safe_mode = true`, `inspect_in_safe_mode = false` | yes | `FailedPrecondition` | — | `FailedPrecondition` |
 
-`flowengine-service --safe-mode` sets `safe_mode`; `--no-debug` clears `enabled`. Through
+`flowengine-service --safe-mode` sets `safe_mode` (and requires signed or pinned plugins,
+[plugin-sdk.md](plugin-sdk.md#signatures)); `--no-debug` clears `enabled`. Through
 the Control API every debug command needs the `debug` permission (`debug.status`: `read`); a
 refusal for lack of permission is audited as `Access`, every other `debug.*` call except
 `debug.status` and `debug.wait` (safe-mode refusals included) as `Debug`.

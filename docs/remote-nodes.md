@@ -27,6 +27,9 @@ flowengine-remote-host --listen 127.0.0.1:7000 --plugin ./libacme_vision.so
 |---|---|
 | `--listen <host>:<port>` | the endpoint to listen on; `[<IPv6 address>]:<port>` for IPv6; port 0 picks a free port |
 | `--plugin <library>` | the plugin whose node types it serves; the host's operator chooses it, not the engine |
+| `--plugin-sha256 <digest>` | only a library with this SHA-256 (64 hex digits; repeatable) loads |
+| `--require-signed-plugin` | the library needs a valid code signature (macOS, Windows; Linux has none), see [plugin-sdk.md](plugin-sdk.md#signatures) |
+| `--plugin-requirement <text>` | what the signature must meet (implies `--require-signed-plugin`): macOS a code requirement, Windows the signer certificate's SHA-256 |
 | `--trusted-network` | allows a non-loopback address (see [Security](#security)) |
 | `--max-sessions <n>` | exits with code 0 after `n` sessions (tests, supervised restarts) |
 | `--max-concurrent-sessions <n>` | engine sessions served at once (default 1); see [Limits](#limits) |
