@@ -179,6 +179,22 @@ TEST_CASE("The Metal backend allocates, copies, orders, imports and validates") 
     CHECK(read == expected);
   }
 
+  // A later fence on the queue covers an earlier download: its bytes are in host memory once
+  // that fence was waited for, before the download's own fence is.
+  {
+    const std::vector<std::byte> bytes = pattern(512, 4);
+    put(backend, *queue, *memory, 0, bytes);
+    std::vector<std::byte> read(512);
+    const fe::Result<fe::DeviceFence> down =
+        backend.copy_to_host(*queue, *memory, 0, read.data(), read.size());
+    const fe::Result<fe::DeviceFence> after = backend.signal(*queue);
+    REQUIRE((down.ok() && after.ok()));
+    CHECK(backend.wait(*after).ok());
+    CHECK(read == bytes);
+    CHECK(backend.wait(*down).ok());
+    CHECK(read == bytes);
+  }
+
   backend.destroy_queue(*queue);
   CHECK(backend.signal(*queue).status().code() == fe::StatusCode::InvalidArgument);
 

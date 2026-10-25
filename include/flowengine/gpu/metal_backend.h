@@ -13,8 +13,9 @@
 //     device (any storage mode but Memoryless, at least `size` bytes long, not already held by
 //     the backend). The backend retains it until the import is released.
 // Copies are blits between the device buffer and a Shared staging buffer, committed on the
-// queue: they run after the queue's earlier work. copy_to_host() writes the host bytes in
-// wait(), once the blit completed. Fences are command buffers.
+// queue: they run after the queue's earlier work. copy_to_host() writes the host bytes when
+// its fence, or a later fence of the same queue (e.g. from signal()), is waited for. Fences are
+// command buffers.
 #pragma once
 
 #include <memory>

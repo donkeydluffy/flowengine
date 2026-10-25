@@ -41,7 +41,8 @@ The extension stays off by default until the open items below are closed.
 - **Copies and fences.** Every copy is a blit between the device buffer and a Shared staging
   buffer (`newBufferWithBytes:` copies the host bytes for an upload), committed on the queue,
   so it runs after the queue's earlier work as the `DeviceBackend` contract requires; a
-  download's bytes are copied from the staging buffer to host memory in `wait()`. A fence is a
+  download's bytes are copied from the staging buffer to host memory when its fence, or a
+  later fence of the same queue (a `signal()` after it), is waited for. A fence is a
   heap record owning the committed command buffer; `wait()` waits for it
   (`waitUntilCompleted`), maps `MTLCommandBufferStatusError` to `Internal` with Metal's error
   text and frees the record. `signal()` commits an empty command buffer. A fence is accepted

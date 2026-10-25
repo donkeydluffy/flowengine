@@ -94,9 +94,11 @@ class AutoreleasePool {
 // What a DeviceFence handle points to.
 struct Fence {
   id command_buffer = nullptr;  // Retained; nil for a copy of no bytes.
-  id staging = nullptr;         // copy_to_host(): the retained staging buffer...
-  void* target = nullptr;       // ...copied to `target` in wait().
+  id queue = nullptr;           // The command queue it was committed on (not retained).
+  id staging = nullptr;         // copy_to_host(): the retained staging buffer, copied to
+  void* target = nullptr;       // `target` once the command buffer completed.
   std::size_t size = 0;
+  std::uint64_t sequence = 0;  // Order of issue.
 };
 
 class MetalDeviceBackend final : public DeviceBackend {
@@ -251,7 +253,7 @@ class MetalDeviceBackend final : public DeviceBackend {
     // The command buffer retains the buffers it uses until it completed.
     release(staging);
     FE_RETURN_IF_ERROR(command_buffer.status());
-    return add_fence(Fence{*command_buffer, nullptr, nullptr, 0});
+    return add_fence(Fence{*command_buffer, command_queue});
   }
 
   Result<DeviceFence> copy_to_host(const DeviceQueue& queue, const DeviceMemory& source,
@@ -278,7 +280,7 @@ class MetalDeviceBackend final : public DeviceBackend {
       release(staging);
       return command_buffer.status();
     }
-    return add_fence(Fence{*command_buffer, staging, target, size});
+    return add_fence(Fence{*command_buffer, command_queue, staging, target, size});
   }
 
   Result<DeviceFence> signal(const DeviceQueue& queue) override {
@@ -295,7 +297,7 @@ class MetalDeviceBackend final : public DeviceBackend {
       return resource_exhausted_error(info_.name + ": cannot create a command buffer");
     }
     send<void>(command_buffer, "commit");
-    return add_fence(Fence{send<id>(command_buffer, "retain"), nullptr, nullptr, 0});
+    return add_fence(Fence{send<id>(command_buffer, "retain"), command_queue});
   }
 
   Status wait(const DeviceFence& fence) override {
@@ -319,15 +321,41 @@ class MetalDeviceBackend final : public DeviceBackend {
       id error = send<id>(record->command_buffer, "error");
       status = internal_error(
           info_.name + ": command buffer failed: " + utf8(send<id>(error, "localizedDescription")));
-    } else if (record->staging != nullptr) {
-      std::memcpy(record->target, send<void*>(record->staging, "contents"), record->size);
+    }
+    {
+      // The fence also covers the queue's earlier work: downloads issued before it on the same
+      // queue complete their host bytes now, before their own fences are waited for. Under the
+      // lock, so such a fence's own wait() never sees a copy in progress; their command buffers
+      // were committed before this one, so they have normally completed already.
+      const std::scoped_lock lock(mutex_);
+      for (const std::uint64_t handle : fences_) {
+        Fence* earlier = fence_of(handle);
+        if (earlier->staging != nullptr && earlier->queue == record->queue &&
+            earlier->sequence < record->sequence) {
+          finish_download(*earlier);
+        }
+      }
+    }
+    if (record->staging != nullptr) {
+      finish_download(*record);
     }
     release(record->command_buffer);
-    release(record->staging);
     return status;
   }
 
  private:
+  // Inside an autorelease pool. Waits for a download's command buffer, copies the staging
+  // buffer to host memory unless the command buffer failed (its fence reports that), and
+  // releases the staging buffer.
+  static void finish_download(Fence& fence) {
+    send<void>(fence.command_buffer, "waitUntilCompleted");
+    if (send<ObjcUInteger>(fence.command_buffer, "status") != kCommandBufferStatusError) {
+      std::memcpy(fence.target, send<void*>(fence.staging, "contents"), fence.size);
+    }
+    release(fence.staging);
+    fence.staging = nullptr;
+  }
+
   static Fence* fence_of(std::uint64_t handle) noexcept {
     // NOLINTNEXTLINE(*-reinterpret-cast, performance-no-int-to-ptr): the handle is a Fence*.
     return reinterpret_cast<Fence*>(static_cast<std::uintptr_t>(handle));
@@ -391,6 +419,7 @@ class MetalDeviceBackend final : public DeviceBackend {
     const std::uint64_t handle =
         reinterpret_cast<std::uintptr_t>(record.get());  // NOLINT(*-reinterpret-cast)
     const std::scoped_lock lock(mutex_);
+    record->sequence = ++next_sequence_;
     fences_.insert(handle);
     record.release();  // NOLINT(bugprone-unused-return-value): owned by fences_ now.
     return DeviceFence{handle};
@@ -405,6 +434,7 @@ class MetalDeviceBackend final : public DeviceBackend {
   std::unordered_map<std::uint64_t, std::size_t> allocations_;  // Buffer -> size.
   std::unordered_set<std::uint64_t> queues_;
   std::unordered_set<std::uint64_t> fences_;  // Fence* of fences not yet waited for.
+  std::uint64_t next_sequence_ = 0;
 };
 
 }  // namespace
