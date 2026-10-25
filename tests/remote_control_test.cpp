@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -250,6 +251,67 @@ TEST_CASE("A loader created with the plane's engine lets remote peers read its a
   CHECK(read.content == content);
   plane.reset();
 }
+
+#ifdef FE_CLI_PATH
+TEST_CASE("Remote peers of flowengine run read the artifacts of its engine") {
+  // flowengine run creates its RemoteNodeLoader with the engine too, so the remote node's
+  // artifact read reaches the engine, which answers NotFound for a handle of another engine
+  // (no node of the CLI publishes an artifact to read). With a loader created without the
+  // engine, the read is Unimplemented ("the engine does not serve artifact reads").
+  fe_test::RemoteHost host;
+  fe_test::ScratchDir dir;
+  const auto write = [&dir](const char* name, const std::string& content) {
+    const std::string path = (std::filesystem::path(dir.path()) / name).string();
+    std::ofstream(path) << content;
+    return path;
+  };
+  const std::string profile = write("lab.json", lab_profile(host.endpoint()));
+  write("reader.json", R"({
+    "schemaVersion": 1, "kind": "flowengine.graph", "name": "reader",
+    "nodes": [ {"id": "source", "type": "fe.test.produce", "config": {"count": 1}},
+               {"id": "read", "type": "fe.test.read-artifact",
+                "config": {"handle": "artifact://local/1"}} ],
+    "edges": [ {"from": "source.out", "to": "read.in"} ],
+    "outputs": [ {"name": "out", "from": "read.out"} ]
+  })");
+  const std::string plan = write("plan.json", R"({
+    "schemaVersion": 1, "kind": "flowengine.runplan", "name": "reader_plan",
+    "graphs": [ {"file": "reader.json"} ],
+    "phases": [ {"kind": "Main", "graph": "reader", "options": {"mode": "FiniteBatch"}} ]
+  })");
+  fe::platform::SpawnOptions spawn;
+  spawn.executable = FE_CLI_PATH;
+  spawn.args = {"run", plan, "--profile", profile, "--format", "json"};
+  auto cli = fe::platform::ChildProcess::spawn(spawn);
+  REQUIRE(cli.ok());
+  std::string out;
+  for (;;) {
+    char buffer[4096];
+    const auto n = cli->stdout_pipe().read_some(buffer, sizeof(buffer));
+    if (!n.ok() || *n == 0) {
+      break;
+    }
+    out.append(buffer, *n);
+  }
+  const auto exited = cli->wait(-1);
+  INFO(out);
+  INFO(host.errors());
+  REQUIRE(exited.ok());
+  CHECK(exited->code == 0);
+  const auto json = fe::text::parse_json(out);
+  REQUIRE(json.ok());
+  const fe::text::JsonValue* phases = json->find("phases");
+  REQUIRE(phases != nullptr);
+  REQUIRE(phases->size() == 1);
+  const fe::text::JsonValue* packets = phases->items()[0].find("outputs")->find("out");
+  REQUIRE(packets != nullptr);
+  REQUIRE(packets->size() == 1);
+  const fe::text::JsonValue* metadata = packets->items()[0].find("metadata");
+  REQUIRE(metadata != nullptr);
+  CHECK(metadata->find("code")->as_int() == FE_STATUS_NOT_FOUND);
+  CHECK(metadata->find("message")->as_string().find("not this engine") != std::string::npos);
+}
+#endif
 
 TEST_CASE("An engine_ready error fails the control plane's creation") {
   fe::NodeRegistry registry;
