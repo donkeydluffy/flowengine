@@ -11,7 +11,7 @@ default until the open items below are closed.
 |---|---|
 | Recommendation | Keep `FE_WITH_SANDBOX=OFF` by default. Enforcement observed on macOS (sandbox_init) and on Linux aarch64 in Docker (seccomp-bpf, Landlock; user namespaces only with a relaxed container profile). Linux x86_64 has not been compiled; Windows has been compiled (mingw, syntax only) but never run. |
 | Measured benefit | Not a performance extension: the benefit is containment. A plugin that writes outside its scratch directory, opens a TCP connection, starts a program or (strict) reads outside the allowed paths is refused on macOS and Linux: see [Enforcement](#enforcement). |
-| Open before a default change | Windows build and run (`sandbox (windows-latest)` CI job; network restriction there needs an AppContainer, not implemented), Linux x86_64 build and run (`sandbox (ubuntu-latest)`, `sandbox (ubuntu-latest, address)`), the syscall allowlist reviewed against glibc and sanitizer runtimes on more distributions, the trust rule (untrusted = no SHA-256 pin) is kept as it is and revisited when the default changes, since a default change makes every unpinned process plugin sandboxed, a security review sign-off. |
+| Open before a default change | Windows build and run (`sandbox (windows-latest)` CI job; network restriction there needs an AppContainer, not implemented), Linux x86_64 build and run (`sandbox (ubuntu-latest)`, `sandbox (ubuntu-latest, address)`), the syscall allowlist reviewed against glibc and sanitizer runtimes on more distributions, a security review sign-off. Decided: the trust rule (untrusted = no SHA-256 pin) is kept; revisit it when the default changes, since that makes every unpinned process plugin sandboxed. |
 
 ## What the extension does
 
