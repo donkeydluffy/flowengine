@@ -3,11 +3,14 @@
 #include "flowengine/memory_transfer.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -118,6 +121,28 @@ void add_types(fe::NodeRegistry& registry, const fe::BufferPool& pool,
   fe::NodeDescriptor sink_type = fe_test::describe("t.sink", {"in"}, {});
   sink_type.inputs[0].memory_domain = sink_domain;
   fe_test::add_type(registry, sink_type, sink);
+}
+
+// A HostHeap sink that holds its first packet for 50 ms while the rest arrive.
+void add_slow_sink(fe::NodeRegistry& registry, Seen& seen) {
+  fe_test::NodeHooks sink;
+  sink.process = [&seen](fe::ProcessContext&) {
+    if (seen.packets.fetch_add(1) == 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return fe::Status();
+  };
+  fe_test::add_type(registry, fe_test::describe("t.slow_sink", {"in"}, {}), sink);
+}
+
+const fe::EdgeMetrics* find_edge(const std::vector<fe::EdgeMetrics>& metrics,
+                                 const std::string& id) {
+  for (const fe::EdgeMetrics& m : metrics) {
+    if (m.id == id) {
+      return &m;
+    }
+  }
+  return nullptr;
 }
 
 const fe::NodeMetrics* find_metrics(const std::vector<fe::NodeMetrics>& metrics,
@@ -325,8 +350,6 @@ TEST_CASE("An explicit fe.transfer node works like an inserted one") {
   Seen seen;
   fe::NodeRegistry registry;
   add_types(registry, pool, fe::MemoryDomain::ExternalDevice, fe::MemoryDomain::HostHeap, seen);
-  // Unlike an inserted node's, this node's output edge queues up to 16 packets, so a slow sink
-  // can hold every converted buffer at once; a pool at max_blocks fails the run.
   fe::NodeOptions transfer;
   transfer.config.set("from", fe::ParamValue{std::string("ExternalDevice")})
       .set("to", fe::ParamValue{std::string("HostHeap")})
@@ -357,6 +380,55 @@ TEST_CASE("An explicit fe.transfer node works like an inserted one") {
   const fe::GraphRevision rebuilt = fe_test::build(fe::GraphBuilder(graph, registry));
   CHECK(rebuilt.find_node("move") != nullptr);
   CHECK(rebuilt.transfers().empty());
+}
+
+TEST_CASE("An explicit fe.transfer node's output edge holds one packet unless configured") {
+  const ScopedConverter converter;
+  const fe::BufferPool pool = fe_test::make_pool(kPayload, 8);
+  Seen seen;
+  Seen unused;
+  fe::NodeRegistry registry;
+  add_types(registry, pool, fe::MemoryDomain::ExternalDevice, fe::MemoryDomain::HostHeap, unused);
+  add_slow_sink(registry, seen);
+  // Fewer converted buffers than packets: while the sink holds the first packet, a 16-packet
+  // output edge would let the node convert every other one, and the fifth acquire would fail.
+  fe::NodeOptions transfer;
+  transfer.config.set("from", fe::ParamValue{std::string("ExternalDevice")})
+      .set("to", fe::ParamValue{std::string("HostHeap")})
+      .set("max_blocks", fe::ParamValue{std::int64_t{4}});
+  const auto graph = [&](std::optional<fe::EdgeOptions> out) {
+    fe::GraphBuilder builder("g", registry);
+    builder.add_node("src", "t.source")
+        .add_node("move", std::string(fe::kTransferNodeType), transfer)
+        .add_node("sink", "t.slow_sink")
+        .connect({"src", "out"}, {"move", "in"})
+        .connect({"move", "out"}, {"sink", "in"}, std::move(out));
+    return fe_test::build(builder);
+  };
+  const auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(graph(std::nullopt));
+  REQUIRE(instance.ok());
+  const fe::Result<fe::SingleShotResult> result = (*instance)->run_single_shot({});
+  INFO(result.status().to_string());
+  REQUIRE(result.ok());
+  CHECK(seen.packets.load() == static_cast<int>(kPackets));
+  const std::vector<fe::EdgeMetrics> edges = (*instance)->edge_metrics();
+  const fe::EdgeMetrics* out = find_edge(edges, "move.out->sink.in");
+  REQUIRE(out != nullptr);
+  CHECK(out->policy == fe::QueueFullPolicy::Block);
+  CHECK(out->max_packets == 1);
+  const fe::EdgeMetrics* in = find_edge(edges, "src.out->move.in");
+  REQUIRE(in != nullptr);
+  CHECK(in->max_packets == 16);
+
+  // An explicitly configured capacity is kept.
+  auto configured =
+      engine->instantiate(graph(fe::EdgeOptions::with_policy(fe::QueueFullPolicy::Block, 16)));
+  REQUIRE(configured.ok());
+  const std::vector<fe::EdgeMetrics> configured_edges = (*configured)->edge_metrics();
+  out = find_edge(configured_edges, "move.out->sink.in");
+  REQUIRE(out != nullptr);
+  CHECK(out->max_packets == 16);
 }
 
 TEST_CASE("An explicit fe.transfer node needs valid domains and a converter") {

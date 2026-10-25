@@ -102,7 +102,8 @@ struct EdgeOptions {
   // The options GraphBuilder gives an edge from `from` to `to` without explicit ones:
   // defaults_for() of the output port's traffic class, or of the input port's when that is
   // Control or State (data headed to a Control/State input is never dropped by default).
-  // Graph inputs and outputs pass their port as both ends.
+  // Graph inputs and outputs pass their port as both ends. An edge out of an fe.transfer
+  // node is the exception: GraphBuilder gives it Block with one packet (GraphTransfer).
   static EdgeOptions defaults_for(const PortDescriptor& from, const PortDescriptor& to);
 };
 
@@ -355,7 +356,8 @@ class GraphBuilder {
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): ID then type, as in every graph DSL.
   GraphBuilder& add_node(std::string id, std::string type_id, NodeOptions options = {});
   // Without options the edge uses EdgeOptions::defaults_for() of the output port's traffic
-  // class, or of the input port's when that is Control or State.
+  // class, or of the input port's when that is Control or State; out of an fe.transfer node,
+  // Block with one packet, as out of an inserted one (explicit options are kept as given).
   GraphBuilder& connect(OutputPortRef from, InputPortRef to,
                         std::optional<EdgeOptions> options = std::nullopt);
   // Graph input `name` feeds input port `to`.

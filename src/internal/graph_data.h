@@ -5,13 +5,25 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "flowengine/graph.h"
+#include "flowengine/memory_transfer.h"
 #include "flowengine/node_registry.h"
 
 namespace fe::detail {
+
+// The options of an edge connected without options out of a node of type `from_type`:
+// EdgeOptions::defaults_for(from, to), except out of a transfer node (inserted or named by
+// the graph), Block with one packet: the edge into the node decides the queueing, and the
+// node holds no more converted buffers than its consumer takes.
+inline EdgeOptions default_edge_options(std::string_view from_type, const PortDescriptor& from,
+                                        const PortDescriptor& to) {
+  return from_type == kTransferNodeType ? EdgeOptions::with_policy(QueueFullPolicy::Block, 1)
+                                        : EdgeOptions::defaults_for(from, to);
+}
 
 struct GraphData {
   std::string name;

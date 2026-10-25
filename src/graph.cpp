@@ -295,7 +295,11 @@ class Validator {
     if (duplicate) {
       return fail(GraphCheck::Duplicate, {StatusCode::AlreadyExists, where + "duplicate edge"});
     }
-    Result<EdgeOptions> resolved = resolve(options, **out, **in, where);
+    Result<EdgeOptions> resolved = resolve(
+        options.has_value()
+            ? *options
+            : detail::default_edge_options(data_->nodes[find(from.node)].type_id, **out, **in),
+        **out, **in, where);
     if (!resolved.ok()) {
       return fail(GraphCheck::EdgeOptions, resolved.status());
     }
@@ -594,8 +598,9 @@ class Validator {
     data_->edges.push_back(GraphEdge{ends.from.node + "." + ends.from.port + "->" + node_id + ".in",
                                      ends.from, into, std::move(options)});
     count_upstream(ends.to);
-    data_->edges.push_back(GraphEdge{node_id + ".out->" + ends.to.node + "." + ends.to.port, out_of,
-                                     ends.to, EdgeOptions::with_policy(QueueFullPolicy::Block, 1)});
+    data_->edges.push_back(
+        GraphEdge{node_id + ".out->" + ends.to.node + "." + ends.to.port, out_of, ends.to,
+                  detail::default_edge_options(kTransferNodeType, output, ports.in)});
     data_->transfers.push_back(GraphTransfer{std::move(node_id), std::move(id),
                                              std::move(ends.from), std::move(ends.to),
                                              ports.out.memory_domain, ports.in.memory_domain});
