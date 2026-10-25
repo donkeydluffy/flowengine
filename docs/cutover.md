@@ -87,6 +87,16 @@ dropped, the joining items' nodes start fresh), and the new instance gets the ne
 Epoch. See [membership.md](membership.md); the Control API's `deployments.membership` edits the
 item list, re-expands the graph and cuts over.
 
+### Resource budget
+
+A cutover (and so a membership change) checks the deployment's profile `resourceBudget`
+(D12) again against the engine's plugin hosts and the profile's remote peers, as
+`deployments.create` does, since both may have changed since the deployment was created. A
+profile that exceeds its budget, or leaves a budgeted request unbounded, is refused with
+`409 FailedPrecondition` (`budget.resource-exceeded` / `budget.resource-unbounded`, see
+[control-api.md](control-api.md)) before any peer is connected or the deployment is touched:
+the old instance keeps running.
+
 ### Debug sessions, shadow runs, recordings
 
 - A debug session on the old instance refuses the cutover (Control API: `debug.open` is

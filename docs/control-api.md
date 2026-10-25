@@ -246,9 +246,11 @@ Notes:
   applies no allow-list: its caller is the operator.
 - A profile's `resourceBudget` (D12, [plugin-sdk.md](plugin-sdk.md#process-plugins)) is
   checked against the engine's plugin hosts and the profile's remote peers before anything is
-  connected: `deployments.create` and `runs.start` with a profile that exceeds it, or that
-  leaves a budgeted request unbounded, fail with `409 FailedPrecondition` listing every
-  contributor. `documents.validate` and `documents.report` with that profile show the same
+  connected: `deployments.create`, `runs.start`, `deployments.cutover` and
+  `deployments.membership` (which read the deployment's profile again) with a profile that
+  exceeds it, or that leaves a budgeted request unbounded, fail with `409 FailedPrecondition`
+  listing every contributor; a refused cutover or membership change leaves the deployment
+  running as it was. `documents.validate` and `documents.report` with that profile show the same
   problems as `budget.resource-exceeded` / `budget.resource-unbounded` diagnostics. Without a
   budget nothing changes.
 - Plugin libraries are named by their file name, never by their path: the `location` of a
@@ -678,7 +680,8 @@ FailedPrecondition` listing the issues, unless `allowStopStart` is true: the cut
 downgraded to stop/start (`mode` `StopStart`; the old run stops gracefully within 5 s, the new
 instance starts with fresh state and sources start over). Also `409` while a debug session is
 open on the deployment (`debug.close` first; `debug.open` is refused during a cutover), while
-another cutover of it runs, or when it has no active run or its run is paused or stopping.
+another cutover of it runs, when it has no active run or its run is paused or stopping, or when
+its profile no longer fits its [resource budget](#commands).
 `deployments.delete` is refused with `409 FailedPrecondition` while a cutover or membership
 change of the deployment runs; a cutover of a deleted deployment is `404 NotFound`.
 

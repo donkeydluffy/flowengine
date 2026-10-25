@@ -119,6 +119,9 @@ Status ControlCore::load_cutover_documents(const Principal& caller, std::string_
   if (!profile.ok()) {
     return profile.status();
   }
+  // Before any peer is connected: the plugin hosts and peers may have grown since the
+  // deployment was created (D12).
+  FE_RETURN_IF_ERROR(check_budget(*profile));
   FE_RETURN_IF_ERROR(connect_peers(&caller, action, *profile, detail));
   Result<text::RunConfigDocument> run_config = load_run_config(deployment.run_config);
   if (!run_config.ok()) {

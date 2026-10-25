@@ -138,6 +138,13 @@ governs (a pin names the exact library, and it is the only way on Linux). It doe
 serves ([remote-nodes.md](remote-nodes.md#running-a-remote-host)); an engine does not see a
 remote plugin's signature.
 
+Upgrade note (D14): before D14, `--safe-mode` did not check signatures, so a service started
+with `--safe-mode --plugin <library>` and no `--plugin-sha256` worked with unsigned plugins.
+Now it fails to start (exit code 2) with `PermissionDenied` for an unsigned or untrusted
+library, and on Linux, Android and iOS with `Unimplemented` for every library (no code signing
+API). Fix it by pinning each plugin with `--plugin-sha256 <digest>` (the only way on Linux), or
+by signing it so that it meets the requirement (macOS, Windows).
+
 `unload(name)` refuses while node instances, graph revisions (they keep copies of the
 node factories) or plugin-owned handles exist, and reports what remains (FR-PLUGIN-013).
 The CLI loads plugins for `validate`, `report`, `diff`, `run` and `types` with
