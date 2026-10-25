@@ -935,7 +935,10 @@ TEST_CASE(
   rec::RecordingPoint host_side = fe_test::point(PointKind::InputPort, RecordLevel::FullPayload);
   host_side.node = "sink";
   host_side.port = "in";
-  policy.points = {device_side, host_side};
+  // The edge as connected: the edge into its inserted transfer (the device side).
+  rec::RecordingPoint edge = fe_test::point(PointKind::Edge, RecordLevel::FullPayload);
+  edge.edge = "gpu.out->sink.in";
+  policy.points = {device_side, host_side, edge};
   auto recorder = fe_test::make_recorder(policy);
   {
     fe::EngineOptions options;
@@ -944,7 +947,7 @@ TEST_CASE(
     REQUIRE(engine->run_single_shot(graph, {}).ok());
   }
   REQUIRE(recorder->stop().ok());
-  CHECK(recorder->stats().packets_degraded == kCount);
+  CHECK(recorder->stats().packets_degraded == 2 * kCount);
 
   const auto reader = fe_test::open_recording(policy.directory);
   const std::vector<rec::RecordingEntry> entries = fe_test::read_entries(*reader);
@@ -970,5 +973,15 @@ TEST_CASE(
     for (std::size_t i = 0; i < view.length(); ++i) {
       REQUIRE(view.data()[i] == static_cast<std::byte>(i % 251));
     }
+  }
+  const std::uint32_t edge_channel = fe_test::channel_of(reader->info(), 2);
+  REQUIRE(edge_channel != 0);
+  CHECK(reader->info().channel(edge_channel)->edge == "gpu.out->sink.in");
+  CHECK(reader->info().channel(edge_channel)->to_node == "fe-transfer-gpu-out-sink-in");
+  const auto edge_packets = fe_test::data_packets(entries, edge_channel);
+  REQUIRE(edge_packets.size() == kCount);
+  for (const rec::RecordedPacket& packet : edge_packets) {
+    CHECK(packet.degraded);
+    CHECK(packet.payload_bytes == 256);
   }
 }

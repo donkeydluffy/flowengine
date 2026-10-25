@@ -520,7 +520,7 @@ manifests.
 
 | Member | Values |
 |---|---|
-| `points[].kind` | `OutputPort` (`node`, `port`), `InputPort` (`node`, `port`), `Edge` (`edge`: the edge ID `from.port->to.port`), `Phase` (`phase`), `Run`; `graph` restricts a point to one graph (empty = any) |
+| `points[].kind` | `OutputPort` (`node`, `port`), `InputPort` (`node`, `port`), `Edge` (`edge`: the edge ID `from.port->to.port`; on an edge with an inserted transfer node, the edge into that node), `Phase` (`phase`), `Run`; `graph` restricts a point to one graph (empty = any) |
 | `points[].level` | `HeaderOnly`, `HeaderMetadata`, `FullPayload`; `ArtifactManifest` and `Timeline` for `Phase` and `Run` points only |
 | `filter` | stream keys, devices (string metadata `deviceKey`), frame IDs and event times (inclusive; `null` = unbounded), `sampleEvery` (≥ 1). `expression` must be empty: expression filters are not implemented (`501 Unimplemented`) |
 | `mode`, `trigger` | `Continuous`, or `Triggered`: the pre/post window around an anomaly (an error event, or one of `errorCodes`), ring bounds |

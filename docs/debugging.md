@@ -59,6 +59,12 @@ Flush and checkpoint snapshot activations and control packets (watermarks, End-o
 barriers) never hit. A breakpoint keeps a hit count; a hit on a node that is already held
 only counts.
 
+Edge IDs are `from.port->to.port` as connected (`EdgeMetrics::id`). On an edge between memory
+domains where the compiler inserted an `fe.transfer` node, that ID names the edge into the
+transfer node, which carries the producer's packets in the producer's domain: an `Edge`
+breakpoint on it holds the transfer node, and `debug.inject` into it needs a held transfer
+node. The edge out of the node is `<transfer node>.out->to.port`.
+
 ### Conditions
 
 A condition is a boolean expression evaluated against one packet; it has no loops, calls,

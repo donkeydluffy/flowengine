@@ -563,8 +563,9 @@ class Validator {
     PortDescriptor in;
   };
 
-  // Runs edge `id` through a new transfer node (FR-DATA-011): `options` on the edge into
-  // it, Block with one packet out of it, so the first edge decides the queueing.
+  // Runs edge `id` through a new transfer node (FR-DATA-011): the edge into it keeps the ID
+  // and `options`, the edge out of it gets the transfer default (one packet), so the first
+  // edge decides the queueing.
   bool insert_transfer(std::string id, EdgeEnds ends, const EdgePorts& ports,
                        std::shared_ptr<const MemoryDomainConverter> converter, EdgeOptions options,
                        std::size_t index) {
@@ -595,8 +596,7 @@ class Validator {
     const InputPortRef into{node_id, "in"};
     const OutputPortRef out_of{node_id, "out"};
     count_upstream(into);
-    data_->edges.push_back(GraphEdge{ends.from.node + "." + ends.from.port + "->" + node_id + ".in",
-                                     ends.from, into, std::move(options)});
+    data_->edges.push_back(GraphEdge{id, ends.from, into, std::move(options)});
     count_upstream(ends.to);
     data_->edges.push_back(
         GraphEdge{node_id + ".out->" + ends.to.node + "." + ends.to.port, out_of, ends.to,

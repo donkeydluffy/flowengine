@@ -18,6 +18,7 @@
 #include "flowengine/buffer_view.h"
 #include "flowengine/config.h"
 #include "flowengine/copy_stats.h"
+#include "flowengine/debug.h"
 #include "flowengine/engine.h"
 #include "flowengine/graph.h"
 #include "flowengine/node.h"
@@ -262,7 +263,8 @@ TEST_CASE("GraphBuilder inserts a transfer node on an edge between memory domain
   CHECK(node->descriptor.outputs[0].memory_domain == fe::MemoryDomain::HostHeap);
   CHECK(node->descriptor.inputs[0].data_type == "test.frame");
   REQUIRE(graph.edges().size() == 2);
-  CHECK(graph.edges()[0].id == "a.out->" + id + ".in");
+  CHECK(graph.edges()[0].id == "a.out->b.in");  // the edge into the node keeps the ID
+  CHECK(graph.edges()[0].to.node == id);
   CHECK(graph.edges()[0].options.policy == fe::QueueFullPolicy::DropOldest);
   CHECK(graph.edges()[0].options.max_packets == 3);
   CHECK(graph.edges()[1].id == id + ".out->b.in");
@@ -429,6 +431,61 @@ TEST_CASE("An explicit fe.transfer node's output edge holds one packet unless co
   out = find_edge(configured_edges, "move.out->sink.in");
   REQUIRE(out != nullptr);
   CHECK(out->max_packets == 16);
+}
+
+TEST_CASE("The ID of an edge with an inserted transfer names the transfer's input edge") {
+  const ScopedConverter converter;
+  const fe::BufferPool pool = fe_test::make_pool(kPayload, 8);
+  Seen seen;
+  fe::NodeRegistry registry;
+  add_types(registry, pool, fe::MemoryDomain::ExternalDevice, fe::MemoryDomain::HostHeap, seen);
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("src", "t.source")
+      .add_node("sink", "t.sink")
+      .connect({"src", "out"}, {"sink", "in"},
+               fe::EdgeOptions::with_policy(fe::QueueFullPolicy::Block, 8));
+  const fe::GraphRevision graph = fe_test::build(builder);
+  const std::string edge = "src.out->sink.in";
+  const std::string node = "fe-transfer-src-out-sink-in";
+  REQUIRE(graph.transfers().size() == 1);
+  CHECK(graph.transfers()[0].edge == edge);
+  const auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(graph);
+  REQUIRE(instance.ok());
+  fe::Result<std::unique_ptr<fe::DebugSession>> opened = (*instance)->open_debug_session();
+  REQUIRE(opened.ok());
+  std::unique_ptr<fe::DebugSession> session = std::move(opened).value();
+  fe::BreakpointSpec spec;
+  spec.kind = fe::BreakpointKind::Edge;
+  spec.edge = edge;
+  spec.condition = "sequence == 1";
+  const fe::Result<std::uint64_t> breakpoint = session->add_breakpoint(spec);
+  INFO(breakpoint.status().to_string());
+  REQUIRE(breakpoint.ok());
+  fe::RunOptions options;
+  options.mode = fe::RunMode::FiniteBatch;
+  REQUIRE((*instance)->start(std::move(options)).ok());
+  const fe::Result<fe::DebugStop> stop = session->wait_stop(30'000'000'000);
+  REQUIRE(stop.ok());
+  CHECK(stop->breakpoint == *breakpoint);
+  CHECK(stop->edge == edge);
+  CHECK(stop->node == node);  // the consumer of the source domain's packets
+  REQUIRE(stop->packet.has_value());
+  CHECK(stop->packet->sequence == 1);
+  session.reset();  // resumes the stop
+  const fe::Result<fe::RunResult> result = (*instance)->wait(30'000'000'000);
+  INFO(result.status().to_string());
+  REQUIRE(result.ok());
+  CHECK(seen.packets.load() == static_cast<int>(kPackets));
+
+  // Its metrics carry the edge's own options; the edge out of the node keeps its ID.
+  const std::vector<fe::EdgeMetrics> edges = (*instance)->edge_metrics();
+  const fe::EdgeMetrics* in = find_edge(edges, edge);
+  REQUIRE(in != nullptr);
+  CHECK(in->max_packets == 8);
+  const fe::EdgeMetrics* out = find_edge(edges, node + ".out->sink.in");
+  REQUIRE(out != nullptr);
+  CHECK(out->max_packets == 1);
 }
 
 TEST_CASE("An explicit fe.transfer node needs valid domains and a converter") {

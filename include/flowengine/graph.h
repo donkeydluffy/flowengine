@@ -199,7 +199,8 @@ struct GraphNode {
 };
 
 struct GraphEdge {
-  // "from.port->to.port".
+  // "from.port->to.port"; the edge into an inserted transfer node keeps the ID of the edge as
+  // connected (GraphTransfer).
   std::string id;
   OutputPortRef from;
   InputPortRef to;
@@ -217,8 +218,11 @@ struct GraphPortBinding {
 
 // An fe.transfer node GraphBuilder inserted on an edge whose ports are in different memory
 // domains (FR-DATA-011, flowengine/memory_transfer.h). The edge `from` -> `to` runs as two
-// edges: `from` -> node.in, with the edge's options, and node.out -> `to`, Block with one
-// packet (so the first edge's policy decides the queueing). The node ID is
+// edges: `from` -> node.in, with the edge's ID and options, and node.out -> `to`
+// ("<node>.out->to.port"), Block with one packet (so the first edge's policy decides the
+// queueing). The edge's ID thus names the edge that carries the producer's packets, in the
+// producer's memory domain: edge breakpoints, edge recording points, debug injection and
+// EdgeMetrics find it under the ID it was connected with. The node ID is
 // "fe-transfer-<from node>-<from port>-<to node>-<to port>", with "-2", "-3"... appended
 // when another node has that ID; it is the same whenever the same graph is built.
 struct GraphTransfer {
