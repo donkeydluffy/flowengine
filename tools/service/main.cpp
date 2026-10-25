@@ -3,6 +3,7 @@
 //
 //   flowengine-service [--data-dir <dir>] [--host <address>] [--port <n>] [--allow-remote]
 //                      [--profile <deployment.json>] [--plugin <library>]...
+//                      [--plugin-sha256 <digest>]... [--plugin-requirement <text>]
 //                      [--allow-remote-peer <host>[:<port>]]... [--safe-mode]
 //                      [--no-debug] [--manage <engines.json>]
 //
@@ -68,6 +69,12 @@ options:
   --profile <deployment.json>   execution domains of the engine; its remote peers are
                                 connected at start and serve node types (FE_WITH_REMOTE)
   --plugin <library>            loads a dynamic plugin's node types (repeatable)
+  --plugin-sha256 <digest>      only plugins with one of these SHA-256 digests load
+                                (64 hex digits; repeatable)
+  --plugin-requirement <text>   plugins must carry a valid code signature that meets it:
+                                macOS a code requirement (anchor apple generic and
+                                certificate leaf[subject.OU] = "<team ID>"), Windows the
+                                signer certificate's SHA-256; Linux has no code signatures
   --allow-remote-peer <host>[:<port>]
                                 a non-loopback remote peer that published profiles may
                                 connect (repeatable; [<IPv6>] in brackets; no port = any
@@ -75,7 +82,9 @@ options:
                                 always allowed
   --safe-mode                   production safe mode: breakpoints, stepping and packet
                                 intervention are refused (debug.inspect of a live node
-                                stays allowed)
+                                stays allowed), and plugins need a valid code signature
+                                (macOS, Windows) unless --plugin-sha256 pins them (the only
+                                way on Linux)
   --no-debug                    no debug sessions at all
   --manage <engines.json>       engine manager: also lists, polls and forwards commands to
                                 the peer services of the manifest (http://<host>:<port>,
@@ -98,6 +107,8 @@ struct Options {
   bool allow_remote = false;
   std::string profile;
   std::vector<std::string> plugins;
+  std::vector<std::string> plugin_sha256;
+  std::string plugin_requirement;
   std::vector<std::string> allowed_remote_peers;
   bool safe_mode = false;
   bool debug = true;
@@ -121,6 +132,26 @@ bool parse_flag(const std::string& word, Options& options) {
     return false;
   }
   return true;
+}
+
+// Applies `word` if it is --plugin, --plugin-sha256 or --plugin-requirement.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the option, then its value.
+bool parse_plugin_option(const std::string& word, const std::string& value, Options& options) {
+  if (word == "--plugin") {
+    options.plugins.push_back(value);
+  } else if (word == "--plugin-sha256") {
+    options.plugin_sha256.push_back(value);
+  } else if (word == "--plugin-requirement") {
+    options.plugin_requirement = value;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+// A SHA-256 digest as --plugin-sha256 takes it: 64 hex digits.
+bool valid_digest(const std::string& text) {
+  return text.size() == 64 && text.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
 }
 
 std::optional<Options> parse(int argc, char** argv, std::string& error) {
@@ -156,8 +187,8 @@ std::optional<Options> parse(int argc, char** argv, std::string& error) {
       options.profile = value;
     } else if (word == "--manage") {
       options.manage = value;
-    } else if (word == "--plugin") {
-      options.plugins.push_back(value);
+    } else if (parse_plugin_option(word, value, options)) {
+      continue;
     } else if (word == "--allow-remote-peer") {
       const fe::Status checked = fe::control::check_remote_peer_pattern(value);
       if (!checked.ok()) {
@@ -364,8 +395,21 @@ int run(int argc, char** argv) {
     return kFailed;
   }
 #ifdef FE_SERVICE_WITH_PLUGINS
+  for (const std::string& digest : options->plugin_sha256) {
+    if (!valid_digest(digest)) {
+      return usage_error("--plugin-sha256 '" + digest + "' is not 64 hex digits");
+    }
+  }
+  fe::PluginLoaderOptions loader_options;
+  if (!options->plugin_sha256.empty()) {
+    loader_options.sha256_allowlist = options->plugin_sha256;
+  }
+  loader_options.signature_requirement = options->plugin_requirement;
+  // Safe mode refuses unsigned plugins (FR-SEC-010). A SHA-256 pin names the exact library, so
+  // with --plugin-sha256 the pin governs: pinned setups keep working, on Linux too.
+  loader_options.require_signature = options->safe_mode && options->plugin_sha256.empty();
   // Declared after the registry: unloaded (and unregistered) before it goes away.
-  fe::PluginLoader loader(registry);
+  fe::PluginLoader loader(registry, std::move(loader_options));
   for (const std::string& path : options->plugins) {
     const fe::Result<fe::PluginInfo> plugin = loader.load(path);
     if (!plugin.ok()) {
@@ -374,7 +418,8 @@ int run(int argc, char** argv) {
     }
   }
 #else
-  if (!options->plugins.empty()) {
+  if (!options->plugins.empty() || !options->plugin_sha256.empty() ||
+      !options->plugin_requirement.empty()) {
     return usage_error("--plugin: this build has no dynamic plugin support (FE_WITH_PLUGINS=OFF)");
   }
 #endif
