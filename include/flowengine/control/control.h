@@ -399,8 +399,10 @@ struct ArtifactListing {
   // "artifact://<engine>/<id>" (flowengine/artifact.h "Handles").
   std::string handle;
   std::uint32_t pins = 0;
-  // References held by running Runs.
+  // References held by running Runs and exports to other engines (leases).
   std::uint32_t retains = 0;
+  // Recordings under the recording root that recorded it and hold it, by name.
+  std::vector<std::string> recordings;
 };
 
 struct ArtifactPage {

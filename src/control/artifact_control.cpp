@@ -34,6 +34,7 @@ ArtifactListing artifact_listing(const ArtifactCatalog& catalog, CatalogEntry en
   out.info = std::move(entry.info);
   out.pins = entry.pins;
   out.retains = entry.retains;
+  out.recordings = std::move(entry.recordings);
   return out;
 }
 

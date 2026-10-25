@@ -124,6 +124,12 @@ instance's Graph and Membership records, its packets on channels of their own, a
 Debug-tainted runs are marked by Debug entries (1.1, above), packet interventions by
 Intervention entries (1.2).
 
+An Artifact entry names an artifact of the recording engine's catalog by its id. The format
+carries no reference: the recorder holds one on each artifact it lists in the engine's catalog,
+by the recording's name, for as long as the recording's directory exists, so retention never
+removes an artifact a recording lists (FR-ART-004, `include/flowengine/artifact.h` "Reference
+counting"). The catalog keeps these references in its own index.
+
 Graph revisions in a recording are the engine's `GraphRevision::revision()` numbers, which are
 only meaningful in the process that made it. A Source record (1.5, `Recorder::
 describe_source()`) says where one came from: the revision of the document it was loaded from,

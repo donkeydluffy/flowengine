@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <map>
@@ -24,6 +25,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -44,6 +46,7 @@
 #include "flowengine/status.h"
 #include "flowengine/version.h"
 
+#include "internal/artifact_catalog.h"
 #include "internal/clock.h"
 #include "internal/engine_access.h"
 #include "internal/event_bus.h"
@@ -296,6 +299,14 @@ class RecorderCore final : public PacketTap, public LogSink {
     if (options_.storage == nullptr) {
       options_.storage = local_storage();
     }
+    holder_ = options_.name;
+    if (holder_.empty()) {
+      std::error_code error;
+      const std::filesystem::path absolute = std::filesystem::absolute(policy_.directory, error);
+      holder_ = (error ? std::filesystem::path(policy_.directory) : absolute)
+                    .lexically_normal()
+                    .string();
+    }
     if (!options_.clock) {
       options_.clock = steady_now;
     }
@@ -420,6 +431,9 @@ class RecorderCore final : public PacketTap, public LogSink {
   std::unique_ptr<EventSubscription> subscription_;
   std::optional<ArtifactCatalog> catalog_;
   std::set<std::uint64_t> artifacts_seen_;
+  // The name the recording holds the artifacts it records by (FR-ART-004): RecorderOptions::
+  // name, else the absolute directory.
+  std::string holder_;
   std::thread pump_;
 
   std::unique_ptr<SegmentWriter> writer_;
@@ -1132,6 +1146,7 @@ void RecorderCore::scan_artifacts() {
   }
   const std::vector<ArtifactInfo> artifacts = catalog_->list();
   std::vector<Notice> notices;
+  std::vector<std::uint64_t> recorded;
   {
     const std::scoped_lock lock(mutex_);
     for (const ArtifactInfo& info : artifacts) {
@@ -1153,10 +1168,16 @@ void RecorderCore::scan_artifacts() {
       item.artifact = std::make_shared<const ArtifactInfo>(info);
       if (enqueue_locked(std::move(item), notices)) {
         ++stats_.artifacts_recorded;
+        recorded.push_back(info.id);
       }
     }
   }
   publish(notices);
+  // The recording holds what it lists (outside the lock the tap takes: the catalog may write
+  // its index).
+  if (!recorded.empty()) {
+    fe::detail::ArtifactAccess::core(*catalog_).hold(recorded, holder_);
+  }
 }
 
 void RecorderCore::pump_events() {

@@ -292,7 +292,7 @@ artifact reads:
  "location": "run-7/main/model", "handle": "artifact://1791775091694506000-1/12",
  "size": 1048576, "checksum": 1234567890123,
  "sha256": "9f86d0...", "configEpoch": 0, "committedWallNs": 1791775091694506000,
- "state": "Ok", "problem": "", "origin": null, "pins": 1, "retains": 0,
+ "state": "Ok", "problem": "", "origin": null, "pins": 1, "retains": 0, "recordings": ["scan-0412"],
  "policy": {"keepForNs": 0, "keepLast": 3, "shareableAcrossRuns": true,
             "remoteReadable": false, "failureCleanup": "Keep", "encryption": "none"},
  "freeze": null}
@@ -314,12 +314,20 @@ artifact reads:
 - `pins` persist across restarts of `flowengine-service`; `retains` are the references of
   running Runs (bindings, PreparedRunContext) and of exports to other engines (leases), and
   do not.
+- `recordings` names the recordings under the recording root that hold the artifact
+  (FR-ART-004): a recording whose policy records artifact manifests (the default policy
+  does) holds every artifact it lists, while it records and after it stopped, for as long as
+  its directory exists. These references persist across restarts. There is no command that
+  deletes a recording: removing its directory under `<data-dir>/recordings` deletes it, and
+  its references are released at the next cleanup that would remove the artifact (a
+  retention sweep or `artifacts.delete`) or when the service starts. Cached copies of other
+  engines' artifacts are held like any other; the other engine's original gets no reference.
 - `origin` is the handle of the original for a cached copy of another engine's artifact
   ([Cross-engine artifacts](#cross-engine-artifacts)), `null` for artifacts produced here.
 - `policy` comes from the Run Plan (a phase artifact's `policy`, below). A retention sweep
   runs at engine start and after every phase commit; it removes artifacts past `keepForNs`
-  or with `keepLast` newer `Ok` artifacts of their name and type, never a referenced (pinned
-  or retained) or non-`Ok` one. An artifact with `failureCleanup: Delete` counts as newer
+  or with `keepLast` newer `Ok` artifacts of their name and type, never a referenced (pinned,
+  retained or held by a recording) or non-`Ok` one. An artifact with `failureCleanup: Delete` counts as newer
   (and can be bound across Runs) only once its Run succeeded.
 - The catalog's log lines (reload problems, retention removals, index write failures) name
   files relative to the artifact directory too.

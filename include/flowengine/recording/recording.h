@@ -27,7 +27,9 @@
 //
 // Levels (FR-REC-002). Packet levels are cumulative: HeaderOnly (PacketHeader, payload count
 // and size), HeaderMetadata (+ Metadata), FullPayload (+ payload layouts and bytes).
-// ArtifactManifest records the metadata of committed artifacts, Timeline the engine's event
+// ArtifactManifest records the metadata of committed artifacts (and the recording then holds a
+// reference on each in the engine's catalog for as long as its directory exists, FR-ART-004:
+// flowengine/artifact.h "Reference counting"), Timeline the engine's event
 // stream (config commits, Operations, run states, Run Plan audit, alerts, ...) and, through
 // log_sink(), its log records. Config commits are always recorded (the Config Epoch
 // timeline is consistency metadata).
@@ -306,7 +308,8 @@ struct RecorderOptions {
   // How the recorder's events and log records name the recording: every occurrence of
   // RecordingPolicy::directory in their messages and errors (the storage's errors name its
   // files) is replaced by it. Empty = the directory (nothing is replaced). The Control API
-  // sets the recording's name, so its events never show the data directory.
+  // sets the recording's name, so its events never show the data directory. The recording
+  // holds the artifacts it lists by this name (by its absolute directory when empty).
   std::string name;
   // Called once when the recording stops by itself (RecorderStats::stop_reason), after its
   // stop event was published, from the thread that stopped it: the writer, the event pump or

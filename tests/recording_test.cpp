@@ -29,6 +29,7 @@
 #include "flowengine/run_plan.h"
 #include "flowengine/status.h"
 
+#include "artifact_read_support.h"
 #include "config_support.h"
 #include "doctest/doctest.h"
 #include "engine_support.h"
@@ -39,6 +40,7 @@
 
 namespace {
 
+namespace fs = std::filesystem;
 namespace rec = fe::recording;
 using rec::EntryKind;
 using rec::PointKind;
@@ -511,6 +513,36 @@ TEST_CASE("timeline, config epoch timeline, artifact manifests and phase points 
   CHECK(info.segments[0].complete);
   CHECK(!info.truncated);
   CHECK(info.statistic("artifacts_recorded") == 1);
+}
+
+TEST_CASE("a recording holds the artifacts it lists while its directory exists (FR-ART-004)") {
+  fe_test::ScratchDir dir;
+  fe_test::ArtifactSource source;
+  fe::ArtifactPolicy keep_one;
+  keep_one.keep_last = 1;
+  rec::RecordingPolicy policy;
+  policy.directory = dir.path() + "/rec";
+  policy.points = {fe_test::point(PointKind::Run, RecordLevel::ArtifactManifest)};
+  fe::EngineOptions engine_options = fe_test::artifact_engine(dir);
+  engine_options.artifact_directory = dir.path() + "/artifacts";
+  const auto engine = fe_test::make_engine(std::move(engine_options));
+  auto recorder = fe_test::make_recorder(policy);
+  REQUIRE(recorder->attach(*engine).ok());
+  const fe_test::ArtifactSource::Published first = source.publish(*engine, "v1", keep_one);
+  REQUIRE(recorder->stop().ok());
+  // Without a name, the recording is named by its absolute directory.
+  const std::string name = fs::absolute(policy.directory).lexically_normal().string();
+  fe::ArtifactCatalog catalog = engine->artifacts();
+  CHECK(catalog.entry(first.file.info().id)->recordings == std::vector<std::string>{name});
+  // Retention keeps what the stopped recording lists...
+  (void)source.publish(*engine, "v2", keep_one);
+  CHECK(catalog.find(first.file.info().id).ok());
+  CHECK(catalog.find(first.blob.info().id).ok());
+  // ...until the recording is removed.
+  fs::remove_all(policy.directory);
+  std::vector<std::uint64_t> expected{first.file.info().id, first.blob.info().id};
+  std::sort(expected.begin(), expected.end());
+  CHECK(catalog.sweep() == expected);
 }
 
 TEST_CASE("the reader seeks by time and sequence and reads one channel") {

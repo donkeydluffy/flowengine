@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -328,7 +329,8 @@ std::optional<FailureCleanup> failure_cleanup_named(const std::string& text) {
   return std::nullopt;
 }
 
-std::string encode_entry(const ArtifactInfo& info, const std::string& path, std::uint32_t pins) {
+std::string encode_entry(const ArtifactInfo& info, const std::string& path, std::uint32_t pins,
+                         const std::set<std::string>& recordings) {
   LineWriter out;
   out.put("id", info.id);
   out.put("name", info.name);
@@ -346,6 +348,13 @@ std::string encode_entry(const ArtifactInfo& info, const std::string& path, std:
   out.put("epoch", info.config_epoch);
   out.put("committed", info.committed_wall_ns);
   out.put("pins", pins);
+  if (!recordings.empty()) {
+    out.put("recordings", static_cast<std::uint64_t>(recordings.size()));
+    std::size_t i = 0;
+    for (const std::string& recording : recordings) {
+      out.put("recording." + std::to_string(i++), recording);
+    }
+  }
   const ArtifactPolicy& policy = info.policy;
   out.put("keepFor", policy.keep_for_ns);
   out.put("keepLast", policy.keep_last);
@@ -400,6 +409,7 @@ bool safe_relative(const std::filesystem::path& path) {
 struct LoadedEntry {
   std::shared_ptr<ArtifactData> data;
   std::uint32_t pins = 0;
+  std::set<std::string> recordings;
   // Relative to the artifact directory, '/' separators.
   std::string path;
 };
@@ -438,6 +448,10 @@ Result<LoadedEntry> decode_entry(std::string_view line, const std::filesystem::p
   info.config_epoch = in.number<std::uint64_t>("epoch");
   info.committed_wall_ns = in.number<std::int64_t>("committed");
   out.pins = in.number<std::uint32_t>("pins");
+  const auto recordings = in.number<std::size_t>("recordings");
+  for (std::size_t i = 0; i < recordings && in.problem().empty(); ++i) {
+    out.recordings.insert(in.text("recording." + std::to_string(i), true));
+  }
   ArtifactPolicy& policy = info.policy;
   policy.keep_for_ns = in.number<std::int64_t>("keepFor");
   policy.keep_last = in.number<std::uint32_t>("keepLast");
@@ -757,7 +771,8 @@ Status CatalogCore::open() {
                                 std::string(artifact_state_name(info.state)) + ": " + info.problem +
                                 "; kept in the catalog");
       }
-      entries[item.first] = Entry{std::move(item.second.data), item.second.pins, 0, {}};
+      entries[item.first] = Entry{std::move(item.second.data), item.second.pins, 0, {},
+                                  std::move(item.second.recordings)};
     }
     load_report_.loaded = true;
     const std::scoped_lock lock(mutex_);
@@ -790,7 +805,8 @@ Status CatalogCore::write_index_locked(const std::map<std::uint64_t, Entry>& ent
     for (const auto& item : entries) {
       const ArtifactInfo& info = item.second.data->info;
       if (info.storage == StorageDomain::File) {
-        out << encode_entry(info, relative_uri(info), item.second.pins) << '\n';
+        out << encode_entry(info, relative_uri(info), item.second.pins, item.second.recordings)
+            << '\n';
       }
     }
     if (!out.flush()) {
@@ -898,6 +914,55 @@ std::uint32_t CatalogCore::holds(const Entry& entry, std::int64_t now_ns) noexce
   return entry.retains + static_cast<std::uint32_t>(leased);
 }
 
+CatalogEntry CatalogCore::listing(const Entry& entry, std::int64_t now_ns) {
+  return CatalogEntry{entry.data->info, entry.pins, holds(entry, now_ns),
+                      std::vector<std::string>(entry.recordings.begin(), entry.recordings.end())};
+}
+
+void CatalogCore::hold(const std::vector<std::uint64_t>& ids, const std::string& recording) {
+  {
+    const std::scoped_lock lock(mutex_);
+    bool files = false;
+    for (const std::uint64_t id : ids) {
+      // Gone already (removed since it was recorded): nothing left to hold.
+      const auto it = entries_.find(id);
+      if (it != entries_.end() && it->second.recordings.insert(recording).second) {
+        files = files || it->second.data->info.storage == StorageDomain::File;
+      }
+    }
+    if (files) {
+      persist_locked();
+    }
+  }
+  flush_logs();
+}
+
+void CatalogCore::set_recording_check(std::function<bool(const std::string&)> check) {
+  const std::scoped_lock lock(mutex_);
+  recording_check_ = std::move(check);
+}
+
+bool CatalogCore::held_by_recording_locked(Entry& entry, bool& changed) {
+  std::set<std::string>& recordings = entry.recordings;
+  for (auto it = recordings.begin(); it != recordings.end();) {
+    std::error_code error;
+    const bool exists =
+        recording_check_ ? recording_check_(*it)
+                         : !std::filesystem::path(*it).is_absolute() ||
+                               std::filesystem::is_directory(std::filesystem::path(*it), error);
+    if (exists) {
+      ++it;
+      continue;
+    }
+    note_locked(LogLevel::Info, id_text(entry.data->info.id) + " ('" + entry.data->info.name +
+                                    "'): recording '" + *it +
+                                    "' no longer exists, its reference is released");
+    changed = changed || entry.data->info.storage == StorageDomain::File;
+    it = recordings.erase(it);
+  }
+  return !recordings.empty();
+}
+
 void CatalogCore::set_fetcher(ArtifactFetcher fetcher) {
   const std::scoped_lock lock(mutex_);
   fetcher_ = std::move(fetcher);
@@ -930,10 +995,11 @@ void CatalogCore::remove_for_failed_run(std::uint64_t run_id) {
     unsettled_runs_.erase(run_id);
     bool changed = false;
     for (auto it = entries_.begin(); it != entries_.end();) {
-      const Entry& entry = it->second;
+      Entry& entry = it->second;
       const ArtifactInfo& info = entry.data->info;
       if (info.run_id != run_id || info.policy.failure_cleanup != FailureCleanup::Delete ||
-          entry.pins + holds(entry, monotonic_ns()) > 0) {
+          entry.pins + holds(entry, monotonic_ns()) > 0 ||
+          held_by_recording_locked(entry, changed)) {
         ++it;
         continue;
       }
@@ -986,8 +1052,7 @@ std::vector<CatalogEntry> CatalogCore::entries() const {
   out.reserve(entries_.size());
   const std::int64_t now = monotonic_ns();
   for (const auto& entry : entries_) {
-    out.push_back(
-        CatalogEntry{entry.second.data->info, entry.second.pins, holds(entry.second, now)});
+    out.push_back(listing(entry.second, now));
   }
   return out;
 }
@@ -998,7 +1063,7 @@ Result<CatalogEntry> CatalogCore::entry(std::uint64_t id) const {
   if (it == entries_.end()) {
     return not_found_error(id_text(id) + " is not in the catalog");
   }
-  return CatalogEntry{it->second.data->info, it->second.pins, holds(it->second, monotonic_ns())};
+  return listing(it->second, monotonic_ns());
 }
 
 std::size_t CatalogCore::size() const {
@@ -1049,7 +1114,8 @@ Result<std::uint32_t> CatalogCore::references(std::uint64_t id) const {
   if (it == entries_.end()) {
     return not_found_error(id_text(id) + " is not in the catalog");
   }
-  return it->second.pins + holds(it->second, monotonic_ns());
+  return it->second.pins + holds(it->second, monotonic_ns()) +
+         static_cast<std::uint32_t>(it->second.recordings.size());
 }
 
 Status CatalogCore::erase_locked(std::map<std::uint64_t, Entry>::iterator it) {
@@ -1068,12 +1134,22 @@ Status CatalogCore::remove(std::uint64_t id) {
     if (it == entries_.end()) {
       return not_found_error(id_text(id) + " is not in the catalog");
     }
-    const Entry& entry = it->second;
-    const std::uint32_t references = entry.pins + holds(entry, monotonic_ns());
-    if (references > 0) {
+    Entry& entry = it->second;
+    bool changed = false;
+    // A recording removed meanwhile does not keep it.
+    if (held_by_recording_locked(entry, changed) || entry.pins + holds(entry, monotonic_ns()) > 0) {
+      if (changed) {
+        persist_locked();
+      }
+      const std::uint32_t references = entry.pins + holds(entry, monotonic_ns()) +
+                                       static_cast<std::uint32_t>(entry.recordings.size());
+      std::string held;
+      for (const std::string& recording : entry.recordings) {
+        held += (held.empty() ? ", recording '" : ", '") + recording + "'";
+      }
       return failed_precondition_error(id_text(id) + " ('" + entry.data->info.name +
                                        "') is still referenced (" + std::to_string(references) +
-                                       " reference(s))");
+                                       " reference(s)" + held + ")");
     }
     FE_RETURN_IF_ERROR(erase_locked(it));
     persist_locked();
@@ -1129,9 +1205,11 @@ std::string CatalogCore::expiry_locked(std::map<std::uint64_t, Entry>::const_ite
 
 std::vector<std::uint64_t> CatalogCore::sweep_locked(std::int64_t now_ns) {
   std::vector<std::uint64_t> removed;
+  bool changed = false;
   for (auto it = entries_.begin(); it != entries_.end();) {
+    // Recordings are asked only about artifacts that would go otherwise.
     const std::string reason = expiry_locked(it, now_ns);
-    if (reason.empty()) {
+    if (reason.empty() || held_by_recording_locked(it->second, changed)) {
       ++it;
       continue;
     }
@@ -1148,7 +1226,7 @@ std::vector<std::uint64_t> CatalogCore::sweep_locked(std::int64_t now_ns) {
     }
     it = next;
   }
-  if (!removed.empty()) {
+  if (changed || !removed.empty()) {
     persist_locked();
   }
   return removed;

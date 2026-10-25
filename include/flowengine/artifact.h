@@ -11,16 +11,22 @@
 // Reference counting (FR-ART-004): the catalog keeps a reference count per artifact.
 // A Run holds a reference on every artifact a phase binding of its plan consumes and on
 // every artifact of its PreparedRunContext, until the Run ends; users add references with
-// pin(). remove() refuses an artifact that is still referenced. Artifact handles keep the
-// metadata (and a memory artifact's buffer) alive, not the catalog entry or the file.
+// pin(). A recording (flowengine/recording/recording.h) holds every artifact it lists in its
+// ArtifactManifest entries for as long as it exists, stopped or not: the Control API names
+// a recording by its name under the recording root and it exists while that directory does;
+// a Recorder without a name is named by its absolute directory, with the same rule. A
+// recording whose directory was removed releases its references at the next cleanup that
+// would remove the artifact (retention sweep, remove(), failure cleanup), or when the control
+// plane starts. remove() refuses an artifact that is still referenced. Artifact handles keep
+// the metadata (and a memory artifact's buffer) alive, not the catalog entry or the file.
 //
 // Persistence (EngineOptions::persist_artifact_catalog): the catalog of file artifacts is
 // kept in an index file (".catalog") in the artifact directory, rewritten atomically
 // (temporary file, then rename) whenever it changes. Engine::create() reloads it: every file is
 // checked against its recorded size and checksums, and an entry whose file is missing or differs
 // stays listed with ArtifactState::Missing / Damaged (the file is never deleted for it). Temporary
-// files a crashed engine left in the staging directory are deleted. Pins persist; Run references do
-// not (Runs do not survive the engine). Memory artifacts are not persisted. An artifact
+// files a crashed engine left in the staging directory are deleted. Pins and recording references
+// persist; Run references do not (Runs do not survive the engine). Memory artifacts are not persisted. An artifact
 // directory has one engine at a time: two engines sharing one would overwrite each other's
 // index. An index this version cannot read fails Engine::create() with DataLoss.
 //
@@ -49,7 +55,8 @@
 // equals the original's is used again; otherwise the content is fetched into the staging
 // directory, its size and checksums are verified against the original's, and only then is it
 // registered (FR-ART-003). Cached copies are not shareable across Runs, not remote readable,
-// and kept for kCachedArtifactKeepForNs after they were fetched (never while a Run binds them).
+// and kept for kCachedArtifactKeepForNs after they were fetched (never while a Run binds them or
+// a recording of this engine lists them; the other engine's artifact gets no reference from it).
 // There is no replication protocol: the other engine's artifact stays its own.
 #pragma once
 
@@ -207,6 +214,9 @@ struct CatalogEntry {
   // References held by Runs (bindings, PreparedRunContext) and by exports to other engines
   // (leases, until their download token expires or its content was streamed).
   std::uint32_t retains = 0;
+  // Recordings that recorded it and still hold it (see "Reference counting" above), by name;
+  // they persist with the catalog.
+  std::vector<std::string> recordings;
 };
 
 // What Engine::create() found in the artifact directory (ArtifactCatalog::load_report()).
