@@ -12,6 +12,12 @@
 //   SHA-256 allowlist          configured and the file's digest is not listed
 //                              (FR-SEC-005)                              PermissionDenied
 //                              configured and SHA-256 is unavailable     Unimplemented
+//   code signature             required (PluginLoaderOptions::require_signature or a
+//                              signature_requirement) and the library is not Signed
+//                              (FR-SEC-005)                              PermissionDenied
+//                              required and the platform has no code signing API
+//                              (Linux, Android, iOS)                     Unimplemented
+//                              an invalid signature_requirement          InvalidArgument
 //   loadable                   the OS loader refuses the file (wrong binary format or
 //                              architecture, missing dependency)         FailedPrecondition
 //   entry point                no fe_plugin_entry export                 NotFound
@@ -26,9 +32,9 @@
 //                              a type ID already registered              AlreadyExists
 //   one loader per library     the plugin name is loaded by this loader, or the library by
 //                              another loader in the process             AlreadyExists
-// The digest is computed before the library is opened, so a library that is not allowed
-// never runs any code, provided the file does not change between the hash and the open:
-// the library is hashed and then opened by path, so the plugin directory must not be
+// The digest and the signature are checked before the library is opened, so a library that is
+// not allowed never runs any code, provided the file does not change between the checks and
+// the open: the library is checked and then opened by path, so the plugin directory must not be
 // writable by anyone less trusted than the process. The other checks read the library's manifest
 // after it was opened but before any of its functions is called; a library's static initializers do
 // run when it is opened (dynamic libraries are trusted in-process code, FR-SEC-006; untrusted
@@ -58,12 +64,55 @@ namespace fe {
 inline constexpr std::uint32_t kPluginAbiVersion = 1;
 inline constexpr std::uint32_t kOldestPluginAbiVersion = 1;
 
+// A plugin library's code signature as the platform verified it (FR-SEC-005).
+enum class PluginSignatureStatus : std::uint8_t {
+  // Not verified: no signature was required.
+  Unchecked = 0,
+  // The platform has no code signing API (Linux, Android, iOS): pin the library with
+  // PluginLoaderOptions::sha256_allowlist instead.
+  Unsupported = 1,
+  Unsigned = 2,
+  // A signature that does not verify: the file changed after signing, or it is malformed.
+  Invalid = 3,
+  // A valid signature that does not meet the requirement: ad-hoc (no certificate),
+  // self-signed or an untrusted chain, or another signer than the requirement names.
+  Untrusted = 4,
+  // A valid signature that meets the requirement.
+  Signed = 5,
+};
+
+// "unchecked", "unsupported", "unsigned", "invalid", "untrusted", "signed".
+std::string_view plugin_signature_status_name(PluginSignatureStatus status) noexcept;
+
+struct PluginSignature {
+  PluginSignatureStatus status = PluginSignatureStatus::Unchecked;
+  // Who signed the library, when the signature is valid: macOS the signing certificate's
+  // subject and team ID ("Developer ID Application: Acme (ABCDE12345), team ABCDE12345") or
+  // "ad-hoc, cdhash <hex>"; Windows the signer certificate's subject and SHA-256. Never a path.
+  std::string signer;
+  // Why the status is not Signed.
+  std::string detail;
+
+  // "signed (<signer>)", "untrusted (<signer>)", "unsigned", ...
+  std::string to_string() const;
+};
+
 struct PluginLoaderOptions {
   // false = safe mode: every load fails with PermissionDenied (FR-SEC-010).
   bool allow_dynamic_loading = true;
   // SHA-256 digests (64 hex digits, any case) of the libraries allowed to load (FR-SEC-005).
   // Unset = no allowlist; an empty list allows nothing.
   std::optional<std::vector<std::string>> sha256_allowlist;
+  // The library must carry a valid platform code signature that meets signature_requirement
+  // (FR-SEC-005; docs/plugin-sdk.md "Signatures"). Independent of the allowlist: when both are
+  // configured, both must pass. Revocation is not checked over the network.
+  bool require_signature = false;
+  // What the signature must meet; non-empty implies require_signature. macOS: a code
+  // requirement (`anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345"` pins
+  // a team ID); empty = `anchor apple generic` (an Apple-issued certificate). Windows: the
+  // SHA-256 of the signer certificate (64 hex digits); empty = a chain to a trusted root. An
+  // ad-hoc signature never passes.
+  std::string signature_requirement;
   // Refuse plugins built in another build mode (debug/release, see FE_PLUGIN_BUILD_*).
   bool require_matching_build_mode = true;
 };
@@ -77,6 +126,8 @@ struct PluginInfo {
   // was checked).
   std::string path;
   std::string sha256;
+  // The code signature (Unchecked unless one was required).
+  PluginSignature signature;
   std::uint32_t abi_version = 0;
   // Registered node type IDs, in the plugin's order.
   std::vector<std::string> node_types;

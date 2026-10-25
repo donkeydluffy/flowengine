@@ -53,6 +53,9 @@ struct NodeOrigin {
   // ProcessHost: the OS sandbox the plugin host runs at (D13; ProcessPluginInfo::sandbox),
   // as the compile report shows it: "none", "strict, network none", ...
   std::string sandbox = "none";
+  // Plugin and ProcessHost: the library's code signature (D14; PluginSignature::to_string()):
+  // "unchecked" unless the loader required one, "signed (<signer>)", ...
+  std::string signature = "unchecked";
 };
 
 // Registry of node types. Thread-safe. GraphBuilder resolves type IDs against a registry

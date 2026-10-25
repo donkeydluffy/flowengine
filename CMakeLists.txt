@@ -225,8 +225,8 @@ if(FE_WITH_TEXT)
 endif()
 
 # fe_plugins: loader and host side of the dynamic plugin C ABI (PRD §15.2,
-# include/flowengine/plugin/abi.h). Platform loader code lives in src/platform/ (SHA-256 is
-# in fe_core).
+# include/flowengine/plugin/abi.h). Platform loader and code signature code lives in
+# src/platform/ (SHA-256 is in fe_core).
 if(FE_WITH_PLUGINS)
   add_library(fe_plugins
     src/plugin/descriptor.cpp
@@ -240,6 +240,17 @@ if(FE_WITH_PLUGINS)
   else()
     target_sources(fe_plugins PRIVATE src/platform/dynamic_library_posix.cpp)
     target_link_libraries(fe_plugins PRIVATE ${CMAKE_DL_LIBS})
+  endif()
+  # Code signatures (src/platform/codesign.h): Authenticode on Windows, Security.framework on
+  # macOS; other platforms have no code signing API.
+  if(WIN32)
+    target_sources(fe_plugins PRIVATE src/platform/codesign_windows.cpp)
+    target_link_libraries(fe_plugins PRIVATE wintrust crypt32)
+  elseif(APPLE AND NOT IOS AND NOT CMAKE_SYSTEM_NAME MATCHES "^(iOS|tvOS|watchOS|visionOS)$")
+    target_sources(fe_plugins PRIVATE src/platform/codesign_darwin.cpp)
+    target_link_libraries(fe_plugins PRIVATE "-framework Security" "-framework CoreFoundation")
+  else()
+    target_sources(fe_plugins PRIVATE src/platform/codesign_generic.cpp)
   endif()
   target_link_libraries(fe_plugins PUBLIC fe_core)
   target_include_directories(fe_plugins PRIVATE ${PROJECT_SOURCE_DIR}/src)

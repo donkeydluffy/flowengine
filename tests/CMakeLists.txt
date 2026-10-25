@@ -107,6 +107,9 @@ if(TARGET fe_plugins)
   fe_add_plugin_test(plugin_loader_test)
   fe_add_plugin_test(plugin_node_test)
   fe_add_plugin_test(plugin_stress_test)
+  # Code signatures (D14, FR-SEC-005): the ad-hoc and unsigned variants on macOS.
+  fe_add_plugin_test(plugin_signature_test)
+  target_include_directories(plugin_signature_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
 
 # Process plugin tests (optional module fe_process_plugins): the test plugins run in the
