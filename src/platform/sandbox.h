@@ -41,6 +41,9 @@ struct SandboxPolicy {
   // included by the caller).
   std::string scratch_dir;
   std::vector<std::string> read_paths;
+  // Linux, network none: the process may still open AF_ALG sockets (the kernel crypto API,
+  // through which the host checks a pinned library's SHA-256).
+  bool kernel_crypto = false;
 };
 
 struct SandboxReport {

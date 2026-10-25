@@ -19,7 +19,8 @@
 //                     what a sandbox refuses (D13) and fails with PermissionDenied and the OS
 //                     error when refused: "write" or "read" the file at `path`, "connect" to
 //                     TCP `port` on 127.0.0.1, "unix" to the Unix socket at `path`, "exec"
-//                     /bin/sh, "ptrace" (Linux: PTRACE_TRACEME)
+//                     /bin/sh, "signal" its parent (SIGCONT), "ptrace" (Linux:
+//                     PTRACE_TRACEME)
 //   fe.test.read-artifact  per input packet, reads the artifact named by `handle` (or the
 //                     input's "handle" metadata) through the artifacts host extension,
 //                     `read_bytes` per read (with `delay_ms`, it logs "read <bytes so far>"
@@ -31,6 +32,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -843,6 +845,10 @@ class Slow : public sdk::Node {
           (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0)) {
         // The child could not run the program (an exec refused after the fork).
         code = EPERM;
+      }
+    } else if (escape_ == "signal") {
+      if (::kill(getppid(), SIGCONT) != 0) {
+        code = errno;
       }
     } else if (escape_ == "ptrace") {
 #ifdef __linux__

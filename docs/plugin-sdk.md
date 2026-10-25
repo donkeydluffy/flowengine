@@ -262,8 +262,8 @@ options.sandbox.on_unsupported = fe::SandboxFailurePolicy::Fail;  // or Degrade
 | Level | Restricts |
 |---|---|
 | `None` | nothing beyond the resource limits |
-| `Standard` | the network to the declared need; writes to the scratch directory (and the null device); no other program started (exec). A refused call fails with `EPERM` in the plugin |
-| `Strict` | Standard, and reads to the system's libraries, the plugin's and the host's directories, `read_paths` and the scratch directory; no child process; no new connection to a Unix socket when the network need is none; on Linux a system call outside the allowlist ends the host (`SIGSYS`), which the failure policy handles like a crash |
+| `Standard` | the network to the declared need (network none: no new socket at all, Unix sockets included); writes to the scratch directory (and the null device); no other program started (exec); Linux: no new namespaces for children, resource limits and priorities of the host itself only. A refused call fails with `EPERM` (Landlock: `EACCES`) in the plugin |
+| `Strict` | Standard, and reads to the system's libraries, the plugin's and the host's directories, `read_paths` and the scratch directory; no child process; signals to the host itself only; on Linux a system call outside the allowlist ends the host (`SIGSYS`), which the failure policy handles like a crash |
 
 In a build with the option, a plugin whose library no SHA-256 allowlist pins
 (`loader.sha256_allowlist`) is untrusted and runs at least at `Standard`, with its declared
@@ -272,12 +272,13 @@ enforces, each measure listed in `ProcessPluginInfo::sandbox_applied`:
 
 | Measure | Linux | macOS | Windows |
 |---|---|---|---|
-| network none | seccomp: sockets only for `AF_UNIX` and `AF_ALG`; Landlock (ABI 4): no TCP bind or connect; an empty network namespace when unprivileged user namespaces are available (an extra layer) | `sandbox_init`: IP sockets denied | unsupported (needs an AppContainer or WFP) |
+| network none | seccomp: no new socket (`AF_ALG` only when the library is pinned, for the host's SHA-256 check); Landlock (ABI 4): no TCP bind or connect; an empty network namespace when unprivileged user namespaces are available (an extra layer) | `sandbox_init`: IP sockets and new Unix socket connections denied | unsupported (needs an AppContainer or WFP) |
 | network outbound | seccomp: no `listen`; Landlock: no TCP bind | IP bind and inbound denied | unsupported |
 | writes only in the scratch directory | Landlock (Linux 5.13) | `sandbox_init`: `file-write*` denied elsewhere | low integrity: writes only to objects labelled low; the scratch directory needs `icacls <dir> /setintegritylevel (OI)(CI)low` |
 | no program started | seccomp: `execve`/`execveat` fail with `EPERM`; Landlock: no file executed | `process-exec` denied | Job Object limited to one process |
 | strict: reads | Landlock | `file-read-data` denied elsewhere | unsupported |
 | strict: no child process | seccomp: `clone` only for threads | `process-fork` denied | Job Object limited to one process |
+| strict: signals to itself only | seccomp: `kill`/`tkill` refused, `tgkill` only to itself; Landlock (ABI 6) signal scope | `signal` denied but to itself | not restricted |
 | strict: other system calls | seccomp allowlist, others end the host | not restricted (the profile starts from `allow default`) | not restricted |
 | privileges | `no_new_privs` | the sandbox cannot be left | restricted token (no privileges but `SeChangeNotifyPrivilege`) |
 
@@ -298,11 +299,16 @@ macOS); the scratch directory and `read_paths` must exist.
   `user.max_user_namespaces`), restricted by AppArmor (Ubuntu 23.10 and later) or refused by
   a container's seccomp profile (Docker's default); the line in `sandbox_unsupported` names
   which.
-- Network none keeps `AF_UNIX` (the engine's channel) and `AF_ALG` (the host computes the
-  library's SHA-256 through the kernel crypto API). At `Standard` a plugin can therefore
-  still connect to a Unix socket it can reach (a local service's); `Strict` refuses new
-  connections (and on Linux datagrams with an address still pass through `sendmsg`). UDP
-  bind is not prevented under `Outbound`.
+- Network none refuses every new socket: the engine's channel is connected before the
+  sandbox, and a Unix socket would reach local services (the D-Bus session bus, systemd's
+  user manager, Docker) that start programs outside the sandbox. A pinned library keeps
+  `AF_ALG` on Linux (the host computes its SHA-256 through the kernel crypto API after the
+  sandbox is in place). With network `Outbound` or `Any` those local services stay
+  reachable, so the sandbox no longer bounds what the plugin can start: give untrusted
+  plugins network `None` (the default). UDP bind is not prevented under `Outbound`.
+- Linux `Standard` still lets the plugin signal, and set the CPU affinity and scheduling
+  policy of, other processes of the same user (the engine included); `Strict` limits
+  signals to the host.
 - The host maps the engine's shared memory segments read-only (`FE_WITH_SHM_IPC`); it cannot
   remove them after the engine crashed under the sandbox, which the next engine's start-up
   reaping does instead.

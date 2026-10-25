@@ -91,7 +91,8 @@ direct probe of `apply_sandbox_to_self()`. "Refused" means the plugin's call fai
 | TCP connect, network none | refused | refused (seccomp socket filter; Landlock) | refused | refused | reported unsupported |
 | TCP connect, network outbound | works | works | works | works | reported unsupported |
 | start a program (`posix_spawn` /bin/sh) | refused | refused (seccomp; strict also clone) | refused | refused | not run (Job Object limit) |
-| connect to another Unix socket | standard: works; strict: refused | standard: works; strict: refused (connect) | same | same | not run |
+| connect to another Unix socket (network none) | refused | refused (no new socket) | refused | refused | not run |
+| signal another process (SIGCONT to the engine) | standard: works; strict: refused | standard: works; strict: refused | same | same | not run |
 | system call outside the allowlist (`ptrace`) | n/a | standard: EPERM; strict: host ends (SIGSYS) | same | same | n/a |
 | empty network namespace | n/a | reported unsupported (EPERM from Docker's seccomp profile) | applied | applied | n/a |
 | no_new_privs | n/a | applied | applied | applied | n/a |
@@ -162,17 +163,29 @@ direct probe of `apply_sandbox_to_self()`. "Refused" means the plugin's call fai
 
 ## Known limits
 
-- Linux, network none at `Standard`: a plugin can still connect to a Unix socket it can reach
-  (seccomp cannot inspect paths and Landlock has no right for it yet); `Strict` refuses
-  `connect`, but datagrams with an address still pass through `sendmsg`. `Outbound` does not
-  prevent UDP bind.
+- Network `Outbound` or `Any`: the plugin can connect to local Unix sockets (seccomp cannot
+  inspect paths, Landlock has no right for it), and services behind them (D-Bus, systemd's
+  user manager, Docker) can start programs or write files outside the sandbox. Network
+  `None` (the default, and what untrusted plugins get unless they declare more) refuses
+  every new socket. `Outbound` does not prevent UDP bind.
+- Linux `Standard`: the plugin can signal other processes of the user and change their CPU
+  affinity and scheduling policy (`sched_setaffinity`, `sched_setscheduler`, `sched_setattr`
+  on any process ID of the user); `Strict` limits signals to the host; affinity and policy
+  stay open at both levels (the host's own threads need them).
+- A host older than protocol version 5 loads the plugin during its handshake, before the
+  engine can see its version and refuse it under `Fail`: the plugin's initialisation runs
+  unconfined in that case, then the host is stopped.
 - Linux: the seccomp allowlist is for x86_64 and little-endian aarch64; other architectures
   report it unsupported. A newer C library that uses a system call missing from the allowlist
   gets `EPERM` at `Standard` and is ended at `Strict`.
 - Linux: a sanitizer runtime that starts threads before the host's handshake (TSan) makes the
   user namespace unavailable (reported); LeakSanitizer's exit check needs `ptrace`, which the
   sandbox refuses (see Platforms).
-- macOS: `sandbox_init` is deprecated; the profile starts from `(allow default)`, so strict on
-  macOS restricts files, network, exec and fork but not other system services.
+- macOS: `sandbox_init` is deprecated; the profile starts from `(allow default)`, so it
+  restricts files, network, exec, fork and (strict) signals but not Mach services: a plugin
+  can still ask launchd or LaunchServices to start an application. "No program started"
+  means this process cannot exec one.
 - Windows: no network restriction (needs an AppContainer or WFP); reads are not restricted;
-  the scratch directory must carry a low integrity label.
+  the scratch directory must carry a low integrity label. To check in the first Windows run:
+  whether the console host (`conhost.exe`) counts against the Job Object's one-process
+  limit. The low-labelled pipe is still accepted only from the host's process ID.

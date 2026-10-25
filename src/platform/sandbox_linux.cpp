@@ -14,12 +14,14 @@
 //      socket outside the sandbox (ABI 6); outbound: no TCP bind.
 //   4. A seccomp-bpf allowlist written by hand (no libseccomp): another architecture than
 //      the one built for, and x32 calls, end the process; exec and, below Any, listen fail
-//      with EPERM, as do the terminal ioctls TIOCSTI and TIOCLINUX; network none: socket()
-//      only for AF_UNIX and AF_ALG (the SHA-256 of the plugin library is computed through
-//      AF_ALG), and strict refuses connect (the engine's channel is connected already);
-//      clone3 fails with ENOSYS so the C library falls back to clone, which strict allows
-//      only for threads. A system call outside the allowlist fails with EPERM (standard) or
-//      ends the process with SIGSYS (strict).
+//      with EPERM, as do the terminal ioctls TIOCSTI and TIOCLINUX, prlimit64 and
+//      setpriority on other processes; network none: no new socket (the engine's channel is
+//      connected already; a Unix socket would reach local services that start programs),
+//      but AF_ALG when the host checks a pinned library's SHA-256 through it; clone3 fails
+//      with ENOSYS so the C library falls back to clone, which standard allows without new
+//      namespaces and strict only for threads; strict signals only this process. A system
+//      call outside the allowlist fails with EPERM (standard) or ends the process with SIGSYS
+//      (strict).
 // 3 and 4 enforce the level; 1 is reported, not required.
 #include <array>
 #include <cerrno>
@@ -27,6 +29,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <string>
 #include <utility>
 #include <vector>
@@ -39,6 +42,7 @@
 #include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -435,14 +439,12 @@ constexpr std::array kAllowed = {
     __NR_getresgid,
     __NR_getpgid,
     __NR_getsid,
-    __NR_tgkill,
-    __NR_tkill,
+    __NR_getcpu,
     __NR_rt_sigaction,
     __NR_rt_sigprocmask,
     __NR_rt_sigreturn,
     __NR_rt_sigsuspend,
     __NR_rt_sigtimedwait,
-    __NR_rt_sigqueueinfo,
     __NR_sigaltstack,
     __NR_clock_getres,
     __NR_gettimeofday,
@@ -459,13 +461,11 @@ constexpr std::array kAllowed = {
     __NR_sched_getattr,
     __NR_sched_setattr,
     __NR_getpriority,
-    __NR_setpriority,
     __NR_ioprio_get,
     __NR_getrandom,
     __NR_uname,
     __NR_sysinfo,
     __NR_prctl,
-    __NR_prlimit64,
     __NR_getrlimit,
     __NR_eventfd2,
     __NR_timerfd_create,
@@ -547,13 +547,20 @@ constexpr std::array kAllowed = {
 };
 
 // What standard allows besides: child processes (without exec they can only run the same
-// program), waiting for them and signalling processes of the same user.
+// program), waiting for them and signalling processes of the same user. Strict refuses them
+// with EPERM, and signals only this process (tgkill, rt_sigqueueinfo).
 constexpr std::array kStandardOnly = {
-    __NR_wait4, __NR_waitid, __NR_kill,
+    __NR_wait4, __NR_waitid, __NR_kill, __NR_tkill,
 #ifdef __NR_fork
     __NR_fork,  __NR_vfork,
 #endif
 };
+
+// Namespaces a child would get (CLONE_NEWUSER would give it capabilities there, and with them
+// kernel interfaces such as nf_tables): standard refuses them.
+constexpr std::uint32_t kNamespaceFlags = CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWNS |
+                                          CLONE_NEWPID | CLONE_NEWIPC | CLONE_NEWUTS |
+                                          CLONE_NEWCGROUP;
 
 // Instructions of the filter.
 class Program {
@@ -573,9 +580,31 @@ class Program {
     add(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, value, 0, 1));
     ret(action);
   }
-  // The accumulator not equal to `value`: skip the next `count` instructions.
-  void unless(std::uint32_t value, std::uint8_t count) {
-    add(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, value, 0, count));
+  // System call `nr`: `on_match` when the low 32 bits of argument `index` are one of
+  // `values`, else `otherwise`. The accumulator must hold the call number.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): a call, its argument, two actions.
+  void by_arg(std::uint32_t nr, int index, std::initializer_list<std::uint32_t> values,
+              std::uint32_t on_match, std::uint32_t otherwise) {
+    const auto count = static_cast<std::uint8_t>(values.size());
+    add(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, static_cast<std::uint8_t>(count + 3)));
+    load_arg(index);
+    std::uint8_t left = count;
+    for (const std::uint32_t value : values) {
+      add(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, value, left, 0));
+      --left;
+    }
+    ret(otherwise);
+    ret(on_match);
+  }
+  // System call `nr`: `on_set` when argument `index` has a bit of `mask`, else `otherwise`.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): a call, its argument, two actions.
+  void by_flags(std::uint32_t nr, int index, std::uint32_t mask, std::uint32_t on_set,
+                std::uint32_t otherwise) {
+    add(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 4));
+    load_arg(index);
+    add(BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, mask, 1, 0));
+    ret(otherwise);
+    ret(on_set);
   }
   void add(sock_filter instruction) { code_.push_back(instruction); }
   std::vector<sock_filter>& code() noexcept { return code_; }
@@ -613,34 +642,39 @@ std::vector<sock_filter> build_filter(const SandboxPolicy& policy) {
   }
   // The C library falls back to clone (inspectable: its flags are an argument).
   p.when(__NR_clone3, errno_action(ENOSYS));
+  const std::uint32_t allow = SECCOMP_RET_ALLOW;
   if (policy.network == SandboxNetwork::None) {
-    p.unless(__NR_socket, 5);
-    p.load_arg(0);
-    p.add(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 2, 0));
-    p.add(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_ALG, 1, 0));
-    p.ret(refuse);
-    p.ret(SECCOMP_RET_ALLOW);
+    // No new socket but AF_ALG for the host's own SHA-256 check of a pinned library; Unix
+    // sockets would reach local services (D-Bus, systemd, Docker) that start programs.
+    if (policy.kernel_crypto) {
+      p.by_arg(__NR_socket, 0, {AF_ALG}, allow, refuse);
+    } else {
+      p.when(__NR_socket, refuse);
+    }
   } else {
-    p.when(__NR_socket, SECCOMP_RET_ALLOW);
+    p.when(__NR_socket, allow);
   }
   // No input pushed into a terminal the process can read (TIOCSTI, TIOCLINUX).
-  p.unless(__NR_ioctl, 5);
-  p.load_arg(1);
-  p.add(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, TIOCSTI, 2, 0));
-  p.add(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, TIOCLINUX, 1, 0));
-  p.ret(SECCOMP_RET_ALLOW);
-  p.ret(refuse);
+  p.by_arg(__NR_ioctl, 1, {TIOCSTI, TIOCLINUX}, refuse, allow);
+  // Resource limits and priorities of this process only (0 = itself, or its own ID): not the
+  // engine's or another process's of the user.
+  const auto self = static_cast<std::uint32_t>(getpid());
+  p.by_arg(__NR_prlimit64, 0, {0, self}, allow, refuse);
+  p.by_arg(__NR_setpriority, 0, {PRIO_PROCESS}, allow, refuse);
   if (strict) {
-    // Threads only.
-    p.unless(__NR_clone, 4);
-    p.load_arg(0);
-    p.add(BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 1, 0));
-    p.ret(refuse);
-    p.ret(SECCOMP_RET_ALLOW);
-  } else {
-    p.when(__NR_clone, SECCOMP_RET_ALLOW);
+    // Threads only; signals to this process only.
+    p.by_flags(__NR_clone, 0, CLONE_THREAD, allow, refuse);
+    p.by_arg(__NR_tgkill, 0, {self}, allow, refuse);
+    p.by_arg(__NR_rt_sigqueueinfo, 0, {self}, allow, refuse);
     for (const auto nr : kStandardOnly) {
-      p.when(static_cast<std::uint32_t>(nr), SECCOMP_RET_ALLOW);
+      p.when(static_cast<std::uint32_t>(nr), refuse);
+    }
+  } else {
+    p.by_flags(__NR_clone, 0, kNamespaceFlags, refuse, allow);
+    p.when(__NR_tgkill, allow);
+    p.when(__NR_rt_sigqueueinfo, allow);
+    for (const auto nr : kStandardOnly) {
+      p.when(static_cast<std::uint32_t>(nr), allow);
     }
   }
   for (const auto nr : kAllowed) {
@@ -655,26 +689,39 @@ bool install_filter(const SandboxPolicy& policy, SandboxReport& report) {
   sock_fprog program{};
   program.len = static_cast<unsigned short>(code.size());
   program.filter = code.data();
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): the syscall API.
-  if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program) != 0) {
-    report.unsupported.push_back(os_error("seccomp-bpf: seccomp(SECCOMP_SET_MODE_FILTER)", errno) +
-                                 "; exec and the network are not filtered");
+  const long installed =
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): the syscall API.
+      syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program);
+  if (installed != 0) {
+    // TSYNC: a positive result is a thread that could not take the filter.
+    report.unsupported.push_back(
+        (installed > 0
+             ? "seccomp-bpf: thread " + std::to_string(installed) + " could not be synchronized"
+             : os_error("seccomp-bpf: seccomp(SECCOMP_SET_MODE_FILTER)", errno)) +
+        "; exec and the network are not filtered");
     return false;
   }
   const bool strict = policy.level == SandboxLevel::Strict;
   const std::string arch = std::string(" (seccomp-bpf, ") + kArchName + ")";
+  if (!strict) {
+    report.applied.push_back("no new namespace for a child (clone with CLONE_NEW*: EPERM)" + arch);
+  }
   report.applied.push_back(std::string("system call allowlist: others ") +
                            (strict ? "end the process" : "fail with EPERM") + arch);
   report.applied.push_back("no program started (execve, execveat: EPERM)" + arch);
   if (policy.network == SandboxNetwork::None) {
-    report.applied.push_back("network none: sockets only for AF_UNIX and AF_ALG" + arch);
+    report.applied.push_back(std::string("network none: no new socket") +
+                             (policy.kernel_crypto ? " but AF_ALG (SHA-256 check)" : "") + arch);
   }
+  report.applied.push_back(
+      "resource limits and priorities of this process only (prlimit64, setpriority)" + arch);
   if (policy.network != SandboxNetwork::Any) {
     report.applied.push_back("no listening socket (listen: EPERM)" + arch);
   }
   if (strict) {
     report.applied.push_back("threads only, no child process (clone without CLONE_THREAD: EPERM)" +
                              arch);
+    report.applied.push_back("signals to this process only (kill, tkill: EPERM)" + arch);
     if (policy.network == SandboxNetwork::None) {
       report.applied.push_back("no new connection, Unix sockets included (connect: EPERM)" + arch);
     }

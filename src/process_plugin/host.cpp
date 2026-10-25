@@ -718,6 +718,8 @@ Status Host::apply_sandbox(const Hello& hello, HelloReply& reply) {
       static_cast<platform::SandboxNetwork>(std::min<std::uint8_t>(hello.sandbox_network, 2));
   policy.scratch_dir = hello.sandbox_scratch_dir;
   policy.read_paths = hello.sandbox_read_paths;
+  // The library's SHA-256 is checked after the sandbox is in place (Linux: through AF_ALG).
+  policy.kernel_crypto = hello.has_allowlist;
   // Strict reads: the plugin's directory (its library and what it loads next to it) and the
   // host's (the program and the libraries installed with it).
   std::error_code ec;

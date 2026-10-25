@@ -305,9 +305,11 @@ TEST_CASE("Standard: writes only in the scratch directory, no network, no progra
   const auto executed = run_slow(plugins.registry, escape("exec"));
   INFO(executed.status().to_string());
   CHECK(refused(executed));
-  // A local service's Unix socket stays reachable at standard (docs/plugin-sdk.md).
+  // A local service's Unix socket is out of reach too (such services can start programs).
   const UnixListener service(elsewhere.path() + "/s");
-  CHECK(run_slow(plugins.registry, escape("unix", elsewhere.path() + "/s")).ok());
+  CHECK(refused(run_slow(plugins.registry, escape("unix", elsewhere.path() + "/s"))));
+  // Signals to other processes of the user stay possible at standard.
+  CHECK(run_slow(plugins.registry, escape("signal")).ok());
 #ifdef __linux__
   // Outside the allowlist: refused with EPERM at standard.
   CHECK(refused(run_slow(plugins.registry, escape("ptrace"))));
@@ -352,6 +354,7 @@ TEST_CASE("Strict: reads only from allowed paths; a well-behaved plugin runs nor
   CHECK(refused(run_slow(plugins.registry, escape("exec"))));
   const UnixListener service(elsewhere.path() + "/s");
   CHECK(refused(run_slow(plugins.registry, escape("unix", elsewhere.path() + "/s"))));
+  CHECK(refused(run_slow(plugins.registry, escape("signal"))));
   CHECK(plugins.loader.info("fe.test")->restarts == 0);
 
   // Ordinary work: packets through several node types.

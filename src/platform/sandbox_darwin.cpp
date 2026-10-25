@@ -57,11 +57,13 @@ SandboxReport apply_sandbox_to_self(const SandboxPolicy& policy) {
     profile += "(deny network-inbound (local ip))\n(deny network-bind (local ip))\n";
   }
   if (policy.network == SandboxNetwork::None) {
-    profile += "(deny network-outbound (remote ip))\n";
-    if (strict) {
-      // No connection to a Unix socket other than the engine's, already connected.
-      profile += "(deny network-outbound (remote unix-socket))\n";
-    }
+    // No connection to a Unix socket other than the engine's, already connected: local
+    // services behind one can start programs.
+    profile +=
+        "(deny network-outbound (remote ip))\n(deny network-outbound (remote unix-socket))\n";
+  }
+  if (strict) {
+    profile += "(deny signal)\n(allow signal (target self))\n";
   }
   // Later rules win: deny every write, then allow the null device and the scratch directory.
   profile += "(deny file-write*)\n(allow file-write* (literal \"/dev/null\")";
@@ -100,12 +102,13 @@ SandboxReport apply_sandbox_to_self(const SandboxPolicy& policy) {
   report.applied.emplace_back("sandbox_init profile: no program started (process-exec denied)");
   if (strict) {
     report.applied.emplace_back("sandbox_init profile: no child process (process-fork denied)");
+    report.applied.emplace_back(
+        "sandbox_init profile: signals to this process only (signal to others denied)");
   }
   if (policy.network == SandboxNetwork::None) {
     report.applied.emplace_back(
-        strict ? "sandbox_init profile: network none (IP sockets and new Unix socket "
-                 "connections denied)"
-               : "sandbox_init profile: network none (IP sockets denied)");
+        "sandbox_init profile: network none (IP sockets and new Unix socket connections "
+        "denied)");
   } else if (policy.network == SandboxNetwork::Outbound) {
     report.applied.emplace_back(
         "sandbox_init profile: network outbound only (IP bind and inbound denied)");
