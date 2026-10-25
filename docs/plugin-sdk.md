@@ -246,6 +246,72 @@ it, and the Control API refuses `deployments.create` and `runs.start` with such 
 (`409 FailedPrecondition`, [control-api.md](control-api.md)). Disk is not budgeted:
 `max_file_bytes` bounds each file, which cannot be summed.
 
+**Sandbox** (D13, FR-SEC-006; build option `FE_WITH_SANDBOX`, off by default:
+[sandbox-admission.md](sandbox-admission.md)). `ProcessPluginOptions::sandbox` confines the
+host with the OS sandbox after the resource limits and before the plugin's library is loaded:
+
+```cpp
+fe::ProcessPluginOptions options;
+options.sandbox.level = fe::SandboxLevel::Strict;        // None, Standard, Strict
+options.sandbox.network = fe::SandboxNetwork::None;      // None, Outbound, Any
+options.sandbox.scratch_dir = "/var/lib/acme/scratch";   // the one writable directory
+options.sandbox.read_paths = {"/opt/acme/models"};       // strict: further reads
+options.sandbox.on_unsupported = fe::SandboxFailurePolicy::Fail;  // or Degrade
+```
+
+| Level | Restricts |
+|---|---|
+| `None` | nothing beyond the resource limits |
+| `Standard` | the network to the declared need; writes to the scratch directory (and the null device); no other program started (exec). A refused call fails with `EPERM` in the plugin |
+| `Strict` | Standard, and reads to the system's libraries, the plugin's and the host's directories, `read_paths` and the scratch directory; no child process; no new connection to a Unix socket when the network need is none; on Linux a system call outside the allowlist ends the host (`SIGSYS`), which the failure policy handles like a crash |
+
+In a build with the option, a plugin whose library no SHA-256 allowlist pins
+(`loader.sha256_allowlist`) is untrusted and runs at least at `Standard`, with its declared
+needs (FR-SEC-006); `sandbox_applied` then starts with a line that says so. What each platform
+enforces, each measure listed in `ProcessPluginInfo::sandbox_applied`:
+
+| Measure | Linux | macOS | Windows |
+|---|---|---|---|
+| network none | seccomp: sockets only for `AF_UNIX` and `AF_ALG`; Landlock (ABI 4): no TCP bind or connect; an empty network namespace when unprivileged user namespaces are available (an extra layer) | `sandbox_init`: IP sockets denied | unsupported (needs an AppContainer or WFP) |
+| network outbound | seccomp: no `listen`; Landlock: no TCP bind | IP bind and inbound denied | unsupported |
+| writes only in the scratch directory | Landlock (Linux 5.13) | `sandbox_init`: `file-write*` denied elsewhere | low integrity: writes only to objects labelled low; the scratch directory needs `icacls <dir> /setintegritylevel (OI)(CI)low` |
+| no program started | seccomp: `execve`/`execveat` fail with `EPERM`; Landlock: no file executed | `process-exec` denied | Job Object limited to one process |
+| strict: reads | Landlock | `file-read-data` denied elsewhere | unsupported |
+| strict: no child process | seccomp: `clone` only for threads | `process-fork` denied | Job Object limited to one process |
+| strict: other system calls | seccomp allowlist, others end the host | not restricted (the profile starts from `allow default`) | not restricted |
+| privileges | `no_new_privs` | the sandbox cannot be left | restricted token (no privileges but `SeChangeNotifyPrivilege`) |
+
+`SandboxFailurePolicy::Fail` (the default) makes a load fail with `FailedPrecondition` when any
+restriction of the level cannot be enforced (an extra layer, such as the network namespace,
+does not count); `Degrade` runs with what applied and lists the rest in
+`sandbox_unsupported`. `ProcessPluginInfo::sandbox` is the level in force, and the compile
+report shows it per plugin host (`sandbox` of a process boundary). A build without the option
+applies nothing: a requested level is refused under `Fail` and reported unsupported
+("built without FE_WITH_SANDBOX") under `Degrade`; so is a host that speaks a protocol version
+older than 5. Paths are made canonical when the plugin loads (`/tmp` is `/private/tmp` on
+macOS); the scratch directory and `read_paths` must exist.
+
+- Linux applies it in this order, single-threaded: the user and network namespace,
+  `no_new_privs`, Landlock, then the seccomp filter (x86_64 and little-endian aarch64; another
+  architecture's calls and x32 calls end the host, and other architectures report the filter
+  unsupported). Unprivileged user namespaces can be off (`kernel.unprivileged_userns_clone`,
+  `user.max_user_namespaces`), restricted by AppArmor (Ubuntu 23.10 and later) or refused by
+  a container's seccomp profile (Docker's default); the line in `sandbox_unsupported` names
+  which.
+- Network none keeps `AF_UNIX` (the engine's channel) and `AF_ALG` (the host computes the
+  library's SHA-256 through the kernel crypto API). At `Standard` a plugin can therefore
+  still connect to a Unix socket it can reach (a local service's); `Strict` refuses new
+  connections (and on Linux datagrams with an address still pass through `sendmsg`). UDP
+  bind is not prevented under `Outbound`.
+- The host maps the engine's shared memory segments read-only (`FE_WITH_SHM_IPC`); it cannot
+  remove them after the engine crashed under the sandbox, which the next engine's start-up
+  reaping does instead.
+- macOS: `sandbox_init` is deprecated without a replacement; if a later macOS refuses it, a
+  sandboxed load fails under `Fail` and runs with the limits only under `Degrade`.
+- Windows has not been built or run in CI yet: the host starts with a restricted token at
+  low integrity in a Job Object limited to one process with UI restrictions, and the engine's
+  named pipe carries a low mandatory label so the host can write to it.
+
 `host_domain` places the host's worker threads exactly as an execution domain's workers
 (Prefer/Restrict, selector, failure policy, QoS; see `flowengine/cpu.h`); the result is
 `ProcessPluginInfo::host_cpu`.
