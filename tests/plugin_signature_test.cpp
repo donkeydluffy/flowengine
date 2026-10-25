@@ -124,6 +124,15 @@ TEST_CASE("macOS: a required signature refuses unsigned, ad-hoc and tampered lib
     team.signature_requirement =
         R"(anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345")";
     check_refused(load(adhoc_copy, team), "untrusted (ad-hoc");
+    // Not even a requirement the ad-hoc signature meets (its own cdhash) lets it pass.
+    const std::string& message = loaded.status().message();
+    const std::size_t at = message.find("cdhash ");
+    REQUIRE(at != std::string::npos);
+    const std::string cdhash = message.substr(at + 7, 40);
+    const fe::Result<fe::PluginInfo> pinned =
+        load(adhoc_copy, required("cdhash H\"" + cdhash + "\""));
+    check_refused(pinned, "untrusted (ad-hoc, cdhash " + cdhash);
+    CHECK(contains(pinned.status().message(), "no signing certificate"));
   }
   SUBCASE("modified after signing") {
     const TamperedCopy tampered(adhoc_copy);
