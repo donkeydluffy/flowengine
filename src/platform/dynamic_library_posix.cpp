@@ -38,12 +38,17 @@ Result<DynamicLibrary> DynamicLibrary::open(const std::string& path) {
   // RTLD_LOCAL: a plugin's symbols never satisfy another library's references.
   void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (handle == nullptr) {
-    // The plugin loader serializes its calls; dlerror() reports this thread's last error.
+    // dlerror() reports this thread's last error (thread-local in glibc, musl and Bionic).
     const char* message = dlerror();  // NOLINT(concurrency-mt-unsafe)
     return failed_precondition_error("cannot load '" + path +
                                      "': " + (message != nullptr ? message : "unknown error"));
   }
   return DynamicLibrary(handle);
+}
+
+Result<DynamicLibrary> DynamicLibrary::open_system(const std::string& name) {
+  // A name without a slash is looked up on the dynamic linker's search path.
+  return open(name);
 }
 
 void* DynamicLibrary::symbol(const char* name) const noexcept {

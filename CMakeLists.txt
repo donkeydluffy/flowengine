@@ -63,6 +63,16 @@ if(FE_WITH_GPU_METAL AND NOT APPLE)
   message(FATAL_ERROR "FE_WITH_GPU_METAL needs an Apple platform (macOS or iOS); Metal is "
                       "not available on ${CMAKE_SYSTEM_NAME}")
 endif()
+# CUDA device backend (D16, FR-DATA-010; docs/gpu-cuda-admission.md): a DeviceBackend on an
+# NVIDIA GPU through the CUDA driver API, which is loaded at run time (no CUDA toolkit or header
+# is needed to build). An optional extension in a library of its own (fe_gpu_cuda), off
+# everywhere until it has passed the PRD §24.3 admission. Linux and Windows only: asking for it
+# elsewhere is a configuration error.
+option(FE_WITH_GPU_CUDA "Build the CUDA device backend fe_gpu_cuda (Linux, Windows)" OFF)
+if(FE_WITH_GPU_CUDA AND NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32))
+  message(FATAL_ERROR "FE_WITH_GPU_CUDA needs Linux or Windows; the CUDA driver is not "
+                      "available on ${CMAKE_SYSTEM_NAME}")
+endif()
 cmake_dependent_option(FE_BUILD_CLI "Build the flowengine CLI (tools/cli, needs FE_WITH_TEXT)"
                        ${FE_IS_TOP_LEVEL} "FE_WITH_TEXT" OFF)
 # fe_service (flowengine-service: HTTP/1.1 + SSE in front of the Control API) is a desktop
@@ -226,6 +236,38 @@ if(FE_WITH_GPU_METAL)
   message(STATUS "FlowEngine: Metal device backend enabled (FE_WITH_GPU_METAL)")
 endif()
 
+# fe_dynamic_library (internal, not installed): the platform loader
+# (src/platform/dynamic_library.h), shared by fe_plugins and fe_gpu_cuda so that one executable
+# can link both.
+if(FE_WITH_PLUGINS OR FE_WITH_GPU_CUDA)
+  if(WIN32)
+    add_library(fe_dynamic_library STATIC src/platform/dynamic_library_windows.cpp)
+  else()
+    add_library(fe_dynamic_library STATIC src/platform/dynamic_library_posix.cpp)
+    target_link_libraries(fe_dynamic_library PUBLIC ${CMAKE_DL_LIBS})
+  endif()
+  target_link_libraries(fe_dynamic_library PUBLIC fe_core)
+  target_include_directories(fe_dynamic_library PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  fe_set_warnings(fe_dynamic_library)
+  if(FE_NO_EXCEPTIONS)
+    fe_disable_exceptions(fe_dynamic_library)
+  endif()
+endif()
+
+# fe_gpu_cuda: the CUDA device backend (include/flowengine/gpu/cuda_backend.h). Links no CUDA
+# library: the driver is loaded at run time.
+if(FE_WITH_GPU_CUDA)
+  add_library(fe_gpu_cuda src/gpu/cuda/cuda_backend.cpp)
+  add_library(flowengine::gpu_cuda ALIAS fe_gpu_cuda)
+  target_link_libraries(fe_gpu_cuda PUBLIC fe_core PRIVATE fe_dynamic_library)
+  target_include_directories(fe_gpu_cuda PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  fe_set_warnings(fe_gpu_cuda)
+  if(FE_NO_EXCEPTIONS)
+    fe_disable_exceptions(fe_gpu_cuda)
+  endif()
+  message(STATUS "FlowEngine: CUDA device backend enabled (FE_WITH_GPU_CUDA)")
+endif()
+
 # fe_text: self-written JSON reader/writer, versioned documents, static validation, compile
 # report and semantic diff (FR-GRAPH-004/006/011/012, FR-PROTO-002).
 if(FE_WITH_TEXT)
@@ -259,12 +301,7 @@ if(FE_WITH_PLUGINS)
     src/plugin/plugin_node.cpp
   )
   add_library(flowengine::plugins ALIAS fe_plugins)
-  if(WIN32)
-    target_sources(fe_plugins PRIVATE src/platform/dynamic_library_windows.cpp)
-  else()
-    target_sources(fe_plugins PRIVATE src/platform/dynamic_library_posix.cpp)
-    target_link_libraries(fe_plugins PRIVATE ${CMAKE_DL_LIBS})
-  endif()
+  target_link_libraries(fe_plugins PRIVATE fe_dynamic_library)
   # Code signatures (src/platform/codesign.h): Authenticode on Windows, Security.framework on
   # macOS; other platforms have no code signing API.
   if(WIN32)

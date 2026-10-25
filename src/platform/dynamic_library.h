@@ -1,5 +1,5 @@
 // Platform dynamic library loading (dlopen / LoadLibrary). The only place that calls the OS
-// loader; used by the plugin loader (src/plugin/).
+// loader; used by the plugin loader (src/plugin/) and the CUDA device backend (src/gpu/cuda/).
 #pragma once
 
 #include <string>
@@ -21,6 +21,11 @@ class DynamicLibrary {
   // Opens `path` (an absolute UTF-8 path) with symbols bound immediately and kept local to
   // the library. FailedPrecondition with the OS loader's message when it cannot be loaded.
   static Result<DynamicLibrary> open(const std::string& path);
+  // Opens the system library `name` (a file name, e.g. "libcuda.so.1" or "nvcuda.dll"), found
+  // where the OS loader looks for system libraries: the dynamic linker's search path on POSIX,
+  // System32 only on Windows (never the current directory or PATH). Same binding and errors as
+  // open().
+  static Result<DynamicLibrary> open_system(const std::string& name);
 
   bool valid() const noexcept { return handle_ != nullptr; }
   // Address of exported symbol `name`; nullptr when absent.

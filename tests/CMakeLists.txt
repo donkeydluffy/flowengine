@@ -91,6 +91,12 @@ fe_add_test(device_backend_test)
 if(FE_WITH_GPU_METAL)
   fe_add_test(metal_backend_test fe_gpu_metal)
 endif()
+# The CUDA device backend (D16, FE_WITH_GPU_CUDA); its device cases return early, with a
+# message, where the CUDA driver or a device is missing. The loader cases run everywhere.
+if(FE_WITH_GPU_CUDA)
+  fe_add_test(cuda_backend_test fe_gpu_cuda)
+  target_include_directories(cuda_backend_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+endif()
 
 if(TARGET fe_reference_nodes)
   fe_add_test(reference_nodes_test fe_reference_nodes)
