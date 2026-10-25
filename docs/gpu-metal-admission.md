@@ -126,6 +126,12 @@ The extension stays off by default until the open items below are closed.
   upload and download 4 MiB, release the 4 MiB buffer, leave an upload in flight and the
   1 MiB buffer and the queue to the destructor: 393 216 bytes before, 393 216 after (2.4 MiB
   during a cycle).
+- Autorelease pools: with `OBJC_DEBUG_MISSING_POOLS=YES` the runtime reports no object
+  autoreleased without a pool on any thread that calls the backend (the tests' main, node and
+  worker threads). It still reports the device object autoreleased on Metal's own completion
+  threads when a command buffer completes after its queue was released; a program of plain
+  Metal calls without FlowEngine shows the same (commit, release the queue without waiting),
+  and memory does not grow (above).
 - AddressSanitizer: no errors. LeakSanitizer is not supported on Apple silicon, so the leak
   evidence is the `leaks` run above.
 
@@ -178,7 +184,7 @@ come from GPU work in nodes, which this slice does not provide (open item).
 
 - Rollback: build without the option, or do not register the backend (graphs with GpuDevice
   ports then fail to build, as before D15, unless another backend is registered). Reverting
-  the slice removes one library, one header, one test and a CI job.
+  the slice removes one library, one header, one test, its CMake lines and a CI job.
 - Upgrade: nothing is persisted. A future change of handle meaning (e.g. Private storage on
   unified memory) affects only GPU nodes that use the handles with their own Metal code; the
   header documents what the handles are.

@@ -6,8 +6,8 @@
 //
 // Memory is managed by hand (a C++ translation unit has no ARC): MTLCreateSystemDefaultDevice()
 // and new... methods return owned (+1) objects, released here; other methods return
-// autoreleased objects, so every entry point that calls them runs inside an autorelease pool
-// and retains what it keeps.
+// autoreleased objects, and Metal autoreleases objects of its own (releasing a buffer does), so
+// every entry point that calls Metal runs inside an autorelease pool and retains what it keeps.
 #include "flowengine/gpu/metal_backend.h"
 
 #include <cstddef>
@@ -34,7 +34,7 @@ namespace fe {
 namespace {
 
 // NSUInteger on 64-bit Apple platforms (every target Metal runs on).
-using ObjcUInteger = unsigned long;  // NOLINT(google-runtime-int): the Objective-C type.
+using ObjcUInteger = unsigned long;
 
 // From the SDK's Metal headers (Objective-C, so copied rather than included).
 // MTLResource.h: MTLResourceStorageModeShift and MTLStorageMode.
@@ -141,6 +141,7 @@ class MetalDeviceBackend final : public DeviceBackend {
 
   Result<DeviceMemory> allocate(std::uint32_t device, std::size_t size) override {
     FE_RETURN_IF_ERROR(check_device(device));
+    const AutoreleasePool pool;
     if (size > max_length_) {
       return resource_exhausted_error(info_.name + ": " + std::to_string(size) +
                                       " bytes exceed the largest buffer (" +
@@ -160,6 +161,7 @@ class MetalDeviceBackend final : public DeviceBackend {
 
   Result<DeviceMemory> import_external(const ExternalDeviceMemory& external) override {
     FE_RETURN_IF_ERROR(check_device(external.device));
+    const AutoreleasePool pool;
     id buffer = object_of(external.handle);
     if (buffer == nullptr) {
       return invalid_argument_error(info_.name + ": imported memory has no MTLBuffer");
@@ -197,11 +199,13 @@ class MetalDeviceBackend final : public DeviceBackend {
       }
     }
     // A command buffer still using the buffer keeps it alive until it completes.
+    const AutoreleasePool pool;
     release(object_of(memory.handle));
   }
 
   Result<DeviceQueue> create_queue(std::uint32_t device) override {
     FE_RETURN_IF_ERROR(check_device(device));
+    const AutoreleasePool pool;
     id queue = send<id>(device_, "newCommandQueue");
     if (queue == nullptr) {
       return resource_exhausted_error(info_.name + ": cannot create a command queue");
@@ -218,6 +222,7 @@ class MetalDeviceBackend final : public DeviceBackend {
         return;
       }
     }
+    const AutoreleasePool pool;
     release(object_of(queue.handle));
   }
 
