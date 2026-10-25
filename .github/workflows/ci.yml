@@ -224,7 +224,8 @@ jobs:
           cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON
           -DFE_WITH_TEXT=OFF -DFE_WITH_RECORDING=OFF -DFE_BUILD_CLI=OFF -DFE_WITH_PLUGINS=OFF
           -DFE_WITH_PROCESS_PLUGINS=OFF -DFE_WITH_SERVICE=OFF -DFE_WITH_REMOTE=OFF
-          -DFE_WITH_SHM_IPC=OFF -DFE_WITH_SANDBOX=OFF -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          -DFE_WITH_SHM_IPC=OFF -DFE_WITH_SANDBOX=OFF -DFE_WITH_GPU_METAL=OFF
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
       - name: Build
         run: cmake --build build
       - name: Test
@@ -310,6 +311,28 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
         run: ctest --test-dir build --output-on-failure
+
+  gpu-metal:
+    # FE_WITH_GPU_METAL (D15, docs/gpu-metal-admission.md): off by default; this builds the Metal
+    # device backend and runs the full suite with it. A runner without a usable Metal device
+    # (virtual machines may have none) still passes: metal_backend_test then prints why it
+    # skipped its cases.
+    name: gpu-metal (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: brew list ninja >/dev/null 2>&1 || brew install ninja
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON -DFE_WITH_GPU_METAL=ON
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Metal backend test output (device or skip reason)
+        run: ./build/tests/metal_backend_test
 
   windows:
     name: windows (MSVC)
