@@ -53,6 +53,16 @@ cmake_dependent_option(FE_WITH_SHM_IPC
 cmake_dependent_option(FE_WITH_SANDBOX
                        "Build the OS sandbox of process plugin hosts (needs FE_WITH_PROCESS_PLUGINS)"
                        OFF "FE_WITH_PROCESS_PLUGINS" OFF)
+# Metal device backend (D15, FR-DATA-010; docs/gpu-metal-admission.md): a DeviceBackend on the
+# system's Metal device, called from C++ through the Objective-C runtime (no Objective-C
+# sources, no third-party headers). An optional extension in a library of its own
+# (fe_gpu_metal), off everywhere until it has passed the PRD §24.3 admission; fe_core never
+# links Metal. Apple platforms only: asking for it elsewhere is a configuration error.
+option(FE_WITH_GPU_METAL "Build the Metal device backend fe_gpu_metal (macOS, iOS)" OFF)
+if(FE_WITH_GPU_METAL AND NOT APPLE)
+  message(FATAL_ERROR "FE_WITH_GPU_METAL needs an Apple platform (macOS or iOS); Metal is "
+                      "not available on ${CMAKE_SYSTEM_NAME}")
+endif()
 cmake_dependent_option(FE_BUILD_CLI "Build the flowengine CLI (tools/cli, needs FE_WITH_TEXT)"
                        ${FE_IS_TOP_LEVEL} "FE_WITH_TEXT" OFF)
 # fe_service (flowengine-service: HTTP/1.1 + SSE in front of the Control API) is a desktop
@@ -201,6 +211,20 @@ if(FE_WITH_SHM_IPC)
 endif()
 
 # Optional modules. Each depends on fe_core; fe_core never depends on them.
+
+# fe_gpu_metal: the Metal device backend (include/flowengine/gpu/metal_backend.h). Metal and
+# Foundation (for NSAutoreleasePool) are system frameworks, linked only here.
+if(FE_WITH_GPU_METAL)
+  add_library(fe_gpu_metal src/gpu/metal/metal_backend.cpp)
+  add_library(flowengine::gpu_metal ALIAS fe_gpu_metal)
+  target_link_libraries(fe_gpu_metal PUBLIC fe_core
+                        PRIVATE "-framework Metal" "-framework Foundation" objc)
+  fe_set_warnings(fe_gpu_metal)
+  if(FE_NO_EXCEPTIONS)
+    fe_disable_exceptions(fe_gpu_metal)
+  endif()
+  message(STATUS "FlowEngine: Metal device backend enabled (FE_WITH_GPU_METAL)")
+endif()
 
 # fe_text: self-written JSON reader/writer, versioned documents, static validation, compile
 # report and semantic diff (FR-GRAPH-004/006/011/012, FR-PROTO-002).
