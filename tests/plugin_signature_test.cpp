@@ -25,11 +25,6 @@ bool contains(const std::string& text, const std::string& part) {
   return text.find(part) != std::string::npos;
 }
 
-// A variant of the test plugin next to it (tests/plugins/CMakeLists.txt).
-std::string variant(const char* name) {
-  return (std::filesystem::path(FE_TEST_PLUGIN_PATH).parent_path() / name).string();
-}
-
 fe::Result<fe::PluginInfo> load(const std::string& path, fe::PluginLoaderOptions options) {
   fe::NodeRegistry registry;
   fe::PluginLoader loader(registry, std::move(options));
@@ -48,13 +43,18 @@ fe::PluginLoaderOptions required(std::string requirement = {}) {
   return options;
 }
 
+#ifdef __APPLE__
+// A variant of the test plugin next to it (tests/plugins/CMakeLists.txt).
+std::string variant(const char* name) {
+  return (std::filesystem::path(FE_TEST_PLUGIN_PATH).parent_path() / name).string();
+}
+
 void check_refused(const fe::Result<fe::PluginInfo>& loaded, const std::string& status) {
   INFO(loaded.status().to_string());
   CHECK(loaded.status().code() == fe::StatusCode::PermissionDenied);
   CHECK(contains(loaded.status().message(), "lacks the required code signature: " + status));
 }
 
-#ifdef __APPLE__
 // A copy of `source` with one byte of a string in its code pages changed after signing, next to
 // the test plugin (each build directory has its own).
 class TamperedCopy {
