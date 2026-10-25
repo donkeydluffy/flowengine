@@ -226,6 +226,23 @@ if(FE_WITH_GPU_METAL)
   message(STATUS "FlowEngine: Metal device backend enabled (FE_WITH_GPU_METAL)")
 endif()
 
+# fe_dynamic_library (internal, not installed): the platform loader
+# (src/platform/dynamic_library.h), for fe_plugins.
+if(FE_WITH_PLUGINS)
+  if(WIN32)
+    add_library(fe_dynamic_library STATIC src/platform/dynamic_library_windows.cpp)
+  else()
+    add_library(fe_dynamic_library STATIC src/platform/dynamic_library_posix.cpp)
+    target_link_libraries(fe_dynamic_library PUBLIC ${CMAKE_DL_LIBS})
+  endif()
+  target_link_libraries(fe_dynamic_library PUBLIC fe_core)
+  target_include_directories(fe_dynamic_library PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  fe_set_warnings(fe_dynamic_library)
+  if(FE_NO_EXCEPTIONS)
+    fe_disable_exceptions(fe_dynamic_library)
+  endif()
+endif()
+
 # fe_text: self-written JSON reader/writer, versioned documents, static validation, compile
 # report and semantic diff (FR-GRAPH-004/006/011/012, FR-PROTO-002).
 if(FE_WITH_TEXT)
@@ -259,12 +276,7 @@ if(FE_WITH_PLUGINS)
     src/plugin/plugin_node.cpp
   )
   add_library(flowengine::plugins ALIAS fe_plugins)
-  if(WIN32)
-    target_sources(fe_plugins PRIVATE src/platform/dynamic_library_windows.cpp)
-  else()
-    target_sources(fe_plugins PRIVATE src/platform/dynamic_library_posix.cpp)
-    target_link_libraries(fe_plugins PRIVATE ${CMAKE_DL_LIBS})
-  endif()
+  target_link_libraries(fe_plugins PRIVATE fe_dynamic_library)
   # Code signatures (src/platform/codesign.h): Authenticode on Windows, Security.framework on
   # macOS; other platforms have no code signing API.
   if(WIN32)

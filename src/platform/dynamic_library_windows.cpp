@@ -72,6 +72,14 @@ Result<DynamicLibrary> DynamicLibrary::open(const std::string& path) {
   return DynamicLibrary(static_cast<void*>(module));
 }
 
+Result<DynamicLibrary> DynamicLibrary::open_system(const std::string& name) {
+  HMODULE module = LoadLibraryExW(widen(name).c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (module == nullptr) {
+    return failed_precondition_error("cannot load '" + name + "': " + last_error_text());
+  }
+  return DynamicLibrary(static_cast<void*>(module));
+}
+
 void* DynamicLibrary::symbol(const char* name) const noexcept {
   if (handle_ == nullptr) {
     return nullptr;
