@@ -140,7 +140,9 @@ it records (deploy, cutover, membership change: the repository revision), and ad
 repository the source revisions belong to, kept in its `repository.json`;
 [control-api.md](control-api.md#minimal-repro-bundles)). A Run Plan's graphs, including a Main
 graph expanded from a Prepare device list ([membership.md](membership.md)), have no Source
-record: no deployment ran them.
+record: no deployment ran them. `flowengine recording info` lists them (`source: <graph>@<revision>
+from revision <source revision> epoch <Membership Epoch>`; `sources` with `--format json`), as
+does the recording header of the Control API's `recording.timeline`.
 
 ## Crash tolerance
 

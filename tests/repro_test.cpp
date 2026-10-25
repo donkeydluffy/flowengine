@@ -4,6 +4,7 @@
 // configuration layers, every refusal, and the Control API entry point (debug.repro).
 #include "flowengine/control/repro.h"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +38,7 @@
 #include "control_support.h"
 #include "doctest/doctest.h"
 #include "engine_support.h"
+#include "platform/process.h"
 #include "recording/format.h"
 #include "recording_support.h"
 #include "run_support.h"
@@ -277,6 +279,31 @@ void write_as_format_1_4(const std::string& from, const std::string& to) {
         .write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
   }
 }
+
+#ifdef FE_CLI_PATH
+// The standard output of the flowengine CLI run with `args`, which must exit with 0.
+std::string run_cli(std::vector<std::string> args) {
+  fe::platform::SpawnOptions spawn;
+  spawn.executable = FE_CLI_PATH;
+  spawn.args = std::move(args);
+  fe::Result<fe::platform::ChildProcess> cli = fe::platform::ChildProcess::spawn(spawn);
+  REQUIRE(cli.ok());
+  std::string out;
+  std::array<char, 4096> buffer{};
+  for (;;) {
+    const fe::Result<std::size_t> n = cli->stdout_pipe().read_some(buffer.data(), buffer.size());
+    if (!n.ok() || *n == 0) {
+      break;
+    }
+    out.append(buffer.data(), *n);
+  }
+  const fe::Result<fe::platform::ExitStatus> exited = cli->wait(-1);
+  INFO(out);
+  REQUIRE(exited.ok());
+  CHECK(exited->code == 0);
+  return out;
+}
+#endif
 
 }  // namespace
 
@@ -632,6 +659,43 @@ TEST_CASE("debug.repro takes the graph revision the recording was made with by d
   }
   // The same recording as a 1.4 writer wrote it: no Source records, no repository.
   write_as_format_1_4(dir.path() + "/recordings/run", dir.path() + "/recordings/run-1-4");
+  // The recording's header shows the Source records as recorded (none in the 1.4 copy), in the
+  // Control API and in flowengine recording info.
+  {
+    const auto reader = fe_test::open_recording(dir.path() + "/recordings/run");
+    const rec::RecordedGraphSource& recorded = reader->info().sources.at(0);
+    const fe::Result<JsonValue> page =
+        call(*plane, "recording.timeline", R"({"recording": "run", "limit": 1})");
+    REQUIRE(page.ok());
+    const JsonValue& sources = *page->find("recording")->find("sources");
+    REQUIRE(sources.size() == 1);
+    const JsonValue& source = sources.items()[0];
+    CHECK(source.find("graph")->as_string() == "chain");
+    CHECK(source.find("revision")->as_uint() == recorded.graph_revision);
+    CHECK(source.find("sourceRevision")->as_uint() == 1);
+    CHECK(source.find("membershipEpoch")->as_uint() == recorded.membership_epoch);
+    const fe::Result<JsonValue> old_page =
+        call(*plane, "recording.timeline", R"({"recording": "run-1-4", "limit": 1})");
+    REQUIRE(old_page.ok());
+    CHECK(old_page->find("recording")->find("sources")->size() == 0);
+#ifdef FE_CLI_PATH
+    const std::string text = run_cli({"recording", "info", dir.path() + "/recordings/run"});
+    CHECK(text.find("source: chain@" + std::to_string(recorded.graph_revision) +
+                    " from revision 1 epoch " + std::to_string(recorded.membership_epoch) + "\n") !=
+          std::string::npos);
+    const fe::Result<JsonValue> json = fe::text::parse_json(
+        run_cli({"recording", "info", dir.path() + "/recordings/run", "--format", "json"}));
+    REQUIRE(json.ok());
+    REQUIRE(json->find("sources")->size() == 1);
+    const JsonValue& listed = json->find("sources")->items()[0];
+    CHECK(listed.find("graph")->as_string() == "chain");
+    CHECK(listed.find("revision")->as_uint() == recorded.graph_revision);
+    CHECK(listed.find("sourceRevision")->as_uint() == 1);
+    CHECK(listed.find("membershipEpoch")->as_uint() == recorded.membership_epoch);
+    CHECK(run_cli({"recording", "info", dir.path() + "/recordings/run-1-4"}).find("source: ") ==
+          std::string::npos);
+#endif
+  }
 
   // Republished after the recording: revision 2 changes the node's threshold.
   std::string changed = kGraph;

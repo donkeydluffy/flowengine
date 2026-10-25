@@ -1229,6 +1229,16 @@ text::JsonValue recording_info_json(const std::string& path, const rec::Recordin
     memberships.push_back(std::move(item));
   }
   out.set("memberships", std::move(memberships));
+  text::JsonValue sources = text::JsonValue::array();
+  for (const rec::RecordedGraphSource& source : info.sources) {
+    text::JsonValue item = text::JsonValue::object();
+    item.set("graph", text::JsonValue::string(source.graph));
+    item.set("revision", text::JsonValue::unsigned_integer(source.graph_revision));
+    item.set("sourceRevision", text::JsonValue::unsigned_integer(source.source_revision));
+    item.set("membershipEpoch", text::JsonValue::unsigned_integer(source.membership_epoch));
+    sources.push_back(std::move(item));
+  }
+  out.set("sources", std::move(sources));
   text::JsonValue channels = text::JsonValue::array();
   for (const rec::RecordedChannel& channel : info.channels) {
     text::JsonValue item = text::JsonValue::object();
@@ -1301,6 +1311,11 @@ void print_recording_info(const std::string& path, const rec::RecordingInfo& inf
       std::cout << " " << fe::phase_kind_name(*membership.phase);
     }
     std::cout << " epoch " << membership.membership_epoch << "\n";
+  }
+  for (const rec::RecordedGraphSource& source : info.sources) {
+    std::cout << "source: " << text::printable(source.graph) << "@" << source.graph_revision
+              << " from revision " << source.source_revision << " epoch "
+              << source.membership_epoch << "\n";
   }
   std::cout << "channels:\n";
   for (const rec::RecordedChannel& channel : info.channels) {

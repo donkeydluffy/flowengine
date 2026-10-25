@@ -550,7 +550,9 @@ written. With a recording root (the service) `recording` is a name, never a path
   `entries`, `packets`, `firstSequence`, `lastSequence`, `minTimeNs`, `maxTimeNs` (record
   time, the recorder's steady clock), `clockSync` (`steadyNs` and `systemNs` read together,
   to map record times to wall time), `metadata` (`fe.*` consistency metadata), `statistics`,
-  `graphs`, `plans`, `channels`.
+  `graphs`, `plans`, `memberships`, `sources` (the Source records of format 1.5, as recorded:
+  `{graph, revision, sourceRevision, membershipEpoch}`, the repository revision a graph
+  revision was loaded from; empty for older recordings), `channels`.
 - `entries`: up to `limit` entries with a recording sequence above `after`, in recording
   order, each `{sequence, timeNs, kind, error, entry}` and one of `packet` (channel, level,
   control kind, packet ID, run, stream key, `frame`, event time, Config Epoch, payload count
