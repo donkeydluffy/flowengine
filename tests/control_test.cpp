@@ -29,9 +29,9 @@
 #include "flowengine/status.h"
 #include "flowengine/text/json.h"
 
+#include "artifact_read_support.h"
 #include "control/json_forms.h"
 #include "control/test_access.h"
-#include "artifact_read_support.h"
 #include "control_support.h"
 #include "doctest/doctest.h"
 #include "test_support.h"
@@ -1189,7 +1189,8 @@ TEST_CASE("A recording holds the artifacts it records until its directory is rem
   CHECK(*engine->artifacts().references(id) == 1);
   // Stopped, the recording records nothing more.
   CHECK(*engine->artifacts().references(second.file.info().id) == 0);
-  const JsonValue listed = call(*plane, kAdmin, "artifacts.get", R"({"id": )" + std::to_string(id) + "}");
+  const JsonValue listed =
+      call(*plane, kAdmin, "artifacts.get", R"({"id": )" + std::to_string(id) + "}");
   REQUIRE(listed.find("recordings")->items().size() == 1);
   CHECK(listed.find("recordings")->items()[0].as_string() == "rec");
   CHECK(listed.find("retains")->as_uint() == 0);
@@ -1219,8 +1220,7 @@ TEST_CASE("A recording holds the artifacts it records until its directory is rem
   plane.reset();
   fs::remove_all(recordings / "rec-2");
   plane = open();
-  CHECK(engine->artifacts().find(third.file.info().id).status().code() ==
-        fe::StatusCode::NotFound);
+  CHECK(engine->artifacts().find(third.file.info().id).status().code() == fe::StatusCode::NotFound);
   CHECK_FALSE(fe_test::file_exists(third.file.info().uri));
 }
 

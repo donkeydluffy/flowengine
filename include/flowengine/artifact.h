@@ -26,9 +26,10 @@
 // checked against its recorded size and checksums, and an entry whose file is missing or differs
 // stays listed with ArtifactState::Missing / Damaged (the file is never deleted for it). Temporary
 // files a crashed engine left in the staging directory are deleted. Pins and recording references
-// persist; Run references do not (Runs do not survive the engine). Memory artifacts are not persisted. An artifact
-// directory has one engine at a time: two engines sharing one would overwrite each other's
-// index. An index this version cannot read fails Engine::create() with DataLoss.
+// persist; Run references do not (Runs do not survive the engine). Memory artifacts are not
+// persisted. An artifact directory has one engine at a time: two engines sharing one would
+// overwrite each other's index. An index this version cannot read fails Engine::create() with
+// DataLoss.
 //
 // Retention (FR-ART-004, FR-BIND-003): each artifact carries the policy its declaration
 // gave it (ArtifactPolicy). A retention sweep runs when the engine starts, after every phase

@@ -446,8 +446,10 @@ Result<ArtifactInfo> artifact_of(const JsonValue& json) {
 
 }  // namespace
 
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): the buffer's size, then the deadline.
 Result<std::size_t> EngineManager::receive(const platform::TcpStream& stream, char* data,
                                            std::size_t size, std::int64_t deadline) const {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
   const std::int64_t idle_deadline = std::min(now_ns() + limits_.request_timeout_ns, deadline);
   for (;;) {
     FE_ASSIGN_OR_RETURN(const std::int64_t wait, slice(idle_deadline));
@@ -458,8 +460,10 @@ Result<std::size_t> EngineManager::receive(const platform::TcpStream& stream, ch
   }
 }
 
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): the content's size, then the deadline.
 Result<std::string> EngineManager::receive_head(const platform::TcpStream& stream,
                                                 std::uint64_t size, std::int64_t deadline) const {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
   std::string head;
   std::array<char, kReadBuffer> buffer{};
   std::size_t end = std::string::npos;
@@ -500,7 +504,8 @@ Status EngineManager::download(const Peer& peer, const std::string& path, const 
   const std::string request = "GET " + path + " HTTP/1.1\r\nHost: " + peer.address.authority +
                               "\r\nAuthorization: Bearer " + peer.token +
                               "\r\nConnection: close\r\n\r\n";
-  FE_RETURN_IF_ERROR(send(stream, request, std::min(now_ns() + limits_.request_timeout_ns, deadline)));
+  FE_RETURN_IF_ERROR(
+      send(stream, request, std::min(now_ns() + limits_.request_timeout_ns, deadline)));
   FE_ASSIGN_OR_RETURN(const std::string first, receive_head(stream, size, deadline));
   std::ofstream out(file, std::ios::binary | std::ios::trunc);
   std::uint64_t written = std::min<std::uint64_t>(first.size(), size);

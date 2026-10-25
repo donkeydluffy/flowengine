@@ -1427,10 +1427,10 @@ class StallingPeer {
   }
 
   void respond(const fe::platform::TcpStream& stream, const std::string& body) const {
-    const std::string response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                                 "Content-Length: " +
-                                 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" +
-                                 body;
+    const std::string response =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        "Content-Length: " +
+        std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
     (void)stream.write_all(response.data(), response.size(), kSecond);
   }
 
@@ -1528,9 +1528,8 @@ TEST_CASE("Fetching a peer's artifact has an overall deadline; the partial copy 
     CHECK(run.status.message().find("did not finish within 500 ms") != std::string::npos);
     CHECK(a.engine->artifacts().size() == 0);
     std::error_code error;
-    for (const auto& file :
-         std::filesystem::directory_iterator(std::filesystem::path(a.artifacts_dir()) / ".staging",
-                                             error)) {
+    for (const auto& file : std::filesystem::directory_iterator(
+             std::filesystem::path(a.artifacts_dir()) / ".staging", error)) {
       FAIL_CHECK("partial copy left: " << file.path().filename().string());
     }
     a.service->stop();

@@ -771,8 +771,8 @@ Status CatalogCore::open() {
                                 std::string(artifact_state_name(info.state)) + ": " + info.problem +
                                 "; kept in the catalog");
       }
-      entries[item.first] = Entry{std::move(item.second.data), item.second.pins, 0, {},
-                                  std::move(item.second.recordings)};
+      entries[item.first] = Entry{
+          std::move(item.second.data), item.second.pins, 0, {}, std::move(item.second.recordings)};
     }
     load_report_.loaded = true;
     const std::scoped_lock lock(mutex_);
@@ -946,10 +946,10 @@ bool CatalogCore::held_by_recording_locked(Entry& entry, bool& changed) {
   std::set<std::string>& recordings = entry.recordings;
   for (auto it = recordings.begin(); it != recordings.end();) {
     std::error_code error;
-    const bool exists =
-        recording_check_ ? recording_check_(*it)
-                         : !std::filesystem::path(*it).is_absolute() ||
-                               std::filesystem::is_directory(std::filesystem::path(*it), error);
+    const bool exists = recording_check_
+                            ? recording_check_(*it)
+                            : !std::filesystem::path(*it).is_absolute() ||
+                                  std::filesystem::is_directory(std::filesystem::path(*it), error);
     if (exists) {
       ++it;
       continue;

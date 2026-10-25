@@ -303,9 +303,8 @@ class RecorderCore final : public PacketTap, public LogSink {
     if (holder_.empty()) {
       std::error_code error;
       const std::filesystem::path absolute = std::filesystem::absolute(policy_.directory, error);
-      holder_ = (error ? std::filesystem::path(policy_.directory) : absolute)
-                    .lexically_normal()
-                    .string();
+      holder_ =
+          (error ? std::filesystem::path(policy_.directory) : absolute).lexically_normal().string();
     }
     if (!options_.clock) {
       options_.clock = steady_now;
@@ -1144,7 +1143,8 @@ void RecorderCore::scan_artifacts() {
   if (!catalog_.has_value() || !artifact_points_) {
     return;
   }
-  const std::vector<ArtifactInfo> artifacts = catalog_->list();
+  const ArtifactCatalog catalog = *catalog_;
+  const std::vector<ArtifactInfo> artifacts = catalog.list();
   std::vector<Notice> notices;
   std::vector<std::uint64_t> recorded;
   {
@@ -1176,7 +1176,7 @@ void RecorderCore::scan_artifacts() {
   // The recording holds what it lists (outside the lock the tap takes: the catalog may write
   // its index).
   if (!recorded.empty()) {
-    fe::detail::ArtifactAccess::core(*catalog_).hold(recorded, holder_);
+    fe::detail::ArtifactAccess::core(catalog).hold(recorded, holder_);
   }
 }
 

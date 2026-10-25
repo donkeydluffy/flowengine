@@ -1314,8 +1314,8 @@ void print_recording_info(const std::string& path, const rec::RecordingInfo& inf
   }
   for (const rec::RecordedGraphSource& source : info.sources) {
     std::cout << "source: " << text::printable(source.graph) << "@" << source.graph_revision
-              << " from revision " << source.source_revision << " epoch "
-              << source.membership_epoch << "\n";
+              << " from revision " << source.source_revision << " epoch " << source.membership_epoch
+              << "\n";
   }
   std::cout << "channels:\n";
   for (const rec::RecordedChannel& channel : info.channels) {
