@@ -143,6 +143,8 @@ fe::ProcessPluginOptions bad_host_options(const char* mode) {
   bad_host_mode(mode);
   fe::ProcessPluginOptions options = fe_test::process_options();
   options.host_executable = FE_BAD_HOST_PATH;
+  // A sandbox build would sandbox the untrusted plugin, which this host cannot (D13).
+  options.sandbox.on_unsupported = fe::SandboxFailurePolicy::Degrade;
   options.max_message_bytes = std::size_t{64} << 10U;
   options.heartbeat_timeout_ns = kSecond / 2;
   return options;

@@ -136,6 +136,8 @@ TEST_CASE("A file size limit ends the host with SIGXFSZ, then the failure policy
     fe::ProcessPluginOptions options = fe_test::process_options();
     options.max_file_bytes = static_cast<std::uint64_t>(kLimit);
     options.on_failure = policy;
+    // Where a sandbox build lets the untrusted plugin write (D13).
+    options.sandbox.scratch_dir = std::filesystem::temp_directory_path().string();
     return options;
   };
 

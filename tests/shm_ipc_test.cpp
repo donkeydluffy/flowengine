@@ -644,6 +644,8 @@ TEST_CASE("Peers without shared memory get copies") {
     fe::CopyStats stats;
     fe::ProcessPluginOptions options = fe_test::process_options(&stats);
     options.host_executable = FE_BAD_HOST_PATH;
+    // A sandbox build would sandbox the untrusted plugin, which this host cannot (D13).
+    options.sandbox.on_unsupported = fe::SandboxFailurePolicy::Degrade;
     fe_test::ProcessPlugins plugins(options);
     CHECK_FALSE(has(plugins.info.capabilities, "shared-memory"));
     auto forward = one_node(*engine, plugins.registry, "fe.bad.forward");
