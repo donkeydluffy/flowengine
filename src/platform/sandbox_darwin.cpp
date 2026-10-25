@@ -3,6 +3,7 @@
 // text with the paths quoted in it. It starts from (allow default) and denies what the
 // level and the needs forbid, so dyld, the shared cache and the system services the host
 // already uses keep working; a refused call fails with EPERM.
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -26,7 +27,7 @@ std::string quoted(const std::string& text) {
 
 // Directories every process reads: dyld's shared cache and the system's libraries, data and
 // time zones, and the random and null devices.
-constexpr const char* kSystemReads[] = {
+constexpr std::array kSystemReads = {
     "(subpath \"/usr/lib\")",
     "(subpath \"/usr/share\")",
     "(subpath \"/System\")",

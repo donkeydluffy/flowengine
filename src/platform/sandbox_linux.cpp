@@ -21,6 +21,7 @@
 //      only for threads. A system call outside the allowlist fails with EPERM (standard) or
 //      ends the process with SIGSYS (strict).
 // 3 and 4 enforce the level; 1 is reported, not required.
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -155,7 +156,7 @@ struct __attribute__((packed)) PathBeneathAttr {
 // What strict reads besides the allowed paths: the dynamic loader's and the C library's
 // files, this process's /proc entries, the CPU and NUMA topology the host's workers are
 // placed by, and the shared memory segments of the engine (FE_WITH_SHM_IPC).
-constexpr const char* kSystemReads[] = {
+constexpr std::array kSystemReads = {
     "/usr",
     "/lib",
     "/lib64",
@@ -188,25 +189,22 @@ bool allow_path(int ruleset, const std::string& path, std::uint64_t rights, std:
   }
   rule.parent_fd = fd;
   const bool added = rule.allowed_access == 0 ||
+                     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): the syscall API.
                      syscall(kLandlockAddRule, ruleset, kRulePathBeneath, &rule, 0) == 0;
   ::close(fd);
   return added;
 }
 
-// Returns whether the filesystem restrictions are in effect.
-bool restrict_paths(const SandboxPolicy& policy, SandboxReport& report) {
-  const long abi = syscall(kLandlockCreateRuleset, nullptr, 0, kCreateRulesetVersion);
-  if (abi < 1) {
-    report.unsupported.push_back(
-        "Landlock: " +
-        (errno == ENOSYS || errno == EOPNOTSUPP
-             ? std::string("not available (kernel before 5.13, or Landlock not enabled in lsm=)")
-             : os_error("landlock_create_ruleset", errno)) +
-        "; writes outside the scratch directory are not prevented");
-    return false;
+// Bytes of RulesetAttr the kernel of Landlock ABI `abi` knows.
+std::size_t ruleset_size(long abi) {
+  if (abi >= 6) {
+    return sizeof(RulesetAttr);
   }
-  const bool strict = policy.level == SandboxLevel::Strict;
-  RulesetAttr attr;
+  return abi >= 4 ? offsetof(RulesetAttr, scoped) : offsetof(RulesetAttr, handled_access_net);
+}
+
+// The write rights Landlock ABI `abi` has.
+std::uint64_t write_rights(long abi) {
   std::uint64_t writes = kFsWriteFile | kFsRemoveDir | kFsRemoveFile | kFsMakeChar | kFsMakeDir |
                          kFsMakeReg | kFsMakeSock | kFsMakeFifo | kFsMakeBlock | kFsMakeSym;
   if (abi >= 2) {
@@ -215,7 +213,14 @@ bool restrict_paths(const SandboxPolicy& policy, SandboxReport& report) {
   if (abi >= 3) {
     writes |= kFsTruncate;
   }
-  attr.handled_access_fs = writes | kFsExecute;
+  return writes;
+}
+
+// What the ruleset of `policy` handles (refuses unless a rule grants it).
+RulesetAttr ruleset_for(const SandboxPolicy& policy, long abi) {
+  const bool strict = policy.level == SandboxLevel::Strict;
+  RulesetAttr attr;
+  attr.handled_access_fs = write_rights(abi) | kFsExecute;
   if (strict) {
     attr.handled_access_fs |= kFsReadFile | kFsReadDir;
   }
@@ -223,56 +228,43 @@ bool restrict_paths(const SandboxPolicy& policy, SandboxReport& report) {
     attr.handled_access_net =
         policy.network == SandboxNetwork::None ? kNetBindTcp | kNetConnectTcp : kNetBindTcp;
   }
-  if (abi >= 6) {
-    if (policy.network == SandboxNetwork::None) {
-      attr.scoped |= kScopeAbstractUnix;
-    }
-    if (strict) {
-      attr.scoped |= kScopeSignal;
-    }
+  if (abi >= 6 && policy.network == SandboxNetwork::None) {
+    attr.scoped |= kScopeAbstractUnix;
   }
-  const std::size_t size = abi >= 6   ? sizeof(RulesetAttr)
-                           : abi >= 4 ? offsetof(RulesetAttr, scoped)
-                                      : offsetof(RulesetAttr, handled_access_net);
-  const int ruleset = static_cast<int>(syscall(kLandlockCreateRuleset, &attr, size, 0));
-  if (ruleset < 0) {
-    report.unsupported.push_back(os_error("Landlock: landlock_create_ruleset", errno) +
-                                 "; writes outside the scratch directory are not prevented");
-    return false;
+  if (abi >= 6 && strict) {
+    attr.scoped |= kScopeSignal;
   }
+  return attr;
+}
+
+// The rules of `policy`: /dev/null and the scratch directory writable, and for strict the
+// system's directories and the read paths readable. False when one cannot be added.
+bool add_rules(int ruleset, const SandboxPolicy& policy, long abi, std::uint64_t handled) {
   const std::uint64_t reads = kFsReadFile | kFsReadDir;
-  const std::uint64_t handled = attr.handled_access_fs;
   bool ok = allow_path(ruleset, "/dev/null", reads | kFsWriteFile | kFsTruncate, handled);
   if (!policy.scratch_dir.empty()) {
-    ok = allow_path(ruleset, policy.scratch_dir, reads | writes, handled) && ok;
+    ok = allow_path(ruleset, policy.scratch_dir, reads | write_rights(abi), handled) && ok;
   }
-  if (strict) {
-    for (const char* path : kSystemReads) {
-      allow_path(ruleset, path, reads, handled);  // Absent on this system: nothing to read.
-    }
-    for (const std::string& path : policy.read_paths) {
-      ok = allow_path(ruleset, path, reads, handled) && ok;
-    }
+  if (policy.level != SandboxLevel::Strict) {
+    return ok;
   }
-  if (!ok) {
-    const int code = errno;
-    ::close(ruleset);
-    report.unsupported.push_back(os_error("Landlock: an allowed path cannot be added", code));
-    return false;
+  for (const char* path : kSystemReads) {
+    allow_path(ruleset, path, reads, handled);  // Absent on this system: nothing to read.
   }
-  if (syscall(kLandlockRestrictSelf, ruleset, 0) != 0) {
-    const int code = errno;
-    ::close(ruleset);
-    report.unsupported.push_back(os_error("Landlock: landlock_restrict_self", code));
-    return false;
+  for (const std::string& path : policy.read_paths) {
+    ok = allow_path(ruleset, path, reads, handled) && ok;
   }
-  ::close(ruleset);
+  return ok;
+}
+
+void report_paths(const SandboxPolicy& policy, const RulesetAttr& attr, long abi,
+                  SandboxReport& report) {
   const std::string version = " (Landlock ABI " + std::to_string(abi) + ")";
   report.applied.push_back("writes only in " +
                            (policy.scratch_dir.empty() ? std::string("/dev/null")
                                                        : policy.scratch_dir + " and /dev/null") +
                            ", no file executed" + version);
-  if (strict) {
+  if (policy.level == SandboxLevel::Strict) {
     report.applied.push_back("reads only from the system's directories and the allowed paths" +
                              version);
   }
@@ -287,12 +279,51 @@ bool restrict_paths(const SandboxPolicy& policy, SandboxReport& report) {
   if ((attr.scoped & kScopeSignal) != 0) {
     report.applied.push_back("no signal to processes outside the sandbox" + version);
   }
+}
+
+// Returns whether the filesystem restrictions are in effect.
+bool restrict_paths(const SandboxPolicy& policy, SandboxReport& report) {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): the syscall API.
+  const long abi = syscall(kLandlockCreateRuleset, nullptr, 0, kCreateRulesetVersion);
+  if (abi < 1) {
+    report.unsupported.push_back(
+        "Landlock: " +
+        (errno == ENOSYS || errno == EOPNOTSUPP
+             ? std::string("not available (kernel before 5.13, or Landlock not enabled in lsm=)")
+             : os_error("landlock_create_ruleset", errno)) +
+        "; writes outside the scratch directory are not prevented");
+    return false;
+  }
+  const RulesetAttr attr = ruleset_for(policy, abi);
+  const int ruleset =
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): the syscall API.
+      static_cast<int>(syscall(kLandlockCreateRuleset, &attr, ruleset_size(abi), 0));
+  if (ruleset < 0) {
+    report.unsupported.push_back(os_error("Landlock: landlock_create_ruleset", errno) +
+                                 "; writes outside the scratch directory are not prevented");
+    return false;
+  }
+  if (!add_rules(ruleset, policy, abi, attr.handled_access_fs)) {
+    const int code = errno;
+    ::close(ruleset);
+    report.unsupported.push_back(os_error("Landlock: an allowed path cannot be added", code));
+    return false;
+  }
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): the syscall API.
+  if (syscall(kLandlockRestrictSelf, ruleset, 0) != 0) {
+    const int code = errno;
+    ::close(ruleset);
+    report.unsupported.push_back(os_error("Landlock: landlock_restrict_self", code));
+    return false;
+  }
+  ::close(ruleset);
+  report_paths(policy, attr, abi, report);
   return true;
 }
 
 // ---- 4. seccomp-bpf ----
 
-#if defined(__x86_64__)
+#ifdef __x86_64__
 constexpr std::uint32_t kAuditArch = AUDIT_ARCH_X86_64;
 constexpr const char* kArchName = "x86_64";
 #define FE_SECCOMP_ARCH 1
@@ -314,7 +345,7 @@ constexpr const char* kArchName = "aarch64";
 // System calls both levels allow, those of this architecture: what the host (its channel,
 // heartbeats, worker threads and their placement, the dynamic loader) and ordinary plugin
 // code use. The frequent ones first: the filter compares in order.
-constexpr long kAllowed[] = {
+constexpr std::array kAllowed = {
     __NR_futex,
     __NR_read,
     __NR_write,
@@ -517,7 +548,7 @@ constexpr long kAllowed[] = {
 
 // What standard allows besides: child processes (without exec they can only run the same
 // program), waiting for them and signalling processes of the same user.
-constexpr long kStandardOnly[] = {
+constexpr std::array kStandardOnly = {
     __NR_wait4, __NR_waitid, __NR_kill,
 #ifdef __NR_fork
     __NR_fork,  __NR_vfork,
@@ -533,10 +564,11 @@ class Program {
   void load_arg(int index) {
     add(BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
                  static_cast<std::uint32_t>(offsetof(seccomp_data, args) +
-                                            static_cast<std::size_t>(index) * 8U)));
+                                            (static_cast<std::size_t>(index) * 8U))));
   }
   void ret(std::uint32_t action) { add(BPF_STMT(BPF_RET | BPF_K, action)); }
   // The accumulator equal to `value`: return `action`; otherwise go on.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): a value, then what it returns.
   void when(std::uint32_t value, std::uint32_t action) {
     add(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, value, 0, 1));
     ret(action);
@@ -607,11 +639,11 @@ std::vector<sock_filter> build_filter(const SandboxPolicy& policy) {
     p.ret(SECCOMP_RET_ALLOW);
   } else {
     p.when(__NR_clone, SECCOMP_RET_ALLOW);
-    for (const long nr : kStandardOnly) {
+    for (const auto nr : kStandardOnly) {
       p.when(static_cast<std::uint32_t>(nr), SECCOMP_RET_ALLOW);
     }
   }
-  for (const long nr : kAllowed) {
+  for (const auto nr : kAllowed) {
     p.when(static_cast<std::uint32_t>(nr), SECCOMP_RET_ALLOW);
   }
   p.ret(strict ? SECCOMP_RET_KILL_PROCESS : refuse);
@@ -623,6 +655,7 @@ bool install_filter(const SandboxPolicy& policy, SandboxReport& report) {
   sock_fprog program{};
   program.len = static_cast<unsigned short>(code.size());
   program.filter = code.data();
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): the syscall API.
   if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program) != 0) {
     report.unsupported.push_back(os_error("seccomp-bpf: seccomp(SECCOMP_SET_MODE_FILTER)", errno) +
                                  "; exec and the network are not filtered");
@@ -671,6 +704,7 @@ SandboxReport apply_sandbox_to_self(const SandboxPolicy& policy) {
   if (policy.network == SandboxNetwork::None) {
     isolate_network(report);
   }
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): the prctl API.
   if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
     report.unsupported.push_back(os_error("no_new_privs: prctl(PR_SET_NO_NEW_PRIVS)", errno));
     return report;

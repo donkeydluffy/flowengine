@@ -627,6 +627,11 @@ TEST_CASE("The plugin host removes the segments of an engine killed while it hel
   // The plugin host sees its engine gone, removes the engine's segments and ends.
   CHECK(fe_test::eventually(
       [&] { return kill(static_cast<pid_t>(host), 0) != 0 && errno == ESRCH; }));
+#ifdef FE_WITH_SANDBOX
+  // A sandboxed host (the plugin is untrusted) may not remove them; the next owner's start-up
+  // reaping does (docs/sandbox-admission.md, Resource cleanup).
+  platform::reap_stale_segments();
+#endif
   for (const std::string& name : names) {
     CHECK_FALSE(platform::segment_exists(name));
   }

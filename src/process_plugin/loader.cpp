@@ -52,6 +52,11 @@ namespace {
   return true;
 }();
 
+Status missing_read_path(const std::string& path, const std::string& read) {
+  return invalid_argument_error("sandbox read path '" + read + "' of '" + path +
+                                "' does not exist");
+}
+
 // Checks the sandbox options and makes their paths canonical (the OS sandboxes match
 // resolved paths: /tmp is /private/tmp on macOS). In a build with FE_WITH_SANDBOX an
 // untrusted plugin runs at least at Standard (FR-SEC-006).
@@ -83,8 +88,7 @@ Status prepare_sandbox(const std::string& path, ProcessPluginOptions& options) {
     const std::filesystem::path canonical =
         std::filesystem::canonical(std::filesystem::u8path(read), ec);
     if (ec) {
-      return invalid_argument_error("sandbox read path '" + read + "' of '" + path +
-                                    "' does not exist");
+      return missing_read_path(path, read);
     }
     read = canonical.u8string();
   }

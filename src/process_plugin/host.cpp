@@ -233,6 +233,9 @@ class Host {
   // The sandbox the engine asked for (D13), applied to this process; FailedPrecondition when
   // it cannot be enforced and the engine did not accept less.
   static Status apply_sandbox(const Hello& hello, HelloReply& reply);
+  // A plugin host's loader options (`options`), resource limits and sandbox, before the
+  // plugin's code runs.
+  static Status confine(const Hello& hello, HelloReply& reply, PluginLoaderOptions& options);
   Status start_workers(const Hello& hello, HelloReply& reply);
   void worker(std::uint32_t index, const detail::PlacementPlan& plan);
   // Reader loop of one channel (`data`: a remote session's data channel); returns the exit
@@ -744,6 +747,28 @@ Status Host::apply_sandbox(const Hello& hello, HelloReply& reply) {
                                    "(SandboxFailurePolicy::Degrade runs with what applies)");
 }
 
+Status Host::confine(const Hello& hello, HelloReply& reply, PluginLoaderOptions& options) {
+  options.allow_dynamic_loading = hello.allow_dynamic_loading;
+  if (hello.has_allowlist) {
+    options.sha256_allowlist = hello.allowlist;
+  }
+  options.require_matching_build_mode = hello.require_matching_build_mode;
+  // Resource limits first: the plugin's code runs under them (FR-SEC-009).
+  platform::ProcessLimits limits;
+  limits.memory_bytes = hello.max_memory_bytes;
+  limits.cpu_time_ns = hello.max_cpu_time_ns;
+  limits.open_files = hello.max_open_files;
+  limits.file_bytes = hello.max_file_bytes;
+  limits.processes = hello.max_processes;
+  limits.cpu_millicores = hello.max_cpu_millicores;
+  const platform::LimitReport applied = platform::apply_limits_to_self(limits);
+  reply.limits_applied = applied.applied;
+  reply.limits_unsupported = applied.unsupported;
+  // Then the sandbox (D13): before the workers start (a user namespace needs a single
+  // thread) and before the plugin's library is loaded.
+  return apply_sandbox(hello, reply);
+}
+
 Status Host::handshake(const Hello& hello, HelloReply& reply) {
   reply.pid = platform::current_process_id();
   if (hello.max_version < kOldestProtocolVersion || hello.min_version > kProtocolVersion ||
@@ -794,25 +819,7 @@ Status Host::handshake(const Hello& hello, HelloReply& reply) {
     // cannot (its process limits are for the plugin hosts it starts).
     apply_session_limits(hello, reply);
   } else {
-    // Resource limits first: the plugin's code runs under them (FR-SEC-009).
-    platform::ProcessLimits limits;
-    limits.memory_bytes = hello.max_memory_bytes;
-    limits.cpu_time_ns = hello.max_cpu_time_ns;
-    limits.open_files = hello.max_open_files;
-    limits.file_bytes = hello.max_file_bytes;
-    limits.processes = hello.max_processes;
-    limits.cpu_millicores = hello.max_cpu_millicores;
-    const platform::LimitReport applied = platform::apply_limits_to_self(limits);
-    reply.limits_applied = applied.applied;
-    reply.limits_unsupported = applied.unsupported;
-    // Then the sandbox (D13): before the workers start (a user namespace needs a single
-    // thread) and before the plugin's library is loaded.
-    FE_RETURN_IF_ERROR(apply_sandbox(hello, reply));
-    options.allow_dynamic_loading = hello.allow_dynamic_loading;
-    if (hello.has_allowlist) {
-      options.sha256_allowlist = hello.allowlist;
-    }
-    options.require_matching_build_mode = hello.require_matching_build_mode;
+    FE_RETURN_IF_ERROR(confine(hello, reply, options));
   }
 
   FE_RETURN_IF_ERROR(start_workers(hello, reply));
