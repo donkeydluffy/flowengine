@@ -401,7 +401,8 @@ struct ArtifactListing {
   std::uint32_t pins = 0;
   // References held by running Runs and exports to other engines (leases).
   std::uint32_t retains = 0;
-  // Recordings under the recording root that recorded it and hold it, by name.
+  // Recordings that recorded it and hold it: by name under the recording root, others by the
+  // last component of their directory.
   std::vector<std::string> recordings;
 };
 

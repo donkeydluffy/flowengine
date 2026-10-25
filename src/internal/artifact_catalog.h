@@ -81,16 +81,14 @@ class CatalogCore {
   // retains) until `until_ns` on the monotonic clock, then the lease lapses by itself.
   // NotFound for an unknown id.
   Status lease(std::uint64_t id, std::int64_t until_ns);
-  // Recording references (FR-ART-004): recording `recording` (a Recorder's name, else its
-  // absolute directory) holds each of `ids` that is still in the catalog, for as long as the
-  // recording exists (see set_recording_check()). Persisted with file artifacts.
-  void hold(const std::vector<std::uint64_t>& ids, const std::string& recording);
-  // Whether a recording that holds artifacts still exists, asked by the cleanups (retention
-  // sweeps, remove(), failure cleanup) of artifacts nothing else references; a recording that
-  // does not releases its references. Called with the catalog's lock held: must not call the
-  // catalog. Without one (until the control plane sets its own), a recording named by an
-  // absolute directory exists while that directory does, any other is kept.
-  void set_recording_check(std::function<bool(const std::string& recording)> check);
+  // Recording references (FR-ART-004): the recording in directory `recording` (absolute,
+  // normalized) holds each of `ids` that is still in the catalog; the ids it holds now. It holds
+  // them while that directory exists: the cleanups (retention sweeps, remove(), failure
+  // cleanup) of an artifact nothing else references look, and release the reference of a
+  // recording whose directory is gone. Persisted with file artifacts (relative to the artifact
+  // directory, so moving the data directory as a whole keeps them).
+  std::vector<std::uint64_t> hold(const std::vector<std::uint64_t>& ids,
+                                  const std::string& recording);
   // The artifact a cross-Run binding with a handle binds (PhaseBinding::handle), with a Run
   // reference on it: this engine's own from the catalog; another engine's as a cached copy,
   // fetched first when there is none whose SHA-256 equals the original's (flowengine/
@@ -144,7 +142,7 @@ class CatalogCore {
   // Run references plus the leases that have not lapsed at `now_ns` (monotonic).
   static std::uint32_t holds(const Entry& entry, std::int64_t now_ns) noexcept;
   static CatalogEntry listing(const Entry& entry, std::int64_t now_ns);
-  // Whether a recording still holds the entry: releases the recordings the check says are
+  // Whether a recording still holds the entry: releases the recordings whose directory is
   // gone (`changed` set then: the index needs writing).
   bool held_by_recording_locked(Entry& entry, bool& changed);
   // Another engine's artifact (bind_handle()): `listed` as its engine lists it, checked
@@ -193,7 +191,6 @@ class CatalogCore {
   std::set<std::uint64_t> unsettled_runs_;
   // Resolves handles of other engines (ArtifactCatalog::set_fetcher()).
   ArtifactFetcher fetcher_;
-  std::function<bool(const std::string&)> recording_check_;
   std::uint64_t next_id_ = 1;
   // An index exists or a file artifact was committed: changes are written to the index.
   bool persistent_ = false;

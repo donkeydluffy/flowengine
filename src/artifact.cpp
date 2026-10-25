@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -329,8 +328,17 @@ std::optional<FailureCleanup> failure_cleanup_named(const std::string& text) {
   return std::nullopt;
 }
 
+// `recording` (an absolute directory) relative to the absolute artifact directory `root` where
+// it can be, so a data directory moved as a whole keeps its recordings.
+std::string recording_text(const std::string& recording, const std::filesystem::path& root) {
+  const std::filesystem::path relative = std::filesystem::path(recording).lexically_relative(root);
+  return relative.empty() ? recording : relative.generic_string();
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the artifact's path, then the root.
 std::string encode_entry(const ArtifactInfo& info, const std::string& path, std::uint32_t pins,
-                         const std::set<std::string>& recordings) {
+                         const std::set<std::string>& recordings,
+                         const std::filesystem::path& root) {
   LineWriter out;
   out.put("id", info.id);
   out.put("name", info.name);
@@ -352,7 +360,7 @@ std::string encode_entry(const ArtifactInfo& info, const std::string& path, std:
     out.put("recordings", static_cast<std::uint64_t>(recordings.size()));
     std::size_t i = 0;
     for (const std::string& recording : recordings) {
-      out.put("recording." + std::to_string(i++), recording);
+      out.put("recording." + std::to_string(i++), recording_text(recording, root));
     }
   }
   const ArtifactPolicy& policy = info.policy;
@@ -450,7 +458,11 @@ Result<LoadedEntry> decode_entry(std::string_view line, const std::filesystem::p
   out.pins = in.number<std::uint32_t>("pins");
   const auto recordings = in.number<std::size_t>("recordings");
   for (std::size_t i = 0; i < recordings && in.problem().empty(); ++i) {
-    out.recordings.insert(in.text("recording." + std::to_string(i), true));
+    // Relative to the artifact directory, or absolute.
+    out.recordings.insert(
+        (std::filesystem::absolute(root) / in.text("recording." + std::to_string(i), true))
+            .lexically_normal()
+            .string());
   }
   ArtifactPolicy& policy = info.policy;
   policy.keep_for_ns = in.number<std::int64_t>("keepFor");
@@ -805,7 +817,8 @@ Status CatalogCore::write_index_locked(const std::map<std::uint64_t, Entry>& ent
     for (const auto& item : entries) {
       const ArtifactInfo& info = item.second.data->info;
       if (info.storage == StorageDomain::File) {
-        out << encode_entry(info, relative_uri(info), item.second.pins, item.second.recordings)
+        out << encode_entry(info, relative_uri(info), item.second.pins, item.second.recordings,
+                            std::filesystem::absolute(root))
             << '\n';
       }
     }
@@ -919,14 +932,20 @@ CatalogEntry CatalogCore::listing(const Entry& entry, std::int64_t now_ns) {
                       std::vector<std::string>(entry.recordings.begin(), entry.recordings.end())};
 }
 
-void CatalogCore::hold(const std::vector<std::uint64_t>& ids, const std::string& recording) {
+std::vector<std::uint64_t> CatalogCore::hold(const std::vector<std::uint64_t>& ids,
+                                             const std::string& recording) {
+  std::vector<std::uint64_t> held;
   {
     const std::scoped_lock lock(mutex_);
     bool files = false;
     for (const std::uint64_t id : ids) {
-      // Gone already (removed since it was recorded): nothing left to hold.
+      // Gone already (removed since it was listed): nothing left to hold.
       const auto it = entries_.find(id);
-      if (it != entries_.end() && it->second.recordings.insert(recording).second) {
+      if (it == entries_.end()) {
+        continue;
+      }
+      held.push_back(id);
+      if (it->second.recordings.insert(recording).second) {
         files = files || it->second.data->info.storage == StorageDomain::File;
       }
     }
@@ -935,27 +954,26 @@ void CatalogCore::hold(const std::vector<std::uint64_t>& ids, const std::string&
     }
   }
   flush_logs();
-}
-
-void CatalogCore::set_recording_check(std::function<bool(const std::string&)> check) {
-  const std::scoped_lock lock(mutex_);
-  recording_check_ = std::move(check);
+  return held;
 }
 
 bool CatalogCore::held_by_recording_locked(Entry& entry, bool& changed) {
   std::set<std::string>& recordings = entry.recordings;
   for (auto it = recordings.begin(); it != recordings.end();) {
+    // Gone only when it certainly is: a directory that cannot be looked at now (permissions,
+    // an unmounted volume) still holds.
     std::error_code error;
-    const bool exists = recording_check_
-                            ? recording_check_(*it)
-                            : !std::filesystem::path(*it).is_absolute() ||
-                                  std::filesystem::is_directory(std::filesystem::path(*it), error);
-    if (exists) {
+    const std::filesystem::file_status status = std::filesystem::status(*it, error);
+    const bool gone = status.type() == std::filesystem::file_type::not_found ||
+                      (!error && !std::filesystem::is_directory(status));
+    if (!gone) {
       ++it;
       continue;
     }
+    // The recording's name only: log lines reach the event stream.
     note_locked(LogLevel::Info, id_text(entry.data->info.id) + " ('" + entry.data->info.name +
-                                    "'): recording '" + *it +
+                                    "'): recording '" +
+                                    std::filesystem::path(*it).filename().string() +
                                     "' no longer exists, its reference is released");
     changed = changed || entry.data->info.storage == StorageDomain::File;
     it = recordings.erase(it);
@@ -1143,10 +1161,10 @@ Status CatalogCore::remove(std::uint64_t id) {
       }
       const std::uint32_t references = entry.pins + holds(entry, monotonic_ns()) +
                                        static_cast<std::uint32_t>(entry.recordings.size());
-      std::string held;
-      for (const std::string& recording : entry.recordings) {
-        held += (held.empty() ? ", recording '" : ", '") + recording + "'";
-      }
+      const std::string held =
+          entry.recordings.empty()
+              ? std::string()
+              : ", " + std::to_string(entry.recordings.size()) + " of them by recordings";
       return failed_precondition_error(id_text(id) + " ('" + entry.data->info.name +
                                        "') is still referenced (" + std::to_string(references) +
                                        " reference(s)" + held + ")");

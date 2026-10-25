@@ -12,13 +12,15 @@
 // A Run holds a reference on every artifact a phase binding of its plan consumes and on
 // every artifact of its PreparedRunContext, until the Run ends; users add references with
 // pin(). A recording (flowengine/recording/recording.h) holds every artifact it lists in its
-// ArtifactManifest entries for as long as it exists, stopped or not: the Control API names
-// a recording by its name under the recording root and it exists while that directory does;
-// a Recorder without a name is named by its absolute directory, with the same rule. A
-// recording whose directory was removed releases its references at the next cleanup that
-// would remove the artifact (retention sweep, remove(), failure cleanup), or when the control
-// plane starts. remove() refuses an artifact that is still referenced. Artifact handles keep
-// the metadata (and a memory artifact's buffer) alive, not the catalog entry or the file.
+// ArtifactManifest entries while its directory exists, stopped or not (CatalogEntry::recordings
+// names it by that absolute directory, local files only). Deleting a recording means removing
+// its directory: its references are released by the next cleanup that would remove the
+// artifact otherwise (a retention sweep, at engine start too, or remove()); only a directory
+// that is certainly gone releases them, not one that cannot be read. A recording that holds a
+// FailureCleanup::Delete artifact when its Run fails keeps it as a pin would; failure cleanup
+// does not come back for it. remove() refuses an artifact that is still referenced. Artifact
+// handles keep the metadata (and a memory artifact's buffer) alive, not the catalog entry or
+// the file.
 //
 // Persistence (EngineOptions::persist_artifact_catalog): the catalog of file artifacts is
 // kept in an index file (".catalog") in the artifact directory, rewritten atomically
@@ -215,8 +217,8 @@ struct CatalogEntry {
   // References held by Runs (bindings, PreparedRunContext) and by exports to other engines
   // (leases, until their download token expires or its content was streamed).
   std::uint32_t retains = 0;
-  // Recordings that recorded it and still hold it (see "Reference counting" above), by name;
-  // they persist with the catalog.
+  // Recordings that recorded it and still hold it (see "Reference counting" above), by their
+  // absolute directories; they persist with the catalog.
   std::vector<std::string> recordings;
 };
 

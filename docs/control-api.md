@@ -315,14 +315,18 @@ artifact reads:
 - `pins` persist across restarts of `flowengine-service`; `retains` are the references of
   running Runs (bindings, PreparedRunContext) and of exports to other engines (leases), and
   do not.
-- `recordings` names the recordings under the recording root that hold the artifact
-  (FR-ART-004): a recording whose policy records artifact manifests (the default policy
-  does) holds every artifact it lists, while it records and after it stopped, for as long as
-  its directory exists. These references persist across restarts. There is no command that
-  deletes a recording: removing its directory under `<data-dir>/recordings` deletes it, and
-  its references are released at the next cleanup that would remove the artifact (a
-  retention sweep or `artifacts.delete`) or when the service starts. Cached copies of other
-  engines' artifacts are held like any other; the other engine's original gets no reference.
+- `recordings` names the recordings that hold the artifact (FR-ART-004), by their name
+  under the recording root (never by path): a recording whose policy records artifact
+  manifests (the default policy does) holds every artifact it lists, while it records and
+  after it stopped, for as long as its directory exists. These references persist across
+  restarts (and a move of the whole data directory). There is no command that deletes a
+  recording: removing its directory under `<data-dir>/recordings` deletes it, and its
+  references are released by the next cleanup that would otherwise remove the artifact (a
+  retention sweep, which also runs at start, or `artifacts.delete`). A recording that holds
+  an artifact with `failureCleanup: Delete` when its Run fails keeps it, as a pin does.
+  Cached copies of other engines' artifacts are held like any other; the other engine's
+  original gets no reference. A version without recording references reads the index but
+  drops them when it next rewrites it.
 - `origin` is the handle of the original for a cached copy of another engine's artifact
   ([Cross-engine artifacts](#cross-engine-artifacts)), `null` for artifacts produced here.
 - `policy` comes from the Run Plan (a phase artifact's `policy`, below). A retention sweep

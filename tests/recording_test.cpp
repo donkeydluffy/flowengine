@@ -530,7 +530,7 @@ TEST_CASE("a recording holds the artifacts it lists while its directory exists (
   REQUIRE(recorder->attach(*engine).ok());
   const fe_test::ArtifactSource::Published first = source.publish(*engine, "v1", keep_one);
   REQUIRE(recorder->stop().ok());
-  // Without a name, the recording is named by its absolute directory.
+  // The recording holds by its absolute directory.
   const std::string name = fs::absolute(policy.directory).lexically_normal().string();
   fe::ArtifactCatalog catalog = engine->artifacts();
   CHECK(catalog.entry(first.file.info().id)->recordings == std::vector<std::string>{name});

@@ -25,6 +25,7 @@
 #include "flowengine/status.h"
 #include "flowengine/text/json.h"
 
+#include "internal/clock.h"
 #include "internal/endpoint.h"
 #include "platform/socket.h"
 #include "service/http.h"
@@ -547,7 +548,7 @@ Result<ArtifactInfo> EngineManager::fetch_artifact(
   }
   const std::string name = "engine '" + peer->id + "'";
   // The whole fetch, not only each wait: a peer that keeps sending slowly ends here too.
-  const std::int64_t deadline = now_ns() + limits_.fetch_timeout_ns;
+  const std::int64_t deadline = fe::detail::saturating_add(now_ns(), limits_.fetch_timeout_ns);
   const auto failed = [&](const Status& status) {
     if (now_ns() >= deadline) {
       return Status(StatusCode::DeadlineExceeded,

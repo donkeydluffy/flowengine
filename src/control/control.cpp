@@ -12,7 +12,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -38,7 +37,6 @@
 #include "control/control_core.h"
 #include "control/json_forms.h"
 #include "control/test_access.h"
-#include "internal/artifact_catalog.h"
 #include "internal/engine_access.h"
 #include "internal/event_bus.h"
 
@@ -112,19 +110,6 @@ std::vector<std::string> operation_permissions(const Principal& caller,
     }
   }
   return tags;
-}
-
-// Recordings hold the artifacts they record by their names (FR-ART-004) while their directories
-// under `root` (paths without a root) exist; one removed while the service was down releases
-// them now.
-void check_recordings(Engine& engine, std::string root) {
-  fe::detail::CatalogCore& catalog = fe::detail::ArtifactAccess::core(engine.artifacts());
-  catalog.set_recording_check([root = std::move(root)](const std::string& name) {
-    std::error_code error;
-    return std::filesystem::is_directory(
-        root.empty() ? std::filesystem::path(name) : std::filesystem::path(root) / name, error);
-  });
-  (void)catalog.sweep();
 }
 
 }  // namespace
@@ -281,7 +266,6 @@ Status ControlCore::init() {
     };
   }
   FE_ASSIGN_OR_RETURN(engine_, Engine::create(std::move(engine)));
-  check_recordings(*engine_, options_.recording_root);
   return {};
 }
 

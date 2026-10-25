@@ -126,7 +126,7 @@ Intervention entries (1.2).
 
 An Artifact entry names an artifact of the recording engine's catalog by its id. The format
 carries no reference: the recorder holds one on each artifact it lists in the engine's catalog,
-by the recording's name, for as long as the recording's directory exists, so retention never
+by the recording's directory, for as long as that directory exists, so retention never
 removes an artifact a recording lists (FR-ART-004, `include/flowengine/artifact.h` "Reference
 counting"). The catalog keeps these references in its own index.
 

@@ -1154,19 +1154,24 @@ TEST_CASE("A recording holds the artifacts it records until its directory is rem
   fe::NodeRegistry registry;
   fe_test::register_control_types(registry);
   TempDir dir("fe-control-recording-artifacts");
-  const fs::path recordings = dir.file("recordings");
+  fs::path data = dir.file("data");
   fe::Engine* engine = nullptr;
-  // A service over the same data directory, as flowengine-service sets it up.
+  // A service over data directory `data`, as flowengine-service sets it up.
   const auto open = [&] {
     fe::control::ControlOptions options = fe_test::control_options(registry);
-    options.recording_root = recordings.string();
-    options.engine.artifact_directory = dir.file("artifacts");
+    options.recording_root = (data / "recordings").string();
+    options.engine.artifact_directory = (data / "artifacts").string();
     options.engine.persist_artifact_catalog = true;
     options.engine_ready = [&engine](fe::Engine& ready) {
       engine = &ready;
       return fe::Status();
     };
     return fe_test::make_control(std::move(options));
+  };
+  // A recording holds by its absolute directory.
+  const auto held_by = [&data](const std::string& name) {
+    return std::vector<std::string>{
+        fs::absolute(data / "recordings" / name).lexically_normal().string()};
   };
   fe_test::ArtifactSource source;
   fe::ArtifactPolicy keep_one;
@@ -1184,11 +1189,11 @@ TEST_CASE("A recording holds the artifacts it records until its directory is rem
   const fe_test::ArtifactSource::Published second = source.publish(*engine, "v2", keep_one);
   REQUIRE(engine->artifacts().find(id).ok());
   CHECK(fe_test::file_exists(first.file.info().uri));
-  CHECK(engine->artifacts().entry(first.blob.info().id)->recordings ==
-        std::vector<std::string>{"rec"});
+  CHECK(engine->artifacts().entry(first.blob.info().id)->recordings == held_by("rec"));
   CHECK(*engine->artifacts().references(id) == 1);
   // Stopped, the recording records nothing more.
   CHECK(*engine->artifacts().references(second.file.info().id) == 0);
+  // The Control API names it, never by path.
   const JsonValue listed =
       call(*plane, kAdmin, "artifacts.get", R"({"id": )" + std::to_string(id) + "}");
   REQUIRE(listed.find("recordings")->items().size() == 1);
@@ -1197,19 +1202,28 @@ TEST_CASE("A recording holds the artifacts it records until its directory is rem
   const fe::Result<JsonValue> refused = fe::control::dispatch(
       *plane, kAdmin, "artifacts.delete", parse(R"({"id": )" + std::to_string(id) + "}"));
   CHECK(refused.status().code() == fe::StatusCode::FailedPrecondition);
-  CHECK(refused.status().message().find("recording 'rec'") != std::string::npos);
+  CHECK(refused.status().message().find("1 of them by recordings") != std::string::npos);
+  CHECK(refused.status().message().find(dir.file("")) == std::string::npos);
 
-  // The reference survives a restart (the memory artifact does not).
+  // The reference survives a restart (the memory artifact does not), and moving the data
+  // directory as a whole.
   plane.reset();
   plane = open();
+  CHECK(engine->artifacts().entry(id)->recordings == held_by("rec"));
+  plane.reset();
+  fs::rename(data, dir.file("moved"));
+  data = dir.file("moved");
+  plane = open();
   REQUIRE(engine->artifacts().entry(id).ok());
-  CHECK(engine->artifacts().entry(id)->recordings == std::vector<std::string>{"rec"});
+  CHECK(engine->artifacts().entry(id)->recordings == held_by("rec"));
   CHECK(engine->artifacts().sweep().empty());
+  const std::string path = engine->artifacts().find(id)->info().uri;
+  CHECK(fe_test::file_exists(path));
 
   // The recording is removed: the next cleanup removes the artifact.
-  fs::remove_all(recordings / "rec");
+  fs::remove_all(data / "recordings" / "rec");
   CHECK(engine->artifacts().sweep() == std::vector<std::uint64_t>{id});
-  CHECK_FALSE(fe_test::file_exists(first.file.info().uri));
+  CHECK_FALSE(fe_test::file_exists(path));
 
   // A recording removed while the service is down releases its artifacts at start.
   REQUIRE(plane->start_recording(kAdmin, {"rec-2", "header", {}}).ok());
@@ -1218,7 +1232,7 @@ TEST_CASE("A recording holds the artifacts it records until its directory is rem
   (void)source.publish(*engine, "v4", keep_one);
   REQUIRE(engine->artifacts().find(third.file.info().id).ok());
   plane.reset();
-  fs::remove_all(recordings / "rec-2");
+  fs::remove_all(data / "recordings" / "rec-2");
   plane = open();
   CHECK(engine->artifacts().find(third.file.info().id).status().code() == fe::StatusCode::NotFound);
   CHECK_FALSE(fe_test::file_exists(third.file.info().uri));
