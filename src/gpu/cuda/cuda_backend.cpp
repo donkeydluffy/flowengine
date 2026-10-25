@@ -193,8 +193,12 @@ Result<std::shared_ptr<const Driver>> load_driver(const std::string& library) {
     return unavailable("'" + library + "' is not a CUDA 11.0 or newer driver: it exports no " +
                        missing);
   }
-  if (driver->driver_get_version(&driver->version) != kSuccess ||
-      driver->version < kMinimumDriverVersion) {
+  const CUresult versioned = driver->driver_get_version(&driver->version);
+  if (versioned != kSuccess) {
+    return unavailable("cuDriverGetVersion failed in '" + library +
+                       "': " + driver->describe(versioned));
+  }
+  if (driver->version < kMinimumDriverVersion) {
     return unavailable("the CUDA driver in '" + library + "' is version " +
                        version_text(driver->version) + "; 11.0 or newer is needed");
   }
