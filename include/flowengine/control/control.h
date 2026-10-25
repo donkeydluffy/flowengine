@@ -774,7 +774,8 @@ class ControlPlane {
                                                 const std::string& profile = {});
   // Compile report (text/validation.h: execution boundaries, copies, budgets, bandwidth) of
   // revision `revision` (kDraft = the draft, 0 = current), with `profile` as for
-  // validate_draft().
+  // validate_draft(). Both name a plugin library by its file name, not its path (a
+  // boundary's location, copies, diagnostics).
   Result<text::CompileReport> compile_report(const Principal& caller, text::DocumentKind kind,
                                              const std::string& name,
                                              std::uint64_t revision = kDraft,

@@ -667,7 +667,7 @@ TEST_CASE("A profile over its resource budget is refused for deployments and run
   INFO(refused.status().to_string());
   CHECK(refused.status().code() == fe::StatusCode::FailedPrecondition);
   CHECK(refused.status().message().find("does not fit its resource budget") != std::string::npos);
-  CHECK(refused.status().message().find("plugin host for '/opt/acme/libacme.so' 1073741824") !=
+  CHECK(refused.status().message().find("plugin host for 'libacme.so' 1073741824") !=
         std::string::npos);
   fe::control::PlanRunRequest run;
   run.plan = "batch";
@@ -689,6 +689,54 @@ TEST_CASE("A profile over its resource budget is refused for deployments and run
   CHECK(deployed.ok());
   request.profile.clear();
   CHECK(plane->deploy(kAdmin, request).ok());
+}
+
+TEST_CASE("Control API reports name plugin libraries by file name, not by path") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  // A plugin and a plugin host as PluginLoader and ProcessPluginLoader register them.
+  fe::NodeOrigin plugin{fe::NodeHosting::Plugin, "/opt/acme/libplug.so", false};
+  fe::NodeOrigin hosted{fe::NodeHosting::ProcessHost, "/opt/acme/libacme.so", false};
+  hosted.max_memory_bytes = std::uint64_t{1} << 30U;
+  for (const auto& [type, origin] :
+       {std::pair{"c.plugged", plugin}, std::pair{"c.hosted", hosted}}) {
+    REQUIRE(registry
+                .register_node(
+                    fe_test::describe(type, {"in"}, {"out"}),
+                    [] { return std::unique_ptr<fe::Node>(); }, origin)
+                .ok());
+  }
+  auto plane = fe_test::make_control(fe_test::control_options(registry));
+  REQUIRE(plane
+              ->put_draft(kAdmin, DocumentKind::Graph, "boundaries", R"({
+    "schemaVersion": 1, "kind": "flowengine.graph", "name": "boundaries",
+    "nodes": [ {"id": "source", "type": "c.source"}, {"id": "plugged", "type": "c.plugged"},
+               {"id": "hosted", "type": "c.hosted"}, {"id": "sink", "type": "c.sink"} ],
+    "edges": [ {"from": "source.out", "to": "plugged.in"}, {"from": "plugged.out", "to": "hosted.in"},
+               {"from": "hosted.out", "to": "sink.in"} ]
+  })")
+              .ok());
+  const JsonValue report =
+      call(*plane, kAdmin, "documents.report", R"({"kind": "graph", "name": "boundaries"})");
+  INFO(fe::text::write_json(report));
+  const JsonValue& boundaries = *report.find("graphs")->items().at(0).find("boundaries");
+  REQUIRE(boundaries.size() == 2);
+  CHECK(boundaries.items()[0].find("location")->as_string() == "libplug.so");
+  CHECK(boundaries.items()[1].find("location")->as_string() == "libacme.so");
+  CHECK(fe::text::write_json(report).find("/opt/acme") == std::string::npos);
+
+  // The budget diagnostics of documents.validate name the plugin host the same way.
+  const std::string budget = R"({"schemaVersion": 1, "kind": "flowengine.deployment",
+    "name": "small", "resourceBudget": {"memoryBytes": 1024}})";
+  REQUIRE(plane->put_draft(kAdmin, DocumentKind::Deployment, "small", budget).ok());
+  REQUIRE(plane->publish(kAdmin, DocumentKind::Deployment, "small").ok());
+  const JsonValue validated =
+      call(*plane, kAdmin, "documents.validate",
+           R"({"kind": "graph", "name": "boundaries", "profile": "small"})");
+  const std::string text = fe::text::write_json(validated);
+  INFO(text);
+  CHECK(text.find("plugin host for 'libacme.so'") != std::string::npos);
+  CHECK(text.find("/opt/acme") == std::string::npos);
 }
 
 TEST_CASE("A snapshot's event sequence lets a subscriber resume without losing events") {
