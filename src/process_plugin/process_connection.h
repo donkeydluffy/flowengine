@@ -12,14 +12,23 @@
 #include <string>
 #include <thread>
 
+#include "flowengine/process_plugin.h"
 #include "flowengine/status.h"
 
 #include "platform/ipc.h"
 #include "platform/process.h"
+#include "platform/sandbox.h"
 #include "process_plugin/protocol.h"
 #include "process_plugin/session.h"
 
 namespace fe::process_plugin {
+
+// The sandbox of the host as the platform layer takes it.
+platform::SandboxPolicy sandbox_policy(const SandboxOptions& options);
+
+// A plugin whose library no SHA-256 allowlist pins (FR-SEC-006): in a build with
+// FE_WITH_SANDBOX it runs at least at SandboxLevel::Standard.
+bool untrusted(const ProcessPluginOptions& options) noexcept;
 
 class ProcessConnection final : public Connection {
  public:
@@ -51,6 +60,7 @@ class ProcessConnection final : public Connection {
   Status handshake(Channel& channel, std::int64_t deadline, HelloReply& reply);
   Status handshake_failure(const Status& read, std::int64_t deadline);
   void add_spawn_limits(HelloReply& reply);
+  Status check_sandbox(HelloReply& reply) const;
   void drain(platform::IpcStream& pipe, bool is_stderr);
   // The next output of the host's pipe into `buffer`; 0 at its end or once draining is done.
   std::size_t read_output(const platform::IpcStream& pipe, std::array<char, 4096>& buffer) const;

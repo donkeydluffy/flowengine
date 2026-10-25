@@ -42,6 +42,30 @@ std::string_view plugin_failure_policy_name(PluginFailurePolicy policy) noexcept
   return "Unknown";
 }
 
+std::string_view sandbox_level_name(SandboxLevel level) noexcept {
+  switch (level) {
+    case SandboxLevel::None:
+      return "none";
+    case SandboxLevel::Standard:
+      return "standard";
+    case SandboxLevel::Strict:
+      return "strict";
+  }
+  return "unknown";
+}
+
+std::string_view sandbox_network_name(SandboxNetwork network) noexcept {
+  switch (network) {
+    case SandboxNetwork::None:
+      return "none";
+    case SandboxNetwork::Outbound:
+      return "outbound";
+    case SandboxNetwork::Any:
+      return "any";
+  }
+  return "unknown";
+}
+
 namespace process_plugin {
 namespace {
 
@@ -943,6 +967,9 @@ ProcessPluginInfo Plugin::info() const {
         "call time: " + std::to_string(remote_.call_timeout_ns / 1'000'000) +
         " ms per call (enforced by the engine)");
   }
+  info.sandbox = static_cast<SandboxLevel>(current_.sandbox_level);
+  info.sandbox_applied = current_.sandbox_applied;
+  info.sandbox_unsupported = current_.sandbox_unsupported;
   info.host_cpu = current_.cpu;
   info.on_failure = options_.on_failure;
   info.restarts = restarts_;

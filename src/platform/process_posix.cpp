@@ -55,6 +55,8 @@ const char* signal_name(int signal) noexcept {
       return "SIGXCPU";
     case SIGXFSZ:
       return "SIGXFSZ";
+    case SIGSYS:
+      return "SIGSYS";
     case SIGILL:
       return "SIGILL";
     case SIGFPE:

@@ -1,4 +1,5 @@
-// Windows: CreateProcessW in a Job Object (limits, and the child dies with the parent).
+// Windows: CreateProcessW in a Job Object (limits, and the child dies with the parent); with
+// FE_WITH_SANDBOX, a sandboxed child starts with a restricted low integrity token.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -95,6 +96,47 @@ void close_handle(HANDLE& handle) noexcept {
   }
   handle = nullptr;
 }
+
+#ifdef FE_WITH_SANDBOX
+// A primary token for a sandboxed child (D13): this process's token without its privileges
+// (SeChangeNotifyPrivilege stays) at low integrity. A restricted copy of the caller's own
+// token needs no privilege to start a process with. Null with the error in GetLastError().
+HANDLE restricted_low_token() {
+  HANDLE token = nullptr;
+  if (OpenProcessToken(GetCurrentProcess(),
+                       TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+                       &token) == FALSE) {
+    return nullptr;
+  }
+  HANDLE restricted = nullptr;
+  const BOOL made = CreateRestrictedToken(token, DISABLE_MAX_PRIVILEGE, 0, nullptr, 0, nullptr, 0,
+                                          nullptr, &restricted);
+  CloseHandle(token);
+  if (made == FALSE) {
+    return nullptr;
+  }
+  SID_IDENTIFIER_AUTHORITY authority = SECURITY_MANDATORY_LABEL_AUTHORITY;
+  PSID low = nullptr;
+  if (AllocateAndInitializeSid(&authority, 1, SECURITY_MANDATORY_LOW_RID, 0, 0, 0, 0, 0, 0, 0,
+                               &low) == FALSE) {
+    CloseHandle(restricted);
+    return nullptr;
+  }
+  TOKEN_MANDATORY_LABEL label{};
+  label.Label.Attributes = SE_GROUP_INTEGRITY;
+  label.Label.Sid = low;
+  const BOOL set = SetTokenInformation(restricted, TokenIntegrityLevel, &label,
+                                       sizeof(label) + GetLengthSid(low));
+  const DWORD error = GetLastError();
+  FreeSid(low);
+  if (set == FALSE) {
+    CloseHandle(restricted);
+    SetLastError(error);
+    return nullptr;
+  }
+  return restricted;
+}
+#endif
 
 }  // namespace
 
@@ -225,6 +267,28 @@ Result<ChildProcess> ChildProcess::spawn(const SpawnOptions& options) {
     info.BasicLimitInformation.ActiveProcessLimit =
         static_cast<DWORD>(std::min<std::uint64_t>(options.limits.processes, 0xffffffffULL));
   }
+#ifdef FE_WITH_SANDBOX
+  const bool sandboxed = options.sandbox.level != SandboxLevel::None;
+  HANDLE token = nullptr;
+  if (sandboxed) {
+    // No other program or child process: the host is the job's only process.
+    info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    info.BasicLimitInformation.ActiveProcessLimit = 1;
+    JOBOBJECT_BASIC_UI_RESTRICTIONS ui{JOB_OBJECT_UILIMIT_ALL};
+    SetInformationJobObject(job, JobObjectBasicUIRestrictions, &ui, sizeof(ui));
+    token = restricted_low_token();
+    if (token == nullptr) {
+      const DWORD error = GetLastError();
+      close_handle(out_read);
+      close_handle(out_write);
+      close_handle(err_read);
+      close_handle(err_write);
+      close_handle(null_in);
+      CloseHandle(job);
+      return Status(StatusCode::Unavailable, os_error("restricted low integrity token", error));
+    }
+  }
+#endif
   SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info));
 
   // Only the three standard handles are inherited.
@@ -252,11 +316,21 @@ Result<ChildProcess> ChildProcess::spawn(const SpawnOptions& options) {
     append_argument(line, widen(arg));
   }
   PROCESS_INFORMATION process{};
+  const DWORD flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
+#ifdef FE_WITH_SANDBOX
   const BOOL created =
-      CreateProcessW(executable.c_str(), line.data(), nullptr, nullptr, TRUE,
-                     CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
-                     nullptr, &startup.StartupInfo, &process);
+      token != nullptr
+          ? CreateProcessAsUserW(token, executable.c_str(), line.data(), nullptr, nullptr, TRUE,
+                                 flags, nullptr, nullptr, &startup.StartupInfo, &process)
+          : CreateProcessW(executable.c_str(), line.data(), nullptr, nullptr, TRUE, flags, nullptr,
+                           nullptr, &startup.StartupInfo, &process);
   const DWORD create_error = GetLastError();
+  close_handle(token);
+#else
+  const BOOL created = CreateProcessW(executable.c_str(), line.data(), nullptr, nullptr, TRUE,
+                                      flags, nullptr, nullptr, &startup.StartupInfo, &process);
+  const DWORD create_error = GetLastError();
+#endif
   DeleteProcThreadAttributeList(attributes);
   close_handle(out_write);
   close_handle(err_write);

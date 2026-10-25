@@ -50,6 +50,9 @@ struct NodeOrigin {
   std::uint64_t max_memory_bytes = 0;
   std::uint64_t max_cpu_millicores = 0;
   std::uint64_t max_processes = 0;
+  // ProcessHost: the OS sandbox the plugin host runs at (D13; ProcessPluginInfo::sandbox),
+  // as the compile report shows it: "none", "strict, network none", ...
+  std::string sandbox = "none";
 };
 
 // Registry of node types. Thread-safe. GraphBuilder resolves type IDs against a registry

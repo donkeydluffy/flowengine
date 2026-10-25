@@ -26,7 +26,8 @@
 //
 // Conversation. The engine starts the host with the endpoint name, accepts its connection
 // and sends Hello (protocol versions it speaks, limits, plugin library, loader options, CPU
-// placement, resource limits; from version 2 the transport and its capability bits). The
+// placement, resource limits; from version 2 the transport and its capability bits, from 5
+// the sandbox). The
 // host answers HelloReply with the version it chose, the capabilities and limits it accepts,
 // the plugin's node descriptors and the limits and CPU placement it applied (from version 2
 // the transport, its capability bits and message limit), or an error. Then the engine sends
@@ -84,9 +85,9 @@ namespace fe::process_plugin {
 // Protocol version of this build and the oldest one it still speaks (FR-PLUGIN-002).
 // Version 2 appends the transport fields to Hello and HelloReply (C1), version 3 the session
 // fields (C2: the channel role and the session token that bind a remote node's control and
-// data connections), version 4 the further resource limits to Hello (D12); an older peer
-// neither sends nor reads them.
-inline constexpr std::uint32_t kProtocolVersion = 4;
+// data connections), version 4 the further resource limits to Hello (D12), version 5 the
+// sandbox to Hello and HelloReply (D13); an older peer neither sends nor reads them.
+inline constexpr std::uint32_t kProtocolVersion = 5;
 inline constexpr std::uint32_t kOldestProtocolVersion = 1;
 // The first version whose Hello and HelloReply carry the transport fields.
 inline constexpr std::uint32_t kTransportFieldsVersion = 2;
@@ -95,6 +96,8 @@ inline constexpr std::uint32_t kSessionFieldsVersion = 3;
 // The first version whose Hello carries the open files, file size, processes and CPU
 // bandwidth limits.
 inline constexpr std::uint32_t kLimitFieldsVersion = 4;
+// The first version whose Hello and HelloReply carry the sandbox fields.
+inline constexpr std::uint32_t kSandboxFieldsVersion = 5;
 
 // Transport capability bits of Hello and HelloReply (version 2). A capability is used only
 // when both ends set it; unknown bits are ignored.
@@ -454,6 +457,14 @@ struct Hello {
   std::uint64_t max_file_bytes = 0;
   std::uint64_t max_processes = 0;
   std::uint64_t max_cpu_millicores = 0;
+  // Version 5 (sent when max_version >= 5): the sandbox of the host (fe::SandboxOptions;
+  // level and network as their enum values) and whether it may run with a sandbox the
+  // platform cannot fully enforce (SandboxFailurePolicy::Degrade). None from an older engine.
+  std::uint8_t sandbox_level = 0;
+  std::uint8_t sandbox_network = 0;
+  std::string sandbox_scratch_dir;
+  std::vector<std::string> sandbox_read_paths;
+  bool sandbox_degrade = false;
 };
 
 void put_hello(detail::ByteWriter& out, const Hello& hello);
@@ -494,6 +505,11 @@ struct HelloReply {
   // connection (its Data connection presents it), echoed on the Data connection; 0 from a
   // plugin host, which has no second connection, and from an older host.
   std::uint64_t session = 0;
+  // Version 5 (sent when version >= 5): the sandbox level in force (fe::SandboxLevel), the
+  // sandbox measures in effect and those that could not be applied, with the reason.
+  std::uint8_t sandbox_level = 0;
+  std::vector<std::string> sandbox_applied;
+  std::vector<std::string> sandbox_unsupported;
 };
 
 void put_hello_reply(detail::ByteWriter& out, const HelloReply& reply);

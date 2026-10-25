@@ -52,6 +52,58 @@ namespace {
   return true;
 }();
 
+// Checks the sandbox options and makes their paths canonical (the OS sandboxes match
+// resolved paths: /tmp is /private/tmp on macOS). In a build with FE_WITH_SANDBOX an
+// untrusted plugin runs at least at Standard (FR-SEC-006).
+Status prepare_sandbox(const std::string& path, ProcessPluginOptions& options) {
+  SandboxOptions& sandbox = options.sandbox;
+  if (sandbox.level > SandboxLevel::Strict || sandbox.network > SandboxNetwork::Any ||
+      sandbox.on_unsupported > SandboxFailurePolicy::Degrade) {
+    return invalid_argument_error("sandbox options out of range for '" + path + "'");
+  }
+#ifdef FE_WITH_SANDBOX
+  if (untrusted(options) && sandbox.level == SandboxLevel::None) {
+    sandbox.level = SandboxLevel::Standard;
+  }
+#endif
+  if (sandbox.level == SandboxLevel::None) {
+    return {};
+  }
+  std::error_code ec;
+  if (!sandbox.scratch_dir.empty()) {
+    const std::filesystem::path dir =
+        std::filesystem::canonical(std::filesystem::u8path(sandbox.scratch_dir), ec);
+    if (ec || !std::filesystem::is_directory(dir, ec)) {
+      return invalid_argument_error("sandbox scratch directory '" + sandbox.scratch_dir + "' of '" +
+                                    path + "' is not an existing directory");
+    }
+    sandbox.scratch_dir = dir.u8string();
+  }
+  for (std::string& read : sandbox.read_paths) {
+    const std::filesystem::path canonical =
+        std::filesystem::canonical(std::filesystem::u8path(read), ec);
+    if (ec) {
+      return invalid_argument_error("sandbox read path '" + read + "' of '" + path +
+                                    "' does not exist");
+    }
+    read = canonical.u8string();
+  }
+  return {};
+}
+
+// The sandbox a host runs at, as NodeOrigin::sandbox says it.
+std::string describe_sandbox(const ProcessPluginInfo& info, const SandboxOptions& options) {
+  if (info.sandbox == SandboxLevel::None) {
+    return options.level == SandboxLevel::None ? "none" : "none (unsupported here)";
+  }
+  std::string out = std::string(sandbox_level_name(info.sandbox)) + ", network " +
+                    std::string(sandbox_network_name(options.network));
+  if (!info.sandbox_unsupported.empty()) {
+    out += " (" + std::to_string(info.sandbox_unsupported.size()) + " measure(s) unsupported)";
+  }
+  return out;
+}
+
 }  // namespace
 }  // namespace process_plugin
 
@@ -84,6 +136,7 @@ struct ProcessPluginLoader::Impl {
     origin.max_memory_bytes = plugin->options().max_memory_bytes;
     origin.max_cpu_millicores = plugin->options().max_cpu_millicores;
     origin.max_processes = plugin->options().max_processes;
+    origin.sandbox = process_plugin::describe_sandbox(plugin->info(), plugin->options().sandbox);
     return process_plugin::register_types(registry, plugin, origin);
   }
 
@@ -119,6 +172,7 @@ Result<ProcessPluginInfo> ProcessPluginLoader::load(const std::string& path,
     return invalid_argument_error("process plugin options out of range for '" + path + "'");
   }
   FE_RETURN_IF_ERROR(validate_execution_domain(options.host_domain));
+  FE_RETURN_IF_ERROR(process_plugin::prepare_sandbox(path, options));
   std::error_code ec;
   const std::filesystem::path absolute =
       std::filesystem::absolute(std::filesystem::u8path(path), ec);

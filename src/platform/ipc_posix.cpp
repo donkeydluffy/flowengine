@@ -259,7 +259,7 @@ IpcListener::~IpcListener() {
   close();
 }
 
-Result<IpcListener> IpcListener::create() {
+Result<IpcListener> IpcListener::create(bool /*low_integrity_peer*/) {
   FE_ASSIGN_OR_RETURN(std::string directory, make_private_directory());
   IpcListener listener;
   listener.directory_ = directory;

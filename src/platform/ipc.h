@@ -77,8 +77,10 @@ class IpcListener {
 
   // A new endpoint only the current user can connect to: a socket in a fresh 0700 directory
   // under the temporary directory, or a named pipe that refuses remote clients and second
-  // instances. Unavailable with the OS error when it cannot be created.
-  static Result<IpcListener> create();
+  // instances. Unavailable with the OS error when it cannot be created. Windows: with
+  // `low_integrity_peer`, the pipe carries a low mandatory label, so that a plugin host
+  // sandboxed at low integrity can write to it (POSIX: ignored).
+  static Result<IpcListener> create(bool low_integrity_peer = false);
 
   // What the plugin host passes to ipc_connect().
   const std::string& name() const noexcept { return name_; }
