@@ -307,6 +307,10 @@ the traffic:
 - Disk limits per session (a remote host has no per-session disk; its plugins' files are the
   operator's).
 - Zero-copy transfer (`ExternalAsync` node types are not available, as for plugins).
+- GPU device payloads: plugin ports, and so the remote protocol, stop at `RemoteBlob`. A
+  plugin whose node type declares a `GpuDevice` port does not load, and the remote host exits
+  with code 2 naming the node type and the port. A GPU output feeding a remote node gets a
+  download transfer on the engine side, as for any host port.
 - Artifacts of another engine for plugins (`artifact://<other engine>/…` is `NOT_FOUND`);
   a Run Plan of an engine manager binds them by handle instead
   ([control-api.md](control-api.md#cross-engine-artifacts)).

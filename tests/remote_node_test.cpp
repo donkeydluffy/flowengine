@@ -489,6 +489,27 @@ TEST_CASE("The remote host refuses a non-loopback address without --trusted-netw
   CHECK(exited->code == 2);
 }
 
+TEST_CASE("The remote host refuses a plugin node type with a GpuDevice port, naming the port") {
+  platform::SpawnOptions spawn;
+  spawn.executable = FE_REMOTE_HOST_PATH;
+  spawn.args = {"--listen", "127.0.0.1:0", "--plugin", FE_BAD_GPU_PORT_PATH};
+  auto child = platform::ChildProcess::spawn(spawn);
+  REQUIRE(child.ok());
+  auto exited = child->wait(30 * kSecond);
+  REQUIRE(exited.ok());
+  CHECK(exited->code == 2);
+  std::string errors;
+  char buffer[512];
+  for (auto n = child->stderr_pipe().read_some(buffer, sizeof(buffer)); n.ok() && *n > 0;
+       n = child->stderr_pipe().read_some(buffer, sizeof(buffer))) {
+    errors.append(buffer, *n);
+  }
+  INFO(errors);
+  CHECK(errors.find("node type 'fe.bad.gpu_port' port 'out' is in memory domain GpuDevice: "
+                    "GpuDevice payloads cannot cross the plugin, process or remote boundary") !=
+        std::string::npos);
+}
+
 TEST_CASE("A remote host serves one session at a time and exits cleanly after its sessions") {
   RemoteHost host({"--max-sessions", "2"});
   {

@@ -171,6 +171,9 @@ TEST_CASE("Every compatibility check refuses its plugin before the plugin runs")
       {FE_BAD_NO_ENTRY_PATH, fe::StatusCode::NotFound, "exports no fe_plugin_entry"},
       {FE_BAD_NULL_VALIDATOR_PATH, fe::StatusCode::InvalidArgument,
        "fe.node.param-validator.v1 has no validate function"},
+      {FE_BAD_GPU_PORT_PATH, fe::StatusCode::InvalidArgument,
+       "node type 'fe.bad.gpu_port' port 'out' is in memory domain GpuDevice: GpuDevice payloads "
+       "cannot cross the plugin, process or remote boundary"},
   };
   for (const Rejection& rejection : rejections) {
     CAPTURE(rejection.path);

@@ -64,10 +64,11 @@ fe_add_test_plugin(fe_bad_async bad_plugin.cpp FE_BAD_VARIANT="async" FE_BAD_ASY
 fe_add_test_plugin(fe_bad_no_entry bad_plugin.cpp FE_BAD_VARIANT="no_entry" FE_BAD_NO_ENTRY)
 fe_add_test_plugin(fe_bad_null_validator bad_plugin.cpp FE_BAD_VARIANT="null_validator"
                    FE_BAD_NULL_VALIDATOR)
+fe_add_test_plugin(fe_bad_gpu_port bad_plugin.cpp FE_BAD_VARIANT="gpu_port" FE_BAD_GPU_PORT)
 
 set(FE_TEST_PLUGINS fe_test_plugin fe_test_c_plugin fe_bad_abi fe_bad_old_abi fe_bad_os
     fe_bad_arch fe_bad_pointer fe_bad_build fe_bad_host_api fe_bad_extension fe_bad_init
-    fe_bad_stateful fe_bad_async fe_bad_no_entry fe_bad_null_validator PARENT_SCOPE)
+    fe_bad_stateful fe_bad_async fe_bad_no_entry fe_bad_null_validator fe_bad_gpu_port PARENT_SCOPE)
 
 # A fake plugin host that breaks the protocol on purpose (process plugin tests). It links the
 # protocol code of fe_process_plugins; FE_BAD_HOST mode is chosen by its first argument.
