@@ -50,6 +50,7 @@ class ProcessConnection final : public Connection {
   Result<platform::IpcStream> accept_host(platform::IpcListener& listener, std::int64_t deadline);
   Status handshake(Channel& channel, std::int64_t deadline, HelloReply& reply);
   Status handshake_failure(const Status& read, std::int64_t deadline);
+  void add_spawn_limits(HelloReply& reply);
   void drain(platform::IpcStream& pipe, bool is_stderr);
   // The next output of the host's pipe into `buffer`; 0 at its end or once draining is done.
   std::size_t read_output(const platform::IpcStream& pipe, std::array<char, 4096>& buffer) const;

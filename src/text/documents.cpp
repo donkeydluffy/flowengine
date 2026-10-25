@@ -1056,6 +1056,12 @@ void decode_deployment(Decoder& decoder, const JsonValue& document, DeploymentDo
     r.finish();
     out.remote_peers.push_back(std::move(peer));
   });
+  ObjectReader budget(decoder, in.get("resourceBudget"), in.path_of("resourceBudget"));
+  out.budget.memory_bytes = budget.unsigned_value<std::uint64_t>("memoryBytes", 0);
+  out.budget.cpu_millicores = budget.unsigned_value<std::uint64_t>("cpuMillicores", 0);
+  out.budget.processes = budget.unsigned_value<std::uint64_t>("processes", 0);
+  out.budget.bandwidth_bytes_per_s = budget.unsigned_value<std::uint64_t>("bandwidthBytesPerS", 0);
+  budget.finish();
   in.finish();
 }
 
@@ -1088,6 +1094,19 @@ JsonValue encode_deployment(const DeploymentDocument& deployment, bool all) {
       peers.push_back(p.take());
     }
     out.set("remotePeers", std::move(peers));
+  }
+  const ResourceBudget& budget = deployment.budget;
+  if (all || budget.memory_bytes != 0 || budget.cpu_millicores != 0 || budget.processes != 0 ||
+      budget.bandwidth_bytes_per_s != 0) {
+    ObjectWriter b(all);
+    b.put_if("memoryBytes", JsonValue::unsigned_integer(budget.memory_bytes),
+             budget.memory_bytes != 0);
+    b.put_if("cpuMillicores", JsonValue::unsigned_integer(budget.cpu_millicores),
+             budget.cpu_millicores != 0);
+    b.put_if("processes", JsonValue::unsigned_integer(budget.processes), budget.processes != 0);
+    b.put_if("bandwidthBytesPerS", JsonValue::unsigned_integer(budget.bandwidth_bytes_per_s),
+             budget.bandwidth_bytes_per_s != 0);
+    out.set("resourceBudget", b.take());
   }
   return out;
 }

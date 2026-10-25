@@ -14,6 +14,7 @@
 #include "process_plugin/host.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -680,6 +681,18 @@ void Host::apply_session_limits(const Hello& hello, HelloReply& reply) {
     reply.limits_unsupported.emplace_back(
         "cpu time: a remote host applies its operator's limit, not an engine's");
   }
+  const std::array<std::pair<std::uint64_t, const char*>, 4> others{
+      {{hello.max_open_files, "open files"},
+       {hello.max_file_bytes, "file size"},
+       {hello.max_processes, "processes"},
+       {hello.max_cpu_millicores, "cpu bandwidth"}}};
+  for (const auto& [value, name] : others) {
+    if (value != 0) {
+      reply.limits_unsupported.push_back(std::string(name) +
+                                         ": a remote host applies its operator's limit, not an "
+                                         "engine's");
+    }
+  }
 }
 
 Status Host::handshake(const Hello& hello, HelloReply& reply) {
@@ -736,6 +749,10 @@ Status Host::handshake(const Hello& hello, HelloReply& reply) {
     platform::ProcessLimits limits;
     limits.memory_bytes = hello.max_memory_bytes;
     limits.cpu_time_ns = hello.max_cpu_time_ns;
+    limits.open_files = hello.max_open_files;
+    limits.file_bytes = hello.max_file_bytes;
+    limits.processes = hello.max_processes;
+    limits.cpu_millicores = hello.max_cpu_millicores;
     const platform::LimitReport applied = platform::apply_limits_to_self(limits);
     reply.limits_applied = applied.applied;
     reply.limits_unsupported = applied.unsupported;

@@ -34,7 +34,7 @@ flowengine-remote-host --listen 127.0.0.1:7000 --plugin ./libacme_vision.so
 | `--max-bandwidth <bytes/s>` | payload bytes per second per session, each direction |
 | `--max-call-ms <ms>` | an activation running longer is cancelled and fails with `DeadlineExceeded` |
 | `--idle-timeout-ms <ms>` | a session without calls this long ends |
-| `--max-memory <bytes>`, `--max-cpu-seconds <s>` | process limits of the whole host (as for plugin hosts) |
+| `--max-memory <bytes>`, `--max-cpu-seconds <s>`, `--max-open-files <n>`, `--max-file-bytes <bytes>` | process limits of the whole host (as for plugin hosts) |
 
 The host prints `flowengine-remote-host: listening on <host>:<port>` once it accepts engines.
 Each engine session is one fixed peer (FR-REMOTE-002); the host serves up to
@@ -81,7 +81,8 @@ the field is unknown to it.
 ## Session and protocol
 
 A session uses two TCP connections (FR-REMOTE-001). Both use the frame format of process
-plugins (protocol version 3, `fe::kRemoteProtocolVersion`), so there is one protocol and one
+plugins (protocol version 4, `fe::kRemoteProtocolVersion`; a remote host speaks version 3,
+which added the session fields, and later), so there is one protocol and one
 set of credit and cancellation semantics:
 
 | Connection | Carries |
@@ -209,7 +210,8 @@ marked per host or per session (FR-SEC-009):
 | Limit | Scope | Option | Enforcement |
 |---|---|---|---|
 | sessions at once | per host | `--max-concurrent-sessions` | a further engine is refused with `Unavailable` ("serves at most N engine session(s) at once") |
-| memory, CPU time | per host (all sessions share the process) | `--max-memory`, `--max-cpu-seconds` | the OS limits of plugin hosts (`setrlimit`); what the platform cannot apply is in `limits_unsupported` |
+| memory, CPU time, open files, file size | per host (all sessions share the process) | `--max-memory`, `--max-cpu-seconds`, `--max-open-files`, `--max-file-bytes` | the OS limits of plugin hosts (`setrlimit`; a write past the file size ends the host with `SIGXFSZ`); what the platform cannot apply is in `limits_unsupported` |
+| processes, CPU bandwidth | per host | none: the operator's | the host starts no processes of its own to limit; run it in a cgroup (systemd `TasksMax=`, `CPUQuota=`) |
 | bandwidth | per session, each direction | `--max-bandwidth` | the inputs an activation takes and the outputs it sends are paced; with the credit window this bounds what crosses the link |
 | call time | per session, per activation | `--max-call-ms` | the activation is cancelled and fails with `DeadlineExceeded` |
 | idle time | per session | `--idle-timeout-ms` | the session ends; the engine's next call gets a new session |
@@ -217,8 +219,10 @@ marked per host or per session (FR-SEC-009):
 
 The engine side has its own: `credit_window_bytes`, `max_inflight_bytes`, `call_timeout_ns`
 and the heartbeats above, and `max_bandwidth_bytes_per_s` (paced by the engine, each way).
-Engine process limits (`ProcessPluginOptions::max_memory_bytes`) do not apply to a remote
-host: its operator sets them.
+Engine process limits (`ProcessPluginOptions::max_memory_bytes` and the others) do not apply
+to a remote host: its operator sets them. A deployment's `resourceBudget` counts a remote
+peer's `maxBandwidthBytesPerS` against `bandwidthBytesPerS`
+([plugin-sdk.md](plugin-sdk.md#process-plugins), Resource budget).
 
 The remote host places its worker threads per `host_domain` against its own CPUs (FR-CPU-009).
 

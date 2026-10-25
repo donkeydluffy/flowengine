@@ -27,8 +27,9 @@
 // Process management (FR-IPC-003): the loader starts the host, detects its exit or crash
 // (end of the channel, the exit status) and missed heartbeats (it then kills the host),
 // captures its stdout/stderr into the log sink (component "plugin-host:<name>"), applies
-// memory and CPU time limits where the OS can enforce them and reports the others
-// (FR-SEC-009), and has the host place its worker threads per host_domain (FR-CPU-009).
+// memory, CPU time, open files, file size, processes and CPU bandwidth limits where the OS
+// can enforce them and reports the others, bounds each call's time (FR-SEC-009), and has the
+// host place its worker threads per host_domain (FR-CPU-009).
 // Every start, exit, crash, restart and refusal is published as EventKind::PluginProcess
 // on the event stream of the engine given to the loader.
 //
@@ -79,7 +80,7 @@
 namespace fe {
 
 // Protocol version of the engine/host channel and the oldest one this build speaks.
-inline constexpr std::uint32_t kProcessPluginProtocolVersion = 3;
+inline constexpr std::uint32_t kProcessPluginProtocolVersion = 4;
 inline constexpr std::uint32_t kOldestProcessPluginProtocolVersion = 1;
 
 enum class PluginFailurePolicy : std::uint8_t {
@@ -115,9 +116,22 @@ struct ProcessPluginOptions {
   // emitted payload bytes not yet taken by the engine (a single larger packet still
   // passes alone).
   std::size_t max_inflight_bytes = std::size_t{64} << 20U;
-  // Resource limits of the host process; 0 = none. See ProcessPluginInfo for what applied.
+  // Resource limits of the host process; 0 = none. See ProcessPluginInfo for what applied
+  // and docs/plugin-sdk.md for where each is enforced.
   std::uint64_t max_memory_bytes = 0;
   std::int64_t max_cpu_time_ns = 0;
+  // Open files (descriptors), and the size of any file the host writes: a write past it ends
+  // the host (SIGXFSZ), which the failure policy handles.
+  std::uint64_t max_open_files = 0;
+  std::uint64_t max_file_bytes = 0;
+  // Processes of the host (Linux: threads included, through a delegated cgroup; Windows: the
+  // host included) and its CPU bandwidth in thousandths of a CPU (Linux, delegated cgroup).
+  std::uint64_t max_processes = 0;
+  std::uint64_t max_cpu_millicores = 0;
+  // A call (activation, lifecycle step, operation) without its reply this long is cancelled
+  // and fails with DeadlineExceeded; a host that has not returned heartbeat_timeout_ns later
+  // is killed and on_failure applies. Enforced by the engine; 0 = no bound.
+  std::int64_t call_timeout_ns = 0;
   // The host's worker threads (`workers`, >= 1) and their CPU placement and QoS, applied in
   // the host exactly as for an execution domain (flowengine/cpu.h; FR-CPU-009). The
   // Restrict failure policy Fail makes the load fail.

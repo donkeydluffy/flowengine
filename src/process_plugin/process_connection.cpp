@@ -66,6 +66,10 @@ Status ProcessConnection::start(HelloReply& reply) {
   spawn.limits.memory_bytes = options.max_memory_bytes;
   spawn.limits.cpu_time_ns =
       static_cast<std::uint64_t>(std::max<std::int64_t>(0, options.max_cpu_time_ns));
+  spawn.limits.open_files = options.max_open_files;
+  spawn.limits.file_bytes = options.max_file_bytes;
+  spawn.limits.processes = options.max_processes;
+  spawn.limits.cpu_millicores = options.max_cpu_millicores;
   {
     FE_ASSIGN_OR_RETURN(platform::ChildProcess child, platform::ChildProcess::spawn(spawn));
     const std::scoped_lock lock(child_mutex_);
@@ -82,6 +86,7 @@ Status ProcessConnection::start(HelloReply& reply) {
   auto channel = std::make_unique<Channel>(std::make_unique<platform::IpcStream>(std::move(stream)),
                                            options.chunk_bytes, &copy_stats_of(options));
   FE_RETURN_IF_ERROR(handshake(*channel, deadline, reply));
+  add_spawn_limits(reply);
 #ifdef FE_WITH_SHM_IPC
   // Both ends set the bit (handshake() kept only what both set): payloads of SharedMemory
   // pools travel through shared memory (C13).
@@ -91,6 +96,31 @@ Status ProcessConnection::start(HelloReply& reply) {
 #endif
   serve(std::move(channel), nullptr, reply);
   return {};
+}
+
+// The limits the engine applied when it started the host (POSIX: processes, CPU bandwidth,
+// the cgroup memory limit), and those an older host was not told of (FR-SEC-009: reported,
+// never silently dropped).
+void ProcessConnection::add_spawn_limits(HelloReply& reply) {
+  const ProcessPluginOptions& options = plugin().options();
+  const platform::LimitReport spawned = [&] {
+    const std::scoped_lock lock(child_mutex_);
+    return child_.limits();
+  }();
+  reply.limits_applied.insert(reply.limits_applied.end(), spawned.applied.begin(),
+                              spawned.applied.end());
+  reply.limits_unsupported.insert(reply.limits_unsupported.end(), spawned.unsupported.begin(),
+                                  spawned.unsupported.end());
+  if (reply.version < kLimitFieldsVersion) {
+    const std::string why = ": the plugin host speaks protocol version " +
+                            std::to_string(reply.version) + ", which has no such limit";
+    if (options.max_open_files != 0) {
+      reply.limits_unsupported.push_back("open files limit" + why);
+    }
+    if (options.max_file_bytes != 0) {
+      reply.limits_unsupported.push_back("file size limit" + why);
+    }
+  }
 }
 
 Result<platform::IpcStream> ProcessConnection::accept_host(platform::IpcListener& listener,
@@ -136,6 +166,10 @@ Status ProcessConnection::handshake(Channel& channel, std::int64_t deadline, Hel
   hello.max_memory_bytes = options.max_memory_bytes;
   hello.max_cpu_time_ns =
       static_cast<std::uint64_t>(std::max<std::int64_t>(0, options.max_cpu_time_ns));
+  hello.max_open_files = options.max_open_files;
+  hello.max_file_bytes = options.max_file_bytes;
+  hello.max_processes = options.max_processes;
+  hello.max_cpu_millicores = options.max_cpu_millicores;
   hello.domain = options.host_domain;
   hello.transport = channel.transport_kind();
   // Without shared memory (C13) payloads are copied (FR-IPC-002).

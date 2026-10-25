@@ -1244,6 +1244,12 @@ void put_hello(ByteWriter& out, const Hello& hello) {
     put_enum(out, hello.channel);
     out.put(hello.session);
   }
+  if (hello.max_version >= kLimitFieldsVersion) {
+    out.put(hello.max_open_files);
+    out.put(hello.max_file_bytes);
+    out.put(hello.max_processes);
+    out.put(hello.max_cpu_millicores);
+  }
 }
 
 bool get_hello(ByteReader& in, Hello& hello) {
@@ -1257,7 +1263,10 @@ bool get_hello(ByteReader& in, Hello& hello) {
          (hello.max_version < kTransportFieldsVersion ||
           (get_transport_kind(in, hello.transport) && in.get(hello.transport_capabilities))) &&
          (hello.max_version < kSessionFieldsVersion || get_channel_role(in, hello.channel)) &&
-         (hello.max_version < kSessionFieldsVersion || in.get(hello.session));
+         (hello.max_version < kSessionFieldsVersion || in.get(hello.session)) &&
+         (hello.max_version < kLimitFieldsVersion ||
+          (in.get(hello.max_open_files) && in.get(hello.max_file_bytes) &&
+           in.get(hello.max_processes) && in.get(hello.max_cpu_millicores)));
 }
 
 void put_hello_reply(ByteWriter& out, const HelloReply& reply) {

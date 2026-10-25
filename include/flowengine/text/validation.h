@@ -30,7 +30,9 @@
 //                        between phases); state schema versions and migrators of node types
 //                        are checked when a type is registered (validate_descriptor), and a
 //                        checkpoint's against the graph when it is restored
-//   budgets              graph.matcher-budget, budget.queue-memory
+//   budgets              graph.matcher-budget, budget.queue-memory, budget.resource-exceeded
+//                        and budget.resource-unbounded (the deployment's resourceBudget against
+//                        the plugin hosts and remote peers: check_resource_budget())
 //   execution domains    domain.unknown, domain.invalid, domain.blocking-on-low-latency,
 //                        domain.dedicated-thread (info)
 //   process / remote     remote.endpoint (a remote peer's endpoint is malformed or listed
@@ -124,6 +126,15 @@ struct ValidationReport {
   std::size_t count(Severity severity) const noexcept;
   bool ok() const noexcept { return count(Severity::Error) == 0; }
 };
+
+// The resource budget of `deployment` (ResourceBudget, D12) against the requests of the
+// plugin hosts that serve node types of `registry` and of the deployment's remote peers: per
+// budgeted resource, budget.resource-unbounded naming the contributors without a limit, else
+// budget.resource-exceeded listing every contributor when the sum is above the budget.
+// Empty without a budget, or within it. validate_document() reports them for a deployment,
+// and the Control API refuses to deploy or run with a profile that has any.
+std::vector<Diagnostic> check_resource_budget(const DeploymentDocument& deployment,
+                                              const NodeRegistry& registry);
 
 ValidationReport validate_document(std::string_view json, const ValidationOptions& options = {});
 ValidationReport validate_document(const JsonValue& document,

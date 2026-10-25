@@ -84,13 +84,17 @@ namespace fe::process_plugin {
 // Protocol version of this build and the oldest one it still speaks (FR-PLUGIN-002).
 // Version 2 appends the transport fields to Hello and HelloReply (C1), version 3 the session
 // fields (C2: the channel role and the session token that bind a remote node's control and
-// data connections); an older peer neither sends nor reads them.
-inline constexpr std::uint32_t kProtocolVersion = 3;
+// data connections), version 4 the further resource limits to Hello (D12); an older peer
+// neither sends nor reads them.
+inline constexpr std::uint32_t kProtocolVersion = 4;
 inline constexpr std::uint32_t kOldestProtocolVersion = 1;
 // The first version whose Hello and HelloReply carry the transport fields.
 inline constexpr std::uint32_t kTransportFieldsVersion = 2;
 // The first version whose Hello and HelloReply carry the session fields.
 inline constexpr std::uint32_t kSessionFieldsVersion = 3;
+// The first version whose Hello carries the open files, file size, processes and CPU
+// bandwidth limits.
+inline constexpr std::uint32_t kLimitFieldsVersion = 4;
 
 // Transport capability bits of Hello and HelloReply (version 2). A capability is used only
 // when both ends set it; unknown bits are ignored.
@@ -444,6 +448,12 @@ struct Hello {
   // engine.
   ChannelRole channel = ChannelRole::Control;
   std::uint64_t session = 0;
+  // Version 4 (sent when max_version >= 4): further limits of the host process
+  // (platform::ProcessLimits; 0 = none). 0 from an older engine.
+  std::uint64_t max_open_files = 0;
+  std::uint64_t max_file_bytes = 0;
+  std::uint64_t max_processes = 0;
+  std::uint64_t max_cpu_millicores = 0;
 };
 
 void put_hello(detail::ByteWriter& out, const Hello& hello);

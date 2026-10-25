@@ -139,8 +139,10 @@ accepts (for now the engine's). Protocol version 3 adds the session fields: the 
 connection (control or data) and a session token, which bind the two connections of a
 [remote node](remote-nodes.md) session. A plugin host has only one connection, so it states
 the control role and token 0. A remote node's control connection that presents a token asks
-the remote host to resume that session (C3). An older host or engine still connects and
-omits the fields of the newer versions. Then every `fe::Node` call is a
+the remote host to resume that session (C3). Protocol version 4 adds the further resource
+limits to the engine's `Hello` (D12, below). An older host or engine still connects and
+omits the fields of the newer versions; the engine reports the limits an older host was not
+told of in `limits_unsupported`. Then every `fe::Node` call is a
 request with a reply carrying a Status code and message; heartbeats run both ways;
 `on_cancel()` is a Cancel message the host serves at once. The engine checks every inbound
 frame against the negotiated limits before allocating anything and decodes every field
@@ -174,13 +176,75 @@ exit or crash (end of the channel, exit code or signal), missed heartbeats (it t
 host) and protocol violations, and publishes each as `EventKind::PluginProcess` with the
 reason. The host's stdout and stderr go to the log sink line by line (component
 `plugin-host:<plugin> stdout|stderr`); plugin log calls during a node call carry that node's
-context. Memory and CPU time limits are applied where the OS enforces them and the others
-are reported in `ProcessPluginInfo::limits_unsupported`:
+context. Resource limits are applied before the plugin's code runs, where the OS enforces
+them, and listed in `ProcessPluginInfo::limits_applied`; the others are reported in
+`limits_unsupported` with the reason, never silently dropped:
 
 | Limit | Linux | macOS | Windows |
 |---|---|---|---|
-| memory (`max_memory_bytes`) | `RLIMIT_AS` | not enforced (reported) | Job Object, process memory |
+| memory (`max_memory_bytes`) | `RLIMIT_AS`, and cgroup `memory.max` when delegated | not enforced (reported) | Job Object, process memory |
 | CPU time (`max_cpu_time_ns`) | `RLIMIT_CPU` | `RLIMIT_CPU` | Job Object, user time |
+| open files (`max_open_files`) | `RLIMIT_NOFILE` | `RLIMIT_NOFILE` | unsupported (reported) |
+| file size (`max_file_bytes`) | `RLIMIT_FSIZE` | `RLIMIT_FSIZE` | unsupported (reported) |
+| processes (`max_processes`) | cgroup `pids.max` when delegated (threads count too); else reported | unsupported (reported) | Job Object, active processes (the host included) |
+| CPU bandwidth (`max_cpu_millicores`, 1000 = one CPU) | cgroup `cpu.max` when delegated; else reported | unsupported (reported) | unsupported (reported) |
+| call time (`call_timeout_ns`) | the engine | the engine | the engine |
+
+- The host's own descriptors (channel, pipes, the library) count against `max_open_files`:
+  allow a few dozen beyond what the plugin opens. An open past it fails in the plugin
+  (`EMFILE`), which the plugin reports as its own error.
+- A write past `max_file_bytes` raises `SIGXFSZ`, which ends the host; the failure policy
+  below handles it like any crash (`last_failure`: "signal 25 (SIGXFSZ)"). It bounds each
+  file, not the sum of all files; on Linux a shared memory segment the host creates
+  (`FE_WITH_SHM_IPC`) counts as a file too.
+- `RLIMIT_NPROC` is not used for `max_processes`: it counts every process of the user, not
+  the host's.
+- Linux cgroup v2: the engine puts each plugin host in a cgroup of its own,
+  `flowengine-<engine pid>-<n>`, next to the engine's own cgroup, before the plugin's code
+  runs, and removes it (killing what the host left running in it) when the host ends. The
+  parent of the engine's cgroup must be delegated: writable by the engine, with the needed
+  controllers (`memory`, `pids`, `cpu`) in its `cgroup.subtree_control`. This is the layout
+  of a systemd unit with `Delegate=yes` whose process moved into a leaf, or of a container
+  with a private, writable cgroup namespace after the same move:
+
+  ```bash
+  mkdir /sys/fs/cgroup/engine && echo $$ > /sys/fs/cgroup/engine/cgroup.procs
+  echo "+memory +pids +cpu" > /sys/fs/cgroup/cgroup.subtree_control
+  exec flowengine-service ...
+  ```
+
+  The engine never moves itself. Without delegation (a read-only `/sys/fs/cgroup`, the engine
+  in the root of its tree, a missing controller), memory keeps `RLIMIT_AS` and the processes
+  and CPU bandwidth limits are reported unsupported with the reason.
+- `call_timeout_ns` bounds every call (activation, lifecycle step, Operation, parameter
+  validation): one without its reply that long is cancelled and fails with
+  `DeadlineExceeded`; a host that has not returned `heartbeat_timeout_ns` after that is
+  killed, and the failure policy applies.
+
+**Resource budget** (D12). A deployment profile may declare what the plugin hosts and remote
+sessions may request together on the host:
+
+```json
+{ "schemaVersion": 1, "kind": "flowengine.deployment", "name": "lab",
+  "resourceBudget": {"memoryBytes": 8589934592, "cpuMillicores": 4000, "processes": 512,
+                     "bandwidthBytesPerS": 100000000} }
+```
+
+| Budget | Requests counted |
+|---|---|
+| `memoryBytes` | `max_memory_bytes` of every plugin host the engine runs |
+| `cpuMillicores` | `max_cpu_millicores` of every plugin host |
+| `processes` | `max_processes` of every plugin host |
+| `bandwidthBytesPerS` | `maxBandwidthBytesPerS` of every remote peer of the profile (each way) |
+
+Each key is optional; without `resourceBudget` nothing changes. Every plugin host loaded into
+the engine's registry counts, whichever graphs use it, since it runs anyway. A request without
+a limit cannot be added up: under a budget for its resource it is an error
+(`budget.resource-unbounded`), as is a sum above the budget (`budget.resource-exceeded`). The
+diagnostic lists every contributor with its request; validation and the compile report show
+it, and the Control API refuses `deployments.create` and `runs.start` with such a profile
+(`409 FailedPrecondition`, [control-api.md](control-api.md)). Disk is not budgeted:
+`max_file_bytes` bounds each file, which cannot be summed.
 
 `host_domain` places the host's worker threads exactly as an execution domain's workers
 (Prefer/Restrict, selector, failure policy, QoS; see `flowengine/cpu.h`); the result is

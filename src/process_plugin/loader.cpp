@@ -80,8 +80,11 @@ struct ProcessPluginLoader::Impl {
   }
 
   Status register_types(const std::shared_ptr<process_plugin::Plugin>& plugin) {
-    return process_plugin::register_types(
-        registry, plugin, NodeOrigin{NodeHosting::ProcessHost, plugin->library(), false});
+    NodeOrigin origin{NodeHosting::ProcessHost, plugin->library(), false};
+    origin.max_memory_bytes = plugin->options().max_memory_bytes;
+    origin.max_cpu_millicores = plugin->options().max_cpu_millicores;
+    origin.max_processes = plugin->options().max_processes;
+    return process_plugin::register_types(registry, plugin, origin);
   }
 
   void unregister_types(const process_plugin::Plugin& plugin) {
@@ -112,7 +115,7 @@ Result<ProcessPluginInfo> ProcessPluginLoader::load(const std::string& path,
       options.chunk_bytes < 4096 || options.max_inflight_bytes == 0 ||
       options.heartbeat_interval_ns <= 0 || options.heartbeat_timeout_ns <= 0 ||
       options.start_timeout_ns <= 0 || options.restart_backoff_ns < 0 ||
-      options.max_cpu_time_ns < 0) {
+      options.max_cpu_time_ns < 0 || options.call_timeout_ns < 0) {
     return invalid_argument_error("process plugin options out of range for '" + path + "'");
   }
   FE_RETURN_IF_ERROR(validate_execution_domain(options.host_domain));
@@ -130,12 +133,15 @@ Result<ProcessPluginInfo> ProcessPluginLoader::load(const std::string& path,
     return not_found_error("plugin host executable '" + options.host_executable +
                            "' does not exist");
   }
+  // The call timeout works as a remote peer's (FR-SEC-009).
+  process_plugin::RemoteSettings settings;
+  settings.call_timeout_ns = options.call_timeout_ns;
   auto plugin = std::make_shared<process_plugin::Plugin>(
       absolute.u8string(), absolute.stem().u8string(), std::move(options), impl_->bus,
       process_plugin::ProcessConnection::launch,
       process_plugin::Plugin::Labels{"plugin host", "plugin host for '" + absolute.u8string() + "'",
                                      "plugin-host"},
-      process_plugin::RemoteSettings{}, impl_->artifacts);
+      settings, impl_->artifacts);
   FE_RETURN_IF_ERROR(plugin->start());
   const std::scoped_lock lock(impl_->mutex);
   if (impl_->find(plugin->name()) != nullptr) {

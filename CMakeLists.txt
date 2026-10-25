@@ -301,9 +301,14 @@ if(FE_WITH_PROCESS_PLUGINS)
   if(WIN32)
     target_sources(fe_process_plugins PRIVATE src/platform/ipc_windows.cpp
                                               src/platform/process_windows.cpp)
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(fe_process_plugins PRIVATE src/platform/ipc_posix.cpp
+                                              src/platform/process_posix.cpp
+                                              src/platform/cgroup_linux.cpp)
   else()
     target_sources(fe_process_plugins PRIVATE src/platform/ipc_posix.cpp
-                                              src/platform/process_posix.cpp)
+                                              src/platform/process_posix.cpp
+                                              src/platform/cgroup_generic.cpp)
   endif()
   target_link_libraries(fe_process_plugins PUBLIC fe_plugins PRIVATE fe_proxy_nodes)
   target_include_directories(fe_process_plugins PRIVATE ${PROJECT_SOURCE_DIR}/src)

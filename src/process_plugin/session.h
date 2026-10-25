@@ -209,11 +209,12 @@ class Connection {
   std::thread heartbeat_;
 };
 
-// Remote-only settings of a Plugin (zero for a process plugin).
+// Remote settings of a Plugin (zero for a process plugin, except call_timeout_ns).
 struct RemoteSettings {
   // A remote peer: a dead session is reconnected per the policy below, never restarted.
   bool remote = false;
-  // A call without its Reply this long is cancelled (FR-REMOTE-003); 0 = no bound.
+  // A call without its Reply this long is cancelled (FR-REMOTE-003; a process plugin's
+  // ProcessPluginOptions::call_timeout_ns); 0 = no bound.
   std::int64_t call_timeout_ns = 0;
   // Session-wide input credit (Connection::acquire()); 0 = no bound.
   std::uint64_t session_inflight_bytes = 0;

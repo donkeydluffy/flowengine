@@ -396,6 +396,10 @@ class ControlCore {
   // audited as an Access refusal of `action`.
   Status connect_peers(const Principal* caller, std::string_view action,
                        const text::DeploymentDocument& profile, std::string& detail);
+  // The profile's resource budget against the plugin hosts and its remote peers (D12):
+  // FailedPrecondition with every problem (text::check_resource_budget()) before anything is
+  // connected or deployed.
+  Status check_budget(const text::DeploymentDocument& profile) const;
   // Records an audited action with `status` as its outcome; returns `status`.
   Status audit(const Principal& caller, AuditClass audit_class, std::string_view action,
                std::string target, const Status& status, std::string detail = {});

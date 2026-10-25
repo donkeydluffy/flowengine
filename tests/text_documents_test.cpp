@@ -493,6 +493,33 @@ TEST_CASE("deployment remote peers round-trip and stay optional") {
   CHECK(typo.status().message().find("$.remotePeers[0].trusted") != std::string::npos);
 }
 
+TEST_CASE("a deployment's resource budget round-trips; without one nothing is written") {
+  fe::text::DeploymentDocument deployment;
+  deployment.budget.memory_bytes = std::uint64_t{8} << 30U;
+  deployment.budget.cpu_millicores = 4000;
+  deployment.budget.processes = 256;
+  deployment.budget.bandwidth_bytes_per_s = 100'000'000;
+  fe::Result<std::string> text = fe::text::save_deployment(deployment);
+  REQUIRE(text.ok());
+  CHECK(text->find("\"resourceBudget\"") != std::string::npos);
+  fe::Result<fe::text::DeploymentDocument> back = fe::text::load_deployment(*text);
+  INFO(back.status().to_string());
+  REQUIRE(back.ok());
+  CHECK(back->budget.memory_bytes == deployment.budget.memory_bytes);
+  CHECK(back->budget.cpu_millicores == 4000);
+  CHECK(back->budget.processes == 256);
+  CHECK(back->budget.bandwidth_bytes_per_s == 100'000'000);
+  CHECK(*fe::text::save_deployment(*back) == *text);
+
+  const fe::Result<std::string> plain = fe::text::save_deployment(fe::text::DeploymentDocument{});
+  REQUIRE(plain.ok());
+  CHECK(plain->find("resourceBudget") == std::string::npos);
+  const auto typo = fe::text::load_deployment(
+      R"({"schemaVersion": 1, "kind": "flowengine.deployment",
+          "resourceBudget": {"memory": 1}})");
+  CHECK(typo.status().message().find("$.resourceBudget.memory") != std::string::npos);
+}
+
 TEST_CASE("deployment and run-config documents round-trip") {
   fe::text::DeploymentDocument deployment;
   deployment.profile.name = "lab";

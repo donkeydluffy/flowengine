@@ -938,6 +938,11 @@ ProcessPluginInfo Plugin::info() const {
   }
   info.limits_applied = current_.limits_applied;
   info.limits_unsupported = current_.limits_unsupported;
+  if (remote_.call_timeout_ns != 0) {
+    info.limits_applied.push_back(
+        "call time: " + std::to_string(remote_.call_timeout_ns / 1'000'000) +
+        " ms per call (enforced by the engine)");
+  }
   info.host_cpu = current_.cpu;
   info.on_failure = options_.on_failure;
   info.restarts = restarts_;

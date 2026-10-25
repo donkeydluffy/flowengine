@@ -1,7 +1,7 @@
 // Child processes for plugin hosts (B8, FR-IPC-003): spawn with captured stdout/stderr, exit
 // detection, kill, and the resource limits a process can be given (FR-SEC-009). The only
 // place that calls the OS process APIs (posix_spawn / waitpid / setrlimit, CreateProcessW /
-// Job Objects).
+// Job Objects); Linux cgroups are in platform/cgroup.h.
 #pragma once
 
 #include <cstdint>
@@ -20,6 +20,17 @@ struct ProcessLimits {
   std::uint64_t memory_bytes = 0;
   // CPU time (POSIX RLIMIT_CPU, whole seconds rounded up; Windows Job Object).
   std::uint64_t cpu_time_ns = 0;
+  // Open file descriptors (POSIX RLIMIT_NOFILE; Windows has no such limit).
+  std::uint64_t open_files = 0;
+  // Size of any file the process writes (POSIX RLIMIT_FSIZE: a write past it raises SIGXFSZ,
+  // which ends the process; Windows has no such limit).
+  std::uint64_t file_bytes = 0;
+  // Processes: Linux cgroup pids.max, which counts threads too; Windows Job Object active
+  // processes, the process itself included. Not RLIMIT_NPROC: it counts every process of the
+  // user.
+  std::uint64_t processes = 0;
+  // CPU bandwidth in thousandths of a CPU (Linux cgroup cpu.max).
+  std::uint64_t cpu_millicores = 0;
 };
 
 // Which limits are in effect for a process, as it observes them.
@@ -31,9 +42,11 @@ struct LimitReport {
 };
 
 // Applies `limits` to the calling process where the platform lets a process limit itself
-// (POSIX setrlimit) and reports what is in effect. On Windows the parent applies them with a
-// Job Object when it spawns the process (ChildProcess::spawn), and this reports the job's
-// limits.
+// (POSIX setrlimit: memory, CPU time, open files, file size) and reports what is in effect.
+// The parent applies the others when it spawns the process (ChildProcess::spawn) and reports
+// them there (POSIX: processes, CPU bandwidth); this skips them. On Windows the parent
+// applies every limit with a Job Object, and this reports the job's limits and the ones
+// Windows lacks.
 LimitReport apply_limits_to_self(const ProcessLimits& limits);
 
 // How a process ended.
@@ -52,7 +65,9 @@ struct SpawnOptions {
   std::string executable;
   std::vector<std::string> args;
   // Windows: applied through a Job Object (that also kills the process when the parent
-  // goes away); ignored on POSIX, where the child applies them (apply_limits_to_self()).
+  // goes away). POSIX: the child applies its own (apply_limits_to_self()); Linux puts the
+  // process in a cgroup of its own for memory, processes and CPU bandwidth when the
+  // engine's cgroup subtree is delegated (platform/cgroup.h).
   ProcessLimits limits;
 };
 
@@ -76,8 +91,13 @@ class ChildProcess {
   // The read ends of the child's stdout and stderr (end of stream once it exits).
   IpcStream& stdout_pipe() noexcept { return out_; }
   IpcStream& stderr_pipe() noexcept { return err_; }
+  // The limits spawn() applied in the parent (POSIX: processes, CPU bandwidth and the cgroup
+  // memory limit) and the ones it could not; empty on Windows, where the child reports the
+  // job's.
+  const LimitReport& limits() const noexcept { return limits_; }
 
-  // Kills the process (SIGKILL / TerminateJobObject); no effect once it was reaped.
+  // Kills the process and, on Linux, the rest of its cgroup (SIGKILL, cgroup.kill /
+  // TerminateJobObject); no effect once it was reaped.
   void kill() const noexcept;
   // Waits up to `timeout_ns` (0 = just check, negative = until it ends) for the process to
   // end and reaps it.
@@ -93,6 +113,9 @@ class ChildProcess {
   ExitStatus exit_;
   IpcStream out_;
   IpcStream err_;
+  LimitReport limits_;
+  // Linux: the process's cgroup (removed once it was reaped); empty without one.
+  std::string cgroup_;
 };
 
 // ID of the calling process.

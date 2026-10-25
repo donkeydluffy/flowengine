@@ -128,6 +128,24 @@ LimitReport apply_limits_to_self(const ProcessLimits& limits) {
       report.unsupported.push_back("cpu time limit: the process is not in a limiting Job Object");
     }
   }
+  if (limits.processes != 0) {
+    if ((flags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS) != 0) {
+      report.applied.push_back("processes " +
+                               std::to_string(info.BasicLimitInformation.ActiveProcessLimit) +
+                               " (Job Object, this process included)");
+    } else {
+      report.unsupported.push_back("processes limit: the process is not in a limiting Job Object");
+    }
+  }
+  if (limits.open_files != 0) {
+    report.unsupported.emplace_back("open files limit: Windows has no limit on open handles");
+  }
+  if (limits.file_bytes != 0) {
+    report.unsupported.emplace_back("file size limit: Windows has no limit on file sizes");
+  }
+  if (limits.cpu_millicores != 0) {
+    report.unsupported.emplace_back("cpu bandwidth limit: not applied on Windows");
+  }
   return report;
 }
 
@@ -138,7 +156,8 @@ ChildProcess::ChildProcess(ChildProcess&& other) noexcept
       reaped_(other.reaped_),
       exit_(other.exit_),
       out_(std::move(other.out_)),
-      err_(std::move(other.err_)) {}
+      err_(std::move(other.err_)),
+      limits_(std::move(other.limits_)) {}
 
 ChildProcess& ChildProcess::operator=(ChildProcess&& other) noexcept {
   if (this != &other) {
@@ -200,6 +219,11 @@ Result<ChildProcess> ChildProcess::spawn(const SpawnOptions& options) {
     info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_TIME;
     info.BasicLimitInformation.PerProcessUserTimeLimit.QuadPart =
         static_cast<LONGLONG>(options.limits.cpu_time_ns / 100);
+  }
+  if (options.limits.processes != 0) {
+    info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    info.BasicLimitInformation.ActiveProcessLimit =
+        static_cast<DWORD>(std::min<std::uint64_t>(options.limits.processes, 0xffffffffULL));
   }
   SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info));
 
