@@ -434,10 +434,15 @@ TEST_CASE("Control API domain update: workers change, audited as Config") {
 
   // The JSON command takes the domain in its deployment document form.
   const fe::Result<JsonValue> updated = fe::control::dispatch(
-      *f.plane, kAdmin, "domains.update", parse(R"({"domain": {"name": "work", "workers": 3}})"));
+      *f.plane, kAdmin, "domains.update",
+      parse(
+          R"({"domain": {"name": "work", "workers": 3, "onPlacementFailure": "DegradeToPrefer"}})"));
   INFO(updated.status().to_string());
   REQUIRE(updated.ok());
   CHECK(updated->find("after")->find("workers")->as_uint() == 3);
+  // The metrics carry the failure policy, from which a client's update starts.
+  CHECK(updated->find("before")->find("onPlacementFailure")->as_string() == "Fail");
+  CHECK(updated->find("after")->find("onPlacementFailure")->as_string() == "DegradeToPrefer");
   const fe::Result<JsonValue> bad = fe::control::dispatch(
       *f.plane, kAdmin, "domains.update", parse(R"({"domain": {"name": "work", "workerz": 3}})"));
   CHECK(bad.status().code() == fe::StatusCode::InvalidArgument);

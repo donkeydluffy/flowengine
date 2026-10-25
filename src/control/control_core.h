@@ -400,6 +400,10 @@ class ControlCore {
   // FailedPrecondition with every problem (text::check_resource_budget()) before anything is
   // connected or deployed.
   Status check_budget(const text::DeploymentDocument& profile) const;
+  // `text` with the path of every plugin library in the registry (NodeOrigin::location of a
+  // Plugin or ProcessHost type) replaced by its file name: Control API results carry no
+  // absolute paths (docs/control-api.md).
+  std::string name_libraries(std::string text) const;
   // Records an audited action with `status` as its outcome; returns `status`.
   Status audit(const Principal& caller, AuditClass audit_class, std::string_view action,
                std::string target, const Status& status, std::string detail = {});

@@ -16,8 +16,9 @@
 #include "flowengine/status.h"
 
 #include "platform/ipc.h"
-#include <sddl.h>
 #include <windows.h>
+// windows.h first: sddl.h depends on its macros (WINADVAPI).
+#include <sddl.h>
 
 namespace fe::platform {
 namespace {

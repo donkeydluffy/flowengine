@@ -194,6 +194,7 @@ JsonValue domain_metrics_json(const DomainMetrics& domain) {
   JsonValue out = JsonValue::object();
   out.set("name", JsonValue::string(domain.name));
   out.set("placement", string_json(placement_mode_name(domain.placement)));
+  out.set("onPlacementFailure", string_json(cpu_failure_policy_name(domain.on_placement_failure)));
   out.set("qos", string_json(thread_qos_name(domain.qos)));
   out.set("workers", u64(domain.workers));
   out.set("lowLatency", JsonValue::boolean(domain.low_latency));

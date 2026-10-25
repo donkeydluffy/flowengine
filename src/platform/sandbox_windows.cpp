@@ -17,8 +17,9 @@
 #include <vector>
 
 #include "platform/sandbox.h"
-#include <aclapi.h>
 #include <windows.h>
+// windows.h first: aclapi.h depends on its types.
+#include <aclapi.h>
 
 namespace fe::platform {
 namespace {

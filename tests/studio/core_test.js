@@ -464,6 +464,28 @@ test('Membership forms become deployments.membership arguments', () => {
   assert.match(C.membershipArgs({ id: 3 }, null).error, /模板/);
 });
 
+test('A Main phase offers the device templates of its graph', () => {
+  const doc = { instances: [{ id: 'cams', subgraph: 'cam', version: 1, items: [] }, { id: 'one', subgraph: 'x', version: 1 }] };
+  assert.deepStrictEqual(plain(C.deviceTemplateChoices(doc, undefined)), ['cams']);
+  assert.deepStrictEqual(plain(C.deviceTemplateChoices(doc, 'cams')), ['cams']);
+  // A value the graph lacks stays visible (validation reports it); no graph yet: just the value.
+  assert.deepStrictEqual(plain(C.deviceTemplateChoices(doc, 'gone')), ['cams', 'gone']);
+  assert.deepStrictEqual(plain(C.deviceTemplateChoices(null, 'cams')), ['cams']);
+  assert.deepStrictEqual(plain(C.deviceTemplateChoices(null, '')), []);
+});
+
+test('A domain update form starts from the current settings of the domain', () => {
+  const prefer = { name: 'capture', workers: 2, placement: 'Prefer', qos: 'High', onPlacementFailure: 'DegradeToPrefer', cpu: { requested: [0, 1] } };
+  assert.deepStrictEqual(plain(C.domainUpdateForm(prefer)),
+    { workers: '2', placement: 'Prefer', qos: 'High', onPlacementFailure: 'DegradeToPrefer', cpus: '0,1', timeoutS: '30' });
+  // The form as it starts is a valid update: nothing to change before submitting.
+  assert.strictEqual(C.domainUpdateArgs(C.domainUpdateForm(prefer), prefer).domain.onPlacementFailure, 'DegradeToPrefer');
+  // An engine without the field in its metrics: the default policy; Automatic: no CPUs.
+  const auto = { name: 'work', workers: 1, placement: 'Automatic', qos: 'Default', cpu: { requested: [] } };
+  assert.strictEqual(C.domainUpdateForm(auto).onPlacementFailure, 'Fail');
+  assert.strictEqual(C.domainUpdateForm(auto).cpus, '');
+});
+
 test('Domain update forms become domains.update arguments', () => {
   const capture = { name: 'capture', workers: 1, placement: 'Automatic', qos: 'Default', lowLatency: false };
   assert.deepStrictEqual(plain(C.domainUpdateArgs({ workers: '2', qos: 'High', placement: 'Restrict', onPlacementFailure: 'Fail', cpus: '6, 7,6' }, capture)),

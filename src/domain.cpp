@@ -325,6 +325,7 @@ DomainMetrics Domain::metrics() const {
   const std::int64_t now = monotonic_ns();
   const std::scoped_lock lock(mutex_);
   m.placement = options_.placement;
+  m.on_placement_failure = options_.on_placement_failure;
   m.qos = options_.qos;
   m.workers = options_.workers;
   m.low_latency = options_.low_latency;

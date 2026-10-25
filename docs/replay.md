@@ -223,6 +223,11 @@ The Control API offers the same as `replay.compare` (`docs/control-api.md`).
 - Side effects are declared per node type; individual irreversible operations of an
   otherwise side-effect-free node are not modelled.
 - The harness restores node state records, not Input Group buffers.
+- Remote nodes (`--profile` peers) and process plugins (`--process-plugin`) in a `flowengine
+  replay` cannot read artifacts: their loaders exist before the replay creates its engine, and
+  `--compare` creates one engine per revision inside `fe_recording`, so no loader can be given
+  the engine. Their reads return `UNIMPLEMENTED`. A recorded handle names the recording's
+  engine, whose artifacts the replay's engine does not hold anyway.
 - Version comparison replays the revisions one after the other, not concurrently; the
   allocator peak covers buffer pools created with the engine's hooks only (not heap memory
   nodes allocate otherwise, nor the reader's restore pool). Float and point cloud payloads

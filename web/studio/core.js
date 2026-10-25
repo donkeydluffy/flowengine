@@ -124,6 +124,12 @@
     return ((doc && doc.instances) || []).filter(i => i && Array.isArray(i.items))
       .map(i => ({ id: i.id, subgraph: i.subgraph, version: i.version, items: i.items.map(x => ({ key: x.key, params: x.params || {} })) }));
   }
+  // The device template choices of a Main phase (`deviceTemplate`): the templates of its graph
+  // document, and the phase's current value when the graph has no such template.
+  function deviceTemplateChoices(doc, current) {
+    const ids = membershipTemplates(doc).map(t => t.id);
+    return current && !ids.includes(current) ? [...ids, current] : ids;
+  }
   // deployments.membership arguments from the form, or {error}: `template` the template's
   // items, `remove` the keys to remove, `add` rows of {key, params (JSON text)}.
   function membershipArgs(f, template) {
@@ -160,6 +166,12 @@
   const PLACEMENTS = ['Automatic', 'Prefer', 'Restrict'];
   const QOS = ['Default', 'Background', 'Low', 'High'];
   const PLACEMENT_FAILURE = ['Fail', 'DegradeToPrefer', 'IgnoreWithWarning'];
+  // The form's start from a domain of engine.info (an engine without onPlacementFailure in its
+  // metrics has the default, Fail).
+  function domainUpdateForm(d) {
+    return { workers: String(d.workers), placement: d.placement, qos: d.qos, onPlacementFailure: d.onPlacementFailure || 'Fail',
+      cpus: d.placement === 'Automatic' ? '' : d.cpu.requested.join(','), timeoutS: '30' };
+  }
   function domainUpdateArgs(f, domain) {
     const workers = String(f.workers == null ? '' : f.workers).trim();
     if (!/^[1-9][0-9]*$/.test(workers) || Number(workers) > 1024) return { error: 'Worker 数须为 1–1024 的整数' };
@@ -803,8 +815,8 @@
 
   root.FECore = {
     LOCAL_ONLY, forwardable, engineArgs, engineFromSearch, engineSearch, enginesFrom, errorScope, ROLE_PERMS, effectivePerms, ENGINE_STATUS, engineSummary,
-    SseParser, EventSync, recordingEvent, recordingKey, liveRefresh, planGraph, cutoverGate, cutoverView, cutoverDowngradable, membershipTemplates, membershipArgs,
-    PLACEMENTS, QOS, PLACEMENT_FAILURE, domainUpdateArgs, splitRef, edgeKey, groupOf, groups, collapse, layout, cull, Rates, page, fmtNs, fmtRate, fmtBytes, fmtCount,
+    SseParser, EventSync, recordingEvent, recordingKey, liveRefresh, planGraph, cutoverGate, cutoverView, cutoverDowngradable, membershipTemplates, deviceTemplateChoices, membershipArgs,
+    PLACEMENTS, QOS, PLACEMENT_FAILURE, domainUpdateForm, domainUpdateArgs, splitRef, edgeKey, groupOf, groups, collapse, layout, cull, Rates, page, fmtNs, fmtRate, fmtBytes, fmtCount,
     TL_KINDS, tlClassify, tlFromEvent, tlWanted, tlZoom, tlPan, tlClamp, tlTicks, tlWallMs, tlNearest, tlOffset,
     hexPage, hexWords, parseHex, BREAK_KINDS, breakArgs, debugMarks, pickStop, stopGraph, runGraphQuery, intervalUtilization, sparkPath, debugGate, debugPacket, comparatorRule, compareArgs, fmtMetrics, fmtDelta,
   };

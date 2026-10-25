@@ -88,7 +88,7 @@ in the browser, and at most 120 samples per node or edge are kept. The browser k
 | View | Covers |
 |---|---|
 | 工作空间 | documents by kind (revisions, drafts, rollback, new), deployments, Run Plan runs, endpoint and capabilities, node types (FR-WEB-001/002) |
-| Run Plan | phase flow (Prepare → Main → Finalize, Cleanup lane), phase policies (timeout, retries, skip conditions, freeze, cleanup trigger), Phase Bindings with a live type check against the producing phase's declarations, raw JSON (FR-WEB-010..012) |
+| Run Plan | phase flow (Prepare → Main → Finalize, Cleanup lane), phase policies (timeout, retries, skip conditions, Main's freeze and device template, cleanup trigger), Phase Bindings with a live type check against the producing phase's declarations, raw JSON (FR-WEB-010..012) |
 | 图编辑 | canvas with node library (`engine.info` node types), port-to-port wiring, Input Group brackets and editor, parameters, domains, edge queue options, validation drawer, revision picker; monitor mode with node state and latency and edge rate, queue, back-pressure and drops; node inspector with parameter provenance, config transactions, Operations and events; process, network, serialization and trust boundaries from the compile report (FR-WEB-020..023, 050, 051, FR-PLUGIN-003) |
 | 部署与 CPU | engine domains, live domain updates (`domains.update`), CPU topology (package, NUMA, core, SMT, P/E, allowed), Requested / Resolved / Effective with reasons, a domain's memory/NUMA hint (Requested nodes, binding, reasons; `domains.update` sends it back unchanged), Domain inspector (its sparkline plots utilization per 2 s poll from `busyNs`; the table's `utilization` is the average since the domain was created), Deployment Profile editor (FR-WEB-030..032, 052) |
 | 发布 | Draft (semantic diff) → Validate → Publish → Deploy → Start for graphs, and Publish → Start for Run Plans; rollback (FR-WEB-040) |
@@ -307,8 +307,8 @@ permission; the buttons are disabled and name the permission otherwise):
 
 部署与 CPU has 在线调整 Domain (`domains.update`, `configure` permission) for the selected
 domain. The update replaces the domain as a whole, so the form starts from its current worker
-count, placement, requested CPUs and QoS (the failure policy is not reported by `engine.info`
-and starts at `Fail`); `lowLatency` is sent unchanged, and the `default` domain takes worker
+count, placement, failure policy (`onPlacementFailure`; `Fail` for an engine that does not
+report it), requested CPUs and QoS; `lowLatency` is sent unchanged, and the `default` domain takes worker
 count and QoS only. After a confirmation that the domain's runs pause while the workers
 restart, the result shows the domain before and after, the instances held and for how long;
 a refusal (macOS cannot bind CPUs) shows the service's message and changes nothing.

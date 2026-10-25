@@ -430,6 +430,8 @@ if (ext != NULL && ext->open(ctx, handle, &reader, &error) == FE_STATUS_OK) {
   activation cannot read artifacts: a plugin loaded into the engine process (native code reads
   bound artifacts through `fe::PhaseContext`), or a host whose engine did not negotiate the
   artifact capability bit (an older engine, or a loader created without an engine).
+  `flowengine run` and `flowengine control` create the loader of `--process-plugin` with
+  their engine; `flowengine replay` cannot ([replay.md](replay.md#limitations)).
 - Artifacts are not delivered as `MemoryDomain::RemoteBlob` buffers that load lazily; the
   plugin reads them explicitly. RemoteBlob stays unused.
 

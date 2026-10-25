@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -34,6 +35,7 @@
 #include "flowengine/text/validation.h"
 
 #include "control/control_core.h"
+#include "control/json_forms.h"
 #include "control/test_access.h"
 #include "internal/engine_access.h"
 #include "internal/event_bus.h"
@@ -434,7 +436,21 @@ Status ControlCore::check_budget(const text::DeploymentDocument& profile) const 
   for (const text::Diagnostic& issue : issues) {
     message += "; " + issue.message;
   }
-  return failed_precondition_error(message);
+  return failed_precondition_error(name_libraries(std::move(message)));
+}
+
+std::string ControlCore::name_libraries(std::string text) const {
+  const NodeRegistry& registry =
+      options_.registry != nullptr ? *options_.registry : NodeRegistry::global();
+  for (const std::string& type : registry.type_ids()) {
+    const Result<NodeOrigin> origin = registry.origin(type);
+    if (origin.ok() &&
+        (origin->hosting == NodeHosting::Plugin || origin->hosting == NodeHosting::ProcessHost)) {
+      const std::string name = std::filesystem::u8path(origin->location).filename().u8string();
+      text = name_path(std::move(text), origin->location, name);
+    }
+  }
+  return text;
 }
 
 Result<text::DeploymentDocument> ControlCore::load_profile(const std::string& name) const {
@@ -635,7 +651,11 @@ Result<text::ValidationReport> ControlPlane::validate_draft(const Principal& cal
   FE_ASSIGN_OR_RETURN(const text::DeploymentDocument deployment, core_->load_profile(profile));
   text::ValidationOptions options = core_->validation_options();
   options.deployment = profile.empty() ? nullptr : &deployment;
-  return text::validate_document(draft, options);
+  text::ValidationReport report = text::validate_document(draft, options);
+  for (text::Diagnostic& diagnostic : report.diagnostics) {
+    diagnostic.message = core_->name_libraries(std::move(diagnostic.message));
+  }
+  return report;
 }
 
 Result<text::CompileReport> ControlPlane::compile_report(const Principal& caller,
@@ -648,7 +668,19 @@ Result<text::CompileReport> ControlPlane::compile_report(const Principal& caller
   FE_ASSIGN_OR_RETURN(const text::DeploymentDocument deployment, core_->load_profile(profile));
   text::ValidationOptions options = core_->validation_options();
   options.deployment = profile.empty() ? nullptr : &deployment;
-  return text::compile_report(draft, options);
+  text::CompileReport report = text::compile_report(draft, options);
+  for (text::Diagnostic& diagnostic : report.validation.diagnostics) {
+    diagnostic.message = core_->name_libraries(std::move(diagnostic.message));
+  }
+  for (text::GraphReport& graph : report.graphs) {
+    for (text::ReportBoundary& boundary : graph.boundaries) {
+      boundary.location = core_->name_libraries(std::move(boundary.location));
+    }
+    for (text::ReportCopy& copy : graph.copies) {
+      copy.detail = core_->name_libraries(std::move(copy.detail));
+    }
+  }
+  return report;
 }
 
 Result<std::uint64_t> ControlPlane::publish(const Principal& caller, text::DocumentKind kind,

@@ -251,6 +251,11 @@ Notes:
   contributor. `documents.validate` and `documents.report` with that profile show the same
   problems as `budget.resource-exceeded` / `budget.resource-unbounded` diagnostics. Without a
   budget nothing changes.
+- Plugin libraries are named by their file name, never by their path: the `location` of a
+  plugin or plugin host boundary in `documents.report` (`libacme.so`), its `copies`, and the
+  diagnostics of `documents.validate` and `documents.report` and the budget refusals above
+  (`plugin host for 'libacme.so'`). So are the results of `ControlPlane::validate_draft()` and
+  `compile_report()`; the CLI's `flowengine validate` and `report` keep the path.
 - A build without `fe_recording` (`FE_WITH_RECORDING=OFF`) answers `recording.start`,
   `recording.validate` and `recording.timeline` with `501 Unimplemented`, before it reads
   their arguments; `recording.stop` is `409 FailedPrecondition` (no recording is active),
@@ -748,7 +753,7 @@ are restarted with the new placement, the Effective CPU Set is queried, and the 
 ```
 
 The result has `before` and `after` (the domain's metrics as in `engine.info`: `workers`,
-`placement`, `cpu.requested`, `cpu.resolved`, `cpu.effective`, `cpu.reasons`, `memory`, ...),
+`placement`, `onPlacementFailure`, `cpu.requested`, `cpu.resolved`, `cpu.effective`, `cpu.reasons`, `memory`, ...),
 `instances` (graph instances held) and `heldNs`. `lowLatency` and `memory` cannot change (`400`); the
 `default` domain takes worker count and QoS only; a placement the platform cannot honour fails
 under `onPlacementFailure: "Fail"` with nothing changed (macOS and iOS cannot bind:
