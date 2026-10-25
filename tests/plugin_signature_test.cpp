@@ -55,11 +55,11 @@ void check_refused(const fe::Result<fe::PluginInfo>& loaded, const std::string& 
 }
 
 #ifdef __APPLE__
-// A copy of `source` with one byte of a string in its code pages changed after signing.
+// A copy of `source` with one byte of a string in its code pages changed after signing, next to
+// the test plugin (each build directory has its own).
 class TamperedCopy {
  public:
-  explicit TamperedCopy(const std::string& source)
-      : path_((std::filesystem::temp_directory_path() / "fe_test_plugin_tampered.so").string()) {
+  explicit TamperedCopy(const std::string& source) : path_(variant("fe_test_plugin_tampered.so")) {
     std::ifstream in(source, std::ios::binary);
     std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     const std::size_t at = bytes.find("FlowEngine tests");

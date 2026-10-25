@@ -103,7 +103,7 @@ signature must meet and implies the check. Nothing is checked by default
 | Platform | API | Default requirement | `signature_requirement` |
 |---|---|---|---|
 | macOS | Security.framework: `SecStaticCodeCheckValidityWithErrors`, all architectures, strict validation | `anchor apple generic` (a certificate issued by Apple: Developer ID, Apple Development) | a code requirement, e.g. `anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345"` to pin a team ID |
-| Windows | `WinVerifyTrust` (Authenticode, `WINTRUST_ACTION_GENERIC_VERIFY_V2`), no UI | a certificate chain to a trusted root | the SHA-256 of the signer certificate (64 hex digits, e.g. `certutil -hashfile signer.cer SHA256`) |
+| Windows | `WinVerifyTrust` (Authenticode, `WINTRUST_ACTION_GENERIC_VERIFY_V2`), no UI | a certificate chain to a trusted root | the SHA-256 of the signer certificate (64 hex digits, of the DER encoding, e.g. `certutil -hashfile signer.cer SHA256` on a DER `.cer`) |
 | Linux, Android, iOS | none | — | — |
 
 `PluginInfo::signature` reports the result: `signed` with the signer (macOS the certificate's
