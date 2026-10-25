@@ -201,6 +201,9 @@ struct ReportBoundary {
   std::vector<std::string> crosses;
   // RemoteHost: "loopback" or "trusted network" (the endpoint was declared trusted).
   std::string network;
+  // ProcessHost: the OS sandbox of the plugin host (NodeOrigin::sandbox: "none",
+  // "strict, network none", ...).
+  std::string sandbox;
   // Process and remote hosts: the edge IDs and graph ports ("input:<name>", "output:<name>")
   // whose packets cross into or out of the node, serialized and copied each way.
   std::vector<std::string> crossings;

@@ -11,6 +11,7 @@
 #include "flowengine/status.h"
 
 #include "platform/ipc.h"
+#include "platform/sandbox.h"
 
 namespace fe::platform {
 
@@ -69,6 +70,11 @@ struct SpawnOptions {
   // process in a cgroup of its own for memory, processes and CPU bandwidth when the
   // engine's cgroup subtree is delegated (platform/cgroup.h).
   ProcessLimits limits;
+  // Windows, in a build with FE_WITH_SANDBOX and a level above None: the process starts
+  // with a restricted token at low integrity, in a Job Object that refuses child processes
+  // and UI access (the processes limit becomes 1). POSIX: ignored, the child confines
+  // itself (apply_sandbox_to_self()).
+  SandboxPolicy sandbox;
 };
 
 // A spawned child: stdin is the null device, stdout and stderr are pipes the parent reads.

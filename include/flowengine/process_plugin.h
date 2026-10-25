@@ -29,7 +29,9 @@
 // captures its stdout/stderr into the log sink (component "plugin-host:<name>"), applies
 // memory, CPU time, open files, file size, processes and CPU bandwidth limits where the OS
 // can enforce them and reports the others, bounds each call's time (FR-SEC-009), and has the
-// host place its worker threads per host_domain (FR-CPU-009).
+// host place its worker threads per host_domain (FR-CPU-009). With the build option
+// FE_WITH_SANDBOX (off by default; docs/sandbox-admission.md) it also confines the host with
+// the OS sandbox (SandboxOptions; FR-SEC-006), before the plugin's code is loaded.
 // Every start, exit, crash, restart and refusal is published as EventKind::PluginProcess
 // on the event stream of the engine given to the loader.
 //
@@ -80,7 +82,7 @@
 namespace fe {
 
 // Protocol version of the engine/host channel and the oldest one this build speaks.
-inline constexpr std::uint32_t kProcessPluginProtocolVersion = 4;
+inline constexpr std::uint32_t kProcessPluginProtocolVersion = 5;
 inline constexpr std::uint32_t kOldestProcessPluginProtocolVersion = 1;
 
 enum class PluginFailurePolicy : std::uint8_t {
@@ -90,6 +92,52 @@ enum class PluginFailurePolicy : std::uint8_t {
 };
 
 std::string_view plugin_failure_policy_name(PluginFailurePolicy policy) noexcept;
+
+// OS sandbox of a plugin host (D13, FR-SEC-006). Only a build with FE_WITH_SANDBOX applies
+// one; docs/plugin-sdk.md "Sandbox" lists what each platform enforces.
+enum class SandboxLevel : std::uint8_t {
+  // Nothing beyond the resource limits.
+  None = 0,
+  // The plugin's declared needs (SandboxOptions): the network it declared, writes only in its
+  // scratch directory, no other program started (exec). A refused call fails with a
+  // permission error the plugin sees.
+  Standard = 1,
+  // Standard, and reads only from the system's libraries, the plugin's and the host's
+  // directories, read_paths and the scratch directory; no child processes. On Linux a system
+  // call outside the allowlist ends the host (the failure policy then applies).
+  Strict = 2,
+};
+
+// The network a sandboxed plugin needs: none (local IPC only), outbound connections, or any
+// (listening too).
+enum class SandboxNetwork : std::uint8_t {
+  None = 0,
+  Outbound = 1,
+  Any = 2,
+};
+
+// What a load does when the platform or the build cannot enforce every restriction of the
+// level: fail (nothing stays running), or run with what applied, reported in
+// ProcessPluginInfo::sandbox_unsupported.
+enum class SandboxFailurePolicy : std::uint8_t {
+  Fail = 0,
+  Degrade = 1,
+};
+
+// "none", "standard", "strict"; "none", "outbound", "any".
+std::string_view sandbox_level_name(SandboxLevel level) noexcept;
+std::string_view sandbox_network_name(SandboxNetwork network) noexcept;
+
+struct SandboxOptions {
+  SandboxLevel level = SandboxLevel::None;
+  SandboxNetwork network = SandboxNetwork::None;
+  // The one directory (with its subtree) the plugin may write in; empty = none. An existing
+  // directory.
+  std::string scratch_dir;
+  // Strict: further files or directories the plugin reads (data, models).
+  std::vector<std::string> read_paths;
+  SandboxFailurePolicy on_unsupported = SandboxFailurePolicy::Fail;
+};
 
 struct ProcessPluginOptions {
   // The plugin host executable; empty = default_plugin_host_path().
@@ -132,6 +180,11 @@ struct ProcessPluginOptions {
   // and fails with DeadlineExceeded; a host that has not returned heartbeat_timeout_ns later
   // is killed and on_failure applies. Enforced by the engine; 0 = no bound.
   std::int64_t call_timeout_ns = 0;
+  // The OS sandbox of the host. In a build with FE_WITH_SANDBOX a plugin without a SHA-256
+  // allowlist (loader.sha256_allowlist, which pins the library the host may load) is
+  // untrusted and runs at least at SandboxLevel::Standard (FR-SEC-006); a build without it
+  // applies none and reports the requested level unsupported.
+  SandboxOptions sandbox;
   // The host's worker threads (`workers`, >= 1) and their CPU placement and QoS, applied in
   // the host exactly as for an execution domain (flowengine/cpu.h; FR-CPU-009). The
   // Restrict failure policy Fail makes the load fail.
@@ -172,6 +225,11 @@ struct ProcessPluginInfo {
   // Resource limits in effect in the host, and requested ones the OS cannot enforce there.
   std::vector<std::string> limits_applied;
   std::vector<std::string> limits_unsupported;
+  // The sandbox level the host runs at (None when nothing applied), the sandbox measures in
+  // effect, and the requested ones the platform or the build cannot enforce, with the reason.
+  SandboxLevel sandbox = SandboxLevel::None;
+  std::vector<std::string> sandbox_applied;
+  std::vector<std::string> sandbox_unsupported;
   // Placement of the host's workers (as DomainMetrics::cpu).
   CpuMetrics host_cpu;
   PluginFailurePolicy on_failure = PluginFailurePolicy::FailRun;
@@ -201,6 +259,7 @@ class ProcessPluginLoader {
   // PermissionDenied in safe mode, InvalidArgument for bad options, NotFound when the host
   // executable does not exist, Unavailable when the host cannot be started or exits early,
   // DeadlineExceeded when the handshake takes longer than start_timeout_ns,
+  // FailedPrecondition when the sandbox cannot be enforced under SandboxFailurePolicy::Fail,
   // FailedPrecondition for a protocol version mismatch, DataLoss for a host that breaks the
   // protocol, AlreadyExists for a plugin name or node type ID already registered. Nothing
   // stays registered or running when it fails.

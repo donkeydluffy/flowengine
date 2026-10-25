@@ -126,12 +126,18 @@ if(TARGET fe_process_plugins)
     if(FE_WITH_SHM_IPC)
       target_compile_definitions(${name} PRIVATE FE_WITH_SHM_IPC=1)
     endif()
+    if(FE_WITH_SANDBOX)
+      target_compile_definitions(${name} PRIVATE FE_WITH_SANDBOX=1)
+    endif()
     set_tests_properties(${name} PROPERTIES TIMEOUT 300)
   endfunction()
 
   fe_add_process_plugin_test(process_plugin_test)
   # Resource limits of plugin hosts (D12).
   fe_add_process_plugin_test(process_limits_test)
+  # OS sandbox of plugin hosts (D13): enforced with FE_WITH_SANDBOX, reported unsupported
+  # without it.
+  fe_add_process_plugin_test(process_sandbox_test)
   # Artifact reads by handle across the process boundary (D8).
   fe_add_process_plugin_test(artifact_read_test)
   # The protocol over each transport and against version 1 peers (internal headers).

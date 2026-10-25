@@ -1250,6 +1250,13 @@ void put_hello(ByteWriter& out, const Hello& hello) {
     out.put(hello.max_processes);
     out.put(hello.max_cpu_millicores);
   }
+  if (hello.max_version >= kSandboxFieldsVersion) {
+    out.put(hello.sandbox_level);
+    out.put(hello.sandbox_network);
+    out.put_text(hello.sandbox_scratch_dir);
+    put_strings(out, hello.sandbox_read_paths);
+    put_bool(out, hello.sandbox_degrade);
+  }
 }
 
 bool get_hello(ByteReader& in, Hello& hello) {
@@ -1266,7 +1273,11 @@ bool get_hello(ByteReader& in, Hello& hello) {
          (hello.max_version < kSessionFieldsVersion || in.get(hello.session)) &&
          (hello.max_version < kLimitFieldsVersion ||
           (in.get(hello.max_open_files) && in.get(hello.max_file_bytes) &&
-           in.get(hello.max_processes) && in.get(hello.max_cpu_millicores)));
+           in.get(hello.max_processes) && in.get(hello.max_cpu_millicores))) &&
+         (hello.max_version < kSandboxFieldsVersion ||
+          (in.get(hello.sandbox_level) && in.get(hello.sandbox_network) &&
+           in.get_text(hello.sandbox_scratch_dir) && get_strings(in, hello.sandbox_read_paths) &&
+           get_bool(in, hello.sandbox_degrade)));
 }
 
 void put_hello_reply(ByteWriter& out, const HelloReply& reply) {
@@ -1298,6 +1309,11 @@ void put_hello_reply(ByteWriter& out, const HelloReply& reply) {
   if (reply.version >= kSessionFieldsVersion) {
     out.put(reply.session);
   }
+  if (reply.version >= kSandboxFieldsVersion) {
+    out.put(reply.sandbox_level);
+    put_strings(out, reply.sandbox_applied);
+    put_strings(out, reply.sandbox_unsupported);
+  }
 }
 
 bool get_hello_reply(ByteReader& in, HelloReply& reply) {
@@ -1328,7 +1344,10 @@ bool get_hello_reply(ByteReader& in, HelloReply& reply) {
          (reply.version < kTransportFieldsVersion || reply.version > kProtocolVersion ||
           (get_transport_kind(in, reply.transport) && in.get(reply.transport_capabilities) &&
            in.get(reply.max_message_bytes) &&
-           (reply.version < kSessionFieldsVersion || in.get(reply.session))));
+           (reply.version < kSessionFieldsVersion || in.get(reply.session)) &&
+           (reply.version < kSandboxFieldsVersion ||
+            (in.get(reply.sandbox_level) && get_strings(in, reply.sandbox_applied) &&
+             get_strings(in, reply.sandbox_unsupported)))));
 }
 
 }  // namespace fe::process_plugin

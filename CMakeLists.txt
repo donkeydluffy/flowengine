@@ -46,6 +46,13 @@ option(FE_WITH_REMOTE "Build the optional fe_remote module (remote nodes) and, w
 cmake_dependent_option(FE_WITH_SHM_IPC
                        "Build zero-copy shared memory transfer for process plugins (needs FE_WITH_PROCESS_PLUGINS)"
                        OFF "FE_WITH_PROCESS_PLUGINS" OFF)
+# OS sandbox of plugin hosts (D13, FR-SEC-006; docs/sandbox-admission.md): seccomp-bpf and
+# Landlock on Linux, sandbox_init on macOS, a restricted low integrity token on Windows. An
+# optional extension, off everywhere until it has passed the PRD §24.3 admission. Off, a
+# requested sandbox level is reported unsupported; the public API and ABI do not change.
+cmake_dependent_option(FE_WITH_SANDBOX
+                       "Build the OS sandbox of process plugin hosts (needs FE_WITH_PROCESS_PLUGINS)"
+                       OFF "FE_WITH_PROCESS_PLUGINS" OFF)
 cmake_dependent_option(FE_BUILD_CLI "Build the flowengine CLI (tools/cli, needs FE_WITH_TEXT)"
                        ${FE_IS_TOP_LEVEL} "FE_WITH_TEXT" OFF)
 # fe_service (flowengine-service: HTTP/1.1 + SSE in front of the Control API) is a desktop
@@ -310,10 +317,23 @@ if(FE_WITH_PROCESS_PLUGINS)
                                               src/platform/process_posix.cpp
                                               src/platform/cgroup_generic.cpp)
   endif()
+  if(FE_WITH_SANDBOX AND WIN32)
+    target_sources(fe_process_plugins PRIVATE src/platform/sandbox_windows.cpp)
+  elseif(FE_WITH_SANDBOX AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(fe_process_plugins PRIVATE src/platform/sandbox_linux.cpp)
+  elseif(FE_WITH_SANDBOX AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    target_sources(fe_process_plugins PRIVATE src/platform/sandbox_darwin.cpp)
+  else()
+    target_sources(fe_process_plugins PRIVATE src/platform/sandbox_generic.cpp)
+  endif()
   target_link_libraries(fe_process_plugins PUBLIC fe_plugins PRIVATE fe_proxy_nodes)
   target_include_directories(fe_process_plugins PRIVATE ${PROJECT_SOURCE_DIR}/src)
   if(FE_WITH_SHM_IPC)
     target_compile_definitions(fe_process_plugins PRIVATE FE_WITH_SHM_IPC=1)
+  endif()
+  if(FE_WITH_SANDBOX)
+    target_compile_definitions(fe_process_plugins PRIVATE FE_WITH_SANDBOX=1)
+    message(STATUS "FlowEngine: OS sandbox of plugin hosts enabled (FE_WITH_SANDBOX)")
   endif()
   fe_set_warnings(fe_process_plugins)
   if(FE_NO_EXCEPTIONS)

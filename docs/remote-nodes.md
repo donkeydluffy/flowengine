@@ -221,7 +221,11 @@ marked per host or per session (FR-SEC-009):
 The engine side has its own: `credit_window_bytes`, `max_inflight_bytes`, `call_timeout_ns`
 and the heartbeats above, and `max_bandwidth_bytes_per_s` (paced by the engine, each way).
 Engine process limits (`ProcessPluginOptions::max_memory_bytes` and the others) do not apply
-to a remote host: its operator sets them. A deployment's `resourceBudget` counts a remote
+to a remote host: its operator sets them. Nor does an engine's sandbox
+(`ProcessPluginOptions::sandbox`, D13): a remote host listens on the network and runs its
+plugin in its own process, so it runs under its operator's confinement (a container, a
+systemd unit's `ProtectSystem=`, `RestrictAddressFamilies=`). `RemoteNodeOptions` has no
+sandbox, and a remote host reports a sandbox in a session's handshake as unsupported. A deployment's `resourceBudget` counts a remote
 peer's `maxBandwidthBytesPerS` against `bandwidthBytesPerS`
 ([plugin-sdk.md](plugin-sdk.md#process-plugins), Resource budget).
 

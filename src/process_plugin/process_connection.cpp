@@ -39,6 +39,19 @@ constexpr std::size_t kMaxLine = 4096;
 
 }  // namespace
 
+platform::SandboxPolicy sandbox_policy(const SandboxOptions& options) {
+  platform::SandboxPolicy policy;
+  policy.level = static_cast<platform::SandboxLevel>(options.level);
+  policy.network = static_cast<platform::SandboxNetwork>(options.network);
+  policy.scratch_dir = options.scratch_dir;
+  policy.read_paths = options.read_paths;
+  return policy;
+}
+
+bool untrusted(const ProcessPluginOptions& options) noexcept {
+  return !options.loader.sha256_allowlist.has_value() || options.loader.sha256_allowlist->empty();
+}
+
 Result<std::shared_ptr<Connection>> ProcessConnection::launch(Plugin& plugin,
                                                               std::uint32_t generation,
                                                               std::uint64_t /*resume*/,
@@ -59,7 +72,8 @@ std::string ProcessConnection::describe() const {
 Status ProcessConnection::start(HelloReply& reply) {
   const ProcessPluginOptions& options = plugin().options();
   FE_RETURN_IF_ERROR(make_pool("plugin_host:" + plugin().name()));
-  FE_ASSIGN_OR_RETURN(platform::IpcListener listener, platform::IpcListener::create());
+  const bool sandboxed = options.sandbox.level != SandboxLevel::None;
+  FE_ASSIGN_OR_RETURN(platform::IpcListener listener, platform::IpcListener::create(sandboxed));
   platform::SpawnOptions spawn;
   spawn.executable = plugin().host_executable();
   spawn.args = {"--connect", listener.name()};
@@ -70,6 +84,8 @@ Status ProcessConnection::start(HelloReply& reply) {
   spawn.limits.file_bytes = options.max_file_bytes;
   spawn.limits.processes = options.max_processes;
   spawn.limits.cpu_millicores = options.max_cpu_millicores;
+  // Windows applies the sandbox when it starts the host; POSIX hosts confine themselves.
+  spawn.sandbox = sandbox_policy(options.sandbox);
   {
     FE_ASSIGN_OR_RETURN(platform::ChildProcess child, platform::ChildProcess::spawn(spawn));
     const std::scoped_lock lock(child_mutex_);
@@ -87,6 +103,7 @@ Status ProcessConnection::start(HelloReply& reply) {
                                            options.chunk_bytes, &copy_stats_of(options));
   FE_RETURN_IF_ERROR(handshake(*channel, deadline, reply));
   add_spawn_limits(reply);
+  FE_RETURN_IF_ERROR(check_sandbox(reply));
 #ifdef FE_WITH_SHM_IPC
   // Both ends set the bit (handshake() kept only what both set): payloads of SharedMemory
   // pools travel through shared memory (C13).
@@ -121,6 +138,43 @@ void ProcessConnection::add_spawn_limits(HelloReply& reply) {
       reply.limits_unsupported.push_back("file size limit" + why);
     }
   }
+}
+
+// A host older than the sandbox fields was not told of the sandbox (FR-SEC-006: reported,
+// never silently dropped), so it runs unconfined: only SandboxFailurePolicy::Degrade accepts
+// that. In a build with FE_WITH_SANDBOX, also says why an untrusted plugin runs at least at
+// standard.
+Status ProcessConnection::check_sandbox(HelloReply& reply) const {
+  const SandboxOptions& sandbox = plugin().options().sandbox;
+  if (sandbox.level == SandboxLevel::None) {
+    return {};
+  }
+#ifdef FE_WITH_SANDBOX
+  if (untrusted(plugin().options())) {
+    reply.sandbox_applied.insert(
+        reply.sandbox_applied.begin(),
+        "untrusted plugin (no SHA-256 allowlist pins its library): level at least standard "
+        "(FR-SEC-006)");
+  }
+#endif
+  const bool degrade = sandbox.on_unsupported == SandboxFailurePolicy::Degrade;
+  if (reply.version >= kSandboxFieldsVersion) {
+    // A host refuses a sandbox it cannot enforce; one that answers without it is not trusted
+    // either.
+    if (!degrade && reply.sandbox_level < static_cast<std::uint8_t>(sandbox.level)) {
+      return failed_precondition_error("plugin host for '" + plugin().library() +
+                                       "' answered without the sandbox it was asked for");
+    }
+    return {};
+  }
+  const std::string why = "sandbox: the plugin host speaks protocol version " +
+                          std::to_string(reply.version) + ", which has no sandbox";
+  if (!degrade) {
+    return failed_precondition_error("plugin host for '" + plugin().library() +
+                                     "' cannot be sandboxed: " + why);
+  }
+  reply.sandbox_unsupported.push_back(why);
+  return {};
 }
 
 Result<platform::IpcStream> ProcessConnection::accept_host(platform::IpcListener& listener,
@@ -170,6 +224,11 @@ Status ProcessConnection::handshake(Channel& channel, std::int64_t deadline, Hel
   hello.max_file_bytes = options.max_file_bytes;
   hello.max_processes = options.max_processes;
   hello.max_cpu_millicores = options.max_cpu_millicores;
+  hello.sandbox_level = static_cast<std::uint8_t>(options.sandbox.level);
+  hello.sandbox_network = static_cast<std::uint8_t>(options.sandbox.network);
+  hello.sandbox_scratch_dir = options.sandbox.scratch_dir;
+  hello.sandbox_read_paths = options.sandbox.read_paths;
+  hello.sandbox_degrade = options.sandbox.on_unsupported == SandboxFailurePolicy::Degrade;
   hello.domain = options.host_domain;
   hello.transport = channel.transport_kind();
   // Without shared memory (C13) payloads are copied (FR-IPC-002).

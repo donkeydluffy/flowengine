@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -60,6 +61,7 @@
 #include "platform/cpu.h"
 #include "platform/ipc.h"
 #include "platform/process.h"
+#include "platform/sandbox.h"
 #include "platform/sha256.h"
 #include "plugin/host.h"
 #include "process_plugin/protocol.h"
@@ -228,6 +230,12 @@ class Host {
   Status handshake(const Hello& hello, HelloReply& reply);
   // Remote: the session's limits (reply.limits_applied) and its bandwidth pacing.
   void apply_session_limits(const Hello& hello, HelloReply& reply);
+  // The sandbox the engine asked for (D13), applied to this process; FailedPrecondition when
+  // it cannot be enforced and the engine did not accept less.
+  static Status apply_sandbox(const Hello& hello, HelloReply& reply);
+  // A plugin host's loader options (`options`), resource limits and sandbox, before the
+  // plugin's code runs.
+  static Status confine(const Hello& hello, HelloReply& reply, PluginLoaderOptions& options);
   Status start_workers(const Hello& hello, HelloReply& reply);
   void worker(std::uint32_t index, const detail::PlacementPlan& plan);
   // Reader loop of one channel (`data`: a remote session's data channel); returns the exit
@@ -681,6 +689,10 @@ void Host::apply_session_limits(const Hello& hello, HelloReply& reply) {
     reply.limits_unsupported.emplace_back(
         "cpu time: a remote host applies its operator's limit, not an engine's");
   }
+  if (hello.sandbox_level != 0) {
+    reply.sandbox_unsupported.emplace_back(
+        "sandbox: a remote host runs under its operator's confinement, not an engine's");
+  }
   const std::array<std::pair<std::uint64_t, const char*>, 4> others{
       {{hello.max_open_files, "open files"},
        {hello.max_file_bytes, "file size"},
@@ -693,6 +705,70 @@ void Host::apply_session_limits(const Hello& hello, HelloReply& reply) {
                                          "engine's");
     }
   }
+}
+
+Status Host::apply_sandbox(const Hello& hello, HelloReply& reply) {
+  if (hello.sandbox_level == 0) {
+    return {};
+  }
+  platform::SandboxPolicy policy;
+  policy.level =
+      static_cast<platform::SandboxLevel>(std::min<std::uint8_t>(hello.sandbox_level, 2));
+  policy.network =
+      static_cast<platform::SandboxNetwork>(std::min<std::uint8_t>(hello.sandbox_network, 2));
+  policy.scratch_dir = hello.sandbox_scratch_dir;
+  policy.read_paths = hello.sandbox_read_paths;
+  // The library's SHA-256 is checked after the sandbox is in place (Linux: through AF_ALG).
+  policy.kernel_crypto = hello.has_allowlist;
+  // Strict reads: the plugin's directory (its library and what it loads next to it) and the
+  // host's (the program and the libraries installed with it).
+  std::error_code ec;
+  for (const std::string& path : {hello.library, platform::current_executable_path()}) {
+    if (path.empty()) {
+      continue;
+    }
+    const std::filesystem::path canonical =
+        std::filesystem::weakly_canonical(std::filesystem::u8path(path), ec);
+    if (!ec) {
+      policy.read_paths.push_back(canonical.parent_path().u8string());
+    }
+  }
+  const platform::SandboxReport report = platform::apply_sandbox_to_self(policy);
+  reply.sandbox_level = report.applied.empty() ? 0 : static_cast<std::uint8_t>(policy.level);
+  reply.sandbox_applied = report.applied;
+  reply.sandbox_unsupported = report.unsupported;
+  if (report.enforced || hello.sandbox_degrade) {
+    return {};
+  }
+  std::string message = "the sandbox cannot be enforced on this host:";
+  for (const std::string& line : report.unsupported) {
+    message += " " + line + ";";
+  }
+  message.back() = ' ';
+  return failed_precondition_error(message +
+                                   "(SandboxFailurePolicy::Degrade runs with what applies)");
+}
+
+Status Host::confine(const Hello& hello, HelloReply& reply, PluginLoaderOptions& options) {
+  options.allow_dynamic_loading = hello.allow_dynamic_loading;
+  if (hello.has_allowlist) {
+    options.sha256_allowlist = hello.allowlist;
+  }
+  options.require_matching_build_mode = hello.require_matching_build_mode;
+  // Resource limits first: the plugin's code runs under them (FR-SEC-009).
+  platform::ProcessLimits limits;
+  limits.memory_bytes = hello.max_memory_bytes;
+  limits.cpu_time_ns = hello.max_cpu_time_ns;
+  limits.open_files = hello.max_open_files;
+  limits.file_bytes = hello.max_file_bytes;
+  limits.processes = hello.max_processes;
+  limits.cpu_millicores = hello.max_cpu_millicores;
+  const platform::LimitReport applied = platform::apply_limits_to_self(limits);
+  reply.limits_applied = applied.applied;
+  reply.limits_unsupported = applied.unsupported;
+  // Then the sandbox (D13): before the workers start (a user namespace needs a single
+  // thread) and before the plugin's library is loaded.
+  return apply_sandbox(hello, reply);
 }
 
 Status Host::handshake(const Hello& hello, HelloReply& reply) {
@@ -745,22 +821,7 @@ Status Host::handshake(const Hello& hello, HelloReply& reply) {
     // cannot (its process limits are for the plugin hosts it starts).
     apply_session_limits(hello, reply);
   } else {
-    // Resource limits first: the plugin's code runs under them (FR-SEC-009).
-    platform::ProcessLimits limits;
-    limits.memory_bytes = hello.max_memory_bytes;
-    limits.cpu_time_ns = hello.max_cpu_time_ns;
-    limits.open_files = hello.max_open_files;
-    limits.file_bytes = hello.max_file_bytes;
-    limits.processes = hello.max_processes;
-    limits.cpu_millicores = hello.max_cpu_millicores;
-    const platform::LimitReport applied = platform::apply_limits_to_self(limits);
-    reply.limits_applied = applied.applied;
-    reply.limits_unsupported = applied.unsupported;
-    options.allow_dynamic_loading = hello.allow_dynamic_loading;
-    if (hello.has_allowlist) {
-      options.sha256_allowlist = hello.allowlist;
-    }
-    options.require_matching_build_mode = hello.require_matching_build_mode;
+    FE_RETURN_IF_ERROR(confine(hello, reply, options));
   }
 
   FE_RETURN_IF_ERROR(start_workers(hello, reply));

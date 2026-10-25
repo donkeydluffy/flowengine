@@ -11,10 +11,12 @@
 #include <cstdint>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "flowengine/status.h"
 
 #include "platform/ipc.h"
+#include <sddl.h>
 #include <windows.h>
 
 namespace fe::platform {
@@ -67,6 +69,37 @@ DWORD overlapped(HANDLE handle, Start start, DWORD& transferred) {
 }
 
 std::atomic<std::uint64_t> next_pipe{1};
+
+// A security descriptor granting the current user, LocalSystem and administrators full
+// access, with a low mandatory label (no-write-up), so that a low integrity process of the
+// user can open the pipe for writing; null when it cannot be built (LocalFree() it).
+PSECURITY_DESCRIPTOR low_integrity_descriptor() {
+  HANDLE token = nullptr;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE) {
+    return nullptr;
+  }
+  DWORD size = 0;
+  GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+  std::vector<std::uint8_t> user(size);
+  const bool known =
+      size != 0 && GetTokenInformation(token, TokenUser, user.data(), size, &size) != FALSE;
+  CloseHandle(token);
+  LPWSTR sid = nullptr;
+  // NOLINTNEXTLINE(*-reinterpret-cast): the buffer holds a TOKEN_USER.
+  if (!known ||
+      ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, &sid) == FALSE) {
+    return nullptr;
+  }
+  const std::wstring sddl =
+      std::wstring(L"D:P(A;;GA;;;") + sid + L")(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;LW)";
+  LocalFree(sid);
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1,
+                                                           &descriptor, nullptr) == FALSE) {
+    return nullptr;
+  }
+  return descriptor;
+}
 
 }  // namespace
 
@@ -221,20 +254,31 @@ IpcListener::~IpcListener() {
   close();
 }
 
-Result<IpcListener> IpcListener::create() {
+Result<IpcListener> IpcListener::create(bool low_integrity_peer) {
   IpcListener listener;
   listener.name_ = "\\\\.\\pipe\\flowengine-" + std::to_string(GetCurrentProcessId()) + "-" +
                    std::to_string(next_pipe.fetch_add(1)) + "-" + std::to_string(GetTickCount64());
   // The default security descriptor grants access to the creator, LocalSystem and
   // administrators only; FILE_FLAG_FIRST_PIPE_INSTANCE refuses a squatter that created the
   // name first, PIPE_REJECT_REMOTE_CLIENTS refuses network clients.
+  // A sandboxed host runs at low integrity (D13): the pipe then says so explicitly.
+  SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE};
+  if (low_integrity_peer) {
+    security.lpSecurityDescriptor = low_integrity_descriptor();
+    if (security.lpSecurityDescriptor == nullptr) {
+      return Status(StatusCode::Unavailable,
+                    os_error("low integrity pipe security descriptor", GetLastError()));
+    }
+  }
   const HANDLE pipe =
       CreateNamedPipeW(widen(listener.name_).c_str(),
                        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                       1, kPipeBuffer, kPipeBuffer, 0, nullptr);
+                       1, kPipeBuffer, kPipeBuffer, 0, low_integrity_peer ? &security : nullptr);
+  const DWORD error = GetLastError();
+  LocalFree(security.lpSecurityDescriptor);
   if (pipe == INVALID_HANDLE_VALUE) {
-    return Status(StatusCode::Unavailable, os_error("CreateNamedPipeW", GetLastError()));
+    return Status(StatusCode::Unavailable, os_error("CreateNamedPipeW", error));
   }
   listener.handle_ = reinterpret_cast<std::intptr_t>(pipe);  // NOLINT(*-reinterpret-cast)
   return listener;

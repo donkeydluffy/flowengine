@@ -15,7 +15,12 @@
 //                     plugin host crash tests only) and logs every packet when `verbose`;
 //                     per packet, holds `open_files` more open files meanwhile (failing
 //                     when one cannot be opened) and first writes `write_bytes` bytes to
-//                     the file at `path` (resource limit tests)
+//                     the file at `path` (resource limit tests); with `escape`, first tries
+//                     what a sandbox refuses (D13) and fails with PermissionDenied and the OS
+//                     error when refused: "write" or "read" the file at `path`, "connect" to
+//                     TCP `port` on 127.0.0.1, "unix" to the Unix socket at `path`, "exec"
+//                     /bin/sh, "signal" its parent (SIGCONT), "ptrace" (Linux:
+//                     PTRACE_TRACEME)
 //   fe.test.read-artifact  per input packet, reads the artifact named by `handle` (or the
 //                     input's "handle" metadata) through the artifacts host extension,
 //                     `read_bytes` per read (with `delay_ms`, it logs "read <bytes so far>"
@@ -27,6 +32,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -42,6 +48,25 @@
 
 #include "flowengine/plugin/abi.h"
 #include "flowengine/plugin_sdk.h"
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+#ifdef __linux__
+#include <sys/ptrace.h>
+#endif
+
+#ifndef _WIN32
+// POSIX declares it in no header.
+extern char** environ;  // NOLINT(readability-redundant-declaration, *-non-const-global-variables)
+#endif
 
 namespace {
 
@@ -624,7 +649,8 @@ class Slow : public sdk::Node {
     if (s.ok()) {
       s = add_port(b, FE_PORT_OUTPUT, "out");
     }
-    for (const char* id : {"delay_ms", "crash_at", "verbose", "open_files", "write_bytes"}) {
+    for (const char* id :
+         {"delay_ms", "crash_at", "verbose", "open_files", "write_bytes", "port"}) {
       if (s.ok()) {
         fe_param_desc p = sdk::param(id, kParamInt);
         const fe_value fallback = sdk::int_value(std::string(id) == "crash_at" ? -1 : 0);
@@ -634,13 +660,15 @@ class Slow : public sdk::Node {
         s = sdk::check(api.desc_add_param(b, &p, &error), error);
       }
     }
-    if (s.ok()) {
-      fe_param_desc p = sdk::param("path", kParamString);
-      const fe_value fallback = sdk::string_value("");
-      p.default_value = &fallback;
-      p.update_mode = kHot;
-      fe_error error{};
-      s = sdk::check(api.desc_add_param(b, &p, &error), error);
+    for (const char* id : {"path", "escape"}) {
+      if (s.ok()) {
+        fe_param_desc p = sdk::param(id, kParamString);
+        const fe_value fallback = sdk::string_value("");
+        p.default_value = &fallback;
+        p.update_mode = kHot;
+        fe_error error{};
+        s = sdk::check(api.desc_add_param(b, &p, &error), error);
+      }
     }
     return s;
   }
@@ -653,6 +681,8 @@ class Slow : public sdk::Node {
     open_files_ = sdk::get_int(values, "open_files", 0);
     write_bytes_ = sdk::get_int(values, "write_bytes", 0);
     path_ = sdk::get_string(values, "path", "");
+    escape_ = sdk::get_string(values, "escape", "");
+    port_ = sdk::get_int(values, "port", 0);
     return {};
   }
 
@@ -680,6 +710,12 @@ class Slow : public sdk::Node {
     if (verbose_) {
       const std::string line = "packet " + std::to_string(header.sequence);
       api.proc_log(ctx, 2, line.c_str());
+    }
+    if (!escape_.empty()) {
+      Status escaped = try_escape();
+      if (!escaped.ok()) {
+        return escaped;
+      }
     }
     Status written = write_file();
     if (!written.ok()) {
@@ -753,12 +789,92 @@ class Slow : public sdk::Node {
     return {};
   }
 
+  // What `escape` names; PermissionDenied with the OS error when it is refused.
+  Status try_escape() const {
+#ifdef _WIN32
+    return sdk::error(FE_STATUS_UNIMPLEMENTED, "escape: not on Windows");
+#else
+    int code = 0;
+    if (escape_ == "write" || escape_ == "read") {
+      const bool write = escape_ == "write";
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg, *-signed-bitwise): the open API.
+      const int fd = ::open(path_.c_str(), write ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY, 0600);
+      char byte = 'x';
+      if (fd < 0 || (write ? ::write(fd, &byte, 1) : ::read(fd, &byte, 1)) < 0) {
+        code = errno;
+      }
+      if (fd >= 0) {
+        ::close(fd);
+      }
+    } else if (escape_ == "connect") {
+      const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+      sockaddr_in address{};
+      address.sin_family = AF_INET;
+      address.sin_port = htons(static_cast<std::uint16_t>(port_));
+      address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      // NOLINTNEXTLINE(*-reinterpret-cast): the sockets API.
+      if (fd < 0 ||
+          ::connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
+        code = errno;
+      }
+      if (fd >= 0) {
+        ::close(fd);
+      }
+    } else if (escape_ == "unix") {
+      const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+      sockaddr_un address{};
+      address.sun_family = AF_UNIX;
+      std::strncpy(address.sun_path, path_.c_str(), sizeof(address.sun_path) - 1);
+      // NOLINTNEXTLINE(*-reinterpret-cast): the sockets API.
+      if (fd < 0 ||
+          ::connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
+        code = errno;
+      }
+      if (fd >= 0) {
+        ::close(fd);
+      }
+    } else if (escape_ == "exec") {
+      pid_t pid = 0;
+      char shell[] = "/bin/sh";
+      char flag[] = "-c";
+      char command[] = "exit 0";
+      char* argv[] = {shell, flag, command, nullptr};
+      code = posix_spawn(&pid, shell, nullptr, nullptr, argv, environ);
+      int status = 0;
+      if (code == 0 &&
+          (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0)) {
+        // The child could not run the program (an exec refused after the fork).
+        code = EPERM;
+      }
+    } else if (escape_ == "signal") {
+      if (::kill(getppid(), SIGCONT) != 0) {
+        code = errno;
+      }
+    } else if (escape_ == "ptrace") {
+#ifdef __linux__
+      if (ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) != 0) {
+        code = errno;
+      }
+#endif
+    } else {
+      return sdk::error(FE_STATUS_INVALID_ARGUMENT, "unknown escape '" + escape_ + "'");
+    }
+    if (code != 0) {
+      return sdk::error(FE_STATUS_PERMISSION_DENIED,
+                        "escape " + escape_ + ": " + std::strerror(code));
+    }
+    return {};
+#endif
+  }
+
   std::int64_t delay_ms_ = 0;
   std::int64_t crash_at_ = -1;
   bool verbose_ = false;
   std::int64_t open_files_ = 0;
   std::int64_t write_bytes_ = 0;
   std::string path_;
+  std::string escape_;
+  std::int64_t port_ = 0;
   std::atomic<bool> cancelled_{false};
 };
 

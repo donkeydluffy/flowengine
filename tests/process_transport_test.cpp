@@ -344,6 +344,8 @@ TEST_CASE("This engine loads a plugin from a protocol version 1 host") {
   bad_host_mode("old");
   fe::ProcessPluginOptions options = fe_test::process_options();
   options.host_executable = FE_BAD_HOST_PATH;
+  // A sandbox build would sandbox the untrusted plugin, which this host cannot (D13).
+  options.sandbox.on_unsupported = fe::SandboxFailurePolicy::Degrade;
   fe::NodeRegistry registry;
   fe::ProcessPluginLoader loader(registry);
   auto loaded = loader.load(FE_TEST_PLUGIN_PATH, options);

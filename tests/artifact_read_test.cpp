@@ -249,6 +249,8 @@ TEST_CASE("A plugin host without the artifact capability still runs graphs") {
     bad_host_mode(mode);
     fe::ProcessPluginOptions options = fe_test::process_options();
     options.host_executable = FE_BAD_HOST_PATH;
+    // A sandbox build would sandbox the untrusted plugin, which this host cannot (D13).
+    options.sandbox.on_unsupported = fe::SandboxFailurePolicy::Degrade;
     fe_test::ProcessPlugins plugins(options, engine.get());
     CHECK_FALSE(has_capability(plugins.info, "artifact-read"));
     fe::GraphBuilder builder("bad", plugins.registry);

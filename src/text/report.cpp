@@ -174,6 +174,9 @@ class GraphReporter {
     const bool remote = origin->hosting == NodeHosting::RemoteHost;
     b.crosses = remote ? std::vector<std::string>{"process", "network", "serialization", "trust"}
                        : std::vector<std::string>{"process", "serialization", "trust"};
+    if (!remote) {
+      b.sandbox = origin->sandbox;
+    }
     if (remote) {
       std::string host;
       std::uint16_t port = 0;
@@ -418,7 +421,10 @@ void format_boundaries(const GraphReport& g, std::string& out) {
     }
     out += "    " + printable(b.node) + " (" + printable(b.type) + ") " +
            std::string(node_hosting_name(b.hosting)) + " " + printable(b.location) +
-           (b.network.empty() ? std::string() : " [" + b.network + "]") + ": " + crosses;
+           (b.network.empty() ? std::string() : " [" + b.network + "]") +
+           (b.sandbox.empty() || b.sandbox == "none" ? std::string()
+                                                     : " [sandbox: " + printable(b.sandbox) + "]") +
+           ": " + crosses;
     if (!b.crossings.empty()) {
       std::string edges;
       for (const std::string& c : b.crossings) {
@@ -597,6 +603,9 @@ JsonValue graph_json(const GraphReport& g) {
     }
     item.set("crosses", std::move(crosses));
     item.set("network", str(b.network));
+    if (b.hosting == NodeHosting::ProcessHost) {
+      item.set("sandbox", str(b.sandbox));
+    }
     JsonValue crossings = JsonValue::array();
     for (const std::string& c : b.crossings) {
       crossings.push_back(str(c));
