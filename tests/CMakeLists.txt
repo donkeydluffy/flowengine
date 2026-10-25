@@ -86,6 +86,11 @@ if(FE_WITH_SHM_IPC)
   target_compile_definitions(memory_transfer_test PRIVATE FE_WITH_SHM_IPC=1)
 endif()
 fe_add_test(device_backend_test)
+# The Metal device backend (D15, FE_WITH_GPU_METAL); its cases return early, with a message,
+# where the system has no Metal device.
+if(FE_WITH_GPU_METAL)
+  fe_add_test(metal_backend_test fe_gpu_metal)
+endif()
 
 if(TARGET fe_reference_nodes)
   fe_add_test(reference_nodes_test fe_reference_nodes)
