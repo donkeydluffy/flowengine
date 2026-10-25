@@ -433,6 +433,45 @@ TEST_CASE("An explicit fe.transfer node's output edge holds one packet unless co
   CHECK(out->max_packets == 16);
 }
 
+TEST_CASE("A graph output bound to an fe.transfer node holds one packet unless configured") {
+  const ScopedConverter converter;
+  const fe::BufferPool pool = fe_test::make_pool(kPayload, 8);
+  Seen seen;
+  fe::NodeRegistry registry;
+  add_types(registry, pool, fe::MemoryDomain::ExternalDevice, fe::MemoryDomain::HostHeap, seen);
+  fe::NodeOptions transfer;
+  transfer.config.set("from", fe::ParamValue{std::string("ExternalDevice")})
+      .set("to", fe::ParamValue{std::string("HostHeap")});
+  const auto graph = [&](std::optional<fe::EdgeOptions> out) {
+    fe::GraphBuilder builder("g", registry);
+    builder.add_node("src", "t.source")
+        .add_node("move", std::string(fe::kTransferNodeType), transfer)
+        .connect({"src", "out"}, {"move", "in"})
+        .add_output("frames", {"move", "out"}, std::move(out));
+    return fe_test::build(builder);
+  };
+  const fe::GraphRevision bound = graph(std::nullopt);
+  REQUIRE(bound.outputs().size() == 1);
+  CHECK(bound.outputs()[0].options.policy == fe::QueueFullPolicy::Block);
+  CHECK(bound.outputs()[0].options.max_packets == 1);
+  const auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(bound);
+  REQUIRE(instance.ok());
+  const fe::Result<fe::SingleShotResult> result = (*instance)->run_single_shot({});
+  INFO(result.status().to_string());
+  REQUIRE(result.ok());
+  CHECK(result->outputs.at("frames").size() == kPackets);
+  const std::vector<fe::EdgeMetrics> edges = (*instance)->edge_metrics();
+  const fe::EdgeMetrics* out = find_edge(edges, "move.out->output:frames");
+  REQUIRE(out != nullptr);
+  CHECK(out->max_packets == 1);
+
+  // An explicitly configured capacity is kept.
+  const fe::GraphRevision configured =
+      graph(fe::EdgeOptions::with_policy(fe::QueueFullPolicy::Block, 16));
+  CHECK(configured.outputs()[0].options.max_packets == 16);
+}
+
 TEST_CASE("The ID of an edge with an inserted transfer names the transfer's input edge") {
   const ScopedConverter converter;
   const fe::BufferPool pool = fe_test::make_pool(kPayload, 8);

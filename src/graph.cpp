@@ -363,7 +363,11 @@ class Validator {
     if (!host.ok()) {
       return record(GraphElement::Output, index, GraphCheck::PortType, prefixed(host, where));
     }
-    Result<EdgeOptions> resolved = resolve(options, **out, **out, where);
+    Result<EdgeOptions> resolved = resolve(
+        options.has_value()
+            ? *options
+            : detail::default_edge_options(data_->nodes[find(from.node)].type_id, **out, **out),
+        **out, **out, where);
     if (!resolved.ok()) {
       return record(GraphElement::Output, index, GraphCheck::EdgeOptions, resolved.status());
     }

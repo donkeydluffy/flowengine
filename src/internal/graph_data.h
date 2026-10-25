@@ -15,7 +15,8 @@
 
 namespace fe::detail {
 
-// The options of an edge connected without options out of a node of type `from_type`:
+// The options of an edge (or graph output binding, `from` as both ends) connected without
+// options out of a node of type `from_type`:
 // EdgeOptions::defaults_for(from, to), except out of a transfer node (inserted or named by
 // the graph), Block with one packet: the edge into the node decides the queueing, and the
 // node holds no more converted buffers than its consumer takes.

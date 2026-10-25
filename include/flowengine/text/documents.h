@@ -25,11 +25,11 @@
 //     "edges":   [ {"from": "src.out", "to": "sink.in", "options": {"policy": "Block", ...}} ],
 //     "inputs":  [ {"name": "frames", "to": "node.port", "options": {...}} ],
 //     "outputs": [ {"name": "result", "from": "node.port", "options": {...}} ] }
-//   Ports are "<node>.<port>". An edge without "options" gets the defaults of
-//   GraphBuilder::connect() (EdgeOptions::defaults_for(), or one packet out of an fe.transfer
-//   node); "options" replaces them as a whole (omitted fields take EdgeOptions' member
-//   defaults). "config" holds the Graph
-//   layer of the declared parameters; "params" the free-form NodeOptions::params.
+//   Ports are "<node>.<port>". An edge or port binding without "options" gets the defaults
+//   of GraphBuilder::connect() / add_input() / add_output() (EdgeOptions::defaults_for(), or
+//   one packet out of an fe.transfer node); "options" replaces them as a whole (omitted
+//   fields take EdgeOptions' member defaults). "config" holds the Graph layer of the
+//   declared parameters; "params" the free-form NodeOptions::params.
 //   An Input Group configuration starts from the factory defaults of its matcher
 //   (InputGroupConfig::zip_by_order(), ::nearest_timestamp(), ...); packet fields are
 //   written as PacketField::to_string() ("header.event_time_ns", "metadata:<key>").

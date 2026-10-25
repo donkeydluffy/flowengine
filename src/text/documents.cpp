@@ -1349,9 +1349,10 @@ GraphSpec spec_from_revision(const GraphRevision& graph) {
   for (std::size_t i = 0; i < graph.outputs().size(); ++i) {
     const GraphPortBinding& b = graph.outputs()[i];
     const PortDescriptor& port = output_port(b.node, b.port);
+    const EdgeOptions defaults =
+        fe::detail::default_edge_options(graph.find_node(b.node)->type_id, port, port);
     spec.outputs.push_back(PortBindingSpec{
-        b.name, b.node, b.port, explicit_options(b.options, EdgeOptions::defaults_for(port, port)),
-        index_path("$.outputs", i)});
+        b.name, b.node, b.port, explicit_options(b.options, defaults), index_path("$.outputs", i)});
   }
   return spec;
 }

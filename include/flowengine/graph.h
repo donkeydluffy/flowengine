@@ -367,7 +367,8 @@ class GraphBuilder {
   // Graph input `name` feeds input port `to`.
   GraphBuilder& add_input(std::string name, InputPortRef to,
                           std::optional<EdgeOptions> options = std::nullopt);
-  // Output port `from` is collected as graph output `name`.
+  // Output port `from` is collected as graph output `name`. Without options the binding uses
+  // EdgeOptions::defaults_for() of the port; out of an fe.transfer node, Block with one packet.
   GraphBuilder& add_output(std::string name, OutputPortRef from,
                            std::optional<EdgeOptions> options = std::nullopt);
   // Graph-wide bound on the group buffers of all nodes (FR-MATCH-023, PRD §10.5).
