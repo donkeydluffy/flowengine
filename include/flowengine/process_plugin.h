@@ -143,7 +143,10 @@ struct ProcessPluginOptions {
   // The plugin host executable; empty = default_plugin_host_path().
   std::string host_executable;
   // Checks the host makes before it loads the library (safe mode, SHA-256 allowlist, build
-  // mode; see flowengine/plugin_loader.h). Safe mode refuses in the engine process already.
+  // mode; see flowengine/plugin_loader.h). Safe mode refuses in the engine process already;
+  // the code signature (require_signature, signature_requirement) is checked in the engine
+  // process before every start of a host, and only the allowlist makes a plugin trusted
+  // (see `sandbox`).
   PluginLoaderOptions loader;
   PluginFailurePolicy on_failure = PluginFailurePolicy::FailRun;
   std::uint32_t max_restarts = 3;

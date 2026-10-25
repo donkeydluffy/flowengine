@@ -21,6 +21,7 @@
 #include "internal/engine_access.h"
 #include "platform/ipc.h"
 #include "platform/process.h"
+#include "plugin/module.h"
 #include "process_plugin/protocol.h"
 #include "process_plugin/session.h"
 #ifdef FE_WITH_SHM_IPC
@@ -71,6 +72,10 @@ std::string ProcessConnection::describe() const {
 
 Status ProcessConnection::start(HelloReply& reply) {
   const ProcessPluginOptions& options = plugin().options();
+  // The code signature (FR-SEC-005) is checked here, in the engine, before every start of a
+  // host: the platform's verification needs system services a sandboxed host may not reach.
+  FE_ASSIGN_OR_RETURN(PluginSignature signature,
+                      plugin_host::check_signature(plugin().library(), options.loader));
   FE_RETURN_IF_ERROR(make_pool("plugin_host:" + plugin().name()));
   const bool sandboxed = options.sandbox.level != SandboxLevel::None;
   FE_ASSIGN_OR_RETURN(platform::IpcListener listener, platform::IpcListener::create(sandboxed));
@@ -102,6 +107,7 @@ Status ProcessConnection::start(HelloReply& reply) {
   auto channel = std::make_unique<Channel>(std::make_unique<platform::IpcStream>(std::move(stream)),
                                            options.chunk_bytes, &copy_stats_of(options));
   FE_RETURN_IF_ERROR(handshake(*channel, deadline, reply));
+  reply.signature = std::move(signature);
   add_spawn_limits(reply);
   FE_RETURN_IF_ERROR(check_sandbox(reply));
 #ifdef FE_WITH_SHM_IPC
