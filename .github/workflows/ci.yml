@@ -146,6 +146,14 @@ jobs:
         run: |
           "run-clang-tidy-$LLVM_VERSION" -quiet -p build-sandbox \
             -clang-tidy-binary "clang-tidy-$LLVM_VERSION" '/src/platform/sandbox|/src/process_plugin/'
+      - name: Configure with FE_WITH_GPU_CUDA (D16 code is compiled only with it)
+        run: >
+          cmake -S . -B build-cuda -G Ninja -DFE_BUILD_TESTS=ON -DFE_WITH_GPU_CUDA=ON
+          -DCMAKE_CXX_COMPILER=clang++-${{ env.LLVM_VERSION }}
+      - name: clang-tidy (FE_WITH_GPU_CUDA)
+        run: |
+          "run-clang-tidy-$LLVM_VERSION" -quiet -p build-cuda \
+            -clang-tidy-binary "clang-tidy-$LLVM_VERSION" '/src/gpu/cuda/'
 
   gcc-optimized:
     name: gcc-optimized (-O2 -Werror)
@@ -225,6 +233,7 @@ jobs:
           -DFE_WITH_TEXT=OFF -DFE_WITH_RECORDING=OFF -DFE_BUILD_CLI=OFF -DFE_WITH_PLUGINS=OFF
           -DFE_WITH_PROCESS_PLUGINS=OFF -DFE_WITH_SERVICE=OFF -DFE_WITH_REMOTE=OFF
           -DFE_WITH_SHM_IPC=OFF -DFE_WITH_SANDBOX=OFF -DFE_WITH_GPU_METAL=OFF
+          -DFE_WITH_GPU_CUDA=OFF
           -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
       - name: Build
         run: cmake --build build
@@ -243,6 +252,7 @@ jobs:
           test ! -e build/libfe_net.a
           test ! -e build/libfe_proxy_nodes.a
           test ! -e build/libfe_remote.a
+          test ! -e build/libfe_gpu_cuda.a
 
   shm-ipc:
     # FE_WITH_SHM_IPC (C13, docs/shm-ipc-admission.md): off by default, so the jobs above test
@@ -333,6 +343,28 @@ jobs:
         run: ctest --test-dir build --output-on-failure
       - name: Metal backend test output (device or skip reason)
         run: ./build/tests/metal_backend_test
+
+  gpu-cuda:
+    # FE_WITH_GPU_CUDA (D16, docs/gpu-cuda-admission.md): off by default; this builds the CUDA
+    # device backend and runs the full suite with it. Hosted runners have no NVIDIA GPU and no
+    # CUDA driver, so cuda_backend_test runs its loader cases and prints why it skipped the
+    # device cases. Building needs no CUDA toolkit: the driver is loaded at run time.
+    name: gpu-cuda (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON -DFE_WITH_GPU_CUDA=ON
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: CUDA backend test output (device or skip reason)
+        run: ./build/tests/cuda_backend_test
 
   windows:
     name: windows (MSVC)
