@@ -107,8 +107,9 @@ artifact of the engine by its handle, `artifact://<engine>/<id>`, through the ar
 extension ([plugin-sdk.md](plugin-sdk.md#artifacts)). The reads travel on the data connection
 under the activation's call. The engine serves them only from the catalog of the engine given
 to `RemoteNodeLoader`, and only when both sides set the artifact capability bit in their
-handshake (below). `flowengine-service` creates its loader with its engine
-(`ControlOptions::engine_ready`), so the peers of its profiles read the service's artifacts.
+handshake (below). `flowengine-service`, `flowengine run` and `flowengine control` create
+their loader with their engine (`ControlOptions::engine_ready`), so the peers of their profiles
+read that engine's artifacts; the CLI's other commands create no engine.
 The artifact's policy must say `remote_readable`, and the artifact must
 belong to the activation's Run or be shareable across Runs. No message carries a path. The
 host verifies the content against the artifact's checksums. When the session is lost in the

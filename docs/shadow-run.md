@@ -44,11 +44,13 @@ then the queue; from then on packets are **dropped for the shadow** and counted
 (`ShadowReport::dropped`, `dropped_bytes`). Production never sees backpressure from the shadow.
 
 Data packets and watermarks are fed; End-of-Stream and barriers are not. The shadow source
-ends once every injected production port has sent End-of-Stream (the production run ended) and
-the queue is empty, or at `stop()`. A shadow covers at most one production run: the running
-one, or the first run of an instance that never ran. A run that ends without End-of-Stream on
-every fed port (an immediate stop, a cancellation, a failure) ends the shadow too: it notices
-within 10 ms and ends once it has fed what it queued.
+ends once every injected production port has sent End-of-Stream and the queue is empty, or at
+`stop()`. The shadow itself ends when the production run has ended too (or at `stop()`): the
+production outputs downstream of the fed ports may still be on their way when those ports end,
+and they are compared, not counted unpaired. A shadow covers at most one production run: the
+running one, or the first run of an instance that never ran. A run that ends without
+End-of-Stream on every fed port (an immediate stop, a cancellation, a failure) ends the shadow
+too: it notices within 10 ms and ends once it has fed what it queued.
 
 ## The shadow graph
 

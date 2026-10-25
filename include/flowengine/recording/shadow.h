@@ -39,8 +39,9 @@
 //     ShadowOptions::allow_side_effects is set.
 //   - Every node runs on the shadow's own engine (its own workers), on ShadowOptions::domain.
 // Data packets and watermarks are fed; End-of-Stream and barrier packets are not: the shadow
-// source ends once every injected production port sent End-of-Stream (the production run
-// ended) and the queue is empty, or at stop().
+// source ends once every injected production port sent End-of-Stream and the queue is empty,
+// or at stop(); the shadow ends once the production run ended too (its outputs downstream of
+// the fed ports are compared), or at stop().
 //
 // Online comparison. Every graph output both graphs have (by name) is compared: the production
 // packets pushed into the output's edge with the packets reaching the shadow's output, in pairs
@@ -162,8 +163,8 @@ enum class ShadowState : std::uint8_t {
   Running = 0,
   // stop() requested: the shadow processes what it was fed.
   Stopping = 1,
-  // The shadow run ended (stopped, or its source ended with the production run) and its
-  // last outputs were compared.
+  // The shadow run ended (stopped, or its source ended and the production run ended) and
+  // its last outputs were compared.
   Finished = 2,
   // The shadow run failed (ShadowReport::status); the production instance is unaffected.
   Failed = 3,

@@ -175,6 +175,11 @@ if(TARGET fe_remote_host)
       FE_TEST_PLUGIN_PATH="$<TARGET_FILE:fe_test_plugin>"
       FE_REMOTE_HOST_PATH="$<TARGET_FILE:fe_remote_host>")
     set_tests_properties(remote_control_test PROPERTIES TIMEOUT 300)
+    # flowengine run with remote peers (tools/cli).
+    if(TARGET fe_cli)
+      add_dependencies(remote_control_test fe_cli)
+      target_compile_definitions(remote_control_test PRIVATE FE_CLI_PATH="$<TARGET_FILE:fe_cli>")
+    endif()
   endif()
 endif()
 
