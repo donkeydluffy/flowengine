@@ -412,10 +412,17 @@ the reason: the engine has no fetcher (not an engine manager, `flowengine-servic
 `--manage`), no peer has that `engineId` (learned once a peer was reached), the peer is offline
 or unreachable, refuses the export or the manager's token, the artifact differs from the
 binding, or the copy does not match. A cached copy is used only while the peer confirms its
-SHA-256: with the peer offline the binding fails. Resolving waits for the transfer on the Run's
-driver thread (a cancel takes effect once it ended; the transfer ends when the peer sends
-nothing for `peer_request_timeout_ns`, 40 s, or the service stops; it has no overall limit, so
-a peer that keeps sending slowly keeps the Run waiting). Cached copies never count as newer
+SHA-256: with the peer offline the binding fails. This is deliberate: the export is the peer's
+authorization check (its token, the artifact's `remoteReadable` and `shareableAcrossRuns`, the
+artifact still existing unchanged), so a copy is never used once the peer would refuse it.
+Resolving waits for the transfer on the Run's driver thread (a cancel takes effect once it
+ended). The fetch as a whole (export request and download) takes at most
+`ServiceOptions::peer_fetch_timeout_ns`, 10 minutes, and each wait for the peer at most
+`peer_request_timeout_ns`, 40 s, so a peer that stalls or keeps sending slowly cannot hold the
+Run. Past the overall limit the fetch fails with `DeadlineExceeded` ("the fetch did not finish
+within ... ms"; the phase then fails with `FailedPrecondition` naming it, as for any unresolved
+binding) and the partial copy in `.staging` is deleted. An artifact that cannot be transferred
+in 10 minutes needs a larger `peer_fetch_timeout_ns`. Cached copies never count as newer
 versions for this engine's `keepLast`. There is no replication or consistency protocol:
 the artifact stays the peer's; the copy is a verified cache. Two Runs that miss the cache at
 the same time each fetch a copy.

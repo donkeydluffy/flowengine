@@ -262,8 +262,9 @@ inline constexpr std::int64_t kCachedArtifactKeepForNs = 86'400'000'000'000;
 // when it returns an empty path (a cached copy is used), fetches nothing; when it fails, returns
 // its error. Returns the listed artifact. Errors: Unavailable when the engine cannot be reached,
 // NotFound when no engine of that ID is known or it has no such artifact, PermissionDenied when it
-// does not export the artifact, DataLoss when the content ended early. Called on a Run's driver
-// thread; must be thread-safe.
+// does not export the artifact, DataLoss when the content ended early, DeadlineExceeded when the
+// fetch took longer than the fetcher allows (it deletes nothing: the catalog deletes the file
+// after any error). Called on a Run's driver thread; must be thread-safe.
 using ArtifactFetcher = std::function<Result<ArtifactInfo>(
     const ArtifactHandle& handle,
     const std::function<Result<std::string>(const ArtifactInfo& listed)>& destination)>;

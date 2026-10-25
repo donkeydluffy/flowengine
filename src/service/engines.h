@@ -42,6 +42,8 @@ class EngineManager {
     // Artifact fetches: the time the export request may take, and the longest wait for the
     // next bytes of the content.
     std::int64_t request_timeout_ns = 0;
+    // Artifact fetches as a whole: the export request and the download.
+    std::int64_t fetch_timeout_ns = 0;
   };
   // True once the client of a forwarded request went away (its request is then abandoned).
   using Abandoned = std::function<bool()>;
@@ -75,7 +77,7 @@ class EngineManager {
   // The ArtifactFetcher of the manager's engine (flowengine/artifact.h): finds the peer whose
   // engine ID (learned by polling) the handle names, POSTs artifacts.export there and streams
   // the content from GET <path> into the destination file. The errors of ArtifactFetcher, each
-  // naming the peer.
+  // naming the peer, and DeadlineExceeded once the fetch took Limits::fetch_timeout_ns.
   Result<ArtifactInfo> fetch_artifact(
       const ArtifactHandle& handle,
       const std::function<Result<std::string>(const ArtifactInfo&)>& destination) const;
@@ -98,16 +100,17 @@ class EngineManager {
   Result<HttpResponse> post(const Peer& peer, std::string_view command, const std::string& body,
                             std::int64_t timeout_ns, const Abandoned& abandoned = {}) const;
   // GET `path` of `peer` with its token, the body (`size` bytes) streamed into the new file
-  // `file`; DataLoss when it ends early.
+  // `file` until `deadline`; DataLoss when it ends early.
   Status download(const Peer& peer, const std::string& path, const std::string& file,
-                  std::uint64_t size) const;
-  // Reads what arrives (0 once the peer closed), waiting at most the request timeout for it;
-  // Cancelled after stop().
-  Result<std::size_t> receive(const platform::TcpStream& stream, char* data,
-                              std::size_t size) const;
+                  std::uint64_t size, std::int64_t deadline) const;
+  // Reads what arrives (0 once the peer closed), waiting at most the request timeout for it,
+  // and not past `deadline`; Cancelled after stop().
+  Result<std::size_t> receive(const platform::TcpStream& stream, char* data, std::size_t size,
+                              std::int64_t deadline) const;
   // Reads the head of a download answer: OK for 200 with a Content-Length of `size`; the
   // body bytes that came with it.
-  Result<std::string> receive_head(const platform::TcpStream& stream, std::uint64_t size) const;
+  Result<std::string> receive_head(const platform::TcpStream& stream, std::uint64_t size,
+                                   std::int64_t deadline) const;
   // The next wait of a request ending at `deadline`: Cancelled after stop() or once
   // `abandoned` says so, DeadlineExceeded past the deadline.
   Result<std::int64_t> slice(std::int64_t deadline, const Abandoned& abandoned = {}) const;

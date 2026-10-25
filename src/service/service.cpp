@@ -246,6 +246,7 @@ class ServiceCore {
       limits.poll_timeout_ns = options_.peer_poll_timeout_ns;
       limits.max_response_bytes = kMaxPeerResponse;
       limits.request_timeout_ns = options_.peer_request_timeout_ns;
+      limits.fetch_timeout_ns = options_.peer_fetch_timeout_ns;
       engines_ = std::make_shared<EngineManager>(options_.peers, limits);
     }
   }
@@ -876,7 +877,7 @@ Result<std::unique_ptr<Service>> Service::start(control::ControlPlane& plane,
   }
   if (options.manage) {
     if (options.peer_poll_interval_ns <= 0 || options.peer_poll_timeout_ns <= 0 ||
-        options.peer_request_timeout_ns <= 0) {
+        options.peer_request_timeout_ns <= 0 || options.peer_fetch_timeout_ns <= 0) {
       return invalid_argument_error("service: peer intervals and timeouts must be positive");
     }
     FE_RETURN_IF_ERROR(detail::check_peers(options.peers));

@@ -447,8 +447,8 @@ Result<ArtifactInfo> artifact_of(const JsonValue& json) {
 }  // namespace
 
 Result<std::size_t> EngineManager::receive(const platform::TcpStream& stream, char* data,
-                                           std::size_t size) const {
-  const std::int64_t idle_deadline = now_ns() + limits_.request_timeout_ns;
+                                           std::size_t size, std::int64_t deadline) const {
+  const std::int64_t idle_deadline = std::min(now_ns() + limits_.request_timeout_ns, deadline);
   for (;;) {
     FE_ASSIGN_OR_RETURN(const std::int64_t wait, slice(idle_deadline));
     Result<std::size_t> got = stream.read_some(data, size, wait);
@@ -459,12 +459,13 @@ Result<std::size_t> EngineManager::receive(const platform::TcpStream& stream, ch
 }
 
 Result<std::string> EngineManager::receive_head(const platform::TcpStream& stream,
-                                                std::uint64_t size) const {
+                                                std::uint64_t size, std::int64_t deadline) const {
   std::string head;
   std::array<char, kReadBuffer> buffer{};
   std::size_t end = std::string::npos;
   while (end == std::string::npos) {
-    FE_ASSIGN_OR_RETURN(const std::size_t got, receive(stream, buffer.data(), buffer.size()));
+    FE_ASSIGN_OR_RETURN(const std::size_t got,
+                        receive(stream, buffer.data(), buffer.size(), deadline));
     if (got == 0 || head.size() > kReadBuffer * 2) {
       return Status(StatusCode::DataLoss, "no complete answer head");
     }
@@ -489,19 +490,25 @@ Result<std::string> EngineManager::receive_head(const platform::TcpStream& strea
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the token's path, then the file.
 Status EngineManager::download(const Peer& peer, const std::string& path, const std::string& file,
-                               std::uint64_t size) const {
-  FE_ASSIGN_OR_RETURN(const platform::TcpStream stream, connect(peer, limits_.request_timeout_ns));
+                               std::uint64_t size, std::int64_t deadline) const {
+  const std::int64_t remaining = deadline - now_ns();
+  if (remaining <= 0) {
+    return {StatusCode::DeadlineExceeded, "no time left for the download"};
+  }
+  FE_ASSIGN_OR_RETURN(const platform::TcpStream stream,
+                      connect(peer, std::min(limits_.request_timeout_ns, remaining)));
   const std::string request = "GET " + path + " HTTP/1.1\r\nHost: " + peer.address.authority +
                               "\r\nAuthorization: Bearer " + peer.token +
                               "\r\nConnection: close\r\n\r\n";
-  FE_RETURN_IF_ERROR(send(stream, request, now_ns() + limits_.request_timeout_ns));
-  FE_ASSIGN_OR_RETURN(const std::string first, receive_head(stream, size));
+  FE_RETURN_IF_ERROR(send(stream, request, std::min(now_ns() + limits_.request_timeout_ns, deadline)));
+  FE_ASSIGN_OR_RETURN(const std::string first, receive_head(stream, size, deadline));
   std::ofstream out(file, std::ios::binary | std::ios::trunc);
   std::uint64_t written = std::min<std::uint64_t>(first.size(), size);
   out.write(first.data(), static_cast<std::streamsize>(written));
   std::array<char, kReadBuffer> buffer{};
   while (out && written < size) {
-    FE_ASSIGN_OR_RETURN(const std::size_t got, receive(stream, buffer.data(), buffer.size()));
+    FE_ASSIGN_OR_RETURN(const std::size_t got,
+                        receive(stream, buffer.data(), buffer.size(), deadline));
     if (got == 0) {
       return {StatusCode::DataLoss, "the content ended early (" + std::to_string(written) + " of " +
                                         std::to_string(size) + " bytes)"};
@@ -534,7 +541,15 @@ Result<ArtifactInfo> EngineManager::fetch_artifact(
                            "' (learned when a peer is reached)");
   }
   const std::string name = "engine '" + peer->id + "'";
-  const auto failed = [&name](const Status& status) {
+  // The whole fetch, not only each wait: a peer that keeps sending slowly ends here too.
+  const std::int64_t deadline = now_ns() + limits_.fetch_timeout_ns;
+  const auto failed = [&](const Status& status) {
+    if (now_ns() >= deadline) {
+      return Status(StatusCode::DeadlineExceeded,
+                    name + ": the fetch did not finish within " +
+                        std::to_string(limits_.fetch_timeout_ns / 1'000'000) +
+                        " ms: " + status.message());
+    }
     return Status(status.code(), name + ": " + status.message());
   };
   const Status reachable = check_reachable(*peer);
@@ -543,8 +558,8 @@ Result<ArtifactInfo> EngineManager::fetch_artifact(
   }
   JsonValue args = JsonValue::object();
   args.set("id", JsonValue::unsigned_integer(handle.id));
-  Result<HttpResponse> answer =
-      post(*peer, "artifacts.export", text::write_json(args), limits_.request_timeout_ns);
+  Result<HttpResponse> answer = post(*peer, "artifacts.export", text::write_json(args),
+                                     std::min(limits_.request_timeout_ns, deadline - now_ns()));
   if (!answer.ok()) {
     return failed(Status(StatusCode::Unavailable, answer.status().message()));
   }
@@ -568,7 +583,7 @@ Result<ArtifactInfo> EngineManager::fetch_artifact(
   // A cached copy (empty path) leaves the token unused: it expires with its lease.
   FE_ASSIGN_OR_RETURN(const std::string file, destination(info));
   if (!file.empty()) {
-    const Status fetched = download(*peer, path->as_string(), file, info.size);
+    const Status fetched = download(*peer, path->as_string(), file, info.size, deadline);
     if (!fetched.ok()) {
       return failed(fetched);
     }
