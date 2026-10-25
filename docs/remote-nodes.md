@@ -112,7 +112,10 @@ under the activation's call. The engine serves them only from the catalog of the
 to `RemoteNodeLoader`, and only when both sides set the artifact capability bit in their
 handshake (below). `flowengine-service`, `flowengine run` and `flowengine control` create
 their loader with their engine (`ControlOptions::engine_ready`), so the peers of their profiles
-read that engine's artifacts; the CLI's other commands create no engine.
+read that engine's artifacts; the CLI's other commands create no engine. `flowengine replay`
+connects the peers of `--profile` before it creates its engine (one per revision under
+`--compare`, inside `fe_recording`), so remote nodes in a replay get no artifact reads
+(`UNIMPLEMENTED`); see [replay.md](replay.md#limitations).
 The artifact's policy must say `remote_readable`, and the artifact must
 belong to the activation's Run or be shareable across Runs. No message carries a path. The
 host verifies the content against the artifact's checksums. When the session is lost in the

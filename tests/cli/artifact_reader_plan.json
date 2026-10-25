@@ -1,0 +1,5 @@
+{
+  "schemaVersion": 1, "kind": "flowengine.runplan", "name": "artifact_reader_plan",
+  "graphs": [ {"file": "artifact_reader_graph.json"} ],
+  "phases": [ {"kind": "Main", "graph": "artifact_reader", "options": {"mode": "FiniteBatch"}} ]
+}

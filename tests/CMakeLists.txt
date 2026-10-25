@@ -485,6 +485,14 @@ if(TARGET fe_cli)
     fe_add_cli_test(capabilities_process_plugins 0 "capabilities"
                     EXPECT "process plugins: supported")
     set_tests_properties(cli_process_plugin_types cli_process_plugin_run PROPERTIES TIMEOUT 120)
+    # flowengine run creates the loader with its engine: the plugin's artifact read reaches
+    # the engine, NotFound for a handle of another engine (Unimplemented without the engine).
+    if(TARGET fe_test_plugin)
+      fe_add_cli_test(process_plugin_artifact_read 0
+                      "run|artifact_reader_plan.json|--process-plugin|$<TARGET_FILE:fe_test_plugin>|--plugin-host|$<TARGET_FILE:fe_plugin_host>|--format|json"
+                      EXPECT "outcome\": \"Succeeded|not this engine")
+      set_tests_properties(cli_process_plugin_artifact_read PROPERTIES TIMEOUT 120)
+    endif()
   elseif(NOT TARGET fe_process_plugins)
     fe_add_cli_test(capabilities_process_plugins 0 "capabilities"
                     EXPECT "process plugins: unsupported")

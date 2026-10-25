@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1, "kind": "flowengine.graph", "name": "artifact_reader",
+  "nodes": [ {"id": "source", "type": "fe.test.produce", "config": {"count": 1}},
+             {"id": "read", "type": "fe.test.read-artifact",
+              "config": {"handle": "artifact://local/1"}} ],
+  "edges": [ {"from": "source.out", "to": "read.in"} ],
+  "outputs": [ {"name": "out", "from": "read.out"} ]
+}

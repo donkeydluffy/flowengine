@@ -794,7 +794,7 @@ fe::SecretResolver environment_secrets() {
 // Connects the remote peers of a profile (ControlOptions::connect_remote_peers); empty
 // without remote node support.
 using PeerConnector = std::function<fe::Status(const std::vector<text::RemotePeerSpec>&)>;
-// Runs once the engine exists (ControlOptions::engine_ready); empty without remote node support.
+// Runs once the engine exists (ControlOptions::engine_ready); empty when nothing needs it.
 using EngineReady = std::function<fe::Status(fe::Engine& engine)>;
 
 // A control plane on the reference nodes (and loaded plugins), with the execution domains
@@ -2259,7 +2259,80 @@ std::vector<text::RemotePeerSpec> profile_peers(const Args& args) {
   return profile.ok() ? std::move(profile->remote_peers) : std::vector<text::RemotePeerSpec>{};
 }
 
+#ifdef FE_CLI_WITH_PROCESS_PLUGINS
+// The process plugin loader of a command (--process-plugin). run and control create it with
+// the engine (ControlOptions::engine_ready) so that the plugins read the engine's artifacts
+// (D8), and load the plugins then; the other commands create no engine and load them first.
+// Declared after the registry, like the dynamic loader: it unregisters its types first.
+class ProcessPlugins {
+ public:
+  ProcessPlugins(fe::NodeRegistry& registry, const Args& args)
+      : registry_(&registry),
+        args_(&args),
+        with_engine_(args.command == "run" || args.command == "control") {}
+
+  // Loads the plugins now unless the command creates an engine; kOk or the exit code.
+  int load() {
+    if (args_->process_plugins.empty() && !args_->option("--plugin-host").empty()) {
+      return usage_error("--plugin-host needs --process-plugin");
+    }
+    if (with_engine_) {
+      return kOk;
+    }
+    loader_ = std::make_unique<fe::ProcessPluginLoader>(*registry_);
+    const fe::Status loaded = load_all();
+    return loaded.ok() ? kOk : input_error(loaded.to_string());
+  }
+
+  // Creates the loader with the engine and loads the plugins.
+  EngineReady ready() {
+    if (!with_engine_ || args_->process_plugins.empty()) {
+      return {};
+    }
+    return [this](fe::Engine& engine) -> fe::Status {
+      loader_ = std::make_unique<fe::ProcessPluginLoader>(*registry_, &engine);
+      const fe::Status loaded = load_all();
+      failed_ = !loaded.ok();
+      return loaded;
+    };
+  }
+
+  // The exit code of the command: a plugin that failed to load is an input error.
+  int result(int code) const { return failed_ ? kUsage : code; }
+
+ private:
+  fe::Status load_all() {
+    for (const std::string& path : args_->process_plugins) {
+      fe::ProcessPluginOptions options;
+      options.host_executable = args_->option("--plugin-host");
+      const fe::Result<fe::ProcessPluginInfo> plugin = loader_->load(path, options);
+      if (!plugin.ok()) {
+        return plugin.status();
+      }
+    }
+    return {};
+  }
+
+  fe::NodeRegistry* registry_;
+  const Args* args_;
+  bool with_engine_;
+  std::unique_ptr<fe::ProcessPluginLoader> loader_;
+  bool failed_ = false;
+};
+#endif
+
 #ifdef FE_CLI_WITH_REMOTE
+// Runs `first`, then `second` unless `first` failed; either may be empty.
+EngineReady both(EngineReady first, EngineReady second) {
+  if (!first || !second) {
+    return first ? first : second;
+  }
+  return [first = std::move(first), second = std::move(second)](fe::Engine& engine) {
+    const fe::Status status = first(engine);
+    return status.ok() ? second(engine) : status;
+  };
+}
+
 // Connects `peers` that are not connected yet (--profile, and profiles the Control API
 // publishes or deploys).
 fe::Status connect_specs(fe::RemoteNodeLoader& loader,
@@ -2464,25 +2537,20 @@ int run(int argc, char** argv) {
   }
 #endif
 #ifdef FE_CLI_WITH_PROCESS_PLUGINS
-  // Declared after the registry, like the dynamic loader: it unregisters its types first.
-  if (args->process_plugins.empty() && !args->option("--plugin-host").empty()) {
-    return usage_error("--plugin-host needs --process-plugin");
+  ProcessPlugins process(registry, *args);
+  if (const int loaded = process.load(); loaded != kOk) {
+    return loaded;
   }
-  fe::ProcessPluginLoader process_loader(registry);
-  for (const std::string& path : args->process_plugins) {
-    fe::ProcessPluginOptions options;
-    options.host_executable = args->option("--plugin-host");
-    const fe::Result<fe::ProcessPluginInfo> plugin = process_loader.load(path, options);
-    if (!plugin.ok()) {
-      return input_error(plugin.status().to_string());
-    }
-  }
+  const EngineReady process_ready = process.ready();
+  const auto process_result = [&process](int code) { return process.result(code); };
 #else
   if (!args->process_plugins.empty() || !args->option("--plugin-host").empty()) {
     return usage_error(
         "--process-plugin: this build has no process plugin support "
         "(FE_WITH_PROCESS_PLUGINS=OFF)");
   }
+  const EngineReady process_ready;
+  const auto process_result = [](int code) { return code; };
 #endif
   // The remote peers of --profile serve node types the documents use: connected before any
   // document is loaded.
@@ -2490,13 +2558,14 @@ int run(int argc, char** argv) {
   RemotePeers remote(registry, *args);
   const int connected = remote.connect();
   const PeerConnector peers = remote.connector();
-  const EngineReady ready = remote.ready();
-  const auto remote_result = [&remote](int code) { return remote.result(code); };
+  // In the order of the other commands: process plugins, then remote peers.
+  const EngineReady ready = both(process_ready, remote.ready());
+  const auto engine_result = [&](int code) { return process_result(remote.result(code)); };
 #else
   const int connected = connect_peers(*args);
   const PeerConnector peers;
-  const EngineReady ready;
-  const auto remote_result = [](int code) { return code; };
+  const EngineReady ready = process_ready;
+  const auto engine_result = process_result;
 #endif
   if (connected != kOk) {
     return connected;
@@ -2505,13 +2574,13 @@ int run(int argc, char** argv) {
     return *code;
   }
   if (command == "run") {
-    return remote_result(cmd_run(*args, registry, peers, ready));
+    return engine_result(cmd_run(*args, registry, peers, ready));
   }
   if (command == "types") {
     return cmd_types(*args, registry);
   }
   if (command == "control") {
-    return remote_result(cmd_control(*args, registry, peers, ready));
+    return engine_result(cmd_control(*args, registry, peers, ready));
   }
 #ifdef FE_CLI_RECORDING
   if (command == "recording") {
