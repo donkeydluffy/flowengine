@@ -14,7 +14,7 @@ pending", not as done. Everything below marked "not run" needs an NVIDIA machine
 |---|---|
 | Recommendation | Keep `FE_WITH_GPU_CUDA=OFF` by default. The code builds on Linux (arm64 and x86-64, GCC 13) and passes a syntax check for Windows (MinGW-w64); without a CUDA driver it reports `Unavailable` with the reason, as intended. Its logic was exercised against a host-memory stand-in for the driver library (not committed, see [Platforms](#platforms)), which says nothing about CUDA's own behaviour. |
 | Measured benefit | None measured: there is no GPU to measure on. The benchmark case is ready ([Benchmark](#benchmark)). |
-| Open before a default change | A run of the full suite on a Linux machine and on a Windows machine with an NVIDIA GPU (and an MSVC build); the benchmark against the host copy; leak and error checks with `compute-sanitizer`; a driver version matrix (11.x and 12.x drivers, at least one integrated device); a measured benefit from a real GPU node (a kernel); a page-locked staging path for asynchronous downloads; a packaging and license review sign-off. |
+| Open before a default change | A run of the full suite on a Linux machine and on a Windows machine with an NVIDIA GPU (and an MSVC build); the benchmark against the host copy; leak and error checks with `compute-sanitizer`; a driver version matrix (11.x and 12.x drivers, at least one integrated device); a measured benefit from a real GPU node (a kernel); a page-locked staging path for asynchronous downloads; confirming the test's assumption that `cuMemGetAddressRange` reports a 2 MiB allocation's requested size (the import range checks rely on it); a packaging and license review sign-off. |
 
 ## What the extension does
 
