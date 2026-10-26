@@ -338,7 +338,8 @@ struct ContextAccess;
 //     Automatic), with the same failure policy: under CpuFailurePolicy::Fail a binding that
 //     fails refuses the thread, the other policies degrade it and say why. Its Requested,
 //     Resolved and Effective CPU Sets are in NodeMetrics::threads (flowengine/engine.h);
-//     Effective is empty where the platform cannot query it (macOS/iOS, best effort);
+//     Effective is empty where the platform cannot query it (macOS/iOS, best effort). Unlike
+//     a worker, the thread is not checked for a binding the OS revokes later (Android);
 //   - keeps the placement it started with when Engine::update_domain() changes the domain:
 //     the update replaces the domain's workers with new threads, but the engine cannot
 //     restart node code, and the platform calls only place the calling thread and cannot
