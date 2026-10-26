@@ -737,6 +737,42 @@ TEST_CASE("chunk codecs are pluggable and required for reading") {
   CHECK(fe_test::data_packets(fe_test::read_entries(*decoded)).size() == 4);
 }
 
+TEST_CASE("a reader pool too small for a chunk's payloads names ReaderOptions::pool") {
+  // A chunk's FullPayload payloads are restored into the reader's pool at once (and a replay's
+  // graph keeps them while it holds the packets): nothing can wait for a buffer, so reading
+  // fails, saying which pool to grow.
+  fe::NodeRegistry registry;
+  const fe::GraphRevision graph = fe_test::fan_graph(registry);
+  const fe::BufferPool pool = fe_test::make_pool(64, 8);
+  fe_test::ScratchDir dir;
+  rec::RecordingPolicy policy;
+  policy.directory = dir.path();
+  rec::RecordingPoint edge = fe_test::point(PointKind::Edge, RecordLevel::FullPayload);
+  edge.edge = "input:in->pass.in";
+  policy.points = {edge};
+  auto recorder = fe_test::make_recorder(policy);
+  {
+    fe::EngineOptions options;
+    options.hooks.packet_tap = recorder->tap();
+    const auto engine = fe_test::make_engine(std::move(options));
+    REQUIRE(engine->run_single_shot(graph, packets_request(pool, 0, 4, 32)).ok());
+  }
+  REQUIRE(recorder->stop().ok());
+  fe::BufferPoolOptions small;
+  small.name = "small_reader";
+  small.size_classes.push_back({64, 1, 0});
+  rec::ReaderOptions options;
+  options.pool = fe::BufferPool::create(std::move(small)).value();
+  const auto reader = fe_test::open_recording(dir.path(), options);
+  const fe::Result<std::vector<rec::RecordingEntry>> read = reader->read_all();
+  REQUIRE_FALSE(read.ok());
+  INFO(read.status().to_string());
+  CHECK(read.status().code() == fe::StatusCode::ResourceExhausted);
+  CHECK(read.status().message().find("pool 'small_reader'") != std::string::npos);
+  CHECK(read.status().message().find("ReaderOptions::pool") != std::string::npos);
+  CHECK(options.pool.stats().in_use_blocks == 0);
+}
+
 TEST_CASE("policy validation") {
   rec::RecordingPolicy policy;
   CHECK(rec::validate_policy(policy).code() == fe::StatusCode::InvalidArgument);  // directory

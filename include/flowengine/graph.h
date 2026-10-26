@@ -55,7 +55,10 @@ enum class QueueFullPolicy : std::uint8_t {
   // Serialize overflowing packets to local temporary files (bounded by
   // EdgeOptions::spill) and restore them in FIFO order as the queue drains. Once a packet
   // is spilled, later packets go to the spill store until it is empty, so order is kept.
-  // When the spill store is full the edge behaves like Block.
+  // When the spill store is full the edge behaves like Block. Payloads are restored into
+  // EngineOptions::spill_pool, and stay alive while anything downstream holds them; while
+  // it has no free buffer the next packet stays spilled until one is released (see
+  // flowengine/engine.h for when that fails the run as a stall).
   SpillToDisk = 6,
   // Fail the run with ResourceExhausted naming the edge.
   Fail = 7,

@@ -316,16 +316,35 @@ Result<PacketRef> EdgeQueue::take(std::size_t position, std::int64_t now_ns) {
   return std::move(entry.packet);
 }
 
+bool EdgeQueue::restore_waiting() const noexcept {
+  return spill_ != nullptr && !spill_->empty() && spill_->restore_waiting();
+}
+
+Result<bool> EdgeQueue::retry_restore(std::int64_t now_ns) {
+  if (!restore_waiting()) {
+    return false;
+  }
+  const std::size_t before = queue_.size();
+  FE_RETURN_IF_ERROR(refill(now_ns));
+  return queue_.size() != before || !restore_waiting();
+}
+
 Status EdgeQueue::refill(std::int64_t now_ns) {
   // Spilled packets are older than staged ones, so they enter the queue first.
   while (spill_ != nullptr && !spill_->empty() &&
          (spill_->front_control() || fits(spill_->front_bytes()))) {
     const std::size_t bytes = spill_->front_bytes();
     const bool control = spill_->front_control();
+    if (!control && !spill_->may_restore()) {
+      break;  // the restore pool is still full: no failed acquire per take
+    }
     Result<PacketRef> restored = spill_->pop();
     if (!restored.ok()) {
       return spill_failed({restored.status().code(), "edge '" + id_ + "': spill restore failed: " +
                                                          restored.status().message()});
+    }
+    if (*restored == nullptr) {
+      break;  // the restore pool is full; the instance retries when a buffer returns
     }
     PacketRef packet = std::move(restored).value();
     restored_ += control ? 0 : 1;

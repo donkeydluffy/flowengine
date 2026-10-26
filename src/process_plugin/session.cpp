@@ -394,6 +394,18 @@ void Connection::reader(Channel& channel, std::atomic<std::int64_t>& heard) {
         violation(received.status().message());
         return;
       }
+      if (received.status().code() == StatusCode::ResourceExhausted) {
+        // The receive pool is full: the stream cannot continue mid-frame, and waiting here
+        // for a consumer to release a buffer would hold every later frame of the host.
+        die(Status(StatusCode::ResourceExhausted,
+                   "cannot receive from " + describe() + ", which was " + dropped() +
+                       ": its receive pool '" + pool_.name() + "' has no free buffer (" +
+                       received.status().message() +
+                       "); the outputs received from the host stay in it while consumers hold "
+                       "them: give ProcessPluginOptions::receive_pool more max_blocks or bound "
+                       "what the consumers keep"));
+        return;
+      }
       if (received.status().code() != StatusCode::Unavailable) {
         // The receive pool could not take a payload: the stream cannot continue mid-frame.
         die(Status(received.status().code(), "cannot receive from " + describe() + ", which was " +

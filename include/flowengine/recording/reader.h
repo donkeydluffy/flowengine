@@ -331,7 +331,9 @@ struct ReadQuery {
 
 struct ReaderOptions {
   // Pool FullPayload payloads are restored into; invalid = one with lazily allocated size
-  // classes up to 256 MiB per payload.
+  // classes up to 256 MiB per payload. A chunk's payloads are restored at once and stay
+  // alive while the packets are held (a replay's graph forwards them zero-copy): a chunk
+  // they do not fit fails the read with ResourceExhausted naming this option.
   BufferPool pool;
   // Decoders of the chunk codecs the recording uses (matched by id).
   std::vector<std::shared_ptr<RecordingCodec>> codecs;

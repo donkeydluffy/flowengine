@@ -6,11 +6,14 @@
 // until the source has emitted everything, so the remaining packets meet a full queue in a
 // known order. The consumer runs on its own single-worker domain.
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -442,4 +445,272 @@ TEST_CASE("SpillToDisk restores multi-MiB payloads through the engine's default 
     CHECK(outcome.edge.restored == 23);
   }
   CHECK(source_pool.stats().in_use_blocks == 0);
+}
+
+namespace {
+
+// Restore pool of `max_blocks` 64-byte buffers, named for the errors it appears in.
+fe::BufferPool small_restore_pool(std::uint32_t max_blocks) {
+  fe::BufferPoolOptions options;
+  options.name = "small_restore";
+  options.size_classes.push_back({64, max_blocks, 0});
+  fe::Result<fe::BufferPool> pool = fe::BufferPool::create(std::move(options));
+  REQUIRE(pool.ok());
+  return std::move(pool).value();
+}
+
+// "src" emits `count` packets with 64-byte payloads in one activation into a SpillToDisk edge
+// of capacity 1; "fwd" forwards them zero-copy and waits until the burst is complete, so
+// every packet after the first two is spilled and restored into the engine's spill pool.
+// Each packet carries `payloads` copies of its payload.
+void add_spill_chain(fe::NodeRegistry& registry, const fe::BufferPool& source_pool,
+                     std::uint64_t count, std::size_t payloads = 1) {
+  auto burst_done = std::make_shared<fe_test::Gate>();
+  fe_test::NodeHooks source;
+  source.process = [burst_done, &source_pool, count, payloads](fe::ProcessContext& ctx) {
+    fe::Status status;
+    for (std::uint64_t i = 0; i < count && status.ok(); ++i) {
+      fe::Packet packet = make_packet(i, 64, &source_pool);
+      for (std::size_t extra = 1; extra < payloads && status.ok(); ++extra) {
+        status = packet.add_payload(make_packet(i, 64, &source_pool).payload(0));
+      }
+      status = status.ok() ? ctx.emit(0, std::move(packet)) : status;
+    }
+    ctx.source_done();
+    burst_done->open();
+    return status;
+  };
+  fe_test::add_type(registry, describe("t.burst", {}, {"out"}), source);
+  fe_test::NodeHooks forward;
+  forward.process = [burst_done](fe::ProcessContext& ctx) {
+    burst_done->wait();
+    return ctx.emit(0, ctx.input_ref(0));
+  };
+  fe_test::add_type(registry, describe("t.forward", {"in"}, {"out"}), forward);
+}
+
+fe::GraphRevision spill_to_output(const fe::NodeRegistry& registry) {
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("src", "t.burst")
+      .add_node("fwd", "t.forward")
+      .connect({"src", "out"}, {"fwd", "in"}, policy(QueueFullPolicy::SpillToDisk, 1))
+      .add_output("frames", {"fwd", "out"});
+  return fe_test::build(builder);
+}
+
+fe::EngineOptions spill_engine(const fe::BufferPool& restore_pool) {
+  fe::EngineOptions options;
+  options.spill_pool = restore_pool;
+  return options;
+}
+
+}  // namespace
+
+TEST_CASE("A full spill restore pool holds the restore back until a buffer returns") {
+  // The forwarder passes restored payloads zero-copy into a 16-packet edge while the sink
+  // holds its first packet, so more restored payloads would be alive at once than the
+  // restore pool has.
+  constexpr std::uint64_t kCount = 30;
+  const fe::BufferPool source_pool = fe_test::make_pool(64, 64);
+  const fe::BufferPool restore_pool = small_restore_pool(4);
+  fe::NodeRegistry registry;
+  add_spill_chain(registry, source_pool, kCount);
+  auto received = std::make_shared<fe_test::Recorder<std::uint64_t>>();
+  auto wrong = std::make_shared<std::atomic<int>>(0);
+  fe_test::NodeHooks sink;
+  sink.process = [received, wrong](fe::ProcessContext& ctx) {
+    if (received->size() == 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    received->add(ctx.input(0)->header().sequence);
+    wrong->fetch_add(payload_matches(*ctx.input(0), 64) ? 0 : 1);
+    return fe::Status();
+  };
+  fe_test::add_type(registry, describe("t.slow_sink", {"in"}, {}), sink);
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("src", "t.burst")
+      .add_node("fwd", "t.forward")
+      .add_node("dst", "t.slow_sink")
+      .connect({"src", "out"}, {"fwd", "in"}, policy(QueueFullPolicy::SpillToDisk, 1))
+      .connect({"fwd", "out"}, {"dst", "in"});
+  {
+    const auto engine = fe_test::make_engine(spill_engine(restore_pool));
+    auto instance = engine->instantiate(fe_test::build(builder));
+    REQUIRE(instance.ok());
+    const fe::Result<fe::SingleShotResult> result = (*instance)->run_single_shot({});
+    INFO(result.status().to_string());
+    REQUIRE(result.ok());
+    Seq expected;
+    for (std::uint64_t i = 0; i < kCount; ++i) {
+      expected.push_back(i);
+    }
+    CHECK(received->values() == expected);
+    CHECK(wrong->load() == 0);
+    const fe::EdgeMetrics edge = fe_test::edge_metrics(**instance, "src.out->fwd.in");
+    CHECK(edge.spilled == kCount - 2);  // 1 in flight + 1 queued, the rest spilled
+    CHECK(edge.restored == kCount - 2);
+    CHECK(edge.dropped == 0);
+  }
+  const fe::BufferPoolStats stats = restore_pool.stats();
+  CHECK(stats.in_use_blocks == 0);
+  // The restore did wait: an acquire found the pool full, and was retried only after a
+  // buffer came back (at most once per release, not once per take or poll).
+  CHECK(stats.acquire_failures >= 1);
+  CHECK(stats.acquire_failures <= stats.acquisitions);
+}
+
+TEST_CASE("A spill restore whose buffers nothing releases fails the run as a stall") {
+  // A single-shot run keeps every output until it ends: the third restore can never get a
+  // buffer, and the run must fail rather than wait forever or end without the spilled packets.
+  const fe::BufferPool source_pool = fe_test::make_pool(64, 64);
+  const fe::BufferPool restore_pool = small_restore_pool(2);
+  fe::NodeRegistry registry;
+  add_spill_chain(registry, source_pool, 8);
+  const auto engine = fe_test::make_engine(spill_engine(restore_pool));
+  const fe::Result<fe::SingleShotResult> result =
+      engine->run_single_shot(spill_to_output(registry), {});
+  REQUIRE_FALSE(result.ok());
+  CHECK(result.status().code() == fe::StatusCode::Aborted);
+  CHECK(result.status().message() ==
+        "run stalled: edge 'src.out->fwd.in' waits to restore a spilled packet, but its "
+        "restore pool 'small_restore' had no free buffer for it for 1000 ms while nothing else "
+        "in the graph could run; give EngineOptions::spill_pool more max_blocks or bound what "
+        "the consumers keep");
+}
+
+TEST_CASE("A spill restore waits for buffers a holder outside the graph releases later") {
+  // The output callback keeps every packet, and another thread lets them go every 20 ms: the
+  // graph goes idle with the restore pool full each time, and must wait instead of failing.
+  constexpr std::uint64_t kCount = 8;
+  const fe::BufferPool source_pool = fe_test::make_pool(64, 64);
+  const fe::BufferPool restore_pool = small_restore_pool(2);
+  fe::NodeRegistry registry;
+  add_spill_chain(registry, source_pool, kCount);
+  const auto engine = fe_test::make_engine(spill_engine(restore_pool));
+  auto instance = engine->instantiate(spill_to_output(registry));
+  REQUIRE(instance.ok());
+  std::mutex mutex;
+  std::vector<fe::PacketRef> kept;
+  std::atomic<int> outputs{0};
+  std::atomic<bool> done{false};
+  fe::RunOptions options;
+  options.on_output = [&](std::string_view /*name*/, const fe::PacketRef& packet) {
+    const std::scoped_lock lock(mutex);
+    kept.push_back(packet);
+    outputs.fetch_add(1);
+  };
+  REQUIRE((*instance)->start(std::move(options)).ok());
+  std::thread releaser([&] {
+    while (!done.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      const std::scoped_lock lock(mutex);
+      kept.clear();
+    }
+  });
+  const fe::Result<fe::RunResult> result = (*instance)->wait();
+  done.store(true);
+  releaser.join();
+  REQUIRE(result.ok());
+  INFO(result->status.to_string());
+  CHECK(result->status.ok());
+  CHECK(outputs.load() == static_cast<int>(kCount));
+}
+
+TEST_CASE("A spill restore retries while an Input Group timer is pending") {
+  // The join's timeout is armed by the right side, which arrives at once; the left side comes
+  // through a SpillToDisk edge whose restored payloads the output callback keeps and another
+  // thread releases every 20 ms. Each release must restore the next left packet before the
+  // timeout, not when it fires: every key joins, none is resolved as partial.
+  constexpr std::uint64_t kCount = 6;
+  const fe::BufferPool source_pool = fe_test::make_pool(64, 64);
+  const fe::BufferPool restore_pool = small_restore_pool(2);
+  fe::NodeRegistry registry;
+  add_spill_chain(registry, source_pool, kCount);
+  fe_test::NodeHooks right;
+  right.process = [](fe::ProcessContext& ctx) {
+    fe::Status status;
+    for (std::uint64_t i = 0; i < kCount && status.ok(); ++i) {
+      fe::Packet packet = fe_test::seq_packet(i);
+      status = packet.metadata().set_int("v", static_cast<std::int64_t>(i));
+      status = status.ok() ? ctx.emit(0, std::move(packet)) : status;
+    }
+    ctx.source_done();
+    return status;
+  };
+  fe_test::add_type(registry, describe("t.keys", {}, {"out"}), right);
+  auto complete = std::make_shared<std::atomic<int>>(0);
+  auto partial = std::make_shared<std::atomic<int>>(0);
+  fe_test::NodeHooks join;
+  join.process = [complete, partial](fe::ProcessContext& ctx) {
+    const bool both = ctx.input(0) != nullptr && ctx.input(1) != nullptr;
+    (both ? complete : partial)->fetch_add(1);
+    return ctx.emit(0, ctx.input(0) != nullptr ? ctx.input_ref(0) : ctx.input_ref(1));
+  };
+  fe::NodeDescriptor join_type = describe("t.join", {"left", "right"}, {"out"});
+  fe::InputGroupDescriptor group;
+  group.id = "by_key";
+  group.ports = {"left", "right"};
+  group.defaults = fe::InputGroupConfig::exact_key({fe::PacketField::metadata("v")});
+  group.defaults.timeout_ns = 2'000'000'000;
+  group.defaults.missing = fe::MissingPolicy::EmitPartial;
+  join_type.input_groups = {group};
+  fe_test::add_type(registry, join_type, join);
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("src", "t.burst")
+      .add_node("fwd", "t.forward")
+      .add_node("keys", "t.keys")
+      .add_node("join", "t.join")
+      .connect({"src", "out"}, {"fwd", "in"}, policy(QueueFullPolicy::SpillToDisk, 1))
+      .connect({"fwd", "out"}, {"join", "left"})
+      .connect({"keys", "out"}, {"join", "right"})
+      .add_output("frames", {"join", "out"});
+  const auto engine = fe_test::make_engine(spill_engine(restore_pool));
+  auto instance = engine->instantiate(fe_test::build(builder));
+  REQUIRE(instance.ok());
+  std::mutex mutex;
+  std::vector<fe::PacketRef> kept;
+  std::atomic<bool> done{false};
+  fe::RunOptions options;
+  options.on_output = [&](std::string_view /*name*/, const fe::PacketRef& packet) {
+    const std::scoped_lock lock(mutex);
+    kept.push_back(packet);
+  };
+  const auto started = std::chrono::steady_clock::now();
+  REQUIRE((*instance)->start(std::move(options)).ok());
+  std::thread releaser([&] {
+    while (!done.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      const std::scoped_lock lock(mutex);
+      kept.clear();
+    }
+  });
+  const fe::Result<fe::RunResult> result = (*instance)->wait();
+  const auto took = std::chrono::steady_clock::now() - started;
+  done.store(true);
+  releaser.join();
+  REQUIRE(result.ok());
+  INFO(result->status.to_string());
+  CHECK(result->status.ok());
+  CHECK(complete->load() == static_cast<int>(kCount));
+  CHECK(partial->load() == 0);
+  CHECK(took < std::chrono::milliseconds(1500));  // not held until the 2 s timeout
+}
+
+TEST_CASE("A multi-payload spill restore is retried only after a buffer returns") {
+  // Each packet needs two restore buffers; the pool has three, and the single-shot run keeps
+  // its outputs. The second restored packet gets one buffer and gives it back: that must not
+  // count as a release that makes room, or the restore is retried on every poll.
+  const fe::BufferPool source_pool = fe_test::make_pool(64, 64);
+  const fe::BufferPool restore_pool = small_restore_pool(3);
+  fe::NodeRegistry registry;
+  add_spill_chain(registry, source_pool, 8, 2);
+  const auto engine = fe_test::make_engine(spill_engine(restore_pool));
+  const fe::Result<fe::SingleShotResult> result =
+      engine->run_single_shot(spill_to_output(registry), {});
+  REQUIRE_FALSE(result.ok());
+  CHECK(result.status().code() == fe::StatusCode::Aborted);
+  CHECK(result.status().message().find("run stalled: edge 'src.out->fwd.in'") != std::string::npos);
+  const fe::BufferPoolStats stats = restore_pool.stats();
+  CHECK(stats.acquire_failures >= 1);
+  CHECK(stats.acquire_failures <= 2);
 }

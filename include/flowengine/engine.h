@@ -4,12 +4,16 @@
 // + its consumed input packets + priority. An Activation is created only when the node is
 // started, its inputs are ready, a concurrency slot is free and every Block edge it
 // produces into has room (and, for an fe.transfer node, its pool has the converted buffers:
-// flowengine/memory_transfer.h). Activations are queued on the node's execution domain, whose
-// persistent workers run them. Each domain has its own ready queue, worker count and
-// per-node concurrency limit (FR-EXEC-001..003); it serves nodes round-robin within the
-// highest pending priority so one busy source or long queue cannot monopolize it
-// (FR-SCHED-004). Cancelling or failing a run purges its queued activations, releases its
-// queued packets and notifies its nodes (FR-SCHED-005).
+// flowengine/memory_transfer.h). A SpillToDisk edge likewise restores its next spilled
+// packet only while EngineOptions::spill_pool has a free buffer for it, so a consumer waits
+// for buffers held downstream instead of failing the run; when nothing else in the graph
+// can run and such a wait lasts a second, the run fails as a stall (Aborted naming the edge
+// or node and its pool; Drained under drain()). Activations are queued on the node's
+// execution domain, whose persistent workers run them. Each domain has its own ready queue,
+// worker count and per-node concurrency limit (FR-EXEC-001..003); it serves nodes
+// round-robin within the highest pending priority so one busy source or long queue cannot
+// monopolize it (FR-SCHED-004). Cancelling or failing a run purges its queued activations,
+// releases its queued packets and notifies its nodes (FR-SCHED-005).
 //
 // Runs (FR-MAIN-001). A graph instance executes one run at a time, in one of three modes
 // that drive nodes through exactly the same calls (the node SDK is mode-agnostic):
@@ -115,9 +119,15 @@ struct EngineOptions {
   // Directory for SpillToDisk files; empty = the system temporary directory.
   std::string spill_directory;
   // Pool that restored spilled payloads are copied into (counted as CopyReason::Spill in
-  // its CopyStats). If invalid, the engine creates one with lazily allocated size classes
-  // up to 256 MiB per payload. A restore the pool cannot serve fails the run with a
-  // status naming the edge.
+  // its CopyStats); shared by every edge of every instance of the engine. If invalid, the
+  // engine creates one with lazily allocated size classes up to 256 MiB per payload (at most
+  // 4096 payloads up to 64 KiB, 1024 up to 1 MiB, 256 up to 16 MiB, 64 up to 64 MiB and 16
+  // up to 256 MiB alive at once). Restored payloads stay alive while anything downstream
+  // holds them; while the pool has no free buffer for the next one, the edge keeps it
+  // spilled and its consumer waits (see the scheduling model above). A payload larger than
+  // the largest size class fails the run with a status naming the edge. The payloads of
+  // Input Group buffers restored from a checkpoint are copied into it too, all at once: a
+  // restore they do not fit fails with ResourceExhausted naming the node and the pool.
   BufferPool spill_pool;
   // Engine-wide bound on group buffers (FR-MATCH-023): instantiate() reserves each graph's
   // GraphRevision::matcher_demand() against it until the instance is destroyed.

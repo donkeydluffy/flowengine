@@ -894,6 +894,66 @@ fe::GraphRevision migration_graph(fe::NodeRegistry& registry, MigrationProbe& pr
 
 }  // namespace
 
+TEST_CASE("A restore whose Input Group payloads the spill pool cannot hold names the pool") {
+  // Restored Input Group payloads are copied into EngineOptions::spill_pool all at once:
+  // nothing can wait for one of them, so the restore fails saying which pool to grow.
+  StateProbe probe;
+  fe::NodeRegistry registry;
+  register_state_types(registry, probe);
+  const fe::GraphRevision graph = restore_graph(registry);
+  const std::shared_ptr<fe::StateStore> store = fe::make_memory_state_store();
+  fe::CheckpointInfo info;
+  {
+    auto engine = fe_test::make_engine();
+    info = interrupted_run(*engine, graph, store, probe);
+  }
+  REQUIRE(info.nodes[2].node == "join");
+  REQUIRE(info.nodes[2].buffered_packets >= 2);
+  // Every buffered packet gets a payload, as a join of frames holds.
+  const auto manifest = fe::detail::read_manifest(*store, info.location);
+  REQUIRE(manifest.ok());
+  const fe::BufferPool pool = fe_test::make_pool(64, 4096);
+  for (const fe::detail::ManifestNode& node : manifest->nodes) {
+    if (node.groups_key.empty()) {
+      continue;
+    }
+    auto groups = fe::detail::decode_groups(store->read(node.groups_key).value(), pool);
+    REQUIRE(groups.ok());
+    for (fe::detail::GroupSnapshot& group : *groups) {
+      for (fe::detail::GroupSnapshot::Port& port : group.ports) {
+        for (fe::PacketRef& packet : port.packets) {
+          auto framed = std::make_shared<fe::Packet>(*packet);
+          REQUIRE(framed->add_payload(fe::BufferView(fe_test::make_filled(pool, 64))).ok());
+          packet = std::move(framed);
+        }
+      }
+    }
+    REQUIRE(store->write(node.groups_key, fe::detail::encode_groups(*groups)).ok());
+  }
+
+  fe::BufferPoolOptions spill_options;
+  spill_options.name = "small_spill";
+  spill_options.size_classes.push_back({64, 1, 0});
+  const fe::Result<fe::BufferPool> spill = fe::BufferPool::create(std::move(spill_options));
+  REQUIRE(spill.ok());
+  fe::EngineOptions engine_options;
+  engine_options.spill_pool = *spill;
+  auto engine = fe_test::make_engine(std::move(engine_options));
+  fe::InstanceOptions options;
+  options.state_store = store;
+  options.project = "acme";
+  options.restore_from = info.location;
+  const auto restored = engine->instantiate(graph, options);
+  REQUIRE_FALSE(restored.ok());
+  INFO(restored.status().to_string());
+  CHECK(restored.status().code() == fe::StatusCode::ResourceExhausted);
+  const std::string& message = restored.status().message();
+  CHECK(message.find("node 'join'") != std::string::npos);
+  CHECK(message.find("pool 'small_spill'") != std::string::npos);
+  CHECK(message.find("EngineOptions::spill_pool") != std::string::npos);
+  CHECK(spill->stats().in_use_blocks == 0);
+}
+
 TEST_CASE("State migrators convert old checkpoints; a missing path blocks the restore") {
   MigrationProbe probe;
   const std::shared_ptr<fe::StateStore> store = fe::make_memory_state_store();
