@@ -87,10 +87,11 @@ bool wait_until(std::condition_variable& cv, std::unique_lock<std::mutex>& lock,
 }
 
 constexpr std::size_t kMaxBarrierRecords = 256;
-// A transfer node waiting for converted buffers at quiescence: how often its pool is checked
-// again, and how long before the run fails as a stall.
-constexpr std::int64_t kTransferPollNs = 1'000'000;
-constexpr std::int64_t kTransferGraceNs = 1'000'000'000;
+// A pool wait at quiescence (a transfer node waiting for converted buffers, a spill restore
+// waiting for a buffer): how often its pool is checked again, and how long before the run
+// fails as a stall.
+constexpr std::int64_t kPoolPollNs = 1'000'000;
+constexpr std::int64_t kPoolGraceNs = 1'000'000'000;
 
 }  // namespace
 
@@ -491,7 +492,7 @@ void InstanceCore::detect_stall_locked() {
 }
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): time, then two outputs.
-bool InstanceCore::transfer_stall_locked(std::int64_t now, std::int64_t& wake, LoopStep& step) {
+bool InstanceCore::pool_stall_locked(std::int64_t now, std::int64_t& wake, LoopStep& step) {
   bool changed = false;
   const NodeRuntime* waiting = nullptr;
   for (const std::size_t n : transfer_nodes_) {
@@ -509,30 +510,50 @@ bool InstanceCore::transfer_stall_locked(std::int64_t now, std::int64_t& wake, L
     mark_dirty_locked(n);
     changed = true;
   }
-  if (changed || waiting == nullptr) {
-    transfer_stall_since_ = kNever;
+  const EdgeQueue* starved = nullptr;
+  for (const std::size_t e : spill_edges_) {
+    if (!edges_[e]->restore_waiting()) {
+      continue;
+    }
+    if (retry_restore_locked(e, now)) {
+      changed = true;
+    } else {
+      starved = starved != nullptr ? starved : edges_[e].get();
+    }
+  }
+  if (changed || (waiting == nullptr && starved == nullptr)) {
+    pool_stall_since_ = kNever;
     if (changed) {
       drain_locked();
       step = LoopStep::Again;
     }
     return changed;
   }
-  transfer_stall_since_ = std::min(transfer_stall_since_, now);
-  if (now - transfer_stall_since_ < kTransferGraceNs) {
-    wake = std::min(wake, saturating_add(now, kTransferPollNs));
+  pool_stall_since_ = std::min(pool_stall_since_, now);
+  if (now - pool_stall_since_ < kPoolGraceNs) {
+    wake = std::min(wake, saturating_add(now, kPoolPollNs));
     step = LoopStep::Wait;
     return true;
   }
   if (draining_) {
     return false;  // Drained, like a node behind a full Block edge
   }
-  fail_locked(Status(StatusCode::Aborted,
-                     "run stalled: transfer node '" + waiting->id +
-                         "' waits for a converted buffer, but every buffer of its " +
-                         transfer_pool_text(waiting->node.get()) + " stayed in use for " +
-                         milliseconds(kTransferGraceNs) +
-                         " while nothing else in the graph could run; raise max_blocks or "
-                         "bound what the consumers keep"));
+  const std::string held =
+      " for " + milliseconds(kPoolGraceNs) + " while nothing else in the graph could run; ";
+  if (waiting != nullptr) {
+    fail_locked(Status(StatusCode::Aborted,
+                       "run stalled: transfer node '" + waiting->id +
+                           "' waits for a converted buffer, but every buffer of its " +
+                           transfer_pool_text(waiting->node.get()) + " stayed in use" + held +
+                           "raise max_blocks or bound what the consumers keep"));
+  } else {
+    fail_locked(Status(StatusCode::Aborted,
+                       "run stalled: edge '" + starved->id() +
+                           "' waits to restore a spilled packet, but its restore pool '" +
+                           starved->restore_pool_name() + "' had no free buffer for it" + held +
+                           "give EngineOptions::spill_pool more max_blocks or bound what the "
+                           "consumers keep"));
+  }
   step = LoopStep::Again;
   return true;
 }
@@ -619,7 +640,7 @@ InstanceCore::LoopStep InstanceCore::step_running(std::unique_lock<std::mutex>& 
   }
   wake = std::min({wake, timers, stop_deadline_, on_progress_ ? next_progress_ns_ : kNever});
   if (paused_ || debug_holds_ != 0 || in_flight_ != 0 || timers != kNever) {
-    transfer_stall_since_ = kNever;
+    pool_stall_since_ = kNever;
   }
   if (paused_) {
     if (in_flight_ == 0 && state_ == RunState::Pausing) {
@@ -638,7 +659,7 @@ InstanceCore::LoopStep InstanceCore::step_running(std::unique_lock<std::mutex>& 
     return LoopStep::Exit;
   }
   LoopStep step = LoopStep::Again;
-  if (transfer_stall_locked(now, wake, step)) {
+  if (pool_stall_locked(now, wake, step)) {
     return step;
   }
   if (draining_) {
@@ -722,7 +743,7 @@ Status InstanceCore::begin_run_locked(RunMode mode,
   stopping_ = false;
   stop_deadline_ = kNever;
   forcing_ = false;
-  transfer_stall_since_ = kNever;
+  pool_stall_since_ = kNever;
   finished_nodes_ = 0;
   activations_ = 0;
   unconsumed_ = 0;

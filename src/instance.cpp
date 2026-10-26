@@ -473,6 +473,9 @@ void InstanceCore::add_edge(std::string id, std::size_t from, std::size_t from_p
       environment_.spill_pool, environment_.events, graph_.name()};
   edges_.push_back(std::make_unique<EdgeQueue>(std::move(id), options, std::move(spill),
                                                nodes_[to]->arrival_counter));
+  if (options.policy == QueueFullPolicy::SpillToDisk) {
+    spill_edges_.push_back(index);
+  }
   edge_producer_.push_back(from);
   edge_consumer_.push_back(to);
   edge_consumer_port_.push_back(to_port);
@@ -897,8 +900,8 @@ bool InstanceCore::schedule_inputs_locked(std::size_t n, std::int64_t now) {
         return false;
       }
       if (!*room) {
-        // Like Block backpressure: wake_transfers_locked() re-evaluates the node when an
-        // activation ends (releasing its inputs), transfer_stall_locked() at quiescence.
+        // Like Block backpressure: wake_pool_waits_locked() re-evaluates the node when an
+        // activation ends (releasing its inputs), pool_stall_locked() at quiescence.
         nodes_[n]->pool_wait = true;
         set_deadline_locked(n, kNever);
         return false;
@@ -929,12 +932,33 @@ Result<bool> InstanceCore::transfer_room_locked(std::size_t n) const {
   return transfer_has_room(node.node.get(), *node.parked->inputs[0][0]);
 }
 
-void InstanceCore::wake_transfers_locked() {
+void InstanceCore::wake_pool_waits_locked() {
   for (const std::size_t n : transfer_nodes_) {
     if (nodes_[n]->pool_wait) {
       mark_dirty_locked(n);
     }
   }
+  std::int64_t now = kNever;
+  for (const std::size_t e : spill_edges_) {
+    if (edges_[e]->restore_waiting()) {
+      now = now != kNever ? now : monotonic_ns();
+      retry_restore_locked(e, now);
+    }
+  }
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): edge index, then time.
+bool InstanceCore::retry_restore_locked(std::size_t e, std::int64_t now) {
+  const Result<bool> changed = edges_[e]->retry_restore(now);
+  if (!changed.ok()) {
+    fail_locked(annotate(edge_consumer_[e], "input matching failed", changed.status()));
+    return true;
+  }
+  if (*changed) {
+    mark_dirty_locked(edge_consumer_[e]);
+    mark_dirty_locked(edge_producer_[e]);
+  }
+  return *changed;
 }
 
 bool InstanceCore::node_key_busy_locked(std::size_t n) const {
@@ -1120,7 +1144,7 @@ void InstanceCore::finalize_locked(ActivationState& state, const Status& status)
     state.inputs.clear();
   }
   mark_dirty_locked(state.node);
-  wake_transfers_locked();
+  wake_pool_waits_locked();
   release_slot_locked(state);
   drain_locked();
 }

@@ -88,6 +88,15 @@ class EdgeQueue {
   // staged packets. An error (spill restore) must fail the run.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): position then time, as everywhere.
   Result<PacketRef> take(std::size_t position, std::int64_t now_ns);
+  // SpillToDisk: a spilled packet waits for a free buffer of the restore pool (restored
+  // payloads stay alive while consumers hold them), so the queue may be empty while packets
+  // remain spilled. retry_restore() refills the queue once a buffer of the pool was
+  // released: true when the queue changed or the restore no longer waits. An error (spill
+  // restore) must fail the run.
+  bool restore_waiting() const noexcept;
+  Result<bool> retry_restore(std::int64_t now_ns);
+  // The restore pool's name (for errors).
+  const std::string& restore_pool_name() const noexcept { return spill_env_.restore_pool.name(); }
 
   // Debug interventions (flowengine/debug.h DebugSession::inject, replace, drop, duplicate):
   // they bypass the queue-full policy and act on data packets only.

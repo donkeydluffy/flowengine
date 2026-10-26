@@ -716,13 +716,14 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Ends the input of the first unfinished node in lifecycle order (quiescence fallback).
   void force_next_locked();
   void detect_stall_locked();
-  // At quiescence: re-evaluates the transfer nodes waiting for converted buffers. A holder
-  // outside the graph (a recorder, an output callback) may still release one, so while one
-  // has no room its pool is checked again every millisecond (lowering `wake`), and only after
-  // a second of quiescence does the run fail as a stall (under drain() it stays Drained).
-  // Returns whether it decided the step (`step`).
+  // At quiescence: re-evaluates the pool waits (transfer nodes waiting for converted
+  // buffers, SpillToDisk edges waiting to restore a packet). A holder outside the graph (a
+  // recorder, an output callback, another instance sharing the spill pool) may still release
+  // a buffer, so while one still waits its pool is checked again every millisecond (lowering
+  // `wake`), and only after a second of quiescence does the run fail as a stall (under
+  // drain() it stays Drained). Returns whether it decided the step (`step`).
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): time, then two outputs.
-  bool transfer_stall_locked(std::int64_t now, std::int64_t& wake, LoopStep& step);
+  bool pool_stall_locked(std::int64_t now, std::int64_t& wake, LoopStep& step);
   // Whether the group owning `edge`'s consumer port resolves incomplete matches at the end
   // of input (missing policy other than Wait), so the forced end of input drains the edge.
   bool resolves_at_end_locked(std::size_t edge) const;
@@ -796,8 +797,13 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   bool node_key_busy_locked(std::size_t node) const;
   // Transfer nodes: whether the pool has room for the parked bundle (true for other nodes).
   Result<bool> transfer_room_locked(std::size_t node) const;
-  // Re-evaluates the transfer nodes waiting for converted buffers (one may have been released).
-  void wake_transfers_locked();
+  // Re-evaluates the pool waits (a buffer may have been released): marks the waiting
+  // transfer nodes dirty and retries the waiting spill restores.
+  void wake_pool_waits_locked();
+  // Retries the waiting spill restore of SpillToDisk edge `edge`; true when it changed
+  // something (the consumer and producer are then marked dirty) or failed the run.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): edge index, then time.
+  bool retry_restore_locked(std::size_t edge, std::int64_t now);
   // Makes sure the node has a parked bundle (ingesting and polling its groups); false when
   // none can be formed now or the run failed.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
@@ -915,6 +921,7 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   std::vector<std::size_t> input_nodes_;
   std::vector<std::size_t> output_nodes_;
   std::vector<std::size_t> transfer_nodes_;
+  std::vector<std::size_t> spill_edges_;
   std::vector<std::shared_ptr<Domain>> domains_used_;
   // Number of nodes created by run_lifecycle_setup (destroyed in reverse order).
   std::vector<std::size_t> created_;
@@ -982,8 +989,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   bool abort_deferred_ = false;
   // The quiescence fallback started (stall check done; ending inputs in order).
   bool forcing_ = false;
-  // Start of the quiescence with a transfer node waiting for converted buffers (kNever = none).
-  std::int64_t transfer_stall_since_ = kNever;
+  // Start of the quiescence with a pool wait (pool_stall_locked(); kNever = none).
+  std::int64_t pool_stall_since_ = kNever;
   std::size_t finished_nodes_ = 0;
   std::map<std::string, std::vector<Packet>> pending_inputs_;
   OutputCallback on_output_;

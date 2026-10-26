@@ -49,9 +49,17 @@ class SpillStore {
 
   // Appends a packet. Precondition: has_room(). Fails with DataLoss on I/O errors.
   Status push(const Packet& packet, std::size_t payload_bytes);
-  // Removes and returns the oldest packet. Precondition: !empty(). Fails with DataLoss on
-  // I/O errors or the restore pool's error when it cannot provide a buffer.
+  // Removes and returns the oldest packet. Precondition: !empty(). Returns nullptr and keeps
+  // the record while the restore pool has no free buffer for one of its payloads (they stay
+  // alive while consumers hold restored packets): restore_waiting() is then true until a
+  // pop() succeeds. Fails with DataLoss on I/O errors, or the restore pool's other errors.
   Result<PacketRef> pop();
+  // The last pop() found the restore pool full.
+  bool restore_waiting() const noexcept { return waiting_; }
+  // Whether pop() may restore a payload now: not restore_waiting(), or a buffer of the
+  // restore pool was released since that pop() began.
+  bool may_restore() const;
+  const std::string& restore_pool_name() const noexcept { return restore_pool_.name(); }
   // Drops every record and deletes all files.
   void clear() noexcept;
 
@@ -76,6 +84,8 @@ class SpillStore {
   const Segment* segment(std::uint64_t number) const noexcept;
   void release_read_segment(std::uint64_t number) noexcept;
   static void close_and_remove(Segment& segment) noexcept;
+  // Buffers released to the restore pool so far (acquisitions less those in use).
+  std::uint64_t restore_pool_releases() const;
 
   std::string file_prefix_;
   SpillOptions limits_;
@@ -85,6 +95,9 @@ class SpillStore {
   std::size_t bytes_ = 0;
   std::size_t control_ = 0;
   std::uint64_t next_segment_ = 0;
+  // pop() found the restore pool full; restore_pool_releases() when that pop() began.
+  bool waiting_ = false;
+  std::uint64_t releases_at_wait_ = 0;
 };
 
 }  // namespace fe::detail

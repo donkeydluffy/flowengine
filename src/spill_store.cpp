@@ -112,7 +112,18 @@ Status SpillStore::push(const Packet& packet, std::size_t payload_bytes) {
   return {};
 }
 
+std::uint64_t SpillStore::restore_pool_releases() const {
+  const BufferPoolStats stats = restore_pool_.stats();
+  return stats.acquisitions - stats.in_use_blocks;
+}
+
+bool SpillStore::may_restore() const {
+  return !waiting_ || restore_pool_releases() != releases_at_wait_;
+}
+
 Result<PacketRef> SpillStore::pop() {
+  // Read before acquiring: a buffer released after a failed acquire then counts as released.
+  const std::uint64_t releases = restore_pool_releases();
   const Record record = records_.front();
   const Segment* source = segment(record.segment);
   if (source == nullptr) {
@@ -136,7 +147,13 @@ Result<PacketRef> SpillStore::pop() {
       return data_loss("corrupt spill record payload", source->path);
     }
     const auto length = static_cast<std::size_t>(info.length);
-    FE_ASSIGN_OR_RETURN(WritableLease lease, restore_pool_.acquire(length));
+    Result<WritableLease> acquired = restore_pool_.acquire(length);
+    if (!acquired.ok() && acquired.status().code() == StatusCode::ResourceExhausted) {
+      waiting_ = true;
+      releases_at_wait_ = releases;
+      return PacketRef();  // the restored packets still held downstream return buffers
+    }
+    FE_ASSIGN_OR_RETURN(WritableLease lease, std::move(acquired));
     if (std::fread(lease.data(), 1, length, source->file) != length) {
       return data_loss("cannot read spilled payload", source->path);
     }
@@ -148,6 +165,7 @@ Result<PacketRef> SpillStore::pop() {
     FE_RETURN_IF_ERROR(packet->add_payload(view.with_plane(info.plane)));
   }
 
+  waiting_ = false;
   records_.pop_front();
   bytes_ -= record.payload_bytes;
   control_ -= record.control ? 1 : 0;
@@ -185,6 +203,7 @@ void SpillStore::clear() noexcept {
   records_.clear();
   bytes_ = 0;
   control_ = 0;
+  waiting_ = false;
 }
 
 }  // namespace fe::detail
