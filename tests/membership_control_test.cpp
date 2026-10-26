@@ -575,3 +575,62 @@ TEST_CASE("A recording spanning a membership change holds both epochs and the sw
 }
 
 #endif
+
+TEST_CASE(
+    "Control API membership: a profile over its resource budget is refused, nothing changes") {
+  Fixture f(false);
+  fe::NodeOrigin origin{fe::NodeHosting::ProcessHost, "/opt/acme/libacme.so", false};
+  origin.max_memory_bytes = std::uint64_t{1} << 30U;
+  REQUIRE(f.registry
+              .register_node(
+                  fe_test::describe("c.hosted", {"in"}, {"out"}),
+                  [] { return std::unique_ptr<fe::Node>(); }, origin)
+              .ok());
+  const auto profile = [&](std::uint64_t memory) {
+    const std::string json = R"({"schemaVersion": 1, "kind": "flowengine.deployment",
+                                 "name": "budgeted", "resourceBudget": {"memoryBytes": )" +
+                             std::to_string(memory) + "}}";
+    REQUIRE(f.plane->put_draft(kAdmin, DocumentKind::Deployment, "budgeted", json).ok());
+    REQUIRE(f.plane->publish(kAdmin, DocumentKind::Deployment, "budgeted").ok());
+  };
+  profile(std::uint64_t{2} << 30U);
+  fe::control::DeployRequest deploy;
+  deploy.graph = "devices";
+  deploy.revision = f.first;
+  deploy.profile = "budgeted";
+  const fe::Result<std::uint64_t> id = f.plane->deploy(kAdmin, deploy);
+  INFO(id.status().to_string());
+  REQUIRE(id.ok());
+  f.deployment = *id;
+  f.start();
+  wait_until([&] { return f.outputs() >= 5; });
+  const std::size_t revisions = f.revisions();
+
+  fe::control::MembershipRequest join = f.request();
+  join.add.push_back({"d1", {}});
+  profile(std::uint64_t{512} << 20U);
+  const fe::Result<fe::control::MembershipReport> refused =
+      f.plane->change_membership(kAdmin, join);
+  INFO(refused.status().to_string());
+  CHECK(refused.status().code() == fe::StatusCode::FailedPrecondition);
+  CHECK(refused.status().message().find("does not fit its resource budget") != std::string::npos);
+  CHECK(refused.status().message().find("plugin host for 'libacme.so' 1073741824") !=
+        std::string::npos);
+  CHECK(f.revisions() == revisions);
+  const fe::control::DeploymentInfo unchanged = f.info();
+  CHECK(unchanged.graph_revision == f.first);
+  CHECK(unchanged.progress.membership_epoch == 1);
+  CHECK(unchanged.progress.state == fe::RunState::Running);
+  CHECK(f.current_keys() == std::vector<std::string>{"d0"});
+  const std::uint64_t before = f.outputs();
+  wait_until([&] { return f.outputs() >= before + 10; });
+
+  // Within the budget again, the change goes on.
+  profile(std::uint64_t{2} << 30U);
+  const fe::Result<fe::control::MembershipReport> joined = f.plane->change_membership(kAdmin, join);
+  INFO(joined.status().to_string());
+  REQUIRE(joined.ok());
+  CHECK(joined->membership_epoch == 2);
+  CHECK(f.revisions() == revisions + 1);
+  REQUIRE(f.plane->stop(kAdmin, f.deployment, fe::StopRequest::immediate()).ok());
+}

@@ -531,3 +531,73 @@ TEST_CASE("A recording spanning a cutover holds both instances and the switch") 
 }
 
 #endif
+
+TEST_CASE("Control API cutover: a profile over its resource budget is refused, nothing changes") {
+  Fixture f({}, false);
+  // A plugin host as ProcessPluginLoader registers it, with its limit.
+  fe::NodeOrigin origin{fe::NodeHosting::ProcessHost, "/opt/acme/libacme.so", false};
+  origin.max_memory_bytes = std::uint64_t{1} << 30U;
+  REQUIRE(f.registry
+              .register_node(
+                  fe_test::describe("c.hosted", {"in"}, {"out"}),
+                  [] { return std::unique_ptr<fe::Node>(); }, origin)
+              .ok());
+  const auto profile = [&](std::uint64_t memory) {
+    const std::string json = R"({"schemaVersion": 1, "kind": "flowengine.deployment",
+                                 "name": "budgeted", "resourceBudget": {"memoryBytes": )" +
+                             std::to_string(memory) + "}}";
+    REQUIRE(f.plane->put_draft(kAdmin, DocumentKind::Deployment, "budgeted", json).ok());
+    REQUIRE(f.plane->publish(kAdmin, DocumentKind::Deployment, "budgeted").ok());
+  };
+  profile(std::uint64_t{2} << 30U);
+  fe::control::DeployRequest deploy;
+  deploy.graph = "counting";
+  deploy.revision = f.first;
+  deploy.profile = "budgeted";
+  const fe::Result<std::uint64_t> id = f.plane->deploy(kAdmin, deploy);
+  INFO(id.status().to_string());
+  REQUIRE(id.ok());
+  f.deployment = *id;
+  const std::uint64_t second = publish(*f.plane, graph_document("c.count", "tap"));
+  f.start_and_wait(10);
+
+  const auto refused = [&](const char* expected) {
+    fe::control::CutoverRequest request;
+    request.deployment = f.deployment;
+    const fe::Result<fe::CutoverReport> report = f.plane->cutover(kAdmin, request);
+    INFO(report.status().to_string());
+    CHECK(report.status().code() == fe::StatusCode::FailedPrecondition);
+    CHECK(report.status().message().find("does not fit its resource budget") != std::string::npos);
+    CHECK(report.status().message().find(expected) != std::string::npos);
+    const fe::Result<fe::control::DeploymentInfo> info = f.plane->deployment(kAdmin, f.deployment);
+    REQUIRE(info.ok());
+    CHECK(info->graph_revision == f.first);
+    CHECK(info->progress.state == fe::RunState::Running);
+    CHECK(!info->last_cutover.has_value());
+    const std::uint64_t before = outputs(*f.plane, f.deployment);
+    wait_until([&] { return outputs(*f.plane, f.deployment) >= before + 10; });
+  };
+  // The profile's budget shrank below the plugin host's request.
+  profile(std::uint64_t{512} << 20U);
+  refused("plugin host for 'libacme.so' 1073741824");
+  // A host without a limit cannot be counted against a budget.
+  profile(std::uint64_t{4} << 30U);
+  REQUIRE(f.registry
+              .register_node(fe_test::describe("c.free", {"in"}, {"out"}),
+                             [] { return std::unique_ptr<fe::Node>(); },
+                             {fe::NodeHosting::ProcessHost, "/opt/acme/libfree.so", false})
+              .ok());
+  refused("libfree.so");
+
+  // Within the budget again, the cutover goes on.
+  REQUIRE(f.registry.unregister_node("c.free").ok());
+  fe::control::CutoverRequest request;
+  request.deployment = f.deployment;
+  const fe::Result<fe::CutoverReport> report = f.plane->cutover(kAdmin, request);
+  INFO(report.status().to_string());
+  REQUIRE(report.ok());
+  const fe::Result<fe::control::DeploymentInfo> info = f.plane->deployment(kAdmin, f.deployment);
+  REQUIRE(info.ok());
+  CHECK(info->graph_revision == second);
+  REQUIRE(f.plane->stop(kAdmin, f.deployment, fe::StopRequest::immediate()).ok());
+}
