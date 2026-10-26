@@ -3,6 +3,7 @@
 #include "flowengine/service/service.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -1383,6 +1384,156 @@ TEST_CASE(
   const std::string hidden = post(c.port, "artifacts.export", c_debugger, R"({"id": 5})");
   CHECK(status_of(hidden) == 403);
   CHECK(body_of(hidden).find("not exported") != std::string::npos);
+}
+
+namespace {
+
+// A peer service of engine "slow-engine" that answers polls and lists artifact 3 for export,
+// then sends its download's head and one byte every 20 ms; with `silent_export`, it never
+// answers the export.
+class StallingPeer {
+ public:
+  explicit StallingPeer(bool silent_export) : silent_export_(silent_export) {
+    fe::Result<fe::platform::TcpListener> listener =
+        fe::platform::TcpListener::listen("127.0.0.1", 0, 16);
+    REQUIRE(listener.ok());
+    listener_ = std::move(listener).value();
+    accepting_ = std::thread([this] { serve(); });
+  }
+  StallingPeer(const StallingPeer&) = delete;
+  StallingPeer& operator=(const StallingPeer&) = delete;
+  StallingPeer(StallingPeer&&) = delete;
+  StallingPeer& operator=(StallingPeer&&) = delete;
+  ~StallingPeer() {
+    done_.store(true);
+    accepting_.join();
+  }
+
+  std::uint16_t port() const { return listener_.port(); }
+
+ private:
+  void serve() {
+    std::vector<std::thread> connections;
+    while (!done_.load()) {
+      fe::Result<fe::platform::TcpStream> accepted = listener_.accept(50 * kMs);
+      if (accepted.ok()) {
+        connections.emplace_back(
+            [this, stream = std::move(accepted).value()]() { answer(stream); });
+      }
+    }
+    for (std::thread& connection : connections) {
+      connection.join();
+    }
+  }
+
+  void respond(const fe::platform::TcpStream& stream, const std::string& body) const {
+    const std::string response =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        "Content-Length: " +
+        std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    (void)stream.write_all(response.data(), response.size(), kSecond);
+  }
+
+  void answer(const fe::platform::TcpStream& stream) const {
+    std::string request;
+    std::array<char, 4096> buffer{};
+    std::size_t end = std::string::npos;
+    while (end == std::string::npos && !done_.load()) {
+      const fe::Result<std::size_t> got = stream.read_some(buffer.data(), buffer.size(), 50 * kMs);
+      if (got.ok() && *got == 0) {
+        return;
+      }
+      if (got.ok()) {
+        request.append(buffer.data(), *got);
+        end = request.find("\r\n\r\n");
+      }
+    }
+    if (request.rfind("POST /v1/engine.info ", 0) == 0) {
+      respond(stream, R"({"engineId": "slow-engine", "apiVersion": "1"})");
+    } else if (request.rfind("POST /v1/session ", 0) == 0) {
+      respond(stream, R"({"name": "manager", "role": "debug", "permissions": ["read"]})");
+    } else if (request.rfind("POST /v1/artifacts.export ", 0) == 0) {
+      if (silent_export_) {
+        while (!done_.load()) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return;
+      }
+      respond(stream, R"({"path": "/v1/artifacts/download/t", "expiresInNs": 1000000000,
+        "artifact": {"id": 3, "name": "model", "type": "test.model", "schemaVersion": 1,
+          "runId": 7, "phase": "Main", "attempt": 0, "producer": "step", "storage": "File",
+          "size": 1000000, "checksum": 1, "sha256": ")" +
+                          std::string(64, 'a') + R"(", "configEpoch": 0, "state": "Ok",
+          "policy": {"remoteReadable": true, "shareableAcrossRuns": true}}})");
+    } else if (request.rfind("GET /v1/artifacts/download/t ", 0) == 0) {
+      const std::string head = "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n";
+      if (!stream.write_all(head.data(), head.size(), kSecond).ok()) {
+        return;
+      }
+      while (!done_.load() && stream.write_all("x", 1, kSecond).ok()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+    }
+  }
+
+  const bool silent_export_;
+  fe::platform::TcpListener listener_;
+  std::atomic<bool> done_{false};
+  std::thread accepting_;
+};
+
+}  // namespace
+
+TEST_CASE("Fetching a peer's artifact has an overall deadline; the partial copy is deleted") {
+  for (const bool silent_export : {false, true}) {
+    CAPTURE(silent_export);
+    StallingPeer slow(silent_export);
+    fe::service::ServiceOptions options;
+    options.manage = true;
+    options.peer_poll_interval_ns = 50 * kMs;
+    // Each wait for the peer is far longer than the fetch may take as a whole.
+    options.peer_request_timeout_ns = 10 * kSecond;
+    options.peer_fetch_timeout_ns = 500 * kMs;
+    fe::service::PeerEngine peer;
+    peer.id = "slow";
+    peer.url = "http://127.0.0.1:" + std::to_string(slow.port());
+    peer.token = "slow-peer-token";
+    options.peers = {peer};
+    EngineService a;
+    a.start(options, {peer.token});
+    REQUIRE(wait_status(a.port, a.admin, "slow", "online"));
+    const std::string handle = "artifact://slow-engine/3";
+
+    // The catalog sees the fetcher's DeadlineExceeded.
+    fe::ArtifactDecl model;
+    model.name = "model";
+    model.type = "test.model";
+    model.storage = fe::StorageDomain::File;
+    fe::PhaseBinding binding = fe::PhaseBinding::previous_run_artifact(
+        fe::PhaseKind::Main, "model", fe::PhaseKind::Finalize, "model", model);
+    binding.handle = handle;
+    const auto started = std::chrono::steady_clock::now();
+    const fe::Result<fe::Artifact> bound =
+        fe::detail::ArtifactAccess::core(a.engine->artifacts()).bind_handle(binding);
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(5));
+    INFO(bound.status().to_string());
+    CHECK(bound.status().code() == fe::StatusCode::DeadlineExceeded);
+    CHECK(bound.status().message().find("engine 'slow': the fetch did not finish within 500 ms") !=
+          std::string::npos);
+
+    // A Run's binding fails with it; nothing is cached, no partial copy is left.
+    HandleConsumer consumer;
+    const fe::PlanRunResult run = consumer.run(*a.engine, handle);
+    CHECK(run.outcome == fe::RunOutcome::MainSucceededFinalizeFailed);
+    CHECK(run.status.message().find("did not finish within 500 ms") != std::string::npos);
+    CHECK(a.engine->artifacts().size() == 0);
+    std::error_code error;
+    for (const auto& file : std::filesystem::directory_iterator(
+             std::filesystem::path(a.artifacts_dir()) / ".staging", error)) {
+      FAIL_CHECK("partial copy left: " << file.path().filename().string());
+    }
+    a.service->stop();
+  }
 }
 
 TEST_CASE(

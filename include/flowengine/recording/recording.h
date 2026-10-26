@@ -27,7 +27,11 @@
 //
 // Levels (FR-REC-002). Packet levels are cumulative: HeaderOnly (PacketHeader, payload count
 // and size), HeaderMetadata (+ Metadata), FullPayload (+ payload layouts and bytes).
-// ArtifactManifest records the metadata of committed artifacts, Timeline the engine's event
+// ArtifactManifest records the metadata of committed artifacts (and the recording then holds a
+// reference on each in the engine's catalog, by its absolute directory, for as long as that
+// directory exists, FR-ART-004: flowengine/artifact.h "Reference counting"; a recording on
+// another RecordingStorage than local files holds them only until the next cleanup looks for
+// its directory), Timeline the engine's event
 // stream (config commits, Operations, run states, Run Plan audit, alerts, ...) and, through
 // log_sink(), its log records. Config commits are always recorded (the Config Epoch
 // timeline is consistency metadata).

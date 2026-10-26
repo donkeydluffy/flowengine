@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -27,13 +29,34 @@ std::string artifact_target(std::uint64_t id) {
   return "artifact " + std::to_string(id);
 }
 
-ArtifactListing artifact_listing(const ArtifactCatalog& catalog, CatalogEntry entry) {
+// The recordings that hold an artifact (absolute directories) by their names under
+// `recording_root`, never by path; outside it (or without one) by their last component.
+std::vector<std::string> recording_names(const std::vector<std::string>& recordings,
+                                         const std::string& recording_root) {
+  std::vector<std::string> out;
+  std::error_code error;
+  const std::filesystem::path root =
+      recording_root.empty() ? std::filesystem::path()
+                             : std::filesystem::absolute(recording_root, error).lexically_normal();
+  for (const std::string& recording : recordings) {
+    const std::filesystem::path relative =
+        std::filesystem::path(recording).lexically_relative(root);
+    const bool under = !root.empty() && !error && !relative.empty() && *relative.begin() != "..";
+    out.push_back(under ? relative.generic_string()
+                        : std::filesystem::path(recording).filename().string());
+  }
+  return out;
+}
+
+ArtifactListing artifact_listing(const ArtifactCatalog& catalog, CatalogEntry entry,
+                                 const std::string& recording_root) {
   ArtifactListing out;
   out.location = catalog.relative_uri(entry.info);
   out.handle = catalog.handle(entry.info.id);
   out.info = std::move(entry.info);
   out.pins = entry.pins;
   out.retains = entry.retains;
+  out.recordings = recording_names(entry.recordings, recording_root);
   return out;
 }
 
@@ -80,7 +103,8 @@ Result<ArtifactPage> ControlPlane::artifacts(const Principal& caller, const Arti
       page.next = page.artifacts.back().info.id;
       break;
     }
-    page.artifacts.push_back(artifact_listing(catalog, std::move(entry)));
+    page.artifacts.push_back(
+        artifact_listing(catalog, std::move(entry), core_->options_.recording_root));
   }
   return page;
 }
@@ -89,7 +113,7 @@ Result<ArtifactListing> ControlPlane::artifact(const Principal& caller, std::uin
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "artifacts.get"));
   const ArtifactCatalog catalog = core_->engine_->artifacts();
   FE_ASSIGN_OR_RETURN(CatalogEntry entry, catalog.entry(id));
-  return artifact_listing(catalog, std::move(entry));
+  return artifact_listing(catalog, std::move(entry), core_->options_.recording_root);
 }
 
 Status ControlPlane::pin_artifact(const Principal& caller, std::uint64_t id) {
@@ -162,7 +186,7 @@ Result<ArtifactDownload> detail::ControlCore::issue_download(const Principal& ca
   download.token = random_token();
   download.path = "/v1/artifacts/download/" + download.token;
   download.expires_in_ns = ttl_ns;
-  download.artifact = artifact_listing(catalog, *entry);
+  download.artifact = artifact_listing(catalog, *entry, options_.recording_root);
   {
     const std::scoped_lock lock(downloads_mutex_);
     const std::int64_t now = fe::detail::monotonic_ns();
@@ -188,7 +212,8 @@ Result<ArtifactDownload> detail::ControlCore::issue_download(const Principal& ca
   if (held) {
     entry = catalog.entry(id);
     if (entry.ok()) {
-      download.artifact = artifact_listing(catalog, std::move(entry).value());
+      download.artifact =
+          artifact_listing(catalog, std::move(entry).value(), options_.recording_root);
     }
   }
   // The token is the credential: never in the audit record.

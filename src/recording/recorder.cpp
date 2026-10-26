@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <map>
@@ -24,6 +25,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -44,6 +46,7 @@
 #include "flowengine/status.h"
 #include "flowengine/version.h"
 
+#include "internal/artifact_catalog.h"
 #include "internal/clock.h"
 #include "internal/engine_access.h"
 #include "internal/event_bus.h"
@@ -296,6 +299,10 @@ class RecorderCore final : public PacketTap, public LogSink {
     if (options_.storage == nullptr) {
       options_.storage = local_storage();
     }
+    std::error_code error;
+    const std::filesystem::path absolute = std::filesystem::absolute(policy_.directory, error);
+    holder_ =
+        (error ? std::filesystem::path(policy_.directory) : absolute).lexically_normal().string();
     if (!options_.clock) {
       options_.clock = steady_now;
     }
@@ -420,6 +427,8 @@ class RecorderCore final : public PacketTap, public LogSink {
   std::unique_ptr<EventSubscription> subscription_;
   std::optional<ArtifactCatalog> catalog_;
   std::set<std::uint64_t> artifacts_seen_;
+  // The recording holds the artifacts it lists by its absolute directory (FR-ART-004).
+  std::string holder_;
   std::thread pump_;
 
   std::unique_ptr<SegmentWriter> writer_;
@@ -1130,27 +1139,45 @@ void RecorderCore::scan_artifacts() {
   if (!catalog_.has_value() || !artifact_points_) {
     return;
   }
-  const std::vector<ArtifactInfo> artifacts = catalog_->list();
-  std::vector<Notice> notices;
+  const ArtifactCatalog catalog = *catalog_;
+  const std::vector<ArtifactInfo> artifacts = catalog.list();
+  std::vector<const ArtifactInfo*> wanted;
+  std::vector<std::uint64_t> ids;
   {
     const std::scoped_lock lock(mutex_);
     for (const ArtifactInfo& info : artifacts) {
       if (!artifacts_seen_.insert(info.id).second) {
         continue;
       }
-      bool wanted = false;
       for (const RecordingPoint& point : policy_.points) {
-        wanted = wanted || (point.level == RecordLevel::ArtifactManifest &&
-                            scope_matches(point, {}, info.phase));
+        if (point.level == RecordLevel::ArtifactManifest && scope_matches(point, {}, info.phase)) {
+          wanted.push_back(&info);
+          ids.push_back(info.id);
+          break;
+        }
       }
-      if (!wanted) {
+    }
+  }
+  if (wanted.empty()) {
+    return;
+  }
+  // The recording holds what it lists (FR-ART-004): held first, so it never lists an artifact
+  // a cleanup removed after list(); outside the lock the tap takes, as the catalog may write
+  // its index.
+  const std::vector<std::uint64_t> held =
+      fe::detail::ArtifactAccess::core(catalog).hold(ids, holder_);
+  std::vector<Notice> notices;
+  {
+    const std::scoped_lock lock(mutex_);
+    for (const ArtifactInfo* info : wanted) {
+      if (std::find(held.begin(), held.end(), info->id) == held.end()) {
         continue;
       }
       Item item;
       item.type = ItemType::Artifact;
       item.time_ns = options_.clock();
-      item.bytes = kItemOverhead + info.uri.size();
-      item.artifact = std::make_shared<const ArtifactInfo>(info);
+      item.bytes = kItemOverhead + info->uri.size();
+      item.artifact = std::make_shared<const ArtifactInfo>(*info);
       if (enqueue_locked(std::move(item), notices)) {
         ++stats_.artifacts_recorded;
       }

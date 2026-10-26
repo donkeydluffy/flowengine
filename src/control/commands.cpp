@@ -819,6 +819,11 @@ JsonValue artifact_json(const ArtifactListing& listing) {
   out.set("origin", info.origin.empty() ? JsonValue::null() : JsonValue::string(info.origin));
   out.set("pins", JsonValue::unsigned_integer(listing.pins));
   out.set("retains", JsonValue::unsigned_integer(listing.retains));
+  JsonValue recordings = JsonValue::array();
+  for (const std::string& recording : listing.recordings) {
+    recordings.push_back(JsonValue::string(recording));
+  }
+  out.set("recordings", std::move(recordings));
   const ArtifactPolicy& policy = info.policy;
   JsonValue policy_json = JsonValue::object();
   policy_json.set("keepForNs", JsonValue::integer(policy.keep_for_ns));

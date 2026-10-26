@@ -11,18 +11,27 @@
 // Reference counting (FR-ART-004): the catalog keeps a reference count per artifact.
 // A Run holds a reference on every artifact a phase binding of its plan consumes and on
 // every artifact of its PreparedRunContext, until the Run ends; users add references with
-// pin(). remove() refuses an artifact that is still referenced. Artifact handles keep the
-// metadata (and a memory artifact's buffer) alive, not the catalog entry or the file.
+// pin(). A recording (flowengine/recording/recording.h) holds every artifact it lists in its
+// ArtifactManifest entries while its directory exists, stopped or not (CatalogEntry::recordings
+// names it by that absolute directory, local files only). Deleting a recording means removing
+// its directory: its references are released by the next cleanup that would remove the
+// artifact otherwise (a retention sweep, at engine start too, or remove()); only a directory
+// that is certainly gone releases them, not one that cannot be read. A recording that holds a
+// FailureCleanup::Delete artifact when its Run fails keeps it as a pin would; failure cleanup
+// does not come back for it. remove() refuses an artifact that is still referenced. Artifact
+// handles keep the metadata (and a memory artifact's buffer) alive, not the catalog entry or
+// the file.
 //
 // Persistence (EngineOptions::persist_artifact_catalog): the catalog of file artifacts is
 // kept in an index file (".catalog") in the artifact directory, rewritten atomically
 // (temporary file, then rename) whenever it changes. Engine::create() reloads it: every file is
 // checked against its recorded size and checksums, and an entry whose file is missing or differs
 // stays listed with ArtifactState::Missing / Damaged (the file is never deleted for it). Temporary
-// files a crashed engine left in the staging directory are deleted. Pins persist; Run references do
-// not (Runs do not survive the engine). Memory artifacts are not persisted. An artifact
-// directory has one engine at a time: two engines sharing one would overwrite each other's
-// index. An index this version cannot read fails Engine::create() with DataLoss.
+// files a crashed engine left in the staging directory are deleted. Pins and recording references
+// persist; Run references do not (Runs do not survive the engine). Memory artifacts are not
+// persisted. An artifact directory has one engine at a time: two engines sharing one would
+// overwrite each other's index. An index this version cannot read fails Engine::create() with
+// DataLoss.
 //
 // Retention (FR-ART-004, FR-BIND-003): each artifact carries the policy its declaration
 // gave it (ArtifactPolicy). A retention sweep runs when the engine starts, after every phase
@@ -49,7 +58,8 @@
 // equals the original's is used again; otherwise the content is fetched into the staging
 // directory, its size and checksums are verified against the original's, and only then is it
 // registered (FR-ART-003). Cached copies are not shareable across Runs, not remote readable,
-// and kept for kCachedArtifactKeepForNs after they were fetched (never while a Run binds them).
+// and kept for kCachedArtifactKeepForNs after they were fetched (never while a Run binds them or
+// a recording of this engine lists them; the other engine's artifact gets no reference from it).
 // There is no replication protocol: the other engine's artifact stays its own.
 #pragma once
 
@@ -207,6 +217,9 @@ struct CatalogEntry {
   // References held by Runs (bindings, PreparedRunContext) and by exports to other engines
   // (leases, until their download token expires or its content was streamed).
   std::uint32_t retains = 0;
+  // Recordings that recorded it and still hold it (see "Reference counting" above), by their
+  // absolute directories; they persist with the catalog.
+  std::vector<std::string> recordings;
 };
 
 // What Engine::create() found in the artifact directory (ArtifactCatalog::load_report()).
@@ -252,8 +265,9 @@ inline constexpr std::int64_t kCachedArtifactKeepForNs = 86'400'000'000'000;
 // when it returns an empty path (a cached copy is used), fetches nothing; when it fails, returns
 // its error. Returns the listed artifact. Errors: Unavailable when the engine cannot be reached,
 // NotFound when no engine of that ID is known or it has no such artifact, PermissionDenied when it
-// does not export the artifact, DataLoss when the content ended early. Called on a Run's driver
-// thread; must be thread-safe.
+// does not export the artifact, DataLoss when the content ended early, DeadlineExceeded when the
+// fetch took longer than the fetcher allows (it deletes nothing: the catalog deletes the file
+// after any error). Called on a Run's driver thread; must be thread-safe.
 using ArtifactFetcher = std::function<Result<ArtifactInfo>(
     const ArtifactHandle& handle,
     const std::function<Result<std::string>(const ArtifactInfo& listed)>& destination)>;

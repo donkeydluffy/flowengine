@@ -829,6 +829,16 @@ JsonValue header_json(const ControlPlane& plane, const std::string& name,
     memberships.push_back(std::move(item));
   }
   out.set("memberships", std::move(memberships));
+  JsonValue sources = JsonValue::array();
+  for (const recording::RecordedGraphSource& source : info.sources) {
+    JsonValue item = JsonValue::object();
+    item.set("graph", JsonValue::string(source.graph));
+    item.set("revision", JsonValue::unsigned_integer(source.graph_revision));
+    item.set("sourceRevision", JsonValue::unsigned_integer(source.source_revision));
+    item.set("membershipEpoch", JsonValue::unsigned_integer(source.membership_epoch));
+    sources.push_back(std::move(item));
+  }
+  out.set("sources", std::move(sources));
   JsonValue channels = JsonValue::array();
   for (const recording::RecordedChannel& channel : info.channels) {
     channels.push_back(channel_json(channel));

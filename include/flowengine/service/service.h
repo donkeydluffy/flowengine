@@ -102,6 +102,11 @@ struct ServiceOptions {
   std::int64_t peer_poll_timeout_ns = 2'000'000'000;
   // The time a forwarded command may take; above the 30 s waits of long-polling commands.
   std::int64_t peer_request_timeout_ns = 40'000'000'000;
+  // The time fetching a peer's artifact may take as a whole (docs/control-api.md "Cross-engine
+  // artifacts"): the export request and the download, each wait of which is bounded by
+  // peer_request_timeout_ns as well. 10 minutes (6 GB at 10 MB/s); raise it for larger
+  // artifacts or slower links.
+  std::int64_t peer_fetch_timeout_ns = 600'000'000'000;
 };
 
 namespace detail {

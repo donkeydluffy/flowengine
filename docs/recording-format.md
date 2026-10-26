@@ -124,6 +124,12 @@ instance's Graph and Membership records, its packets on channels of their own, a
 Debug-tainted runs are marked by Debug entries (1.1, above), packet interventions by
 Intervention entries (1.2).
 
+An Artifact entry names an artifact of the recording engine's catalog by its id. The format
+carries no reference: the recorder holds one on each artifact it lists in the engine's catalog,
+by the recording's directory, for as long as that directory exists, so retention never
+removes an artifact a recording lists (FR-ART-004, `include/flowengine/artifact.h` "Reference
+counting"). The catalog keeps these references in its own index.
+
 Graph revisions in a recording are the engine's `GraphRevision::revision()` numbers, which are
 only meaningful in the process that made it. A Source record (1.5, `Recorder::
 describe_source()`) says where one came from: the revision of the document it was loaded from,
@@ -134,7 +140,9 @@ it records (deploy, cutover, membership change: the repository revision), and ad
 repository the source revisions belong to, kept in its `repository.json`;
 [control-api.md](control-api.md#minimal-repro-bundles)). A Run Plan's graphs, including a Main
 graph expanded from a Prepare device list ([membership.md](membership.md)), have no Source
-record: no deployment ran them.
+record: no deployment ran them. `flowengine recording info` lists them (`source: <graph>@<revision>
+from revision <source revision> epoch <Membership Epoch>`; `sources` with `--format json`), as
+does the recording header of the Control API's `recording.timeline`.
 
 ## Crash tolerance
 

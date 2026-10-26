@@ -261,6 +261,13 @@ if(TARGET fe_control)
     # Repro bundles (needs fe_recording besides the Control API).
     fe_add_test(repro_test fe_control fe_recording)
     target_include_directories(repro_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    # flowengine recording info of a recording the control plane made (tools/cli; spawned
+    # with fe_process_plugins' platform code).
+    if(TARGET fe_cli AND TARGET fe_process_plugins)
+      add_dependencies(repro_test fe_cli)
+      target_link_libraries(repro_test PRIVATE fe_process_plugins)
+      target_compile_definitions(repro_test PRIVATE FE_CLI_PATH="$<TARGET_FILE:fe_cli>")
+    endif()
   endif()
   target_include_directories(control_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
   target_compile_definitions(control_test PRIVATE
