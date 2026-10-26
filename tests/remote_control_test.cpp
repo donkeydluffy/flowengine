@@ -154,6 +154,41 @@ TEST_CASE("A profile published and deployed through the Control API connects its
     const auto out = info->outputs.find("out");
     return out != info->outputs.end() && out->second >= 5;
   }));
+
+  // deployments.metrics carries the transport of the remote node's session (E5, FR-OBS-006),
+  // on both of its connections; a local node has none.
+  const auto metrics =
+      fe::control::dispatch(*plane, kAdmin, "deployments.metrics",
+                            *fe::text::parse_json(R"({"id": )" + std::to_string(*deployed) + "}"));
+  INFO(metrics.status().to_string());
+  REQUIRE(metrics.ok());
+  const fe::text::JsonValue* remote_node = nullptr;
+  for (const fe::text::JsonValue& node : metrics->find("nodes")->items()) {
+    if (node.find("id")->as_string() == "forward") {
+      remote_node = &node;
+    } else {
+      CHECK(node.find("transport") == nullptr);
+    }
+  }
+  REQUIRE(remote_node != nullptr);
+  const fe::text::JsonValue* transport = remote_node->find("transport");
+  REQUIRE(transport != nullptr);
+  for (const char* connection : {"control", "data"}) {
+    CAPTURE(connection);
+    const fe::text::JsonValue* channel = transport->find(connection);
+    REQUIRE(channel != nullptr);
+    CHECK(channel->find("bytesSent")->as_int() > 0);
+    CHECK(channel->find("bytesReceived")->as_int() > 0);
+    CHECK(channel->find("framesSent")->as_int() > 0);
+    CHECK(channel->find("rtt")->find("known") != nullptr);
+    CHECK(channel->find("serializeNs") != nullptr);
+    CHECK(channel->find("deserializeAvgNs") != nullptr);
+  }
+  // The activations travel on the data connection: their packets cost serialization time.
+  CHECK(transport->find("data")->find("framesSent")->as_int() >= 5);
+  CHECK(transport->find("data")->find("serializeNs")->as_int() > 0);
+  CHECK(transport->find("data")->find("deserializeNs")->as_int() > 0);
+
   fe::StopRequest stop;
   stop.mode = fe::StopMode::Immediate;
   REQUIRE(plane->stop(kAdmin, *deployed, stop).ok());

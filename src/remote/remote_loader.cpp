@@ -107,6 +107,7 @@ RemotePeerInfo peer_info(const Peer& peer) {
   info.activations_resent = counters.activations_resent;
   info.activations_lost = counters.activations_lost;
   info.packets_lost = counters.packets_lost;
+  info.transport = peer.plugin->transport_metrics();
   return info;
 }
 

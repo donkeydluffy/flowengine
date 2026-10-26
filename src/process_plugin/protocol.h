@@ -54,6 +54,14 @@
 // Ping/Pong carry heartbeats both ways; Cancel asks the host to cancel an instance's work;
 // Shutdown ends the host.
 //
+// Round trips (E5, FR-OBS-006). The engine's Ping carries a sequence number (from 1, per
+// connection role, never reused) in the call field of the frame header, and the Pong echoes
+// the call field of the Ping it answers, as every host since version 1 does: the engine
+// measures the time from writing the Ping to reading the Pong (src/process_plugin/
+// transport_stats.h). Nothing on the wire changed, so there is no version or capability bit:
+// a peer that answers with call 0, or does not answer, simply leaves the round trip unknown
+// (TransportMetrics).
+//
 // Artifact reads (D8, FR-ART-005; with kTransportArtifactRead on both ends). During a Process
 // or Flush call the host may read committed artifacts of the engine by handle, under that
 // call's ID and on its channel (a remote session's data channel), pulling the content in
@@ -305,6 +313,7 @@ struct Incoming {
 };
 
 class Channel;
+class TransportCounters;
 
 // Payload transfer through shared memory on one channel (C13; the implementations are in
 // process_plugin/shm_link.h, built with FE_WITH_SHM_IPC). A channel without one copies every
@@ -343,9 +352,11 @@ class Channel {
  public:
   // `transport`: the connected byte stream (not null), owned by the channel; `chunk_bytes`:
   // payload bytes per write; `stats` counts the payloads sent (CopyReason::Ipc). Received
-  // payloads count in the receiving pool's CopyStats.
-  Channel(std::unique_ptr<platform::Transport> transport, std::size_t chunk_bytes,
-          CopyStats* stats) noexcept;
+  // payloads count in the receiving pool's CopyStats. `counters` (optional, must outlive the
+  // channel) counts the bytes and frames the channel writes and reads and the time it spends
+  // building and checking frame and chunk headers and checksums (E5, TransportMetrics).
+  Channel(std::unique_ptr<platform::Transport> transport, std::size_t chunk_bytes, CopyStats* stats,
+          TransportCounters* counters = nullptr) noexcept;
   Channel(const Channel&) = delete;
   Channel& operator=(const Channel&) = delete;
   Channel(Channel&&) = delete;
@@ -377,11 +388,15 @@ class Channel {
   void set_chunk_checksums(bool on) noexcept { checksums_.store(on); }
   bool chunk_checksums() const noexcept { return checksums_.load(); }
   platform::TransportKind transport_kind() const noexcept { return transport_->kind(); }
+  TransportCounters* counters() const noexcept { return counters_; }
   // Monotonic time a frame write started and has not finished; 0 while no write is under
   // way. A peer that stops reading leaves it set.
   std::int64_t writing_since() const noexcept { return writing_since_.load(); }
 
  private:
+  // transport_->write_all() / read_exact() that count the bytes in counters_.
+  Status put(const void* data, std::size_t size);
+  Status get(void* data, std::size_t size);
   Status write_locked(const Outgoing& message);
   // `places`: the location of each payload, or empty when all are inline.
   Status write_frame(const Outgoing& message, const std::vector<PayloadLocation>& places);
@@ -402,6 +417,7 @@ class Channel {
   std::mutex send_mutex_;
   std::size_t chunk_bytes_;
   CopyStats* stats_;
+  TransportCounters* counters_;
   std::atomic<std::int64_t> writing_since_{0};
   std::shared_ptr<SharedPayloads> shared_;
   std::atomic<bool> checksums_{false};

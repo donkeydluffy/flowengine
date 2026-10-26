@@ -17,6 +17,11 @@
 // counted as one copy with CopyReason::Ipc (copy_stats). Both use the frame format of process
 // plugins (one protocol, one credit and cancellation semantics).
 //
+// Transport metrics (FR-OBS-006): RemotePeerInfo::transport and NodeMetrics::transport report
+// the heartbeat round-trip time, the measured bandwidth, the bytes and frames and the time
+// spent serializing and deserializing, for the control and the data connection separately
+// (flowengine/transport_metrics.h, docs/plugin-sdk.md "Transport metrics").
+//
 // Flow control and timeouts (FR-REMOTE-003): each node instance has at most
 // credit_window_bytes of inputs in the remote host and each activation at most as many
 // unacknowledged outputs (credit); the whole session has at most max_inflight_bytes of inputs
@@ -71,6 +76,7 @@
 #include "flowengine/log.h"
 #include "flowengine/node_registry.h"
 #include "flowengine/status.h"
+#include "flowengine/transport_metrics.h"
 
 namespace fe {
 
@@ -193,6 +199,11 @@ struct RemotePeerInfo {
   std::uint64_t activations_resent = 0;
   std::uint64_t activations_lost = 0;
   std::uint64_t packets_lost = 0;
+  // The control and data connections of the session (E5, FR-OBS-006): round-trip time of the
+  // heartbeats, measured bandwidth, bytes, frames and serialization time. Counters run across
+  // reconnections; the round-trip and bandwidth windows start over with each session
+  // connection. See flowengine/transport_metrics.h for what each figure measures.
+  TransportMetrics transport;
 };
 
 // Connects to remote hosts and registers the node types they serve into `registry`, which

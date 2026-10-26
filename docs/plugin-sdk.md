@@ -253,6 +253,34 @@ checksum protects the bytes between the two channel ends, not what a plugin does
 and a CRC32C detects accidents, not an attacker (it is not a MAC; the transport's trust model
 is unchanged, see [remote-nodes.md](remote-nodes.md)).
 
+**Transport metrics** (E5, FR-OBS-006). The engine measures each connection to a host and
+reports it in `ProcessPluginInfo::transport` (remote peers: `RemotePeerInfo::transport`, with
+a second block for the data connection) and in `NodeMetrics::transport` of every node the host
+serves (`deployments.metrics`, [control-api.md](control-api.md)). Per connection
+(`TransportChannelMetrics`, `include/flowengine/transport_metrics.h`):
+
+| Figure | Meaning |
+|---|---|
+| `rtt` | round trip of the heartbeat: the time from the engine writing a Ping to reading its Pong. `last`, `min`, `avg`, `max` (the latest 16) and `samples`; `known` is false until the first Pong of the current connection |
+| `bytes_sent`, `bytes_received`, `frames_sent`, `frames_received` | what the engine wrote to and read from the connection since the plugin was loaded: frame headers, heads, payload bytes, chunk headers; payloads that travel through shared memory are not on the connection |
+| `send_bytes_per_s`, `receive_bytes_per_s`, `bandwidth_window_ns` | measured bandwidth over the latest at most 5 s of the current connection. The heartbeat thread samples the byte counters about every 100 ms (or each heartbeat interval if longer); the rate is the bytes since the oldest sample at most 5 s old divided by the time since it, which is the reported window. A connection that goes quiet shows a rate that decays to 0 |
+| `serialize_ns`, `deserialize_ns` | cumulative time the engine spent turning messages into bytes and back: frame headers, chunk headers with their CRC32C, and the packets (header, metadata, payload descriptions) it writes into requests or decodes from Emits. Divide by the frame counts for a per-frame mean (`serializeAvgNs` in the Control API). Not counted: copying payload bytes (`CopyStats`), waiting for the socket, and the fields of lifecycle messages. The host's own serialization time is in the host process and not reported |
+
+The round trip needs no new message and no version: the engine's Ping carries a sequence
+number in the frame header's call field and every host since protocol version 1 echoes that
+field in its Pong, so hosts and engines of any version measure it. A peer that answers with
+another call field, or not at all, leaves the round trip unknown. It is a loaded round trip
+on one connection: the host answers on its reader thread, and a Pong waits behind a frame the
+engine's reader is still receiving, so it grows with a busy connection and says nothing about
+the propagation delay alone. A heartbeat is skipped while a large frame is being written, so
+samples thin out during a big transfer. The counters belong to the plugin or peer, not to a
+connection: they run across host restarts and reconnections, while the round-trip and
+bandwidth windows start over with each new connection. Every node of one plugin reports the
+same figures. Cost: relaxed atomic adds once per write or read call (never per byte), and two
+clock reads per frame and per payload chunk, about 25 ns per small frame and no measurable
+difference per 256 KiB chunk
+([benchmarking.md](benchmarking.md#transport-metrics-overhead-e5)).
+
 **Zero-copy extension** (FR-IPC-004, optional, build option `FE_WITH_SHM_IPC`, **OFF by
 default** until it passes the PRD §24.3 admission on reference hardware:
 [shm-ipc-admission.md](shm-ipc-admission.md)). In a build with it, `fe::BufferPool` also

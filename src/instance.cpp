@@ -20,6 +20,7 @@
 #include "flowengine/node.h"
 #include "flowengine/node_registry.h"
 #include "flowengine/status.h"
+#include "flowengine/transport_metrics.h"
 
 #include "internal/clock.h"
 #include "internal/domain.h"
@@ -642,6 +643,9 @@ std::vector<NodeMetrics> InstanceCore::node_metrics() const {
     const TransferCounts transfers = transfer_counts(node->node.get());
     m.conversions = transfers.conversions;
     m.conversion_bytes = transfers.bytes;
+    if (const auto* reporter = dynamic_cast<const TransportReporter*>(node->node.get())) {
+      m.transport = reporter->transport_metrics();
+    }
     metrics.push_back(std::move(m));
     threads.push_back(node->threads.get());
   }

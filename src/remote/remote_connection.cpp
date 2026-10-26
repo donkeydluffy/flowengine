@@ -40,7 +40,7 @@ std::string RemoteConnection::describe() const {
   return "remote peer '" + endpoint_.text + "'";
 }
 
-Result<std::unique_ptr<pp::Channel>> RemoteConnection::open() {
+Result<std::unique_ptr<pp::Channel>> RemoteConnection::open(bool data) {
   const std::int64_t began = detail::monotonic_ns();
   Result<platform::TcpStream> stream =
       platform::TcpStream::connect(endpoint_.host, endpoint_.port, endpoint_.connect_timeout_ns);
@@ -56,7 +56,7 @@ Result<std::unique_ptr<pp::Channel>> RemoteConnection::open() {
   const ProcessPluginOptions& options = plugin().options();
   return std::make_unique<pp::Channel>(
       std::make_unique<platform::TcpTransport>(std::move(stream).value()), options.chunk_bytes,
-      &pp::copy_stats_of(options));
+      &pp::copy_stats_of(options), &plugin().counters(data));
 }
 
 pp::Hello RemoteConnection::hello(pp::ChannelRole role, std::uint64_t session) const {
@@ -98,7 +98,7 @@ Status RemoteConnection::start(pp::HelloReply& reply) {
   FE_RETURN_IF_ERROR(make_pool("remote:" + endpoint_.text));
   FE_RETURN_IF_ERROR(platform::init_sockets());
 
-  FE_ASSIGN_OR_RETURN(std::unique_ptr<pp::Channel> control, open());
+  FE_ASSIGN_OR_RETURN(std::unique_ptr<pp::Channel> control, open(false));
   bool answered = false;
   const pp::Hello offer = hello(pp::ChannelRole::Control, resume_);
   Result<pp::HelloReply> answer = exchange_hello(
@@ -121,7 +121,7 @@ Status RemoteConnection::start(pp::HelloReply& reply) {
   set_pid(reply.pid);
 
   // The data connection presents the session token; its HelloReply echoes it.
-  FE_ASSIGN_OR_RETURN(std::unique_ptr<pp::Channel> data, open());
+  FE_ASSIGN_OR_RETURN(std::unique_ptr<pp::Channel> data, open(true));
   Result<pp::HelloReply> attached = exchange_hello(
       *data, hello(pp::ChannelRole::Data, reply.session),
       detail::saturating_add(detail::monotonic_ns(), endpoint_.handshake_timeout_ns), answered);

@@ -30,6 +30,7 @@
 #include "internal/crc32c.h"
 #include "internal/packet_codec.h"
 #include "platform/transport.h"
+#include "process_plugin/transport_stats.h"
 
 namespace fe::process_plugin {
 
@@ -557,10 +558,11 @@ Status read_tables(ByteReader& table, std::uint64_t payload_bytes,
 // ---- Channel ----
 
 Channel::Channel(std::unique_ptr<platform::Transport> transport, std::size_t chunk_bytes,
-                 CopyStats* stats) noexcept
+                 CopyStats* stats, TransportCounters* counters) noexcept
     : transport_(std::move(transport)),
       chunk_bytes_(std::max<std::size_t>(chunk_bytes, 4096)),
-      stats_(stats) {}
+      stats_(stats),
+      counters_(counters) {}
 
 Channel::~Channel() {
   if (shared_ != nullptr) {
@@ -600,6 +602,22 @@ bool Channel::try_send(const Outgoing& message, Status& status) {
   return true;
 }
 
+Status Channel::put(const void* data, std::size_t size) {
+  FE_RETURN_IF_ERROR(transport_->write_all(data, size));
+  if (counters_ != nullptr) {
+    counters_->add_sent(size);
+  }
+  return {};
+}
+
+Status Channel::get(void* data, std::size_t size) {
+  FE_RETURN_IF_ERROR(transport_->read_exact(data, size));
+  if (counters_ != nullptr) {
+    counters_->add_received(size);
+  }
+  return {};
+}
+
 Status Channel::write_locked(const Outgoing& message) {
   writing_since_.store(detail::monotonic_ns());
   std::vector<PayloadLocation> places;
@@ -622,14 +640,19 @@ Status Channel::write_locked(const Outgoing& message) {
 }
 
 Status Channel::write_frame(const Outgoing& message, const std::vector<PayloadLocation>& places) {
-  const ByteWriter frame = frame_header(message, places);
-  FE_RETURN_IF_ERROR(transport_->write_all(frame.bytes().data(), frame.bytes().size()));
-  FE_RETURN_IF_ERROR(
-      transport_->write_all(message.head.bytes().data(), message.head.bytes().size()));
+  const ByteWriter frame = [&] {
+    const ScopedTransportTimer timer(counters_, ScopedTransportTimer::Kind::Serialize);
+    return frame_header(message, places);
+  }();
+  FE_RETURN_IF_ERROR(put(frame.bytes().data(), frame.bytes().size()));
+  FE_RETURN_IF_ERROR(put(message.head.bytes().data(), message.head.bytes().size()));
   for (std::size_t index = 0; index < message.payloads.size(); ++index) {
     if (places.empty() || places[index].place == PayloadPlace::Inline) {
       FE_RETURN_IF_ERROR(write_payload(message.payloads[index]));
     }
+  }
+  if (counters_ != nullptr) {
+    counters_->frame_sent();
   }
   return {};
 }
@@ -649,10 +672,15 @@ Status Channel::write_payload(const BufferView& view) {
     // A chunk length is a u32 on the wire.
     const auto n = std::min<std::size_t>({left, chunk_bytes_, 0xFFFFFFFFU});
     if (checked) {
-      const ChunkHeader header = chunk_header(sequence, index++, data, n);
-      FE_RETURN_IF_ERROR(transport_->write_all(header.data(), header.size()));
+      ChunkHeader header{};
+      {
+        // The CRC32C is the cost of a chunk header.
+        const ScopedTransportTimer timer(counters_, ScopedTransportTimer::Kind::Serialize);
+        header = chunk_header(sequence, index++, data, n);
+      }
+      FE_RETURN_IF_ERROR(put(header.data(), header.size()));
     }
-    FE_RETURN_IF_ERROR(transport_->write_all(data, n));
+    FE_RETURN_IF_ERROR(put(data, n));
     data += n;
     left -= n;
   }
@@ -678,7 +706,9 @@ Result<Incoming> Channel::receive(const FrameLimits& limits, const BufferPool& p
 
 Result<Incoming> Channel::receive_frame(const FrameLimits& limits, const BufferPool& pool) {
   std::array<std::uint8_t, kFrameHeaderSize> raw{};
-  FE_RETURN_IF_ERROR(transport_->read_exact(raw.data(), raw.size()));
+  FE_RETURN_IF_ERROR(get(raw.data(), raw.size()));
+  // From here to the end of the header checks: deserialization.
+  ScopedTransportTimer timer(counters_, ScopedTransportTimer::Kind::Deserialize);
   ByteReader header(raw.data(), raw.size());
   std::uint32_t magic = 0;
   std::uint16_t type = 0;
@@ -720,18 +750,25 @@ Result<Incoming> Channel::receive_frame(const FrameLimits& limits, const BufferP
     return corrupt(name + " payload of " + std::to_string(message.payload_bytes) +
                    " bytes exceeds the limit of " + std::to_string(limits.max_payload));
   }
+  timer.stop();
   message.head.resize(head_size);
-  FE_RETURN_IF_ERROR(transport_->read_exact(message.head.data(), message.head.size()));
+  FE_RETURN_IF_ERROR(get(message.head.data(), message.head.size()));
   ByteReader table(message.head.data(), message.head.size());
   std::vector<std::uint64_t> lengths(payload_count);
   std::vector<PayloadLocation> places(located ? payload_count : 0);
-  FE_RETURN_IF_ERROR(read_tables(table, message.payload_bytes, lengths, places));
+  {
+    const ScopedTransportTimer tables_timer(counters_, ScopedTransportTimer::Kind::Deserialize);
+    FE_RETURN_IF_ERROR(read_tables(table, message.payload_bytes, lengths, places));
+  }
   message.fields = table.offset();
   message.locations = locations;
   if (shared_memory_message(message.type) && payload_count != 0) {
     return corrupt(name + " with payloads");
   }
   FE_RETURN_IF_ERROR(read_payloads(message, lengths, places, pool));
+  if (counters_ != nullptr) {
+    counters_->frame_received();
+  }
   return message;
 }
 
@@ -764,7 +801,7 @@ Result<BufferHandle> Channel::read_payload(std::size_t size, const BufferPool& p
   std::size_t done = 0;
   while (done < size) {
     const std::size_t n = std::min(size - done, chunk_bytes_);
-    FE_RETURN_IF_ERROR(transport_->read_exact(lease.data() + done, n));
+    FE_RETURN_IF_ERROR(get(lease.data() + done, n));
     done += n;
   }
   if (size > 0) {
@@ -784,7 +821,8 @@ Result<BufferHandle> Channel::read_checked_payload(std::size_t size, const Buffe
   std::uint32_t index = 0;
   while (done < size) {
     ChunkHeader raw{};
-    FE_RETURN_IF_ERROR(transport_->read_exact(raw.data(), raw.size()));
+    FE_RETURN_IF_ERROR(get(raw.data(), raw.size()));
+    ScopedTransportTimer timer(counters_, ScopedTransportTimer::Kind::Deserialize);
     ByteReader header(raw.data(), raw.size());
     std::uint64_t got_sequence = 0;
     std::uint32_t got_index = 0;
@@ -808,7 +846,9 @@ Result<BufferHandle> Channel::read_checked_payload(std::size_t size, const Buffe
                      " of " + std::to_string(length) + " bytes with " +
                      std::to_string(size - done) + " bytes to go");
     }
-    FE_RETURN_IF_ERROR(transport_->read_exact(lease.data() + done, length));
+    timer.stop();
+    FE_RETURN_IF_ERROR(get(lease.data() + done, length));
+    timer.restart();
     const std::uint32_t expected =
         detail::crc32c(lease.data() + done, length, detail::crc32c(raw.data(), kChunkCrcOffset));
     if (crc != expected) {

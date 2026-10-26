@@ -356,6 +356,7 @@ if(FE_WITH_PROCESS_PLUGINS OR FE_WITH_REMOTE)
     src/process_plugin/protocol.cpp
     src/process_plugin/proxy_node.cpp
     src/process_plugin/session.cpp
+    src/process_plugin/transport_stats.cpp
   )
   target_link_libraries(fe_proxy_nodes PUBLIC fe_core fe_net)
   target_include_directories(fe_proxy_nodes PRIVATE ${PROJECT_SOURCE_DIR}/src)

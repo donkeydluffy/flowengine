@@ -33,6 +33,7 @@
 #include "flowengine/status.h"
 #include "flowengine/text/documents.h"
 #include "flowengine/text/json.h"
+#include "flowengine/transport_metrics.h"
 
 #include "control/control_core.h"
 
@@ -74,6 +75,42 @@ JsonValue latency_json(const LatencySummary& latency) {
   out.set("p50Ns", u64(latency.p50_ns));
   out.set("p95Ns", u64(latency.p95_ns));
   out.set("p99Ns", u64(latency.p99_ns));
+  return out;
+}
+
+// One connection of a transport (E5, FR-OBS-006). The means are per frame (zero without one).
+JsonValue transport_channel_json(const TransportChannelMetrics& channel) {
+  JsonValue rtt = JsonValue::object();
+  rtt.set("known", JsonValue::boolean(channel.rtt.known));
+  rtt.set("samples", u64(channel.rtt.samples));
+  rtt.set("lastNs", i64(channel.rtt.last_ns));
+  rtt.set("minNs", i64(channel.rtt.min_ns));
+  rtt.set("avgNs", i64(channel.rtt.avg_ns));
+  rtt.set("maxNs", i64(channel.rtt.max_ns));
+  JsonValue out = JsonValue::object();
+  out.set("rtt", std::move(rtt));
+  out.set("bytesSent", u64(channel.bytes_sent));
+  out.set("bytesReceived", u64(channel.bytes_received));
+  out.set("framesSent", u64(channel.frames_sent));
+  out.set("framesReceived", u64(channel.frames_received));
+  out.set("sendBytesPerS", JsonValue::number(channel.send_bytes_per_s));
+  out.set("receiveBytesPerS", JsonValue::number(channel.receive_bytes_per_s));
+  out.set("bandwidthWindowNs", i64(channel.bandwidth_window_ns));
+  out.set("serializeNs", u64(channel.serialize_ns));
+  out.set("deserializeNs", u64(channel.deserialize_ns));
+  out.set("serializeAvgNs",
+          u64(channel.frames_sent != 0 ? channel.serialize_ns / channel.frames_sent : 0));
+  out.set("deserializeAvgNs",
+          u64(channel.frames_received != 0 ? channel.deserialize_ns / channel.frames_received : 0));
+  return out;
+}
+
+JsonValue transport_metrics_json(const TransportMetrics& transport) {
+  JsonValue out = JsonValue::object();
+  out.set("control", transport_channel_json(transport.control));
+  if (transport.has_data) {
+    out.set("data", transport_channel_json(transport.data));
+  }
   return out;
 }
 
@@ -328,6 +365,9 @@ JsonValue node_metrics_json(const NodeMetrics& node) {
   out.set("threads", std::move(threads));
   out.set("threadsStarted", u64(node.threads_started));
   out.set("warmup", warmup_json(node.warmup));
+  if (node.transport.has_value()) {
+    out.set("transport", transport_metrics_json(*node.transport));
+  }
   return out;
 }
 

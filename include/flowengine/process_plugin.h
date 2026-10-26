@@ -24,6 +24,11 @@
 // input payloads in the host, and an activation at most the same of unacknowledged outputs, so a
 // slow host makes the engine wait instead of buffering (NFR-STAB-003).
 //
+// Transport metrics (FR-OBS-006): ProcessPluginInfo::transport and NodeMetrics::transport
+// report the heartbeat round-trip time, the measured bandwidth, the bytes and frames and the
+// time spent serializing and deserializing, per connection (flowengine/transport_metrics.h,
+// docs/plugin-sdk.md "Transport metrics").
+//
 // Process management (FR-IPC-003): the loader starts the host, detects its exit or crash
 // (end of the channel, the exit status) and missed heartbeats (it then kills the host),
 // captures its stdout/stderr into the log sink (component "plugin-host:<name>"), applies
@@ -78,6 +83,7 @@
 #include "flowengine/node_registry.h"
 #include "flowengine/plugin_loader.h"
 #include "flowengine/status.h"
+#include "flowengine/transport_metrics.h"
 
 namespace fe {
 
@@ -243,6 +249,11 @@ struct ProcessPluginInfo {
   std::uint32_t restarts = 0;
   std::string last_failure;
   bool running = false;
+  // The connection to the host (E5, FR-OBS-006): round-trip time of the heartbeats, measured
+  // bandwidth, bytes, frames and serialization time. Counters run across restarts; the
+  // round-trip and bandwidth windows start over with each host. See
+  // flowengine/transport_metrics.h for what each figure measures.
+  TransportMetrics transport;
 };
 
 // Starts plugin hosts and registers their node types into `registry`, which must outlive
