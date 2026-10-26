@@ -148,7 +148,7 @@ prints this list from the binary.
 
 | Command | Permission | Arguments | Result |
 |---|---|---|---|
-| `engine.info` | read | — | `apiVersion`, `engineId` (the engine's ID in artifact handles), `capabilities`, `domains`, `topology` (`source`, `cpus`, `notes`), `nodeTypes` (ports, parameters, Input Groups, `threadModel` and `placementGuarantee`: see [Thread model](#thread-model-and-placement-guarantee)) |
+| `engine.info` | read | — | `apiVersion`, `engineId` (the engine's ID in artifact handles), `capabilities`, `domains`, `topology` (`source`, `cpus`, `notes`), `nodeTypes` (ports, parameters, Input Groups, `threadModel` and `placementGuarantee`: see [Thread model](#thread-model-and-placement-guarantee); `determinism` (`Deterministic`, `OrderOnly`, `Numeric` or `Arbitrary`) and `tolerance` (`{abs, rel}`, zero unless `Numeric`): what replay comparison applies to the node's outputs, see [Version comparison](#version-comparison)) |
 | `session` | read | — | the caller's `name`, `role` and `permissions` |
 | `snapshot` | read | — | `eventSequence`, `deployments`, `runs`, `recording` |
 | `events.list` | read | `after`, `limit` (≤ 1000), `timeoutNs` (≤ 30 s), `kinds` | `events`, `lastSequence` |
@@ -156,7 +156,7 @@ prints this list from the binary.
 | `documents.get` | read | `kind`, `name`, `revision` | `{kind, name, document}` |
 | `documents.put` | publish | `kind`, `name`, `document` (object or text) | `{}` |
 | `documents.validate` | read | `kind`, `name`, `profile` (optional, a deployment profile to check against) | the draft's diagnostics (`ok`, `errors`, `diagnostics`) |
-| `documents.report` | read | `kind`, `name`, `revision` (default the draft), `profile` (optional) | the compile report: per graph `boundaries` (process, network, serialization and trust boundaries of plugin, plugin host and remote nodes, with crossing edges and expected bandwidth; a plugin host's `sandbox`, and a plugin's or plugin host's code `signature`: `unchecked`, `signed (<signer>)`), `remoteBandwidth`, `copies`, `placements` (each node's domain, concurrency, `threadModel` and `placementGuarantee`), `schemaMatches` (per edge between ports that declare a schema: `edge`, `schemaId`, `name`, `registered`, `rule` `exact` or `range`, `producerVersion`, `consumerVersion`, `minReadableVersion`; see Schema versions below), budgets, bottlenecks, `validation` |
+| `documents.report` | read | `kind`, `name`, `revision` (default the draft), `profile` (optional) | the compile report: per graph `boundaries` (process, network, serialization and trust boundaries of plugin, plugin host and remote nodes, with crossing edges and expected bandwidth; a plugin host's `sandbox`, and a plugin's or plugin host's code `signature`: `unchecked`, `signed (<signer>)`), `remoteBandwidth`, `copies`, `placements` (each node's domain, concurrency, `threadModel`, `placementGuarantee`, `determinism` and `tolerance`), `schemaMatches` (per edge between ports that declare a schema: `edge`, `schemaId`, `name`, `registered`, `rule` `exact` or `range`, `producerVersion`, `consumerVersion`, `minReadableVersion`; see Schema versions below), budgets, bottlenecks, `validation` |
 | `documents.publish` | publish | `kind`, `name` | `{revision}` |
 | `documents.rollback` | publish | `kind`, `name`, `revision` | `{}` |
 | `documents.diff` | read | `kind`, `name`, `from`, `to` | semantic diff entries |
@@ -630,7 +630,7 @@ engine's, but each replay has its own in-memory state store and artifact directo
 
 | Member | Values |
 |---|---|
-| `comparators[]` | `output` (required), `kind`: `exact` (default for every output without a comparator), `float` (`absTolerance`, `relTolerance`, `element`: `f32` / `f64` to declare the layout of a data type other than `fe.float32[]` / `fe.float64[]`), `pointcloud` (`maxChamfer`, `maxHausdorff`, `declaredLayout`: outputs of a data type other than `fe.points.xyz_f32` hold xyz float32 points) |
+| `comparators[]` | `output` (required), `kind`: `exact` (default for an output without a member whose node type declares no non-determinism; one that does is compared as [replay.md](replay.md#declared-non-determinism-nfr-det-002) says), `float` (`absTolerance`, `relTolerance`, `element`: `f32` / `f64` to declare the layout of a data type other than `fe.float32[]` / `fe.float64[]`), `pointcloud` (`maxChamfer`, `maxHausdorff`, `declaredLayout`: outputs of a data type other than `fe.points.xyz_f32` hold xyz float32 points) |
 | `pairing` | `order` (default) or `frame` (by stream key and frame ID) |
 | `timeMode` | `deterministic` (default), `original` or `virtual`; replays run unpaced |
 | `maxComparedPackets`, `maxComparedBytes` | Bounds on the packets kept for `float` and `pointcloud` comparators (`CompareOptions::max_compared_packets` per output and replay, `max_compared_bytes` of pool blocks for the whole comparison). A caller may lower them, not exceed the service's maximum (`kMaxComparePackets` = 100 000, `kMaxCompareBytes` = 256 MiB, also the defaults): a larger value is `InvalidArgument`. An output beyond either bound is compared by its digests only, and its `detail` names the bound |
@@ -643,7 +643,7 @@ The result has, for the base and each candidate, `graph`, `revision` (the reposi
 revision), `packets` replayed, `runState`, `status` and `cost` (`latencyP50SumNs`,
 `latencyP99SumNs`, `payloadCopies`, `copiedBytes`, `allocatorPeakBytes`, `queuePeakBytes`);
 each candidate also has `pass`, `delta` (the cost minus the base's) and `outputs`: per output
-`name`, `comparator` (`missing` when only one side has it), `pass`, `base` and `candidate`
+`name`, `comparator` (`missing` when only one side has it), `comparatorSource` (`default`, `rule` for a member of `comparators`, `declared` for the determinism the node type bound to the output declares), for `declared` also `declared` (`{nodeType, determinism, absTolerance, relTolerance}`: what was applied), `pass`, `base` and `candidate`
 digests (`{packets, digest}`, null when absent), `pairs`, `unpairedBase`, `unpairedCandidate`,
 `metrics` (the comparator's figures) and `detail` (why it failed). Packets never appear.
 

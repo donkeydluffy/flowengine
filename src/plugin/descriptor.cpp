@@ -36,6 +36,7 @@ constexpr std::uint32_t kMaxThreadModel = 2;
 constexpr std::uint32_t kMaxStateKind = 5;
 constexpr std::uint32_t kMaxRecovery = 3;
 constexpr std::uint32_t kMaxSourceRecovery = 2;
+constexpr std::uint32_t kMaxDeterminism = 3;
 // RemoteBlob: plugin ports cannot declare GpuDevice; the ABI hands payloads out as host bytes.
 constexpr std::uint32_t kMaxMemoryDomain = 5;
 constexpr std::uint32_t kMaxTrafficClass = 3;
@@ -255,6 +256,15 @@ std::uint32_t desc_set_info(fe_descriptor_builder* builder, const fe_node_info* 
   d.repeatable = info->repeatable != 0;
   d.recovery = static_cast<RecoveryCapability>(info->recovery);
   d.source_recovery = static_cast<SourceRecovery>(info->source_recovery);
+  // A plugin built against the version 1 header ends before the determinism members: it
+  // declares a deterministic node.
+  if (info->struct_size >= kNodeInfoDeterminismSize) {
+    if (!in_range(info->determinism, kMaxDeterminism, "determinism", problem)) {
+      return fail(error, "desc_set_info: " + problem);
+    }
+    d.determinism = static_cast<Determinism>(info->determinism);
+    d.tolerance = {info->abs_tolerance, info->rel_tolerance};
+  }
   builder->has_info = true;
   return FE_STATUS_OK;
 }

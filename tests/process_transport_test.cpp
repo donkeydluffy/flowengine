@@ -341,6 +341,45 @@ TEST_CASE("Version 2 appends the transport fields to Hello and HelloReply") {
   }
 }
 
+TEST_CASE(
+    "A descriptor's determinism travels from protocol version 7 and reads as deterministic "
+    "before") {
+  pp::HelloReply reply;
+  reply.pid = 1;
+  reply.name = "fe.test";
+  reply.transport = platform::TransportKind::Tcp;
+  reply.max_message_bytes = 1U << 20U;
+  fe::NodeDescriptor type;
+  type.type_id = "fe.test.numeric";
+  type.determinism = fe::Determinism::Numeric;
+  type.tolerance = {1e-3, 1e-6};
+  reply.types.push_back(pp::RemoteType{type, false});
+
+  reply.version = pp::kDeterminismFieldsVersion;
+  const std::vector<std::uint8_t> v7 = reply_bytes(reply);
+  pp::HelloReply decoded;
+  fe::detail::ByteReader in(v7.data(), v7.size());
+  REQUIRE(pp::get_hello_reply(in, decoded));
+  CHECK(in.at_end());
+  REQUIRE(decoded.types.size() == 1);
+  CHECK(decoded.types[0].descriptor.determinism == fe::Determinism::Numeric);
+  CHECK(decoded.types[0].descriptor.tolerance.abs == 1e-3);
+  CHECK(decoded.types[0].descriptor.tolerance.rel == 1e-6);
+
+  // Version 6 appends nothing (one byte and two doubles fewer) and decodes as before.
+  reply.version = pp::kDeterminismFieldsVersion - 1;
+  const std::vector<std::uint8_t> v6 = reply_bytes(reply);
+  REQUIRE(v6.size() + 1 + (2 * sizeof(double)) == v7.size());
+  pp::HelloReply old;
+  fe::detail::ByteReader old_in(v6.data(), v6.size());
+  REQUIRE(pp::get_hello_reply(old_in, old));
+  CHECK(old_in.at_end());
+  REQUIRE(old.types.size() == 1);
+  CHECK(old.types[0].descriptor.type_id == "fe.test.numeric");
+  CHECK(old.types[0].descriptor.determinism == fe::Determinism::Deterministic);
+  CHECK(old.types[0].descriptor.tolerance.abs == 0.0);
+}
+
 TEST_CASE("This engine loads a plugin from a protocol version 1 host") {
   bad_host_mode("old");
   fe::ProcessPluginOptions options = fe_test::process_options();

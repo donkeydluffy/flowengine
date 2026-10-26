@@ -597,6 +597,13 @@
       if (!c) return null;
       return `${c.rtt.known ? `RTT ${C.fmtNs(c.rtt.lastNs)}` : 'RTT 未知'} · 发送 ${bytesPerS(c.sendBytesPerS)} · 接收 ${bytesPerS(c.receiveBytesPerS)}`;
     }
+    // Declared output determinism and the default tolerance of replay comparison (NFR-DET-002).
+    const DETERMINISM_ZH = { Deterministic: '确定（逐字节一致）', OrderOnly: '仅顺序不定（按集合比较）', Numeric: '数值容差', Arbitrary: '载荷不可复现（仅比较包数与头部）' };
+    function determinismRows(type) {
+      if (!type || !type.determinism) return [];
+      const tol = type.determinism === 'Numeric' && type.tolerance ? ` · abs ${type.tolerance.abs} · rel ${type.tolerance.rel}` : '';
+      return [['输出确定性', (DETERMINISM_ZH[type.determinism] || type.determinism) + tol]];
+    }
     function deployTab(node) {
       const b = boundaryOf(node.id);
       const G = root.FEGraph;
@@ -608,7 +615,8 @@
         : kv([['实现形态', ed.report ? '主进程 · 本地类型' : '—（保存后由编译报告给出）'], ['信任级别', ed.report ? '高信任 · 进程内' : '—']]);
       const domains = S.info.domains.map(d => d.name);
       const dom = selIn(node, 'domain', domains, () => { ed.dirty = true; drawBar(); canvas.rebuild(); }, 'default');
-      return [where, kv(threadRows(S.types.get(node.type))), h('div', { class: 'fields' },
+      const declared = S.types.get(node.type);
+      return [where, kv(threadRows(declared).concat(determinismRows(declared))), h('div', { class: 'fields' },
         h('label', { class: 'field full' }, h('span', { class: 'lbl' }, 'Execution Domain'), dom),
         h('label', { class: 'field' }, h('span', { class: 'lbl' }, '优先级'), numIn(node, 'priority', () => { ed.dirty = true; drawBar(); })),
         h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'Activation 超时 ns'), numIn(node, 'activationTimeoutNs', () => { ed.dirty = true; drawBar(); })),

@@ -1,8 +1,11 @@
 #include "flowengine/node.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <functional>
+#include <locale>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -38,6 +41,27 @@ Status validate_ports(const NodeDescriptor& descriptor, const std::vector<PortDe
         return invalid_argument_error(where + " port id '" + port.id + "' is not unique");
       }
     }
+  }
+  return {};
+}
+
+// The tolerance is meaningful for Numeric only; a value elsewhere would be ignored silently.
+Status validate_determinism(const NodeDescriptor& descriptor) {
+  const std::string where = "node type '" + descriptor.type_id + "': ";
+  const ComparisonTolerance& tolerance = descriptor.tolerance;
+  if (descriptor.determinism > Determinism::Arbitrary) {
+    return invalid_argument_error(where + "unknown determinism");
+  }
+  for (const double value : {tolerance.abs, tolerance.rel}) {
+    if (!std::isfinite(value) || value < 0.0) {
+      return invalid_argument_error(where + "a tolerance must be finite and >= 0");
+    }
+  }
+  if (descriptor.determinism != Determinism::Numeric &&
+      (tolerance.abs != 0.0 || tolerance.rel != 0.0)) {
+    return invalid_argument_error(where +
+                                  "a tolerance applies to determinism Numeric only (declared " +
+                                  std::string(determinism_name(descriptor.determinism)) + ")");
   }
   return {};
 }
@@ -154,6 +178,28 @@ std::string_view placement_guarantee_name(PlacementGuarantee guarantee) noexcept
   return "Unknown";
 }
 
+std::string_view determinism_name(Determinism determinism) noexcept {
+  switch (determinism) {
+    case Determinism::Deterministic:
+      return "Deterministic";
+    case Determinism::OrderOnly:
+      return "OrderOnly";
+    case Determinism::Numeric:
+      return "Numeric";
+    case Determinism::Arbitrary:
+      return "Arbitrary";
+  }
+  return "Unknown";
+}
+
+std::string tolerance_text(const ComparisonTolerance& tolerance) {
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out.precision(6);
+  out << "abs=" << tolerance.abs << " rel=" << tolerance.rel;
+  return out.str();
+}
+
 std::string_view side_effect_name(SideEffect effect) noexcept {
   switch (effect) {
     case SideEffect::None:
@@ -229,6 +275,7 @@ Status validate_descriptor(const NodeDescriptor& descriptor) {
                                   "': " + std::string(concurrency_model_name(model)) +
                                   " needs a limit >= 1");
   }
+  FE_RETURN_IF_ERROR(validate_determinism(descriptor));
   FE_RETURN_IF_ERROR(detail::validate_input_group_declarations(descriptor));
   return validate_configuration(descriptor);
 }

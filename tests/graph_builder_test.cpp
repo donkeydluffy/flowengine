@@ -1,5 +1,6 @@
 // Node registry, descriptors and graph validation (FR-NODE-001..003, FR-GRAPH-001..005).
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <optional>
 #include <string>
@@ -534,4 +535,52 @@ TEST_CASE("check(): a rejected duplicate ID or a bad binding hides no other prob
   const std::vector<fe::GraphIssue> issues = cyclic.check();
   CHECK(std::any_of(issues.begin(), issues.end(),
                     [](const fe::GraphIssue& i) { return i.check == fe::GraphCheck::Cycle; }));
+}
+
+TEST_CASE("determinism declarations are validated and kept in the registry (NFR-DET-002)") {
+  fe::NodeRegistry registry;
+  const auto make = [](fe::Determinism determinism, double abs, double rel) {
+    fe::NodeDescriptor d = describe("t.noisy", {"in"}, {"out"});
+    d.determinism = determinism;
+    d.tolerance = {abs, rel};
+    return d;
+  };
+  const fe::NodeFactory factory = [] { return std::unique_ptr<fe::Node>(); };
+
+  // The default is deterministic with no tolerance.
+  const fe::NodeDescriptor plain = describe("t.plain", {"in"}, {"out"});
+  CHECK(plain.determinism == fe::Determinism::Deterministic);
+  CHECK(plain.tolerance.abs == 0.0);
+  CHECK(plain.tolerance.rel == 0.0);
+
+  CHECK(fe::validate_descriptor(make(fe::Determinism::Deterministic, 0.0, 0.0)).ok());
+  CHECK(fe::validate_descriptor(make(fe::Determinism::OrderOnly, 0.0, 0.0)).ok());
+  CHECK(fe::validate_descriptor(make(fe::Determinism::Arbitrary, 0.0, 0.0)).ok());
+  CHECK(fe::validate_descriptor(make(fe::Determinism::Numeric, 1e-3, 0.0)).ok());
+  CHECK(fe::validate_descriptor(make(fe::Determinism::Numeric, 0.0, 1e-3)).ok());
+
+  // A tolerance is for Numeric only; negative and non-finite values are refused.
+  const fe::Status stray = fe::validate_descriptor(make(fe::Determinism::OrderOnly, 1e-3, 0.0));
+  CHECK(stray.code() == fe::StatusCode::InvalidArgument);
+  CHECK(stray.message().find("applies to determinism Numeric only") != std::string::npos);
+  CHECK(fe::validate_descriptor(make(fe::Determinism::Numeric, -1.0, 0.0)).code() ==
+        fe::StatusCode::InvalidArgument);
+  CHECK(fe::validate_descriptor(make(fe::Determinism::Numeric, 0.0, std::nan(""))).code() ==
+        fe::StatusCode::InvalidArgument);
+  CHECK(fe::validate_descriptor(make(fe::Determinism::Numeric, HUGE_VAL, 0.0)).code() ==
+        fe::StatusCode::InvalidArgument);
+  CHECK(fe::validate_descriptor(make(static_cast<fe::Determinism>(9), 0.0, 0.0)).code() ==
+        fe::StatusCode::InvalidArgument);
+
+  // The registry refuses a bad declaration and hands out a good one unchanged.
+  CHECK(registry.register_node(make(fe::Determinism::Numeric, -1.0, 0.0), factory).code() ==
+        fe::StatusCode::InvalidArgument);
+  REQUIRE(registry.register_node(make(fe::Determinism::Numeric, 1e-3, 1e-6), factory).ok());
+  const auto found = registry.descriptor("t.noisy");
+  REQUIRE(found.ok());
+  CHECK(found->determinism == fe::Determinism::Numeric);
+  CHECK(found->tolerance.abs == 1e-3);
+  CHECK(found->tolerance.rel == 1e-6);
+  CHECK(fe::determinism_name(found->determinism) == "Numeric");
+  CHECK(fe::tolerance_text(found->tolerance) == "abs=0.001 rel=1e-06");
 }

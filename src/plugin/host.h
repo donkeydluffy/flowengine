@@ -189,6 +189,18 @@ namespace fe::plugin_host {
 template <typename T>
 inline constexpr std::size_t kAbiV1Size = sizeof(T);
 
+// fe_node_info grew after version 1 (the determinism declaration): version 1 ends where the
+// appended members begin. Both end on a pointer boundary, so a plugin built against the older
+// header passes exactly this struct_size.
+template <>
+inline constexpr std::size_t kAbiV1Size<fe_node_info> = offsetof(fe_node_info, determinism);
+static_assert(
+    offsetof(fe_node_info, determinism) % alignof(fe_node_info) == 0,
+    "a version 1 plugin's sizeof(fe_node_info) must equal where the appended members begin");
+
+// struct_size of an fe_node_info that carries the determinism declaration.
+inline constexpr std::size_t kNodeInfoDeterminismSize = sizeof(fe_node_info);
+
 // The host function table handed to every plugin.
 const fe_host_api& host_api() noexcept;
 

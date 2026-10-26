@@ -319,6 +319,11 @@ JsonValue node_type_json(const NodeDescriptor& descriptor) {
   out.set("threadModel", string_json(thread_model_name(descriptor.thread_model)));
   out.set("placementGuarantee",
           string_json(placement_guarantee_name(placement_guarantee(descriptor.thread_model))));
+  out.set("determinism", string_json(determinism_name(descriptor.determinism)));
+  JsonValue tolerance = JsonValue::object();
+  tolerance.set("abs", JsonValue::number(descriptor.tolerance.abs));
+  tolerance.set("rel", JsonValue::number(descriptor.tolerance.rel));
+  out.set("tolerance", std::move(tolerance));
   return out;
 }
 

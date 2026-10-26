@@ -57,6 +57,7 @@ constexpr std::uint8_t kMaxStateKind = 5;
 constexpr std::uint8_t kMaxRecovery = 3;
 constexpr std::uint8_t kMaxSourceRecovery = 2;
 constexpr std::uint8_t kMaxSideEffect = 3;
+constexpr std::uint8_t kMaxDeterminism = 3;
 // RemoteBlob: process plugin and remote ports cannot declare GpuDevice (payloads cross as bytes).
 constexpr std::uint8_t kMaxMemoryDomain = 5;
 constexpr std::uint8_t kMaxTrafficClass = 3;
@@ -1136,6 +1137,17 @@ void put_descriptor(ByteWriter& out, const NodeDescriptor& d, bool has_validator
   put_enum(out, d.side_effect);
 }
 
+void put_determinism(ByteWriter& out, const NodeDescriptor& d) {
+  put_enum(out, d.determinism);
+  out.put(d.tolerance.abs);
+  out.put(d.tolerance.rel);
+}
+
+bool get_determinism(ByteReader& in, NodeDescriptor& d) {
+  return get_enum(in, d.determinism, kMaxDeterminism) && in.get(d.tolerance.abs) &&
+         in.get(d.tolerance.rel);
+}
+
 bool get_descriptor(ByteReader& in, NodeDescriptor& d, bool& has_validator) {
   std::uint32_t count = 0;
   if (!in.get_text(d.type_id) || !in.get_text(d.display_name) || !in.get(d.version.major) ||
@@ -1433,7 +1445,26 @@ void put_hello_reply(ByteWriter& out, const HelloReply& reply) {
     put_strings(out, reply.sandbox_applied);
     put_strings(out, reply.sandbox_unsupported);
   }
+  if (reply.version >= kDeterminismFieldsVersion) {
+    for (const RemoteType& type : reply.types) {
+      put_determinism(out, type.descriptor);
+    }
+  }
 }
+
+namespace {
+
+// The determinism declarations of `types`, in order (HelloReply from kDeterminismFieldsVersion).
+bool get_determinisms(ByteReader& in, std::vector<RemoteType>& types) {
+  for (RemoteType& type : types) {
+    if (!get_determinism(in, type.descriptor)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
 
 bool get_hello_reply(ByteReader& in, HelloReply& reply) {
   if (!get_status(in, reply.status)) {
@@ -1466,7 +1497,8 @@ bool get_hello_reply(ByteReader& in, HelloReply& reply) {
            (reply.version < kSessionFieldsVersion || in.get(reply.session)) &&
            (reply.version < kSandboxFieldsVersion ||
             (in.get(reply.sandbox_level) && get_strings(in, reply.sandbox_applied) &&
-             get_strings(in, reply.sandbox_unsupported)))));
+             get_strings(in, reply.sandbox_unsupported))) &&
+           (reply.version < kDeterminismFieldsVersion || get_determinisms(in, reply.types))));
 }
 
 }  // namespace fe::process_plugin

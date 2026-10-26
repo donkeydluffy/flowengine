@@ -88,7 +88,7 @@
 namespace fe {
 
 // Protocol version of the engine/host channel and the oldest one this build speaks.
-inline constexpr std::uint32_t kProcessPluginProtocolVersion = 6;
+inline constexpr std::uint32_t kProcessPluginProtocolVersion = 7;
 inline constexpr std::uint32_t kOldestProcessPluginProtocolVersion = 1;
 
 enum class PluginFailurePolicy : std::uint8_t {
