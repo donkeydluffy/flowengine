@@ -8,8 +8,10 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -648,8 +650,55 @@ TEST_CASE("A transfer node whose buffers nothing releases fails the run as a sta
   CHECK(result.status().code() == fe::StatusCode::Aborted);
   CHECK(result.status().message() ==
         "run stalled: transfer node 'move' waits for a converted buffer, but every buffer of "
-        "its pool 'move.transfer' (max_blocks 2) is held downstream and nothing in the graph "
-        "releases one; raise max_blocks or bound what the consumers keep");
+        "its pool 'move.transfer' (max_blocks 2) stayed in use for 1000 ms while nothing else "
+        "in the graph could run; raise max_blocks or bound what the consumers keep");
+}
+
+TEST_CASE("A transfer node waits for buffers a holder outside the graph releases later") {
+  // The output callback keeps every packet, and another thread lets them go every 20 ms: the
+  // graph goes idle with the pool full each time, and must wait instead of failing.
+  const ScopedConverter converter;
+  const fe::BufferPool pool = fe_test::make_pool(kPayload, 8);
+  Seen seen;
+  fe::NodeRegistry registry;
+  add_types(registry, pool, fe::MemoryDomain::ExternalDevice, fe::MemoryDomain::HostHeap, seen);
+  fe::NodeOptions transfer;
+  transfer.config.set("from", fe::ParamValue{std::string("ExternalDevice")})
+      .set("to", fe::ParamValue{std::string("HostHeap")})
+      .set("max_blocks", fe::ParamValue{std::int64_t{2}});
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("src", "t.source")
+      .add_node("move", std::string(fe::kTransferNodeType), transfer)
+      .connect({"src", "out"}, {"move", "in"})
+      .add_output("frames", {"move", "out"});
+  const auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(fe_test::build(builder));
+  REQUIRE(instance.ok());
+  std::mutex mutex;
+  std::vector<fe::PacketRef> kept;
+  std::atomic<int> outputs{0};
+  std::atomic<bool> done{false};
+  fe::RunOptions options;
+  options.on_output = [&](std::string_view /*name*/, const fe::PacketRef& packet) {
+    const std::scoped_lock lock(mutex);
+    kept.push_back(packet);
+    outputs.fetch_add(1);
+  };
+  REQUIRE((*instance)->start(std::move(options)).ok());
+  std::thread releaser([&] {
+    while (!done.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      const std::scoped_lock lock(mutex);
+      kept.clear();
+    }
+  });
+  const fe::Result<fe::RunResult> result = (*instance)->wait();
+  done.store(true);
+  releaser.join();
+  REQUIRE(result.ok());
+  INFO(result->status.to_string());
+  CHECK(result->status.ok());
+  CHECK(outputs.load() == static_cast<int>(kPackets));
 }
 
 TEST_CASE("A packet needing more converted buffers than max_blocks fails the run") {

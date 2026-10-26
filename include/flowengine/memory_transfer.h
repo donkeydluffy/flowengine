@@ -42,10 +42,11 @@ namespace fe {
 // is Block with one packet, as out of an inserted node; one given options keeps them.
 // Converted buffers stay alive while anything downstream holds them (queues after a node
 // that forwards them, bundles, collected single-shot outputs), so the pool, not the edge,
-// bounds them: the node waits for one to be released. When the graph is quiescent and the
-// node still waits, nothing can release one, and the run fails as a stall (Aborted, naming
-// the node and its pool); a packet needing more buffers than max_blocks fails the run
-// (ResourceExhausted).
+// bounds them: the node waits for one to be released. When nothing else in the graph can
+// run and the node still waits for a second (a holder outside the graph, such as a recorder
+// or an output callback, may release one meanwhile), the run fails as a stall (Aborted,
+// naming the node and its pool; under drain() the run stays Drained); a packet needing more
+// buffers than max_blocks fails the run (ResourceExhausted).
 inline constexpr std::string_view kTransferNodeType = "fe.transfer";
 
 // Converts payload buffers of one memory domain into another. Implementations must be

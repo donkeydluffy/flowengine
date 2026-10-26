@@ -716,10 +716,13 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Ends the input of the first unfinished node in lifecycle order (quiescence fallback).
   void force_next_locked();
   void detect_stall_locked();
-  // At quiescence: re-evaluates the transfer nodes waiting for converted buffers, failing the
-  // run when one still has no room (nothing in the graph can release a buffer any more).
-  // Returns whether it changed anything.
-  bool transfer_stall_locked();
+  // At quiescence: re-evaluates the transfer nodes waiting for converted buffers. A holder
+  // outside the graph (a recorder, an output callback) may still release one, so while one
+  // has no room its pool is checked again every millisecond (lowering `wake`), and only after
+  // a second of quiescence does the run fail as a stall (under drain() it stays Drained).
+  // Returns whether it decided the step (`step`).
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): time, then two outputs.
+  bool transfer_stall_locked(std::int64_t now, std::int64_t& wake, LoopStep& step);
   // Whether the group owning `edge`'s consumer port resolves incomplete matches at the end
   // of input (missing policy other than Wait), so the forced end of input drains the edge.
   bool resolves_at_end_locked(std::size_t edge) const;
@@ -979,6 +982,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   bool abort_deferred_ = false;
   // The quiescence fallback started (stall check done; ending inputs in order).
   bool forcing_ = false;
+  // Start of the quiescence with a transfer node waiting for converted buffers (kNever = none).
+  std::int64_t transfer_stall_since_ = kNever;
   std::size_t finished_nodes_ = 0;
   std::map<std::string, std::vector<Packet>> pending_inputs_;
   OutputCallback on_output_;
