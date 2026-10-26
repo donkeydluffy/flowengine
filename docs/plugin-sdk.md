@@ -209,7 +209,10 @@ pool (`receive_pool`). The engine counts every payload it sends or receives as o
 with `CopyReason::Ipc` (`copy_stats`). Flow control is by credit: a node instance has at
 most `max_inflight_bytes` of inputs in the host, and an activation at most as many
 unacknowledged output bytes, so a slow host or a slow downstream makes the other side wait
-instead of buffering (NFR-STAB-003).
+instead of buffering (NFR-STAB-003). Credit does not cover what consumers keep: received
+outputs stay in the engine's `receive_pool` while anything downstream holds them, and an
+output the full pool cannot take ends the host (`ResourceExhausted` naming the pool and
+`ProcessPluginOptions::receive_pool`), so size its `max_blocks` for what the consumers keep.
 
 **Zero-copy extension** (FR-IPC-004, optional, build option `FE_WITH_SHM_IPC`, **OFF by
 default** until it passes the PRD §24.3 admission on reference hardware:

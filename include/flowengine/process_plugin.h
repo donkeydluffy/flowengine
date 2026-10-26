@@ -202,7 +202,10 @@ struct ProcessPluginOptions {
   // CopyStats, as for every pool. If invalid, the loader creates one with lazily allocated
   // size classes up to 256 MiB per payload, counting in copy_stats. A payload the pool
   // cannot serve ends the host like a protocol violation (the stream cannot continue
-  // mid-frame).
+  // mid-frame). Received outputs stay in the pool while anything downstream holds them
+  // (queues after a node that forwards them, collected single-shot outputs), so unlike an
+  // fe.transfer node's pool it is not backpressure: a full pool ends the host with
+  // ResourceExhausted naming the pool. Size its max_blocks for what the consumers keep.
   BufferPool receive_pool;
 
   static ExecutionDomainOptions default_host_domain() {

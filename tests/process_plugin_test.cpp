@@ -800,6 +800,41 @@ TEST_CASE("A crashing host: each failure policy, the engine survives, buffers ar
 }
 
 #ifndef _WIN32
+TEST_CASE("A full receive pool fails the run naming the node, the pool and the option") {
+  // The host's outputs are copied into the receive pool and stay alive while consumers hold
+  // them: a single-shot run keeps every output, so the third output finds the pool full. The
+  // reader cannot wait mid-frame, so the run fails, saying what to change.
+  const fe::BufferPool inputs = fe_test::make_pool(4096, 16);
+  fe::BufferPoolOptions pool_options;
+  pool_options.name = "small_receive";
+  pool_options.size_classes.push_back({4096, 2, 0});
+  const fe::Result<fe::BufferPool> received = fe::BufferPool::create(std::move(pool_options));
+  REQUIRE(received.ok());
+  fe::ProcessPluginOptions options = fe_test::process_options();
+  options.receive_pool = *received;
+  fe_test::ProcessPlugins plugins(std::move(options));
+  fe::GraphBuilder builder("full", plugins.registry);
+  builder.add_node("fwd", "fe.test.forward")
+      .add_input("in", {"fwd", "in"})
+      .add_output("out", {"fwd", "out"});
+  auto engine = fe_test::make_engine();
+  {
+    auto instance = engine->instantiate(fe_test::build(builder));
+    REQUIRE(instance.ok());
+    fe::SingleShotRequest request;
+    request.inputs["in"] = payload_packets(inputs, {0, 1, 2, 3, 4, 5});
+    const auto result = (*instance)->run_single_shot(std::move(request));
+    REQUIRE_FALSE(result.ok());
+    INFO(result.status().to_string());
+    CHECK(result.status().code() == fe::StatusCode::ResourceExhausted);
+    const std::string& message = result.status().message();
+    CHECK(message.find("node 'fwd'") != std::string::npos);
+    CHECK(message.find("receive pool 'small_receive'") != std::string::npos);
+    CHECK(message.find("ProcessPluginOptions::receive_pool") != std::string::npos);
+  }
+  CHECK(received->stats().in_use_blocks == 0);
+}
+
 TEST_CASE("A host killed from outside fails the run with its signal") {
   fe_test::ProcessPlugins plugins;
   fe_test::Observed observed;
