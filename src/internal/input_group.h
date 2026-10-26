@@ -165,10 +165,12 @@ class InputGroupRuntime {
   // closed ports). Returns the number of packets discarded.
   std::size_t clear();
   std::size_t buffered_packets() const noexcept { return total_packets_; }
+#ifdef FE_HAVE_DEBUG
   // Debug inspection (flowengine/debug.h): calls `visit` with each port's ID and buffered
   // packets in admission order, until it returns false.
   void visit_buffered(
       const std::function<bool(const std::string& port, const GroupPacket& packet)>& visit) const;
+#endif
 
   InputGroupMetrics metrics() const;
   GroupSnapshot snapshot(std::int64_t now) const;

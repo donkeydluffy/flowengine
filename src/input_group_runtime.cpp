@@ -882,6 +882,7 @@ void InputGroupRuntime::advance_watermark(std::size_t local, std::int64_t waterm
   changed_ = true;
 }
 
+#ifdef FE_HAVE_DEBUG
 void InputGroupRuntime::visit_buffered(
     const std::function<bool(const std::string& port, const GroupPacket& packet)>& visit) const {
   for (const Port& port : ports_) {
@@ -892,6 +893,7 @@ void InputGroupRuntime::visit_buffered(
     }
   }
 }
+#endif
 
 std::size_t InputGroupRuntime::clear() {
   std::size_t discarded = reopened_.size();
