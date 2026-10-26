@@ -103,8 +103,8 @@ std::vector<SchemaInfo> SchemaRegistry::schemas() const {
   return out;
 }
 
-Result<SchemaMatch> SchemaRegistry::match(const PortDescriptor& out,
-                                          const PortDescriptor& in) const {
+Result<SchemaMatch> match_schema(const PortDescriptor& out, const PortDescriptor& in,
+                                 const SchemaInfo* registered) {
   SchemaMatch match;
   if (out.schema_id == 0 || in.schema_id == 0) {
     return match;
@@ -118,9 +118,9 @@ Result<SchemaMatch> SchemaRegistry::match(const PortDescriptor& out,
   match.schema_id = in.schema_id;
   match.producer_version = producer;
   match.consumer_version = consumer;
-  const std::optional<SchemaInfo> info = find(in.schema_id);
+  const SchemaInfo* info = registered;
   const bool versions_set = producer != 0 && consumer != 0;
-  if (!info.has_value()) {
+  if (info == nullptr) {
     if (versions_set && producer != consumer) {
       return invalid_argument_error("versions differ and schema " + std::to_string(in.schema_id) +
                                     " is not registered, so they must be equal");
@@ -151,6 +151,12 @@ Result<SchemaMatch> SchemaRegistry::match(const PortDescriptor& out,
   }
   match.kind = SchemaMatchKind::Range;
   return match;
+}
+
+Result<SchemaMatch> SchemaRegistry::match(const PortDescriptor& out,
+                                          const PortDescriptor& in) const {
+  const std::optional<SchemaInfo> info = find(in.schema_id);
+  return match_schema(out, in, info.has_value() ? &*info : nullptr);
 }
 
 }  // namespace fe

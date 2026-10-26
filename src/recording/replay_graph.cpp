@@ -20,6 +20,7 @@
 #include "flowengine/recording/reader.h"
 #include "flowengine/recording/recording.h"
 #include "flowengine/recording/replay.h"
+#include "flowengine/schema_registry.h"
 #include "flowengine/status.h"
 
 #include "internal/graph_data.h"
@@ -121,22 +122,24 @@ std::string type_text(std::string_view data_type, std::uint32_t schema_id,
 // The edge rules of flowengine/graph.h, plus host memory: replayed payloads are restored
 // into the reader's host pool.
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): label first, then the channel.
+// `schema` is the registered entry of the port's schema ID in the replayed graph, if any.
 Status check_compatible(std::string_view label, const RecordedChannel& channel,
                         const RecordedType& type, const InputPortRef& target,
-                        const PortDescriptor& port) {
+                        const PortDescriptor& port, const SchemaInfo* schema) {
   const bool types = type.data_type == kAnyDataType || port.data_type == kAnyDataType ||
                      type.data_type == port.data_type;
-  const bool schemas =
-      type.schema_id == 0 || port.schema_id == 0 ||
-      (type.schema_id == port.schema_id && (type.schema_version == 0 || port.schema_version == 0 ||
-                                            type.schema_version == port.schema_version));
-  if (!types || !schemas) {
+  PortDescriptor recorded;
+  recorded.schema_id = type.schema_id;
+  recorded.schema_version = type.schema_version;
+  const Result<SchemaMatch> schemas = match_schema(recorded, port, schema);
+  if (!types || !schemas.ok()) {
     return invalid_argument_error(
         std::string(label) + ": channel " + std::to_string(channel.id) + " (" +
         port_name(channel.from_node, channel.from_port) + ", " +
         type_text(type.data_type, type.schema_id, type.schema_version) +
         ") is not compatible with input port '" + port_name(target.node, target.port) + "' (" +
-        type_text(port.data_type, port.schema_id, port.schema_version) + ")");
+        type_text(port.data_type, port.schema_id, port.schema_version) + ")" +
+        (schemas.ok() ? std::string() : ": " + schemas.status().message()));
   }
   if (port.memory_domain != MemoryDomain::HostHeap) {
     return invalid_argument_error(std::string(label) + ": input port '" +
@@ -369,9 +372,10 @@ class Deriver {
     const RecordedType type = recorded_type(*recording_, *channel);
     for (const InputPortRef& target : planned.info.targets) {
       const GraphNode* node = graph_->find_node(target.node);
-      FE_RETURN_IF_ERROR(
-          check_compatible(label_, *channel, type, target,
-                           node->descriptor.inputs[node->descriptor.input_index(target.port)]));
+      const PortDescriptor& port =
+          node->descriptor.inputs[node->descriptor.input_index(target.port)];
+      FE_RETURN_IF_ERROR(check_compatible(label_, *channel, type, target, port,
+                                          graph_->find_schema(port.schema_id)));
     }
     planned.info.data_type = type.data_type;
     planned.info.schema_id = type.schema_id;
@@ -526,6 +530,10 @@ class Deriver {
     Pieces info;
     info.source_node = source_id();
     NodeRegistry registry;
+    // The rebuilt graph's edges are checked against the schemas of the replayed graph.
+    for (const SchemaInfo& schema : graph_->schemas()) {
+      FE_RETURN_IF_ERROR(registry.schemas().register_schema(schema));
+    }
     FE_RETURN_IF_ERROR(registry.register_node(source_descriptor(), source));
     GraphBuilder builder(graph_->name(), registry);
     builder.add_node(info.source_node, std::string(settings_->source_type), source_options());

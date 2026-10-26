@@ -265,3 +265,22 @@ TEST_CASE("An edge split by a transfer node keeps its schema match on the edge a
   CHECK(report.graphs[0].schema_matches[0].edge == "a.out->b.in");
   CHECK(report.graphs[0].schema_matches[0].match.kind == fe::SchemaMatchKind::Range);
 }
+
+TEST_CASE("A built graph keeps the schemas its ports refer to") {
+  fe::NodeRegistry registry;
+  populate(registry);
+  REQUIRE(registry.schemas().register_schema({kFrame, "frame", 4, 2}).ok());
+  REQUIRE(registry.schemas().register_schema({99, "unused", 1, 0}).ok());
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("a", "t.out2").add_node("b", "t.in3").connect({"a", "out"}, {"b", "in"});
+  const fe::Result<fe::GraphRevision> graph = builder.build();
+  REQUIRE(graph.ok());
+  // Only the schema a port names, as registered when the graph was built.
+  REQUIRE(graph->schemas().size() == 1);
+  CHECK(graph->schemas()[0].id == kFrame);
+  CHECK(graph->schemas()[0].min_readable_version == 2);
+  REQUIRE(registry.schemas().unregister_schema(kFrame).ok());
+  REQUIRE(graph->find_schema(kFrame) != nullptr);
+  CHECK(graph->find_schema(kFrame)->name == "frame");
+  CHECK(graph->find_schema(99) == nullptr);
+}

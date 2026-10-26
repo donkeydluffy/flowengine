@@ -325,6 +325,13 @@ class GraphRevision {
   // edges()). Saving the graph as a document or starting a GraphBuilder from it gives back
   // the edges as connected, without these nodes.
   const std::vector<GraphTransfer>& transfers() const noexcept;
+  // The registered schemas (flowengine/schema_registry.h) that ports of the graph's nodes
+  // refer to, as the NodeRegistry the graph was built with had them, by ascending ID. Code
+  // that checks packets against the graph's ports (debug injection, replay) applies the same
+  // version ranges as the build did; a later change to the registry does not affect them.
+  const std::vector<SchemaInfo>& schemas() const noexcept;
+  // nullptr when the schema was not registered.
+  const SchemaInfo* find_schema(std::uint32_t id) const noexcept;
   // Node indices (into nodes()) in a topological order.
   const std::vector<std::size_t>& topological_order() const noexcept;
   const MatcherBudget& matcher_budget() const noexcept;

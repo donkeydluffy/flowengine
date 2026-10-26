@@ -294,9 +294,9 @@ consumer reads and not older than the oldest readable one; newer producer data a
 above the registered one are rejected. A schema that is not registered keeps the exact-version
 rule. `documents.validate` reports a rejected edge as `graph.port-type` naming the schema, both
 versions and the oldest readable one, and `documents.report` lists the rule used per edge in
-`schemaMatches` (`range` marks an edge accepted only through the registry). Schemas are host
-configuration, like node types, and are not part of graph documents, so saved documents do not
-change.
+`schemaMatches` (`range` marks an edge accepted only through the registry). Debug packet injection and replay apply the same rule to the schemas that were registered
+when the graph was built (`GraphRevision::schemas()`). Schemas are host configuration, like node
+types, and are not part of graph documents, so saved documents do not change.
 
 ## Artifacts
 

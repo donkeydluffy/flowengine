@@ -54,6 +54,13 @@ struct SchemaMatch {
   std::uint32_t consumer_version = 0;
 };
 
+// The rule of SchemaRegistry::match for a schema looked up elsewhere: `registered` is the
+// entry of the ports' schema ID, nullptr when it is not registered. Code that checks packets
+// against the ports of a built graph (GraphRevision::schemas()) uses it, taking the producer
+// side from the packet.
+Result<SchemaMatch> match_schema(const PortDescriptor& out, const PortDescriptor& in,
+                                 const SchemaInfo* registered);
+
 // Thread-safe registry of schemas, kept by a NodeRegistry (NodeRegistry::schemas()) so every
 // graph build, document validation and compile report that takes a NodeRegistry uses it.
 //

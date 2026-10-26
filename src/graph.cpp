@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -488,6 +489,7 @@ class Validator {
   }
 
   std::shared_ptr<detail::GraphData> finish(std::string name) {
+    data_->schemas = referenced_schemas();
     data_->name = std::move(name);
     data_->revision = next_revision();
     return std::move(data_);
@@ -495,6 +497,30 @@ class Validator {
 
  private:
   static constexpr std::size_t kMissing = static_cast<std::size_t>(-1);
+
+  // The registered schemas the ports of the accepted nodes name, by ascending ID.
+  std::vector<SchemaInfo> referenced_schemas() const {
+    std::map<std::uint32_t, SchemaInfo> found;
+    for (const GraphNode& node : data_->nodes) {
+      for (const std::vector<PortDescriptor>* ports :
+           {&node.descriptor.inputs, &node.descriptor.outputs}) {
+        for (const PortDescriptor& port : *ports) {
+          if (port.schema_id == 0 || found.count(port.schema_id) != 0) {
+            continue;
+          }
+          if (std::optional<SchemaInfo> info = schemas_->find(port.schema_id)) {
+            found.emplace(port.schema_id, std::move(*info));
+          }
+        }
+      }
+    }
+    std::vector<SchemaInfo> out;
+    out.reserve(found.size());
+    for (auto& entry : found) {
+      out.push_back(std::move(entry.second));
+    }
+    return out;
+  }
 
   // A node ID no accepted node has, after some node with it was rejected (a duplicate ID
   // of an accepted node resolves to that node).
@@ -811,6 +837,19 @@ const std::vector<GraphPortBinding>& GraphRevision::outputs() const noexcept {
 }
 const std::vector<GraphTransfer>& GraphRevision::transfers() const noexcept {
   return data_->transfers;
+}
+
+const std::vector<SchemaInfo>& GraphRevision::schemas() const noexcept {
+  return data_->schemas;
+}
+
+const SchemaInfo* GraphRevision::find_schema(std::uint32_t id) const noexcept {
+  for (const SchemaInfo& info : data_->schemas) {
+    if (info.id == id) {
+      return &info;
+    }
+  }
+  return nullptr;
 }
 const std::vector<std::size_t>& GraphRevision::topological_order() const noexcept {
   return data_->topological_order;
