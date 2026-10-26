@@ -168,8 +168,10 @@ Result<PacketRef> SpillStore::pop() {
     }
     FE_ASSIGN_OR_RETURN(const bool restored, restore_payload(*source, info, *packet));
     if (!restored) {
+      // The buffers already taken for this packet go back as it is dropped: they do not
+      // count as a release that may make room.
       waiting_ = true;
-      releases_at_wait_ = releases;
+      releases_at_wait_ = releases + packet->payload_count();
       return PacketRef();  // the restored packets still held downstream return buffers
     }
   }

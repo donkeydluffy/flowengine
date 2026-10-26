@@ -76,7 +76,8 @@ class EdgeQueue {
   // Records that a producer was held back by this edge (starts a backpressure period).
   void note_blocked(std::int64_t now_ns) noexcept;
 
-  // Consumer side.
+  // Consumer side. An empty queue may still have packets spilled behind it while their
+  // restore waits for the pool (restore_waiting()); End-of-Stream stays behind them.
   bool empty() const noexcept { return queue_.empty(); }
   // Data packets in the queue (control packets excluded).
   std::size_t data_size() const noexcept { return data_count_; }

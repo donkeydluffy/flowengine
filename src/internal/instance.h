@@ -684,6 +684,11 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Drives the started run until it ended (lock held; released for user code).
   void control_loop(std::unique_lock<std::mutex>& lock);
   enum class LoopStep : std::uint8_t { Again, Wait, Exit };
+  // The first transfer node and the first SpillToDisk edge still waiting for a pool buffer.
+  struct PoolWaits {
+    const NodeRuntime* transfer = nullptr;
+    const EdgeQueue* edge = nullptr;
+  };
   // Applies due activation timeouts (notifying nodes unlocked); true when it did anything.
   bool apply_timeouts(std::unique_lock<std::mutex>& lock, std::int64_t now);
   // One control step of a run that is ending (cancelled, stopped or failed).
@@ -716,14 +721,18 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Ends the input of the first unfinished node in lifecycle order (quiescence fallback).
   void force_next_locked();
   void detect_stall_locked();
-  // At quiescence: re-evaluates the pool waits (transfer nodes waiting for converted
-  // buffers, SpillToDisk edges waiting to restore a packet). A holder outside the graph (a
-  // recorder, an output callback, another instance sharing the spill pool) may still release
-  // a buffer, so while one still waits its pool is checked again every millisecond (lowering
-  // `wake`), and only after a second of quiescence does the run fail as a stall (under
-  // drain() it stays Drained). Returns whether it decided the step (`step`).
-  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): time, then two outputs.
-  bool pool_stall_locked(std::int64_t now, std::int64_t& wake, LoopStep& step);
+  // Re-evaluates the pool waits (transfer nodes waiting for converted buffers, SpillToDisk
+  // edges waiting to restore a packet): true when one went on (the nodes concerned are then
+  // drained); `waits` gets the first of each kind still waiting.
+  bool poll_pool_waits_locked(std::int64_t now, PoolWaits& waits);
+  // At quiescence, with the pool waits left by poll_pool_waits_locked(): a holder outside the
+  // graph (a recorder, an output callback, another instance sharing the spill pool) may still
+  // release a buffer, so while one waits its pool is checked again every millisecond
+  // (lowering `wake`), and only after a second of quiescence does the run fail as a stall
+  // (under drain() it stays Drained). Returns whether it decided the step (`step`).
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): time, then outputs.
+  bool pool_stall_locked(std::int64_t now, const PoolWaits& waits, std::int64_t& wake,
+                         LoopStep& step);
   // Retries every waiting spill restore (setting `changed` when one changed something);
   // returns the first edge still waiting, or null.
   const EdgeQueue* retry_restores_locked(std::int64_t now, bool& changed);
