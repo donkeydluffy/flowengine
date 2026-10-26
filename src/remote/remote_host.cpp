@@ -75,6 +75,8 @@ struct Arguments {
   std::uint64_t bandwidth = 0;
   std::uint64_t max_call_ms = 0;
   std::uint64_t idle_timeout_ms = 0;
+  // The newest protocol version to speak; older engines are served as before.
+  std::uint64_t max_protocol_version = pp::kProtocolVersion;
 };
 
 int usage(const std::string& problem) {
@@ -86,7 +88,7 @@ int usage(const std::string& problem) {
       "         [--max-file-bytes <bytes>] [--resume-window-ms <ms>]\n"
       "         [--max-bandwidth <bytes/s>] [--max-call-ms <ms>] [--idle-timeout-ms <ms>]\n"
       "         [--plugin-sha256 <digest>]... [--require-signed-plugin]\n"
-      "         [--plugin-requirement <text>]\n"
+      "         [--plugin-requirement <text>] [--max-protocol-version <n>]\n"
       "Serves the node types of a plugin library to FlowEngine engines that connect to it\n"
       "(remote nodes). Port 0 picks a free port. A non-loopback address needs\n"
       "--trusted-network: connections are not encrypted (use a gateway such as WireGuard or\n"
@@ -94,7 +96,9 @@ int usage(const std::string& problem) {
       "--plugin-sha256 pins the library by its SHA-256 (64 hex digits). --require-signed-plugin\n"
       "needs a valid code signature (macOS, Windows; Linux has none); --plugin-requirement\n"
       "(implies it) is what the signature must meet: macOS a code requirement, Windows the\n"
-      "signer certificate's SHA-256.\n",
+      "signer certificate's SHA-256. --max-protocol-version pins the newest protocol version\n"
+      "the host speaks (3 or later; default the newest): 5 serves engines without the chunk\n"
+      "checksums of version 6.\n",
       stderr);
   return pp::kExitProtocol;
 }
@@ -107,7 +111,7 @@ struct NumberOption {
   std::uint64_t min;
 };
 
-constexpr std::array<NumberOption, 10> kNumbers = {{
+constexpr std::array<NumberOption, 11> kNumbers = {{
     {"--max-sessions", &Arguments::max_sessions, 0},
     {"--max-concurrent-sessions", &Arguments::max_concurrent, 1},
     {"--max-memory", &Arguments::max_memory_bytes, 0},
@@ -118,6 +122,7 @@ constexpr std::array<NumberOption, 10> kNumbers = {{
     {"--max-bandwidth", &Arguments::bandwidth, 0},
     {"--max-call-ms", &Arguments::max_call_ms, 0},
     {"--idle-timeout-ms", &Arguments::idle_timeout_ms, 0},
+    {"--max-protocol-version", &Arguments::max_protocol_version, pp::kSessionFieldsVersion},
 }};
 
 // The options that take a text and where it goes.
@@ -535,6 +540,8 @@ Status Server::dispatch(std::unique_ptr<pp::Channel>& channel, const pp::Hello& 
   setup.bandwidth_bytes_per_s = arguments_.bandwidth;
   setup.max_call_ns = static_cast<std::int64_t>(arguments_.max_call_ms) * 1'000'000;
   setup.idle_timeout_ns = static_cast<std::int64_t>(arguments_.idle_timeout_ms) * 1'000'000;
+  setup.max_protocol_version = static_cast<std::uint32_t>(
+      std::min<std::uint64_t>(arguments_.max_protocol_version, pp::kProtocolVersion));
   setup.host_limits = host_limits_;
   setup.host_limits_unsupported = host_limits_unsupported_;
   Slot slot;

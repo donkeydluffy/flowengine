@@ -31,6 +31,7 @@ flowengine-remote-host --listen 127.0.0.1:7000 --plugin ./libacme_vision.so
 | `--require-signed-plugin` | the library needs a valid code signature (macOS, Windows; Linux has none), see [plugin-sdk.md](plugin-sdk.md#signatures) |
 | `--plugin-requirement <text>` | what the signature must meet (implies `--require-signed-plugin`): macOS a code requirement, Windows the signer certificate's SHA-256 |
 | `--trusted-network` | allows a non-loopback address (see [Security](#security)) |
+| `--max-protocol-version <n>` | the newest protocol version the host speaks (3 or later; default the newest, 6): `5` serves engines without the chunk checksums of version 6, see [Session and protocol](#session-and-protocol) |
 | `--max-sessions <n>` | exits with code 0 after `n` sessions (tests, supervised restarts) |
 | `--max-concurrent-sessions <n>` | engine sessions served at once (default 1); see [Limits](#limits) |
 | `--resume-window-ms <ms>` | how long a session whose connections were lost waits to be resumed (default 30000; 0 = never) |
@@ -84,7 +85,7 @@ the field is unknown to it.
 ## Session and protocol
 
 A session uses two TCP connections (FR-REMOTE-001). Both use the frame format of process
-plugins (protocol version 4, `fe::kRemoteProtocolVersion`; a remote host speaks version 3,
+plugins (protocol version 6, `fe::kRemoteProtocolVersion`; a remote host speaks version 3,
 which added the session fields, and later), so there is one protocol and one
 set of credit and cancellation semantics:
 
@@ -104,6 +105,21 @@ Every frame of a call travels on the connection its request used, so the frames 
 never overtake each other. A cancel travels on the control connection and does not wait
 behind large payloads. Payloads are copied in chunks of `chunk_bytes`. Every payload the engine
 sends or receives counts as one copy with `CopyReason::Ipc` (`copy_stats`).
+
+**Sequence numbers and chunk checksums** (E3, FR-DATA-021, protocol version 6). On both
+connections each payload has a sequence number and each chunk a 20-byte header with the
+payload's sequence number, its own index, its length and a CRC32C. A corrupted, repeated,
+skipped or reordered chunk, or a payload out of sequence, is a protocol violation: the engine
+fails the run with `DataLoss` ("broke the protocol") and the host ends the session, as for a
+malformed frame. TCP already checksums segments, but not what a relay, a gateway or a
+sender's bug does to a stream, and a 16-bit segment checksum lets some link faults through.
+The layout, cost and what the checksum does not cover (it is not authentication) are in
+[plugin-sdk.md](plugin-sdk.md) (Sequence numbers and chunk checksums). Both ends use
+the headers when the session's protocol version (`RemotePeerInfo::protocol_version`) is 6 or
+later. A host of version 5 or 4 (down to 3) still serves an engine of this version, and an
+engine of version 5 or older still connects to this host; neither side then writes or expects
+chunk headers. `flowengine-remote-host --max-protocol-version <n>` (3 or later) keeps a
+host on an older version, for instance to roll back.
 
 **Artifact reads** (D8, FR-ART-005). During an activation the plugin can read a committed
 artifact of the engine by its handle, `artifact://<engine>/<id>`, through the artifacts host

@@ -68,6 +68,10 @@ struct RemoteSessionSetup {
   std::int64_t max_call_ns = 0;
   // Per session: a session without calls for this long ends; 0 = no limit.
   std::int64_t idle_timeout_ns = 0;
+  // The newest protocol version the host speaks (kProtocolVersion unless its operator pins an
+  // older one to keep engines off a feature, e.g. --max-protocol-version 5: no chunk
+  // checksums). At least kSessionFieldsVersion.
+  std::uint32_t max_protocol_version = 0;
   // Limits of the whole host (memory, CPU time, sessions) as applied, and those the platform
   // could not apply, reported to every engine with the session's own
   // (HelloReply::limits_applied, limits_unsupported).

@@ -12,11 +12,26 @@
 //             the negotiated chunk size
 //
 // Payload bytes are copied (CopyReason::Ipc) into buffers of the receiver's pool, one copy
-// per payload; packets refer to their payloads by index. With shared memory negotiated (C13,
-// FE_WITH_SHM_IPC, the kTransportSharedMemory bit on both ends) a payload may instead travel
-// as a location in a shared memory segment: the frame then sets kFrameShared in its reserved
-// field, and its head carries a location table (payload_count x kLocationSize bytes: place
-// u8, segment u32, block u64, offset u64) between the payload length table and the message
+// per payload; packets refer to their payloads by index.
+//
+// Chunk checksums (E3, FR-DATA-021; from version 6). Each inline payload (see below) gets a
+// sequence number: the count of inline payloads the sender wrote on that connection before it
+// (per direction, starting at 0, across frames). Its bytes then travel as chunks of at most
+// the negotiated chunk size, each behind a 20-byte chunk header:
+//   payload sequence u64 | chunk index u32 (0, 1, ... within the payload) | chunk length u32 |
+//   crc32c u32 (CRC32C, src/internal/crc32c.h, of the 16 header bytes above and the chunk bytes)
+// A zero-length payload has no chunk but uses its sequence number. The receiver checks the
+// sequence number, the chunk index, the length (1 up to the bytes the payload still lacks) and
+// the checksum of every chunk before it uses the bytes; a mismatch, a repeated, skipped or
+// reordered chunk or payload is a protocol violation like a malformed header (DataLoss, the
+// connection is unusable afterwards). Up to version 5 the payload bytes follow back to back
+// without chunk headers. Payloads that travel through shared memory (below) have no bytes in
+// the channel, so they have neither a sequence number nor a checksum: the segment is memory
+// both processes map, and a copy that never happens cannot be corrupted in transit. With shared
+// memory negotiated (C13, FE_WITH_SHM_IPC, the kTransportSharedMemory bit on both ends) a payload
+// may instead travel as a location in a shared memory segment: the frame then sets kFrameShared in
+// its reserved field, and its head carries a location table (payload_count x kLocationSize bytes:
+// place u8, segment u32, block u64, offset u64) between the payload length table and the message
 // fields; only Inline payloads have bytes in the payload section. Lengths, payload_size,
 // the limits and frame_cost() stay those of the logical payloads, so flow control is the
 // same whichever way a payload travels. See process_plugin/shm_link.h. A sender writes a whole
@@ -87,8 +102,12 @@ namespace fe::process_plugin {
 // Version 2 appends the transport fields to Hello and HelloReply (C1), version 3 the session
 // fields (C2: the channel role and the session token that bind a remote node's control and
 // data connections), version 4 the further resource limits to Hello (D12), version 5 the
-// sandbox to Hello and HelloReply (D13); an older peer neither sends nor reads them.
-inline constexpr std::uint32_t kProtocolVersion = 5;
+// sandbox to Hello and HelloReply (D13); an older peer neither sends nor reads them. Version
+// 6 adds the sequence numbers and chunk checksums of payloads (E3), which change the bytes
+// of a frame, not its message fields: both ends use them when the HelloReply version is 6 or
+// later (the host answers min(engine's max_version, its own)); with an older peer neither
+// end writes or expects chunk headers, and the connection works as version 5 did.
+inline constexpr std::uint32_t kProtocolVersion = 6;
 inline constexpr std::uint32_t kOldestProtocolVersion = 1;
 // The first version whose Hello and HelloReply carry the transport fields.
 inline constexpr std::uint32_t kTransportFieldsVersion = 2;
@@ -99,6 +118,8 @@ inline constexpr std::uint32_t kSessionFieldsVersion = 3;
 inline constexpr std::uint32_t kLimitFieldsVersion = 4;
 // The first version whose Hello and HelloReply carry the sandbox fields.
 inline constexpr std::uint32_t kSandboxFieldsVersion = 5;
+// The first version whose inline payloads travel as chunks with sequence number and CRC32C.
+inline constexpr std::uint32_t kChunkChecksumVersion = 6;
 
 // Transport capability bits of Hello and HelloReply (version 2). A capability is used only
 // when both ends set it; unknown bits are ignored.
@@ -132,6 +153,8 @@ inline constexpr std::uint32_t kMaxPayloadsPerFrame = 4096;
 inline constexpr std::uint16_t kFrameShared = 1U << 0U;
 // Bytes of one location table entry.
 inline constexpr std::size_t kLocationSize = 21;
+// Bytes of the header in front of every payload chunk from version 6 (see the top of this file).
+inline constexpr std::size_t kChunkHeaderSize = 20;
 // Artifact reads (D8): the largest ArtifactRead, and the unanswered ArtifactReads a call
 // may have at once (the read-ahead credit).
 inline constexpr std::uint32_t kArtifactReadMax = std::uint32_t{256} << 10U;
@@ -344,6 +367,11 @@ class Channel {
   // Wakes a blocked reader and writers; later calls fail.
   void shutdown() noexcept;
   void set_chunk_bytes(std::size_t bytes) noexcept;
+  // Inline payloads travel as checksummed chunks from now on, in both directions (the
+  // handshake settled on version kChunkChecksumVersion or later). Called once per connection,
+  // after the HelloReply and before the first frame with a payload is sent or received.
+  void set_chunk_checksums(bool on) noexcept { checksums_.store(on); }
+  bool chunk_checksums() const noexcept { return checksums_.load(); }
   platform::TransportKind transport_kind() const noexcept { return transport_->kind(); }
   // Monotonic time a frame write started and has not finished; 0 while no write is under
   // way. A peer that stops reading leaves it set.
@@ -353,7 +381,7 @@ class Channel {
   Status write_locked(const Outgoing& message);
   // `places`: the location of each payload, or empty when all are inline.
   Status write_frame(const Outgoing& message, const std::vector<PayloadLocation>& places);
-  // The bytes of an inline payload, in chunks.
+  // The bytes of an inline payload, in chunks (with chunk headers when checksums are on).
   Status write_payload(const BufferView& view);
   // The next frame, whatever its type.
   Result<Incoming> receive_frame(const FrameLimits& limits, const BufferPool& pool);
@@ -363,6 +391,8 @@ class Channel {
                        const std::vector<PayloadLocation>& places, const BufferPool& pool);
   // The bytes of an inline payload, into a buffer of `pool`.
   Result<BufferHandle> read_payload(std::size_t size, const BufferPool& pool);
+  // The same with chunk headers: sequence number, chunk index and CRC32C checked per chunk.
+  Result<BufferHandle> read_checked_payload(std::size_t size, const BufferPool& pool);
 
   std::unique_ptr<platform::Transport> transport_;
   std::mutex send_mutex_;
@@ -370,6 +400,11 @@ class Channel {
   CopyStats* stats_;
   std::atomic<std::int64_t> writing_since_{0};
   std::shared_ptr<SharedPayloads> shared_;
+  std::atomic<bool> checksums_{false};
+  // The sequence number of the next inline payload written (under send_mutex_) and read (by
+  // the reader thread). Counted only while checksums are on.
+  std::uint64_t write_sequence_ = 0;
+  std::uint64_t read_sequence_ = 0;
 };
 
 // ---- Field codecs (all decoders return false on malformed input) ----

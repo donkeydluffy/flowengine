@@ -64,6 +64,8 @@ fe_add_test(config_test)
 fe_add_test(config_stress_test)
 fe_add_test(operation_test)
 fe_add_internal_test(state_test)
+# CRC32C of the process plugin protocol's chunks (E3).
+fe_add_internal_test(crc32c_test)
 fe_add_test(cutover_test)
 fe_add_test(membership_test)
 fe_add_test(finalize_test)
@@ -121,6 +123,12 @@ if(TARGET fe_plugins)
   # Code signatures (D14, FR-SEC-005): the ad-hoc and unsigned variants on macOS.
   fe_add_plugin_test(plugin_signature_test)
   target_include_directories(plugin_signature_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+endif()
+
+# The wire format of payload chunks (E3): sequence numbers and checksums, on captured bytes.
+if(TARGET fe_proxy_nodes)
+  fe_add_test(chunk_checksum_test fe_proxy_nodes fe_net)
+  target_include_directories(chunk_checksum_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
 
 # Process plugin tests (optional module fe_process_plugins): the test plugins run in the
