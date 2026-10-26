@@ -121,6 +121,17 @@ engine of version 5 or older still connects to this host; neither side then writ
 chunk headers. `flowengine-remote-host --max-protocol-version <n>` (3 or later) keeps a
 host on an older version, for instance to roll back.
 
+**Transport metrics** (E5, FR-OBS-006). `RemotePeerInfo::transport` and the `transport` of the
+peer's nodes in `deployments.metrics` report each of the two connections separately (`control`
+and `data`): the round trip of the heartbeat, the measured send and receive bandwidth, bytes
+and frames, and the time the engine spent serializing and deserializing frames and packets.
+The round trip is measured on every session whatever its protocol version (the Ping's
+sequence number rides in the frame header's call field and every host echoes it); the data
+connection's figure includes the activations queued ahead of the heartbeat. Counters run
+across reconnections; the round-trip and bandwidth windows start over with each session
+connection. What each figure means and costs is in [plugin-sdk.md](plugin-sdk.md)
+(Transport metrics).
+
 **Artifact reads** (D8, FR-ART-005). During an activation the plugin can read a committed
 artifact of the engine by its handle, `artifact://<engine>/<id>`, through the artifacts host
 extension ([plugin-sdk.md](plugin-sdk.md#artifacts)). The reads travel on the data connection

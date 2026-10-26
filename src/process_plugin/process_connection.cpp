@@ -105,7 +105,8 @@ Status ProcessConnection::start(HelloReply& reply) {
   FE_ASSIGN_OR_RETURN(platform::IpcStream stream, accept_host(listener, deadline));
   listener.close();
   auto channel = std::make_unique<Channel>(std::make_unique<platform::IpcStream>(std::move(stream)),
-                                           options.chunk_bytes, &copy_stats_of(options));
+                                           options.chunk_bytes, &copy_stats_of(options),
+                                           &plugin().counters(false));
   FE_RETURN_IF_ERROR(handshake(*channel, deadline, reply));
   // A host of version 6 or later checksums its chunks, and expects ours to be (E3).
   channel->set_chunk_checksums(reply.version >= kChunkChecksumVersion);

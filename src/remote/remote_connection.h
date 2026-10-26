@@ -51,8 +51,9 @@ class RemoteConnection final : public process_plugin::Connection {
   Status loss(const std::string& cause) override;
 
  private:
-  // A connected channel to the endpoint.
-  Result<std::unique_ptr<process_plugin::Channel>> open();
+  // A connected channel to the endpoint, counting into the control or the data counters of
+  // the plugin.
+  Result<std::unique_ptr<process_plugin::Channel>> open(bool data);
   process_plugin::Hello hello(process_plugin::ChannelRole role, std::uint64_t session) const;
   // The status of a failed handshake on the `role` connection.
   Status handshake_failure(const Status& read, bool answered, const char* role) const;

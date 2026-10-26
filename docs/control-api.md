@@ -164,7 +164,7 @@ prints this list from the binary.
 | `deployments.delete` | publish | `id` | `{}` |
 | `deployments.list` | read | — | deployments |
 | `deployments.get` | read | `id` | `{id, graph, graphRevision, profile, runConfig, progress, result, outputs, lastCutover}`; `progress.membershipEpoch` is the instance's Membership Epoch, `progress.firstOutputNs` / `lastOutputNs` when the run first and last handed a packet to a graph output (monotonic, 0 = none); `lastCutover` the last [cutover](#revision-cutover)'s report (null = none) |
-| `deployments.metrics` | read | `id` | `{nodes, edges}`; each node's `threads` (its Thread Service threads) and `threadsStarted` |
+| `deployments.metrics` | read | `id` | `{nodes, edges}`; each node's `threads` (its Thread Service threads) and `threadsStarted`; a node served by a process plugin or a remote host also has `transport` (see [Transport metrics](#transport-metrics)) |
 | `deployments.start` | operate | `id`, `mode` (`ContinuousStream`, `FiniteBatch`) | `{}` |
 | `deployments.pause` / `resume` / `drain` | operate | `id` | `{}` |
 | `deployments.stop` | operate | `id`, `mode` (`Graceful`, `Immediate`, `Abort`), `timeoutNs`, `escalateTo` | `{}` |
@@ -840,6 +840,27 @@ the platform has a NUMA placement API (Linux, Windows); a container or a kernel 
 may still refuse it, which is reported in `reasons` (or fails `Engine::create()` under `Fail`).
 The command needs `configure` and is audited as `Config` (target `domain <name>`); the engine
 publishes a `DomainUpdated` event.
+
+## Transport metrics
+
+A node served by a process plugin or a remote host has a `transport` object in its
+`deployments.metrics` entry (FR-OBS-006; nodes in the engine process have none). It describes
+the engine's connections to the node's host and is shared by every node of the same plugin or
+peer: `control` (the only connection of a process plugin) and, for a remote node, `data`. Each
+connection has:
+
+| Field | Meaning |
+|---|---|
+| `rtt` | `{known, samples, lastNs, minNs, avgNs, maxNs}`: the heartbeat's round trip; min, mean and max over the latest 16 samples. `known` is false (all figures 0) until the first Pong of the current connection, and stays false for a peer that does not echo the Ping |
+| `bytesSent`, `bytesReceived`, `framesSent`, `framesReceived` | cumulative since the plugin or peer was loaded, framing and chunk headers included |
+| `sendBytesPerS`, `receiveBytesPerS`, `bandwidthWindowNs` | measured bandwidth over the latest at most 5 s of the current connection; `bandwidthWindowNs` is the span it was measured over (0: no window yet) |
+| `serializeNs`, `deserializeNs` | cumulative time the engine spent encoding and decoding frame headers, chunk headers with their CRC32C and packets |
+| `serializeAvgNs`, `deserializeAvgNs` | the same per frame sent / received |
+
+Counters run across host restarts and remote reconnections; `rtt` and the bandwidth window
+start over with each new connection. Definitions, cost and what is not counted are in
+[plugin-sdk.md](plugin-sdk.md) (Transport metrics). The Studio shows them in a node's 运行 tab
+([web-studio.md](web-studio.md)).
 
 ## Events
 

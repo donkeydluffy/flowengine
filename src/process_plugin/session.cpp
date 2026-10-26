@@ -212,6 +212,10 @@ void Connection::serve(std::unique_ptr<Channel> control, std::unique_ptr<Channel
   emit_window_ = options.max_inflight_bytes;
   last_heard_ns_.store(detail::monotonic_ns());
   data_heard_ns_.store(detail::monotonic_ns());
+  counters(false).new_link(detail::monotonic_ns());
+  if (data_ != nullptr) {
+    counters(true).new_link(detail::monotonic_ns());
+  }
   reader_ = std::thread([this] { reader(*channel_, last_heard_ns_); });
   if (data_ != nullptr) {
     data_reader_ = std::thread([this] { reader(*data_, data_heard_ns_); });
@@ -255,6 +259,14 @@ void Connection::join_readers() noexcept {
       thread->join();
     }
   }
+}
+
+TransportCounters& Connection::counters(bool data) const noexcept {
+  return plugin_.counters(data);
+}
+
+TransportCounters& Connection::activation_counters() const noexcept {
+  return plugin_.counters(data_ != nullptr);
 }
 
 Status Connection::failure() const {
@@ -416,7 +428,12 @@ void Connection::reader(Channel& channel, std::atomic<std::int64_t>& heard) {
       lost(received.status().message());
       return;
     }
-    heard.store(detail::monotonic_ns());
+    const std::int64_t heard_at = detail::monotonic_ns();
+    heard.store(heard_at);
+    if (received->type == MessageType::Pong && channel.counters() != nullptr) {
+      // The Pong echoes the sequence number of the Ping it answers (see heartbeat()).
+      channel.counters()->pong(received->call, heard_at);
+    }
     route(std::move(received).value());
     if (dead_.load()) {
       return;
@@ -579,16 +596,36 @@ void Connection::heartbeat() {
       if (*channel == nullptr) {
         continue;
       }
-      Outgoing ping;
-      ping.type = MessageType::Ping;
-      Status sent;
-      if ((*channel)->try_send(ping, sent) && !sent.ok()) {
-        lost(sent.message());
+      if (!ping(**channel)) {
         return;
       }
     }
     lock.lock();
   }
+}
+
+bool Connection::ping(Channel& channel) {
+  // The Ping's call field carries a sequence number, which the host's Pong echoes: the round
+  // trip is measured from the write to the read (E5, TransportCounters::pong()).
+  TransportCounters* counters = channel.counters();
+  Outgoing ping;
+  ping.type = MessageType::Ping;
+  if (counters != nullptr) {
+    ping.call = counters->ping_begin(detail::monotonic_ns());
+  }
+  Status sent;
+  const bool written = channel.try_send(ping, sent);
+  if (counters != nullptr) {
+    if (!written) {
+      counters->ping_aborted(ping.call);
+    }
+    counters->sample(detail::monotonic_ns());
+  }
+  if (written && !sent.ok()) {
+    lost(sent.message());
+    return false;
+  }
+  return true;
 }
 
 // ---- Plugin ----
@@ -946,6 +983,17 @@ std::string Plugin::last_failure() const {
   return last_failure_;
 }
 
+TransportMetrics Plugin::transport_metrics() const {
+  const std::int64_t now = detail::monotonic_ns();
+  TransportMetrics metrics;
+  metrics.control = control_counters_.snapshot(now);
+  metrics.has_data = remote_.remote;
+  if (metrics.has_data) {
+    metrics.data = data_counters_.snapshot(now);
+  }
+  return metrics;
+}
+
 ProcessPluginInfo Plugin::info() const {
   const std::scoped_lock lock(mutex_);
   ProcessPluginInfo info;
@@ -987,6 +1035,7 @@ ProcessPluginInfo Plugin::info() const {
   info.on_failure = options_.on_failure;
   info.restarts = restarts_;
   info.last_failure = last_failure_;
+  info.transport = transport_metrics();
   return info;
 }
 

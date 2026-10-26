@@ -185,6 +185,15 @@ are not placed). In monitor mode the 线程 block lists the node's running Threa
 threads from `deployments.metrics` with the placement each applied (Effective mode and CPUs,
 QoS), whether it belongs to the run or the instance, and whether it predates a domain update.
 
+For a node served by a process plugin or a remote host, monitor mode also shows a 传输 block
+in the 运行 tab with the `transport` of `deployments.metrics` (FR-OBS-006): per connection
+(控制连接, and 数据连接 for remote nodes) the heartbeat RTT (last, min, mean, max, number of
+round trips; 未知 while none was measured or when the peer does not echo the Ping), the
+measured send and receive bandwidth over its window, bytes and frames in each direction, and
+the cumulative and per-frame serialization and deserialization time. Nodes of one plugin or
+peer share the figures. The edge inspector of an edge that crosses the boundary adds a 传输
+line (RTT and bandwidth of the connection the activations travel on).
+
 
 ## Recording policy and timeline (FR-WEB-060, FR-WEB-061)
 

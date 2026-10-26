@@ -33,11 +33,13 @@
 #include "flowengine/source.h"
 #include "flowengine/state.h"
 #include "flowengine/status.h"
+#include "flowengine/transport_metrics.h"
 
 #include "internal/clock.h"
 #include "internal/packet_codec.h"
 #include "process_plugin/protocol.h"
 #include "process_plugin/session.h"
+#include "process_plugin/transport_stats.h"
 
 namespace fe::process_plugin {
 namespace {
@@ -107,7 +109,7 @@ struct Answer {
   }
 };
 
-class ProxyNode final : public Node {
+class ProxyNode final : public Node, public TransportReporter {
  public:
   ProxyNode(std::shared_ptr<Plugin> plugin, const RemoteType* type) noexcept
       : plugin_(std::move(plugin)), type_(type), id_(next_instance.fetch_add(1)) {
@@ -190,6 +192,8 @@ class ProxyNode final : public Node {
     started_ = true;
     return {};
   }
+
+  TransportMetrics transport_metrics() const override { return plugin_->transport_metrics(); }
 
   Status process(ProcessContext& ctx) override { return activation(ctx, false); }
   Status flush(ProcessContext& ctx) override { return activation(ctx, true); }
@@ -433,6 +437,8 @@ class ProxyNode final : public Node {
       const std::size_t count = ctx.input_count(port);
       request.head.put(static_cast<std::uint32_t>(count));
       for (std::size_t i = 0; i < count; ++i) {
+        const ScopedTransportTimer timer(&plugin_->counters(plugin_->remote().remote),
+                                         ScopedTransportTimer::Kind::Serialize);
         put_packet(request, *ctx.input(port, i));
       }
     }
@@ -591,8 +597,17 @@ class ProxyNode final : public Node {
     ByteReader in = message.reader();
     std::uint64_t port = 0;
     PacketRef packet;
-    if (!in.get(port) || port >= type_->descriptor.outputs.size() ||
-        !get_packet(in, message, packet) || !in.at_end()) {
+    if (!in.get(port) || port >= type_->descriptor.outputs.size()) {
+      return false;
+    }
+    {
+      const ScopedTransportTimer timer(&connection.activation_counters(),
+                                       ScopedTransportTimer::Kind::Deserialize);
+      if (!get_packet(in, message, packet)) {
+        return false;
+      }
+    }
+    if (!in.at_end()) {
       return false;
     }
     const Status emitted = activation.emit(static_cast<std::size_t>(port), packet);

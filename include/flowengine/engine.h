@@ -72,6 +72,7 @@
 #include "flowengine/packet.h"
 #include "flowengine/state.h"
 #include "flowengine/status.h"
+#include "flowengine/transport_metrics.h"
 
 namespace fe {
 
@@ -377,6 +378,10 @@ struct NodeMetrics {
   // started over the instance lifetime (refused ones not counted).
   std::vector<NodeThreadMetrics> threads;
   std::uint64_t threads_started = 0;
+  // Nodes that run out of process (process plugins, remote nodes; FR-OBS-006): the transport
+  // of their connection, shared by every node of the same plugin or peer. Unset for other
+  // nodes.
+  std::optional<TransportMetrics> transport;
 };
 
 // Edge queue metrics (FR-QUEUE-006). Counters are cumulative over the instance lifetime.

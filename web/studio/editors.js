@@ -566,6 +566,37 @@
       return [['线程模型', THREAD_MODEL_ZH[type.threadModel] || type.threadModel],
         ['CPU 放置保证', type.placementGuarantee === 'AllThreads' ? '全部线程：入口线程与 Thread Service 线程' : '仅入口线程：节点或其运行时自建的线程不受 Domain 放置约束']];
     }
+    // Transport of a node that runs out of process (FR-OBS-006), from deployments.metrics: round
+    // trips of the heartbeats, measured bandwidth, bytes and serialization time per connection.
+    const CHANNEL_ZH = { control: '控制连接', data: '数据连接' };
+    const bytesPerS = v => `${C.fmtBytes(Math.round(v))}/s`;
+    function transportRows(t) {
+      const rows = [];
+      for (const key of ['control', 'data']) {
+        const c = t[key];
+        if (!c) continue;
+        const name = CHANNEL_ZH[key];
+        const rtt = c.rtt;
+        rows.push([`${name} · RTT`, rtt.known
+          ? `最近 ${C.fmtNs(rtt.lastNs)} · 最小 ${C.fmtNs(rtt.minNs)} · 平均 ${C.fmtNs(rtt.avgNs)} · 最大 ${C.fmtNs(rtt.maxNs)}（${rtt.samples} 次）`
+          : '未知（尚无心跳往返，或对端不回显 Ping）']);
+        rows.push([`${name} · 带宽`, c.bandwidthWindowNs > 0
+          ? `发送 ${bytesPerS(c.sendBytesPerS)} · 接收 ${bytesPerS(c.receiveBytesPerS)}（近 ${(c.bandwidthWindowNs / 1e9).toFixed(1)} s）`
+          : '—（窗口尚未形成）']);
+        rows.push([`${name} · 累计`, `发送 ${C.fmtBytes(c.bytesSent)} · ${C.fmtCount(c.framesSent)} 帧 · 接收 ${C.fmtBytes(c.bytesReceived)} · ${C.fmtCount(c.framesReceived)} 帧`]);
+        rows.push([`${name} · 序列化`, `${C.fmtNs(c.serializeNs)}（每帧 ${C.fmtNs(c.serializeAvgNs)}）`]);
+        rows.push([`${name} · 反序列化`, `${C.fmtNs(c.deserializeNs)}（每帧 ${C.fmtNs(c.deserializeAvgNs)}）`]);
+      }
+      return rows;
+    }
+    // One line for the edge inspector: the connection the activations travel on.
+    function edgeTransport(cross) {
+      const nd = monitor.data && monitor.data.nodes[cross.node];
+      const t = nd && nd.transport;
+      const c = t && (t.data || t.control);
+      if (!c) return null;
+      return `${c.rtt.known ? `RTT ${C.fmtNs(c.rtt.lastNs)}` : 'RTT 未知'} · 发送 ${bytesPerS(c.sendBytesPerS)} · 接收 ${bytesPerS(c.receiveBytesPerS)}`;
+    }
     function deployTab(node) {
       const b = boundaryOf(node.id);
       const G = root.FEGraph;
@@ -602,6 +633,11 @@
       kv(threadRows(type)),
       threads.length ? kv(threads.map(t => [h('span', { class: 'mono' }, t.name),
         `${t.cpu.effectivePlacement} · Effective ${t.cpu.effective.length ? t.cpu.effective.join(',') : '—（平台不可查询或 Automatic）'} · QoS ${t.cpu.effectiveQos} · ${t.runScoped ? '本次运行' : '实例生命周期'}${t.predatesUpdate ? ' · 早于 Domain 更新，保留旧放置' : ''}`])) : null));
+      // Transport of a node run by a process plugin or a remote host (FR-OBS-006).
+      if (m && m.transport) {
+        out.push(h('div', { class: 'sub blk' }, h('div', { class: 'h' }, h('h3', null, '传输'), h('span', { class: 'grow' }),
+          h('span', { class: 'muted mono' }, '同一插件或对端的节点共享')), kv(transportRows(m.transport))));
+      }
       // Parameter provenance (FR-WEB-051) and a config transaction for runtime parameters.
       const prov = h('div', { class: 'blk' }, h('p', { class: 'muted' }, '读取参数来源…'));
       out.push(h('div', { class: 'sub blk' }, h('div', { class: 'h' }, h('h3', null, '参数来源'), h('span', { class: 'grow' }), h('span', { class: 'muted mono' }, `Epoch ${d.progress.configEpoch}`)), prov));
@@ -663,12 +699,14 @@
       const m = monitor.data && monitor.data.edges[key];
       e.options = e.options || {};
       const commit = () => { if (!Object.keys(e.options).length) delete e.options; ed.dirty = true; drawBar(); e.options = e.options || {}; };
+      const crossing = canvas.crossing.get(key);
+      const transport = crossing ? edgeTransport(crossing) : null;
       const body = h('div', { class: 'ibody' },
         kv([['从', h('span', { class: 'mono' }, e.from)], ['到', h('span', { class: 'mono' }, e.to)], ['边界', (() => {
           const cross = canvas.crossing.get(key);
           if (!cross) return ed.report ? '进程内 · 零拷贝' : '—（保存后由编译报告给出）';
           return `${cross.hosting === 'remote' ? `网络 · ${cross.location}` : `IPC · ${cross.location}`} · 序列化并复制 Payload`;
-        })()]]),
+        })()], ...(transport ? [['传输', transport]] : [])]),
         m ? h('div', { class: 'mstats' }, [['速率', C.fmtRate(m.pushedRate)], ['队列', `${m.depth}/${m.maxPackets}`], ['峰值', String(m.peakDepth)],
           ['丢弃/s', C.fmtRate(m.droppedRate)], ['Spill', String(m.spilled)], ['背压', `${(m.backpressureRate / 1e7).toFixed(1)}%`]].map(([k, v]) => h('div', null, h('b', null, v), h('span', null, k)))) : null,
         h('div', { class: 'fields' },

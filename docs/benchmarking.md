@@ -255,6 +255,26 @@ shm`) is unaffected. The checksum loop is one dependent chain of CRC instruction
 several independent streams is the way to make it faster if a reference measurement shows the
 cost to matter.
 
+### Transport metrics overhead (E5)
+
+The transport counters ([plugin-sdk.md](plugin-sdk.md), Transport metrics) cost relaxed atomic
+adds per write call and two `steady_clock` reads (18 ns each here) per frame and per payload
+chunk. Measured on an Apple M-series laptop (macOS, arm64, Release, `-O2`, a transport that
+discards the bytes so that no system call hides the difference, chunk checksums on, best of 7
+rounds of the mean per frame; busy machine, not reference hardware):
+
+| Frame | Without counters | With counters |
+|---|---|---|
+| no payload (a Ping) | 175 ns | 199 ns (+24 ns) |
+| 4 KiB payload | 691 ns | 750 ns (+58 ns) |
+| 256 KiB payload (one chunk) | 32.8 µs | 31.9 µs (inside the noise) |
+| 16 MiB payload (64 chunks) | 2.03 ms | 2.03 ms (+0.06%) |
+
+A real write to a socket costs microseconds, so the counters stay below 1% of a small frame and
+vanish for payloads. The reading side is symmetric (the same atomics and clock reads around the
+header checks and the CRC32C check). The heartbeat thread adds one mutex-protected sample per
+channel about every 100 ms; no data path takes that mutex.
+
 ## CI
 
 | Where | What |

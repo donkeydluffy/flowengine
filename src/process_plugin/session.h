@@ -38,10 +38,12 @@
 #include "flowengine/node.h"
 #include "flowengine/process_plugin.h"
 #include "flowengine/status.h"
+#include "flowengine/transport_metrics.h"
 
 #include "internal/event_bus.h"
 #include "process_plugin/protocol.h"
 #include "process_plugin/rate_limiter.h"
+#include "process_plugin/transport_stats.h"
 
 namespace fe::process_plugin {
 
@@ -111,6 +113,11 @@ class Connection {
   bool artifact_reads() const noexcept { return artifact_reads_; }
   // The pool received payloads are copied into; also holds the chunks of artifact reads.
   const BufferPool& pool() const noexcept { return pool_; }
+  // The transport counters of the control channel, or of the data channel when `data`.
+  TransportCounters& counters(bool data) const noexcept;
+  // The counters of the channel that carries the activations: the data channel of a remote
+  // session, else the (only) control channel.
+  TransportCounters& activation_counters() const noexcept;
 
   bool alive() const noexcept { return !dead_.load(); }
   // Why it died (OK while alive).
@@ -175,6 +182,9 @@ class Connection {
   void lost(const std::string& cause);
   void reader(Channel& channel, std::atomic<std::int64_t>& heard);
   void heartbeat();
+  // Pings `channel` without waiting and takes its bandwidth sample; false when the write
+  // showed the connection lost (it is dead then).
+  bool ping(Channel& channel);
   void route(Incoming message);
   const char* admit(PendingCall& call, Incoming& message) const;
 
@@ -318,6 +328,13 @@ class Plugin {
   std::string last_failure() const;
   std::atomic<std::int64_t>& instances() noexcept { return instances_; }
 
+  // Transport counters (E5), kept across connections: the control channel's and the data
+  // channel's (remote peers). Channels count into them from their creation.
+  TransportCounters& counters(bool data) noexcept {
+    return data ? data_counters_ : control_counters_;
+  }
+  TransportMetrics transport_metrics() const;
+
   // Remote: paces `bytes` sent (`outbound`) or received to the bandwidth limit; false when
   // `connection` died while waiting.
   bool pace(std::uint64_t bytes, bool outbound, const Connection& connection);
@@ -361,6 +378,8 @@ class Plugin {
   bool gave_up_ = false;
   Status gave_up_status_;
   RemoteCounters counters_;
+  TransportCounters control_counters_;
+  TransportCounters data_counters_;
   std::unique_ptr<RateLimiter> send_rate_;
   std::unique_ptr<RateLimiter> receive_rate_;
 };

@@ -304,6 +304,30 @@ void round_trip_in_chunks(std::uint32_t version) {
     total += size;
   }
   CHECK(ipc.snapshot().bytes_copied == 2 * total);
+
+  // Transport metrics (E5, FR-OBS-006): the payloads crossed the data connection, both ways;
+  // every host since version 1 echoes the Ping's call field, so both connections measure round
+  // trips whatever version they speak.
+  fe::RemotePeerInfo info;
+  REQUIRE(fe_test::eventually([&] {
+    info = *peer.loader.info(host.endpoint());
+    return info.transport.control.rtt.known && info.transport.data.rtt.known;
+  }));
+  CHECK(info.transport.has_data);
+  const fe::TransportChannelMetrics& data = info.transport.data;
+  CHECK(data.bytes_sent >= total);
+  CHECK(data.bytes_sent < total + (std::size_t{64} << 10U));
+  CHECK(data.bytes_received >= total);
+  CHECK(data.bytes_received < total + (std::size_t{64} << 10U));
+  // Chunk headers (20 bytes per 64 KiB chunk) exist from version 6 only.
+  if (version >= 6) {
+    CHECK(data.bytes_sent >= total + (128 * 20));
+  }
+  CHECK(data.serialize_ns > 0);
+  CHECK(data.deserialize_ns > 0);
+  CHECK(data.rtt.last_ns > 0);
+  CHECK(info.transport.control.bytes_sent < data.bytes_sent);
+  CHECK(info.transport.control.serialize_ns > 0);
 }
 
 }  // namespace
