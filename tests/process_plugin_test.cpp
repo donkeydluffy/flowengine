@@ -441,6 +441,20 @@ TEST_CASE("Cancel crosses the boundary") {
   CHECK(std::chrono::steady_clock::now() - before < std::chrono::seconds(20));
 }
 
+TEST_CASE("A plugin host process cannot report warmup: the node stays Unknown") {
+  fe_test::ProcessPlugins plugins;
+  fe::NodeOptions slow = with_config("warmup_ms", 50);
+  fe::GraphBuilder builder("warm", plugins.registry);
+  builder.add_node("slow", "fe.test.slow", slow).add_input("in", {"slow", "in"});
+  auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(fe_test::build(builder));
+  INFO(instance.status().to_string());
+  REQUIRE(instance.ok());  // the plugin ignores the refused report and warms up
+  for (const fe::NodeMetrics& m : (*instance)->node_metrics()) {
+    CHECK(m.warmup.state == fe::WarmupState::Unknown);
+  }
+}
+
 TEST_CASE("A host that stops reading is detected even while a write to it blocks") {
   fe::ProcessPluginOptions options = bad_host_options("deaf");
   options.max_message_bytes = std::size_t{8} << 20U;

@@ -649,8 +649,8 @@ class Slow : public sdk::Node {
     if (s.ok()) {
       s = add_port(b, FE_PORT_OUTPUT, "out");
     }
-    for (const char* id :
-         {"delay_ms", "crash_at", "verbose", "open_files", "write_bytes", "port"}) {
+    for (const char* id : {"delay_ms", "crash_at", "verbose", "open_files", "write_bytes", "port",
+                           "warmup_ms", "warmup_steps"}) {
       if (s.ok()) {
         fe_param_desc p = sdk::param(id, kParamInt);
         const fe_value fallback = sdk::int_value(std::string(id) == "crash_at" ? -1 : 0);
@@ -683,6 +683,24 @@ class Slow : public sdk::Node {
     path_ = sdk::get_string(values, "path", "");
     escape_ = sdk::get_string(values, "escape", "");
     port_ = sdk::get_int(values, "port", 0);
+    warmup_ms_ = sdk::get_int(values, "warmup_ms", 0);
+    warmup_steps_ = sdk::get_int(values, "warmup_steps", 0);
+    return {};
+  }
+
+  // With `warmup_ms`: sleeps that long in `warmup_steps` steps (at least 1) and reports the
+  // estimate first and the progress after every step; ignores a host that cannot report.
+  Status warmup(fe_lifecycle_ctx* ctx) override {
+    if (warmup_ms_ <= 0) {
+      return {};
+    }
+    const std::int64_t steps = std::max<std::int64_t>(1, warmup_steps_);
+    (void)sdk::report_warmup_estimate(ctx, warmup_ms_ * 1'000'000);
+    for (std::int64_t i = 1; i <= steps && !cancelled_.load(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(warmup_ms_ / steps));
+      (void)sdk::report_warmup_progress(ctx, static_cast<std::uint64_t>(i),
+                                        static_cast<std::uint64_t>(steps));
+    }
     return {};
   }
 
@@ -875,6 +893,8 @@ class Slow : public sdk::Node {
   std::string path_;
   std::string escape_;
   std::int64_t port_ = 0;
+  std::int64_t warmup_ms_ = 0;
+  std::int64_t warmup_steps_ = 0;
   std::atomic<bool> cancelled_{false};
 };
 

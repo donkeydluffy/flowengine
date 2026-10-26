@@ -15,6 +15,7 @@
 #include "flowengine/config.h"
 #include "flowengine/copy_stats.h"
 #include "flowengine/engine.h"
+#include "flowengine/event.h"
 #include "flowengine/graph.h"
 #include "flowengine/input_group.h"
 #include "flowengine/node_registry.h"
@@ -335,4 +336,41 @@ TEST_CASE("A C++ exception inside plugin code becomes a Status") {
   fe::SingleShotRequest again;
   again.inputs["in"].push_back(fe_test::seq_packet(2));
   CHECK((*instance)->run_single_shot(std::move(again)).status().code() == fe::StatusCode::Internal);
+}
+
+TEST_CASE("A plugin node reports its warmup through the warmup host extension") {
+  Plugins plugins;
+  fe::NodeOptions slow = with_config("warmup_ms", 100);
+  slow.config.set("warmup_steps", std::int64_t{4});
+  fe::GraphBuilder builder("warm", plugins.registry);
+  builder.add_node("slow", "fe.test.slow", slow)
+      .add_node("plain", "fe.test.forward")
+      .add_input("in", {"slow", "in"})
+      .add_input("in2", {"plain", "in"});
+  auto engine = fe_test::make_engine();
+  fe::SubscribeOptions options;
+  options.kinds = fe::event_kind_bit(fe::EventKind::WarmupProgress);
+  auto events = engine->subscribe(options);
+  REQUIRE(events.ok());
+  auto instance = engine->instantiate(fe_test::build(builder));
+  INFO(instance.status().to_string());
+  REQUIRE(instance.ok());
+
+  for (const fe::NodeMetrics& m : (*instance)->node_metrics()) {
+    if (m.id == "slow") {
+      CHECK(m.warmup.state == fe::WarmupState::Done);
+      CHECK(m.warmup.estimated_ns == 100'000'000);
+      CHECK(m.warmup.done == 4);
+      CHECK(m.warmup.total == 4);
+      CHECK(m.warmup.elapsed_ns >= 100'000'000);
+    } else {
+      CHECK(m.warmup.state == fe::WarmupState::Unknown);  // reports nothing
+    }
+  }
+  std::size_t published = 0;
+  for (auto event = (*events)->poll(0); event.ok(); event = (*events)->poll(0)) {
+    CHECK(event->node == "slow");
+    ++published;
+  }
+  CHECK(published >= 2);
 }

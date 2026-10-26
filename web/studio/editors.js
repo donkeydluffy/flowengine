@@ -595,6 +595,11 @@
           ['输入', C.fmtCount(m.inputs)], ['输出', C.fmtCount(m.outputs)], ['在途', String(m.inFlight)]].map(([k, v]) => h('div', null, h('b', null, v), h('span', null, k))))
         : h('p', { class: 'muted' }, '等待指标…'));
       if (m) out.push(kv([['Domain', m.domain], ['Activations', C.fmtCount(m.activations)], ['最大时延', C.fmtNs(m.latency.maxNs)]]));
+      // Warmup report (FR-NODE-014): what the node said about its warmup() while the deployment was created.
+      if (m && m.warmup) {
+        const w = C.warmupView(m.warmup);
+        out.push(kv([['预热（Warmup）', w.state === 'Unknown' ? '节点未上报预计耗时或进度' : h('span', null, w.label, w.text ? ` · ${w.text}` : '')]]));
+      }
       // Thread Service threads (FR-NODE-023) with the placement each applied (FR-CPU-005).
       const threads = m && m.threads ? m.threads : [];
       out.push(h('div', { class: 'sub blk' }, h('div', { class: 'h' }, h('h3', null, '线程'), h('span', { class: 'grow' }),

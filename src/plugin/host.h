@@ -216,7 +216,7 @@ std::uint32_t desc_add_operation(fe_descriptor_builder* builder, const fe_operat
 std::uint32_t desc_add_input_group(fe_descriptor_builder* builder, const fe_input_group_desc* group,
                                    fe_error* error) noexcept;
 
-// Host extension IDs this host offers: FE_HOST_EXT_ARTIFACTS.
+// Host extension IDs this host offers: FE_HOST_EXT_ARTIFACTS and FE_HOST_EXT_WARMUP.
 const void* host_extension(const char* id) noexcept;
 
 // The Status a plugin call reported: OK, or its code with the message (codes the ABI does

@@ -487,6 +487,35 @@ if (ext != NULL && ext->open(ctx, handle, &reader, &error) == FE_STATUS_OK) {
 - Artifacts are not delivered as `MemoryDomain::RemoteBlob` buffers that load lazily; the
   plugin reads them explicitly. RemoteBlob stays unused.
 
+## Warmup reports
+
+A node that warms up for a long time (loading a model, filling a cache) can tell the engine
+how long it expects to take and how far it got (FR-NODE-014). A plugin loaded into the engine
+process uses the host extension `FE_HOST_EXT_WARMUP` ("fe.host.warmup.v1"), from `warmup()`;
+the C++ helper has `sdk::report_warmup_estimate(ctx, estimated_ns)` and
+`sdk::report_warmup_progress(ctx, done, total)`:
+
+```c
+const fe_host_warmup_ext* ext = api->get_extension(host, FE_HOST_EXT_WARMUP);
+if (ext != NULL) {
+  ext->report_estimate(ctx, 8000000000, &error);  /* the whole warmup() takes about 8 s */
+  ext->report_progress(ctx, 3, 16, &error);       /* 3 of 16 work units done (total 0 = unknown) */
+}
+```
+
+- The engine publishes the latest report as `WarmupProgress` events (at most one per node every
+  250 ms) and keeps it in the node's metrics (`warmup` in `deployments.metrics`); see
+  [control-api.md](control-api.md#events). A plugin that reports nothing is `Unknown`.
+- Reports are accepted only while `warmup()` runs. A thread the plugin started may report
+  with the `ctx` it received, until `warmup()` returns (the pointer is invalid afterwards).
+  `FAILED_PRECONDITION` outside `warmup()`; `INVALID_ARGUMENT` for a negative estimate or `done`
+  above a known `total`.
+- The reports do not cross the process boundary: a plugin in a plugin host process
+  (`--process-plugin`) or a remote node gets `FAILED_PRECONDITION` and stays `Unknown`. The
+  protocol would need a new host-to-engine message, which this version does not add; a plugin
+  should ignore the result of a report. A host without the extension returns NULL from
+  `get_extension`.
+
 ## Versioning (NFR-COMP-002)
 
 `FE_PLUGIN_ABI_VERSION` (`fe::kPluginAbiVersion`) is independent of the SDK version. The
@@ -502,8 +531,9 @@ policy is:
 - `fe_plugin_entry` and the first two manifest members (`struct_size`, `abi_version`) never
   change. A loader can therefore always read a plugin's ABI version.
 
-Version 1 is the first ABI, so there is no previous version yet. The host extension
-`fe.host.artifacts.v1` (D8) was added to version 1 under this policy: a plugin that uses it
+Version 1 is the first ABI, so there is no previous version yet. The host extensions
+`fe.host.artifacts.v1` (D8) and `fe.host.warmup.v1` (E2) were added to version 1 under this
+policy: a plugin that uses it
 checks for NULL, and a plugin that lists it in `required_host_extensions` is refused by older
 hosts at load time.
 

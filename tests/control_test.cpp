@@ -407,6 +407,50 @@ TEST_CASE("The diagnostic bundle carries every section and no secret in plain te
        R"({"id": )" + std::to_string(id) + R"(, "mode": "Immediate"})");
 }
 
+TEST_CASE("Warmup reports reach deployments.metrics and events.list") {
+  fe::NodeRegistry registry;
+  fe_test::NodeHooks warm;
+  warm.warmup = [](fe::LifecycleContext& ctx) {
+    CHECK(ctx.report_warmup_estimate(500'000'000).ok());
+    CHECK(ctx.report_warmup_progress(3, 4).ok());
+    return fe::Status();
+  };
+  fe_test::add_type(registry, fe_test::describe("c.source", {}, {"out"}), warm);
+  fe_test::add_type(registry, fe_test::describe("c.sink", {"in"}, {}), fe_test::NodeHooks{});
+  auto plane = fe_test::make_control(fe_test::control_options(registry));
+  fe_test::publish_control_documents(*plane);
+  const std::uint64_t id =
+      id_of(call(*plane, kAdmin, "deployments.create", R"({"graph": "scan"})"));
+
+  const JsonValue metrics =
+      call(*plane, kAdmin, "deployments.metrics", R"({"id": )" + std::to_string(id) + "}");
+  const JsonValue* source = nullptr;
+  for (const JsonValue& node : metrics.find("nodes")->items()) {
+    if (node.find("id")->as_string() == "source") {
+      source = &node;
+    }
+  }
+  REQUIRE(source != nullptr);
+  const JsonValue& warmup = *source->find("warmup");
+  CHECK(warmup.find("state")->as_string() == "Done");
+  CHECK(warmup.find("estimatedNs")->as_int() == 500'000'000);
+  CHECK(warmup.find("done")->as_int() == 4);  // Done completes the progress
+  CHECK(warmup.find("total")->as_int() == 4);
+  CHECK(warmup.find("fraction")->as_double() == doctest::Approx(1.0));
+
+  const JsonValue events =
+      call(*plane, kAdmin, "events.list", R"({"kinds": ["WarmupProgress"], "limit": 100})");
+  REQUIRE(events.find("events")->size() >= 2);
+  const JsonValue& first = events.find("events")->items().front();
+  CHECK(first.find("kind")->as_string() == "WarmupProgress");
+  CHECK(first.find("node")->as_string() == "source");
+  CHECK(first.find("graph")->as_string() == "scan");
+  CHECK(first.find("warmup")->find("state")->as_string() == "Running");
+  CHECK(first.find("warmup")->find("estimatedNs")->as_int() == 500'000'000);
+  const JsonValue& last = events.find("events")->items().back();
+  CHECK(last.find("warmup")->find("state")->as_string() == "Done");
+}
+
 TEST_CASE("Repository write errors name the file under the repository, not the data directory") {
   fe::NodeRegistry registry;
   fe_test::register_control_types(registry);
@@ -615,6 +659,10 @@ TEST_CASE("Deployments run, pause, drain and stop; runs report their outcome") {
   CHECK(metrics.find("nodes")->size() == 2);
   CHECK(metrics.find("nodes")->items()[0].find("threads")->size() == 0);
   CHECK(metrics.find("nodes")->items()[0].find("threadsStarted")->as_int() == 0);
+  // A node that reports no warmup is Unknown (FR-NODE-014).
+  const JsonValue& unreported = *metrics.find("nodes")->items()[0].find("warmup");
+  CHECK(unreported.find("state")->as_string() == "Unknown");
+  CHECK(unreported.find("fraction")->is_null());
   CHECK(call(*plane, kAdmin, "deployments.list").size() == 1);
   call(*plane, kAdmin, "deployments.delete", target + "}");
   CHECK(call(*plane, kAdmin, "deployments.list").size() == 0);

@@ -377,6 +377,8 @@ struct NodeMetrics {
   // started over the instance lifetime (refused ones not counted).
   std::vector<NodeThreadMetrics> threads;
   std::uint64_t threads_started = 0;
+  // What the node reported about its warmup (FR-NODE-014); Unknown when it reported nothing.
+  WarmupInfo warmup;
 };
 
 // Edge queue metrics (FR-QUEUE-006). Counters are cumulative over the instance lifetime.

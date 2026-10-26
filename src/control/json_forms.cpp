@@ -285,6 +285,18 @@ JsonValue node_type_json(const NodeDescriptor& descriptor) {
   return out;
 }
 
+JsonValue warmup_json(const WarmupInfo& warmup) {
+  JsonValue out = JsonValue::object();
+  out.set("state", string_json(warmup_state_name(warmup.state)));
+  out.set("estimatedNs", i64(warmup.estimated_ns));
+  out.set("done", u64(warmup.done));
+  out.set("total", u64(warmup.total));
+  out.set("fraction",
+          warmup.fraction() >= 0.0 ? JsonValue::number(warmup.fraction()) : JsonValue::null());
+  out.set("elapsedNs", i64(warmup.elapsed_ns));
+  return out;
+}
+
 JsonValue node_metrics_json(const NodeMetrics& node) {
   JsonValue out = JsonValue::object();
   out.set("id", JsonValue::string(node.id));
@@ -310,6 +322,7 @@ JsonValue node_metrics_json(const NodeMetrics& node) {
   }
   out.set("threads", std::move(threads));
   out.set("threadsStarted", u64(node.threads_started));
+  out.set("warmup", warmup_json(node.warmup));
   return out;
 }
 

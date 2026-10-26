@@ -629,6 +629,24 @@ std::uint32_t ctx_write_state(fe_lifecycle_ctx* ctx, const char* name, std::uint
   return report(ctx->snapshot->write_state(name, blob, stream_key), error);
 }
 
+// ---- Warmup reports (FE_HOST_EXT_WARMUP) ----
+
+std::uint32_t warmup_report_estimate(fe_lifecycle_ctx* ctx, std::int64_t estimated_ns,
+                                     fe_error* error) noexcept {
+  if (ctx == nullptr || ctx->base == nullptr) {
+    return invalid(error, "report_estimate: null context");
+  }
+  return report(ctx->base->report_warmup_estimate(estimated_ns), error);
+}
+
+std::uint32_t warmup_report_progress(fe_lifecycle_ctx* ctx, std::uint64_t done, std::uint64_t total,
+                                     fe_error* error) noexcept {
+  if (ctx == nullptr || ctx->base == nullptr) {
+    return invalid(error, "report_progress: null context");
+  }
+  return report(ctx->base->report_warmup_progress(done, total), error);
+}
+
 // ---- Activations ----
 
 const char* proc_instance_id(const fe_process_ctx* ctx) noexcept {
@@ -913,8 +931,17 @@ const void* host_extension(const char* id) noexcept {
       &artifact_read,
       &artifact_close,
   };
+  static const fe_host_warmup_ext kWarmup = {
+      sizeof(fe_host_warmup_ext),
+      0,
+      &warmup_report_estimate,
+      &warmup_report_progress,
+  };
   if (id != nullptr && std::strcmp(id, FE_HOST_EXT_ARTIFACTS) == 0) {
     return &kArtifacts;
+  }
+  if (id != nullptr && std::strcmp(id, FE_HOST_EXT_WARMUP) == 0) {
+    return &kWarmup;
   }
   return nullptr;
 }
