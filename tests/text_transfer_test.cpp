@@ -169,6 +169,32 @@ TEST_CASE("A document may name an fe.transfer node") {
   const fe::Result<std::string> saved = fe::text::save_graph(*graph);
   REQUIRE(saved.ok());
   CHECK(saved->find("\"fe.transfer\"") != std::string::npos);
+  // The edge out of the node holds one packet by default; saving writes no options for it,
+  // and a capacity the document sets survives a save and a load.
+  CHECK(graph->edges()[1].options.max_packets == 1);
+  CHECK(saved->find("\"options\"") == std::string::npos);
+  std::string sized = fixed;
+  sized.replace(sized.find(R"({"from": "move.out", "to": "sink.in"})"),
+                std::strlen(R"({"from": "move.out", "to": "sink.in"})"),
+                R"({"from": "move.out", "to": "sink.in", "options": {"maxPackets": 16}})");
+  const fe::Result<fe::GraphRevision> configured = fe::text::load_graph(sized, load);
+  REQUIRE(configured.ok());
+  CHECK(configured->edges()[1].options.max_packets == 16);
+  const fe::Result<std::string> resaved = fe::text::save_graph(*configured);
+  REQUIRE(resaved.ok());
+  const fe::Result<fe::GraphRevision> reloaded = fe::text::load_graph(*resaved, load);
+  REQUIRE(reloaded.ok());
+  CHECK(reloaded->edges()[1].options.max_packets == 16);
+  // So does a graph output bound to the node.
+  std::string output = fixed;
+  output.replace(output.rfind('}'), 1, R"(, "outputs": [{"name": "frames", "from": "move.out"}]})");
+  const fe::Result<fe::GraphRevision> bound = fe::text::load_graph(output, load);
+  INFO(bound.status().to_string());
+  REQUIRE(bound.ok());
+  CHECK(bound->outputs()[0].options.max_packets == 1);
+  const fe::Result<std::string> bound_saved = fe::text::save_graph(*bound);
+  REQUIRE(bound_saved.ok());
+  CHECK(bound_saved->find("\"options\"") == std::string::npos);
   REQUIRE(fe::MemoryDomainConverterRegistry::global()
               .unregister_converter(fe::MemoryDomain::ExternalDevice, fe::MemoryDomain::HostHeap)
               .ok());

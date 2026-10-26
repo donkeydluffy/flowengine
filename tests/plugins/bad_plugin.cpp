@@ -11,6 +11,7 @@
 //   FE_BAD_ASYNC                an ExternalAsync node type
 //   FE_BAD_NO_ENTRY             exports no fe_plugin_entry
 //   FE_BAD_NULL_VALIDATOR       offers the parameter-validator extension without a function
+//   FE_BAD_GPU_PORT             its output port declares memory domain GpuDevice (6)
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -39,7 +40,10 @@ class Trivial : public sdk::Node {
     fe_error error{};
     sdk::Status s = sdk::check(api.desc_set_info(b, &info, &error), error);
     if (s.ok()) {
-      const fe_port_desc out = sdk::port("out");
+      fe_port_desc out = sdk::port("out");
+#ifdef FE_BAD_GPU_PORT
+      out.memory_domain = 6;  // fe::MemoryDomain::GpuDevice
+#endif
       s = sdk::check(api.desc_add_port(b, FE_PORT_OUTPUT, &out, &error), error);
     }
     return s;

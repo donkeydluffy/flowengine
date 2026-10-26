@@ -295,7 +295,11 @@ class Validator {
     if (duplicate) {
       return fail(GraphCheck::Duplicate, {StatusCode::AlreadyExists, where + "duplicate edge"});
     }
-    Result<EdgeOptions> resolved = resolve(options, **out, **in, where);
+    Result<EdgeOptions> resolved = resolve(
+        options.has_value()
+            ? *options
+            : detail::default_edge_options(data_->nodes[find(from.node)].type_id, **out, **in),
+        **out, **in, where);
     if (!resolved.ok()) {
       return fail(GraphCheck::EdgeOptions, resolved.status());
     }
@@ -359,7 +363,11 @@ class Validator {
     if (!host.ok()) {
       return record(GraphElement::Output, index, GraphCheck::PortType, prefixed(host, where));
     }
-    Result<EdgeOptions> resolved = resolve(options, **out, **out, where);
+    Result<EdgeOptions> resolved = resolve(
+        options.has_value()
+            ? *options
+            : detail::default_edge_options(data_->nodes[find(from.node)].type_id, **out, **out),
+        **out, **out, where);
     if (!resolved.ok()) {
       return record(GraphElement::Output, index, GraphCheck::EdgeOptions, resolved.status());
     }
@@ -559,8 +567,9 @@ class Validator {
     PortDescriptor in;
   };
 
-  // Runs edge `id` through a new transfer node (FR-DATA-011): `options` on the edge into
-  // it, Block with one packet out of it, so the first edge decides the queueing.
+  // Runs edge `id` through a new transfer node (FR-DATA-011): the edge into it keeps the ID
+  // and `options`, the edge out of it gets the transfer default (one packet), so the first
+  // edge decides the queueing.
   bool insert_transfer(std::string id, EdgeEnds ends, const EdgePorts& ports,
                        std::shared_ptr<const MemoryDomainConverter> converter, EdgeOptions options,
                        std::size_t index) {
@@ -591,11 +600,11 @@ class Validator {
     const InputPortRef into{node_id, "in"};
     const OutputPortRef out_of{node_id, "out"};
     count_upstream(into);
-    data_->edges.push_back(GraphEdge{ends.from.node + "." + ends.from.port + "->" + node_id + ".in",
-                                     ends.from, into, std::move(options)});
+    data_->edges.push_back(GraphEdge{id, ends.from, into, std::move(options)});
     count_upstream(ends.to);
-    data_->edges.push_back(GraphEdge{node_id + ".out->" + ends.to.node + "." + ends.to.port, out_of,
-                                     ends.to, EdgeOptions::with_policy(QueueFullPolicy::Block, 1)});
+    data_->edges.push_back(
+        GraphEdge{node_id + ".out->" + ends.to.node + "." + ends.to.port, out_of, ends.to,
+                  detail::default_edge_options(kTransferNodeType, output, ports.in)});
     data_->transfers.push_back(GraphTransfer{std::move(node_id), std::move(id),
                                              std::move(ends.from), std::move(ends.to),
                                              ports.out.memory_domain, ports.in.memory_domain});

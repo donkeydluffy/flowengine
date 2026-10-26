@@ -36,7 +36,10 @@ namespace fe {
 // GraphBuilder itself, whatever registry it uses, and fails to build when no converter is
 // registered for the pair. Packets keep their header and metadata; every payload buffer is
 // converted (views of one buffer share the converted buffer), packets without payloads are
-// forwarded as they are.
+// forwarded as they are. An edge or graph output out of the node connected without options
+// is Block with one packet, as out of an inserted node, so a slow consumer holds at most a
+// few converted buffers; one given options keeps them (size max_blocks for its capacity
+// then).
 inline constexpr std::string_view kTransferNodeType = "fe.transfer";
 
 // Converts payload buffers of one memory domain into another. Implementations must be

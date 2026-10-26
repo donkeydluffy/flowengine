@@ -180,10 +180,11 @@ endif()
 # flowengine-remote-host on the loopback interface (FE_REMOTE_HOST_PATH, desktop builds).
 if(TARGET fe_remote_host)
   fe_add_test(remote_node_test fe_remote fe_process_plugins)
-  add_dependencies(remote_node_test fe_test_plugin fe_remote_host)
+  add_dependencies(remote_node_test fe_test_plugin fe_bad_gpu_port fe_remote_host)
   target_include_directories(remote_node_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
   target_compile_definitions(remote_node_test PRIVATE
     FE_TEST_PLUGIN_PATH="$<TARGET_FILE:fe_test_plugin>"
+    FE_BAD_GPU_PORT_PATH="$<TARGET_FILE:fe_bad_gpu_port>"
     FE_REMOTE_HOST_PATH="$<TARGET_FILE:fe_remote_host>")
   set_tests_properties(remote_node_test PROPERTIES TIMEOUT 300)
   # Remote peers through the Control API (C3).

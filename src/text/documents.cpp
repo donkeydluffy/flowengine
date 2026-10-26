@@ -239,9 +239,10 @@ JsonValue encode_port_binding(const PortBindingSpec& binding, std::string_view p
   return out.take();
 }
 
-std::optional<EdgeOptions> explicit_options(const EdgeOptions& options, const PortDescriptor& from,
-                                            const PortDescriptor& to) {
-  if (same_edge_options(options, EdgeOptions::defaults_for(from, to))) {
+// `options` unless they are `defaults`, those of the edge connected without options.
+std::optional<EdgeOptions> explicit_options(const EdgeOptions& options,
+                                            const EdgeOptions& defaults) {
+  if (same_edge_options(options, defaults)) {
     return std::nullopt;
   }
   return options;
@@ -1332,24 +1333,26 @@ GraphSpec spec_from_revision(const GraphRevision& graph) {
     const GraphTransfer* transfer = inserted(edge.to.node);
     const OutputPortRef& from = transfer != nullptr ? transfer->from : edge.from;
     const InputPortRef& to = transfer != nullptr ? transfer->to : edge.to;
-    spec.edges.push_back(EdgeSpec{from, to,
-                                  explicit_options(edge.options, output_port(from.node, from.port),
-                                                   input_port(to.node, to.port)),
+    const EdgeOptions defaults = fe::detail::default_edge_options(
+        graph.find_node(from.node)->type_id, output_port(from.node, from.port),
+        input_port(to.node, to.port));
+    spec.edges.push_back(EdgeSpec{from, to, explicit_options(edge.options, defaults),
                                   index_path("$.edges", spec.edges.size())});
   }
   for (std::size_t i = 0; i < graph.inputs().size(); ++i) {
     const GraphPortBinding& b = graph.inputs()[i];
     const PortDescriptor& port = input_port(b.node, b.port);
-    spec.inputs.push_back(PortBindingSpec{b.name, b.node, b.port,
-                                          explicit_options(b.options, port, port),
-                                          index_path("$.inputs", i)});
+    spec.inputs.push_back(PortBindingSpec{
+        b.name, b.node, b.port, explicit_options(b.options, EdgeOptions::defaults_for(port, port)),
+        index_path("$.inputs", i)});
   }
   for (std::size_t i = 0; i < graph.outputs().size(); ++i) {
     const GraphPortBinding& b = graph.outputs()[i];
     const PortDescriptor& port = output_port(b.node, b.port);
-    spec.outputs.push_back(PortBindingSpec{b.name, b.node, b.port,
-                                           explicit_options(b.options, port, port),
-                                           index_path("$.outputs", i)});
+    const EdgeOptions defaults =
+        fe::detail::default_edge_options(graph.find_node(b.node)->type_id, port, port);
+    spec.outputs.push_back(PortBindingSpec{
+        b.name, b.node, b.port, explicit_options(b.options, defaults), index_path("$.outputs", i)});
   }
   return spec;
 }

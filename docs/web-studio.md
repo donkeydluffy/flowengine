@@ -255,7 +255,9 @@ and resumes every stop.
   A payload's NUMA node (`numaNode`) is shown next to its memory domain when it is known.
 - **Packet intervention and repro bundles.** 丢弃, 复制 and 替换 act on the packet an Edge or
   Packet ID breakpoint holds in its edge; 注入 appends a packet (header numbers, metadata JSON,
-  payload hex) to an input edge of the held node. Unavailable actions are disabled with the
+  payload hex) to an input edge of the held node, chosen from the edges the stop's inspection
+  lists (so a transfer node the compiler inserted, and the node behind it, offer their real
+  input edges, which the document does not show). Unavailable actions are disabled with the
   reason. 生成最小复现包 calls `debug.repro` with the held packet's ID and node prefilled and
   shows the bundle and the command that runs it.
 

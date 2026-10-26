@@ -223,6 +223,11 @@ The Control API offers the same as `replay.compare` (`docs/control-api.md`).
 - Side effects are declared per node type; individual irreversible operations of an
   otherwise side-effect-free node are not modelled.
 - The harness restores node state records, not Input Group buffers.
+- `packet_hash()` hashes a GPU device payload's length but not its bytes, which stay on the
+  device: two device payloads of the same length compare equal in the harness and in digests.
+  Graph outputs bind host ports only, so their payloads are host bytes unless a node emits a
+  device buffer on a host port: nothing checks at emit time that a payload's memory domain
+  matches its port's.
 - Remote nodes (`--profile` peers) and process plugins (`--process-plugin`) in a `flowengine
   replay` cannot read artifacts: their loaders exist before the replay creates its engine, and
   `--compare` creates one engine per revision inside `fe_recording`, so no loader can be given

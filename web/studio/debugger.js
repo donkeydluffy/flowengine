@@ -462,13 +462,18 @@
     interveneBlock(st, g) {
       const f = this.act;
       const doc = this.ctx.doc();
-      const inEdges = doc.edges.filter(e => st.node && C.splitRef(e.to)[0] === st.node).map(C.edgeKey);
+      // The held node's input edges as the engine names them, from the stop's inspection: an
+      // edge with an inserted transfer node feeds that node under the document's edge ID, and
+      // the consumer behind it through "<transfer node>.out->...", which the document lacks.
+      const inspected = this.inspOf === `stop:${st.id}` && this.insp && this.insp.inputs;
+      const inEdges = inspected ? this.insp.inputs.map(e => e.edge)
+        : doc.edges.filter(e => st.node && C.splitRef(e.to)[0] === st.node).map(C.edgeKey);
       const reason = k => g[k] || null;
       const bar = h('div', { class: 'inline wrap' },
         btn('丢弃', { cls: 'sm danger', perm: 'debug', disabled: !!g.drop, title: reason('drop'), on: () => this.intervene('drop') }),
         btn('复制', { cls: 'sm', perm: 'debug', disabled: !!g.duplicate, title: reason('duplicate'), on: () => this.intervene('duplicate') }),
         btn('替换…', { cls: 'sm', perm: 'debug', disabled: !!g.replace, title: reason('replace'), on: () => { this.prefillReplace(); this.act = f === 'replace' ? '' : 'replace'; this.ctx.redraw(); } }),
-        btn('注入…', { cls: 'sm', perm: 'debug', disabled: !!g.inject, title: reason('inject'), on: () => { this.act = f === 'inject' ? '' : 'inject'; if (!this.inject.edge) this.inject.edge = inEdges[0] || ''; this.ctx.redraw(); } }));
+        btn('注入…', { cls: 'sm', perm: 'debug', disabled: !!g.inject, title: reason('inject'), on: () => { this.act = f === 'inject' ? '' : 'inject'; if (!this.inject.edge || (inEdges.length && !inEdges.includes(this.inject.edge))) this.inject.edge = inEdges[0] || ''; this.ctx.redraw(); } }));
       const parts = [h('div', { class: 'h' }, h('h3', null, '修改 Packet'), h('span', { class: 'grow' }), h('span', { class: 'chip warn-chip' }, icon('warn'), '侵入')), bar];
       const why = g.drop || g.inject;
       if (why) parts.push(h('p', { class: 'muted note' }, why));

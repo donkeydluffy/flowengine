@@ -268,6 +268,12 @@ std::uint32_t desc_add_port(fe_descriptor_builder* builder, std::uint32_t direct
   if (direction != FE_PORT_INPUT && direction != FE_PORT_OUTPUT) {
     return fail(error, "desc_add_port: direction must be FE_PORT_INPUT or FE_PORT_OUTPUT");
   }
+  if (port->memory_domain == static_cast<std::uint32_t>(MemoryDomain::GpuDevice)) {
+    return fail(error, "desc_add_port: node type '" + builder->descriptor.type_id + "' port '" +
+                           text(port->id) +
+                           "' is in memory domain GpuDevice: GpuDevice payloads cannot cross the "
+                           "plugin, process or remote boundary (plugin ports end at RemoteBlob)");
+  }
   std::string problem;
   if (!in_range(port->memory_domain, kMaxMemoryDomain, "memory_domain", problem) ||
       !in_range(port->traffic_class, kMaxTrafficClass, "traffic_class", problem) ||

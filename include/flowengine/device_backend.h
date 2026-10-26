@@ -28,6 +28,12 @@
 // recording keeps a packet with a device payload at RecordLevel::HeaderMetadata (degraded);
 // payload previews show device payloads as unreadable; checkpointing queued device packets,
 // sending one over a process connection and copy_payload() fail with FailedPrecondition.
+//
+// Limitations: emit() does not check that a payload's memory domain matches its output
+// port's (a node that emits a host buffer on a GpuDevice port, or the reverse, is not caught
+// there; DebugSession::inject() and replace() do check). packet_hash() covers a device
+// payload's length but not its bytes, which stay on the device, so two device payloads of
+// the same length hash the same (node test comparisons and replay digests included).
 #pragma once
 
 #include <atomic>

@@ -102,7 +102,8 @@ struct EdgeOptions {
   // The options GraphBuilder gives an edge from `from` to `to` without explicit ones:
   // defaults_for() of the output port's traffic class, or of the input port's when that is
   // Control or State (data headed to a Control/State input is never dropped by default).
-  // Graph inputs and outputs pass their port as both ends.
+  // Graph inputs and outputs pass their port as both ends. An edge out of an fe.transfer
+  // node is the exception: GraphBuilder gives it Block with one packet (GraphTransfer).
   static EdgeOptions defaults_for(const PortDescriptor& from, const PortDescriptor& to);
 };
 
@@ -198,7 +199,8 @@ struct GraphNode {
 };
 
 struct GraphEdge {
-  // "from.port->to.port".
+  // "from.port->to.port"; the edge into an inserted transfer node keeps the ID of the edge as
+  // connected (GraphTransfer).
   std::string id;
   OutputPortRef from;
   InputPortRef to;
@@ -216,8 +218,11 @@ struct GraphPortBinding {
 
 // An fe.transfer node GraphBuilder inserted on an edge whose ports are in different memory
 // domains (FR-DATA-011, flowengine/memory_transfer.h). The edge `from` -> `to` runs as two
-// edges: `from` -> node.in, with the edge's options, and node.out -> `to`, Block with one
-// packet (so the first edge's policy decides the queueing). The node ID is
+// edges: `from` -> node.in, with the edge's ID and options, and node.out -> `to`
+// ("<node>.out->to.port"), Block with one packet (so the first edge's policy decides the
+// queueing). The edge's ID thus names the edge that carries the producer's packets, in the
+// producer's memory domain: edge breakpoints, edge recording points, debug injection and
+// EdgeMetrics find it under the ID it was connected with. The node ID is
 // "fe-transfer-<from node>-<from port>-<to node>-<to port>", with "-2", "-3"... appended
 // when another node has that ID; it is the same whenever the same graph is built.
 struct GraphTransfer {
@@ -355,13 +360,15 @@ class GraphBuilder {
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): ID then type, as in every graph DSL.
   GraphBuilder& add_node(std::string id, std::string type_id, NodeOptions options = {});
   // Without options the edge uses EdgeOptions::defaults_for() of the output port's traffic
-  // class, or of the input port's when that is Control or State.
+  // class, or of the input port's when that is Control or State; out of an fe.transfer node,
+  // Block with one packet, as out of an inserted one (explicit options are kept as given).
   GraphBuilder& connect(OutputPortRef from, InputPortRef to,
                         std::optional<EdgeOptions> options = std::nullopt);
   // Graph input `name` feeds input port `to`.
   GraphBuilder& add_input(std::string name, InputPortRef to,
                           std::optional<EdgeOptions> options = std::nullopt);
-  // Output port `from` is collected as graph output `name`.
+  // Output port `from` is collected as graph output `name`. Without options the binding uses
+  // EdgeOptions::defaults_for() of the port; out of an fe.transfer node, Block with one packet.
   GraphBuilder& add_output(std::string name, OutputPortRef from,
                            std::optional<EdgeOptions> options = std::nullopt);
   // Graph-wide bound on the group buffers of all nodes (FR-MATCH-023, PRD §10.5).
