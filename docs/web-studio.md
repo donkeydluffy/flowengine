@@ -78,6 +78,14 @@ document list again (a membership change published a revision), and a `DomainUpd
 reads `engine.info` again, so a cutover, membership change or domain update made by another
 client or the CLI shows without a reload.
 
+Warmup (FR-NODE-014) runs inside `deployments.create`, before the deployment exists. While
+the 发布 view's 部署 step waits for it, Studio lists the graph's nodes whose latest
+`WarmupProgress` event is `Running`: the node, a progress bar when the node reported a total,
+the elapsed time and the node's estimate. The list disappears when the call returns. Afterwards
+the node inspector's 运行 tab (monitor mode, a deployment selected) shows 预热（Warmup） from the
+node's metrics: 已完成 / 失败 with the percentage, elapsed and estimated time, or 节点未上报 for
+a node that reported nothing (plugin nodes of process hosts and remote nodes never do).
+
 Metrics are aggregated, not streamed: only the deployment being viewed is polled
 (`deployments.metrics` and `deployments.get`, once a second), counters become per-second rates
 in the browser, and at most 120 samples per node or edge are kept. The browser keeps the last

@@ -813,9 +813,37 @@
     return { deployments: deps.length, states, runs: runs.length, activeRuns: runs.filter(r => !r.done).length };
   }
 
+  /* ---------- warmup (FR-NODE-014) ---------- */
+
+  // A node's warmup report (the `warmup` member of a WarmupProgress event or of a node's
+  // metrics) as the views show it: state label, percentage (null when the total is unknown) and
+  // the elapsed / estimated times. A node that reported nothing is 'Unknown' (未上报).
+  const WARMUP_ZH = { Unknown: '未上报', Running: '预热中', Done: '已完成', Failed: '失败' };
+  function warmupView(w) {
+    const state = (w && w.state) || 'Unknown';
+    const pct = w && typeof w.fraction === 'number' ? Math.round(w.fraction * 100) : null;
+    const parts = [];
+    if (state !== 'Unknown') {
+      if (pct !== null) parts.push(`${pct}%${w.total ? `（${w.done}/${w.total}）` : ''}`);
+      else if (w.done) parts.push(`已完成 ${w.done} 项`);
+      parts.push(`${state === 'Running' ? '已用' : '用时'} ${fmtNs(w.elapsedNs)}`);
+      if (w.estimatedNs > 0) parts.push(`预计 ${fmtNs(w.estimatedNs)}`);
+    }
+    return { state, label: WARMUP_ZH[state] || state, pct, text: parts.join(' · ') };
+  }
+  // The nodes of `graph` warming up now: the latest WarmupProgress event of each node, if it
+  // is still Running and newer than `afterSeq`. Returned in node order of first report.
+  function runningWarmups(events, graph, afterSeq) {
+    const latest = new Map();
+    for (const e of events || []) {
+      if (e.kind === 'WarmupProgress' && e.graph === graph && e.sequence > (afterSeq || 0) && e.warmup) latest.set(e.node, e);
+    }
+    return [...latest.values()].filter(e => e.warmup.state === 'Running').map(e => ({ node: e.node, sequence: e.sequence, ...warmupView(e.warmup) }));
+  }
+
   root.FECore = {
     LOCAL_ONLY, forwardable, engineArgs, engineFromSearch, engineSearch, enginesFrom, errorScope, ROLE_PERMS, effectivePerms, ENGINE_STATUS, engineSummary,
-    SseParser, EventSync, recordingEvent, recordingKey, liveRefresh, planGraph, cutoverGate, cutoverView, cutoverDowngradable, membershipTemplates, deviceTemplateChoices, membershipArgs,
+    warmupView, runningWarmups, SseParser, EventSync, recordingEvent, recordingKey, liveRefresh, planGraph, cutoverGate, cutoverView, cutoverDowngradable, membershipTemplates, deviceTemplateChoices, membershipArgs,
     PLACEMENTS, QOS, PLACEMENT_FAILURE, domainUpdateForm, domainUpdateArgs, splitRef, edgeKey, groupOf, groups, collapse, layout, cull, Rates, page, fmtNs, fmtRate, fmtBytes, fmtCount,
     TL_KINDS, tlClassify, tlFromEvent, tlWanted, tlZoom, tlPan, tlClamp, tlTicks, tlWallMs, tlNearest, tlOffset,
     hexPage, hexWords, parseHex, BREAK_KINDS, breakArgs, debugMarks, pickStop, stopGraph, runGraphQuery, intervalUtilization, sparkPath, debugGate, debugPacket, comparatorRule, compareArgs, fmtMetrics, fmtDelta,

@@ -122,6 +122,61 @@ const NodeRuntime* InstanceCore::node_runtime(std::string_view id) const noexcep
   return nullptr;
 }
 
+namespace {
+
+// The WarmupProgress event of node `id`.
+Event warmup_event(const std::string& id, const WarmupInfo& info, const Status& error) {
+  Event event;
+  event.kind = EventKind::WarmupProgress;
+  event.severity = info.state == WarmupState::Failed ? LogLevel::Warn : LogLevel::Info;
+  event.component = "warmup";
+  event.node = id;
+  std::string text = "warmup " + std::string(warmup_state_name(info.state));
+  if (info.fraction() >= 0.0) {
+    text += " " + std::to_string(static_cast<int>(info.fraction() * 100.0)) + "% (" +
+            std::to_string(info.done) + "/" + std::to_string(info.total) + ")";
+  }
+  if (info.estimated_ns > 0) {
+    text += ", estimated " + milliseconds(info.estimated_ns);
+  }
+  event.message = std::move(text);
+  event.error = error;
+  event.warmup = info;
+  return event;
+}
+
+}  // namespace
+
+Status InstanceCore::report_warmup(std::string_view id, std::int64_t estimated_ns,
+                                   bool has_progress, std::uint64_t done,
+                                   std::uint64_t total) const {
+  std::size_t n = 0;
+  while (n < nodes_.size() && nodes_[n]->id != id) {
+    ++n;
+  }
+  if (n == nodes_.size()) {
+    return failed_precondition_error("node '" + std::string(id) + "': no such node instance");
+  }
+  WarmupTracker& tracker = nodes_[n]->warmup;
+  WarmupInfo info;
+  bool publish_now = false;
+  const std::int64_t now = monotonic_ns();
+  const Status status = has_progress
+                            ? tracker.report_progress(done, total, now, info, publish_now)
+                            : tracker.report_estimate(estimated_ns, now, info, publish_now);
+  if (status.ok() && publish_now) {
+    publish(warmup_event(nodes_[n]->id, info, {}), log_context(n, 0));
+  }
+  return status;
+}
+
+void InstanceCore::finish_warmup(std::size_t n, const Status& status) const {
+  WarmupInfo info;
+  if (nodes_[n]->warmup.end(status.ok(), monotonic_ns(), info)) {
+    publish(warmup_event(nodes_[n]->id, info, status), log_context(n, 0));
+  }
+}
+
 NumaPlacement InstanceCore::numa_placement(std::string_view id) const {
   for (const auto& node : nodes_) {
     if (node->id == id) {

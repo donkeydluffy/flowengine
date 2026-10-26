@@ -47,6 +47,7 @@
         draw();
       };
       const panel = h('div', { class: 'panel pad blk' });
+      const warmHost = h('div');
       const stepper = h('div', { class: `steps n${steps.length}` }, steps.map((k, i) => h('div', { class: `step ${status(k)}${k === cur ? ' cur' : ''}` },
         h('div', { class: 'n' }, h('i', null, status(k) === 'err' ? '!' : String(i + 1)), k), h('div', { class: 'd' }, desc[k]))));
       // Draft: the semantic diff against the current revision.
@@ -87,13 +88,27 @@
               h('h3', null, '4 · 部署'),
               h('div', { class: 'inline' }, prof, rc, btn('部署', {
                 perm: 'publish', icon: 'pkg', disabled: !(info && info.current),
-                on: () => record('Deploy', () => {
-                  const args = { graph: name };
-                  if (prof.value) args.profile = prof.value;
-                  if (rc.value) args.runConfig = rc.value;
-                  return call('deployments.create', args, null).then(r => { App.refreshDeployment(r.id); return r; });
-                }),
+                on: () => {
+                  // Warmup runs inside deployments.create: follow the nodes' reports (FR-NODE-014)
+                  // from the event stream until the call returns.
+                  const since = S.conn.seq;
+                  const paint = () => {
+                    const rows = C.runningWarmups(S.events, name, since);
+                    replace(warmHost, rows.length ? h('div', { class: 'warm', 'aria-live': 'polite' },
+                      h('p', { class: 'muted' }, '节点预热中（Warmup）…'),
+                      rows.map(r => h('div', { class: 'mrow' }, h('span', { class: 'mono' }, r.node), h('span', { class: 'muted' }, r.text),
+                        r.pct !== null ? h('div', { class: 'meter', role: 'progressbar', 'aria-label': `${r.node} 预热进度`, 'aria-valuenow': String(r.pct), 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('i', { style: { width: `${r.pct}%` } })) : null))) : null);
+                  };
+                  App.onLive = paint;
+                  return record('Deploy', () => {
+                    const args = { graph: name };
+                    if (prof.value) args.profile = prof.value;
+                    if (rc.value) args.runConfig = rc.value;
+                    return call('deployments.create', args, null).then(r => { App.refreshDeployment(r.id); return r; });
+                  }).finally(() => { App.onLive = null; });
+                },
               })),
+              warmHost,
               h('h3', null, '5 · 启动'),
               h('div', { class: 'inline' }, mode, btn('启动', {
                 cls: 'primary', icon: 'play', perm: 'operate', disabled: !(st.Deploy && st.Deploy.result),
@@ -350,7 +365,7 @@
     }
 
     function eventsPanel(filter) {
-      const kinds = ['', 'RunStateChanged', 'RunPlan', 'Alert', 'ConfigCommitted', 'ConfigRejected', 'Operation', 'CpuDegraded', 'Checkpoint', 'DiskPressure', 'Recording', 'PluginProcess', 'Debug', 'Cutover', 'DomainUpdated'];
+      const kinds = ['', 'RunStateChanged', 'RunPlan', 'Alert', 'ConfigCommitted', 'ConfigRejected', 'Operation', 'CpuDegraded', 'Checkpoint', 'DiskPressure', 'Recording', 'PluginProcess', 'Debug', 'Cutover', 'DomainUpdated', 'WarmupProgress'];
       const evs = S.events.filter(filter).filter(e => !runState.evKind || e.kind === runState.evKind).slice().reverse();
       const pg = C.page(evs, runState.evPage, 30);
       const kindSel = select(kinds.map(k => [k, k || '全部类型']), runState.evKind, { 'aria-label': '事件类型' });

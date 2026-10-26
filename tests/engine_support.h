@@ -43,6 +43,7 @@ struct NodeHooks {
   std::function<fe::Status(fe::ProcessContext&)> flush;
   std::function<fe::Status(const fe::NodeConfig&)> configure;
   std::function<fe::Status(fe::LifecycleContext&)> prepare;
+  std::function<fe::Status(fe::LifecycleContext&)> warmup;
   std::function<fe::Status(fe::LifecycleContext&)> start;
   std::function<fe::Status(fe::LifecycleContext&, fe::StopMode)> stop;
   std::function<void()> on_cancel;
@@ -67,6 +68,9 @@ class LambdaNode final : public fe::Node {
   }
   fe::Status prepare(fe::LifecycleContext& ctx) override {
     return hooks_.prepare ? hooks_.prepare(ctx) : fe::Status();
+  }
+  fe::Status warmup(fe::LifecycleContext& ctx) override {
+    return hooks_.warmup ? hooks_.warmup(ctx) : fe::Status();
   }
   fe::Status start(fe::LifecycleContext& ctx) override {
     return hooks_.start ? hooks_.start(ctx) : fe::Status();

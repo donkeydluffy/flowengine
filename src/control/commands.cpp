@@ -1515,6 +1515,9 @@ JsonValue event_json(const Event& event) {
   if (event.debug.has_value()) {
     out.set("debug", detail::debug_event_json(*event.debug));
   }
+  if (event.warmup.has_value()) {
+    out.set("warmup", detail::warmup_json(*event.warmup));
+  }
   if (event.kind == EventKind::Gap) {
     out.set("dropped", JsonValue::unsigned_integer(event.dropped));
   }

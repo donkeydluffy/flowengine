@@ -144,6 +144,7 @@ add_library(fe_core
   src/state.cpp
   src/state_services.cpp
   src/status.cpp
+  src/warmup.cpp
   src/platform/aligned_alloc.cpp
   src/platform/linux_topology.cpp
 )

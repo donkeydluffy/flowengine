@@ -28,6 +28,9 @@ text::JsonValue topology_json(const CpuTopology& topology);
 // A node type as the graph editor needs it: ports, parameters and Input Groups.
 text::JsonValue node_type_json(const NodeDescriptor& descriptor);
 text::JsonValue node_metrics_json(const NodeMetrics& node);
+// A node's warmup report: state, estimatedNs, done, total, fraction (null when the total is
+// unknown), elapsedNs.
+text::JsonValue warmup_json(const WarmupInfo& warmup);
 text::JsonValue edge_metrics_json(const EdgeMetrics& edge);
 text::JsonValue progress_json(const RunProgress& progress);
 // Revision cutover and Domain update reports (docs/control-api.md).

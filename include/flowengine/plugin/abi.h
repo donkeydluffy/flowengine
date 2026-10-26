@@ -651,6 +651,28 @@ typedef struct fe_host_artifacts_ext {
   void (*close)(fe_artifact_reader* reader);
 } fe_host_artifacts_ext;
 
+/* ---- Host extension: warmup reports (FR-NODE-014) ----
+ * A node reports its estimated warmup duration and progress from warmup() (or, with a copy
+ * of the ctx pointer, from a thread it started while warmup() runs; the ctx is valid only
+ * until warmup() returns). The engine publishes the latest report as a WarmupProgress event
+ * (at most one per node every 250 ms) and in the node's metrics; a node that never reports
+ * stays Unknown. FAILED_PRECONDITION outside warmup(), and in a plugin host process (the
+ * report does not cross the process boundary: such nodes stay Unknown). NULL from
+ * get_extension on a host that predates it. */
+#define FE_HOST_EXT_WARMUP "fe.host.warmup.v1"
+
+typedef struct fe_host_warmup_ext {
+  uint32_t struct_size;
+  uint32_t reserved;
+  /* The estimate of the whole warmup() call in nanoseconds (>= 0; INVALID_ARGUMENT when
+   * negative). */
+  uint32_t (*report_estimate)(fe_lifecycle_ctx* ctx, int64_t estimated_ns, fe_error* error);
+  /* `done` of `total` work units finished; total 0 = unknown, INVALID_ARGUMENT when done >
+   * a known total. */
+  uint32_t (*report_progress)(fe_lifecycle_ctx* ctx, uint64_t done, uint64_t total,
+                              fe_error* error);
+} fe_host_warmup_ext;
+
 /* ---- Node types provided by the plugin ----
  * `instance` is the plugin's object created by create(). Every function returning a status
  * may be NULL (OK without doing anything), except create, destroy and process. */

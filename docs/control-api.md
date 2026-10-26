@@ -164,7 +164,7 @@ prints this list from the binary.
 | `deployments.delete` | publish | `id` | `{}` |
 | `deployments.list` | read | — | deployments |
 | `deployments.get` | read | `id` | `{id, graph, graphRevision, profile, runConfig, progress, result, outputs, lastCutover}`; `progress.membershipEpoch` is the instance's Membership Epoch, `progress.firstOutputNs` / `lastOutputNs` when the run first and last handed a packet to a graph output (monotonic, 0 = none); `lastCutover` the last [cutover](#revision-cutover)'s report (null = none) |
-| `deployments.metrics` | read | `id` | `{nodes, edges}`; each node's `threads` (its Thread Service threads) and `threadsStarted` |
+| `deployments.metrics` | read | `id` | `{nodes, edges}`; each node's `threads` (its Thread Service threads), `threadsStarted` and `warmup` (see [Warmup progress](#warmup-progress)) |
 | `deployments.start` | operate | `id`, `mode` (`ContinuousStream`, `FiniteBatch`) | `{}` |
 | `deployments.pause` / `resume` / `drain` | operate | `id` | `{}` |
 | `deployments.stop` | operate | `id`, `mode` (`Graceful`, `Immediate`, `Abort`), `timeoutNs`, `escalateTo` | `{}` |
@@ -861,7 +861,7 @@ data: {"sequence":0,"kind":"Gap","dropped":12,...}
 - `id` is the event sequence: engine-wide, increasing. `event` is the event kind
   (`RunStateChanged`, `RunPlan`, `Alert`, `ConfigCommitted`, `ConfigRejected`,
   `Operation`, `CpuDegraded`, `Checkpoint`, `DiskPressure`, `Recording`, `PluginProcess`,
-  `Debug`, `Cutover`, `DomainUpdated`). A `Debug` event carries `debug`: `{action, stop, breakpoint, point, step, edge}`
+  `Debug`, `Cutover`, `DomainUpdated`, `WarmupProgress`). A `Debug` event carries `debug`: `{action, stop, breakpoint, point, step, edge}`
   (actions `SessionOpened`, `SessionClosed`, `BreakpointAdded`, `BreakpointRemoved`,
   `Stopped`, `Resumed`, `Tainted`).
 - A `Recording` event (`component` `"recording"`) marks a recording started
@@ -880,6 +880,24 @@ data: {"sequence":0,"kind":"Gap","dropped":12,...}
   should reconnect.
 - Strings in events (messages, errors) are redacted like the diagnostic bundle.
 - A stream ends when its token is revoked.
+
+### Warmup progress
+
+A node can report an estimate of its `warmup()` call and its progress
+(`LifecycleContext::report_warmup_estimate()` / `report_warmup_progress()`, FR-NODE-014).
+`deployments.create` runs warmup, so the deployment does not exist yet while it runs: follow it
+in the event stream. A `WarmupProgress` event names the `graph` and the `node` and carries
+`warmup`: `{state, estimatedNs, done, total, fraction, elapsedNs}`.
+
+- `state` is `Running` while `warmup()` runs, then `Done` or `Failed` (the event's `error` and
+  severity `WARN`). `estimatedNs` 0 means no estimate; `total` 0 means unknown, and `fraction`
+  (`done / total`) is then `null`. `Done` sets `done` to `total` when the total is known.
+- The engine coalesces the reports: at most one event per node every 250 ms, the first report
+  and the end of `warmup()` always. The last report is always in the metrics. Like every kind
+  except `Alert`, the events are in the replay history, and a recording does not store them.
+- Afterwards each node of `deployments.metrics` has the same object as `warmup`. A node that
+  reported nothing (also the plugin nodes of plugin host processes and remote nodes, which
+  cannot report) has `state` `Unknown` with zero values.
 
 ### Resynchronization after a reconnect (FR-WEB-071)
 

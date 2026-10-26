@@ -468,6 +468,8 @@ std::string_view event_kind_name(EventKind kind) noexcept {
       return "Cutover";
     case EventKind::DomainUpdated:
       return "DomainUpdated";
+    case EventKind::WarmupProgress:
+      return "WarmupProgress";
   }
   return "Unknown";
 }
