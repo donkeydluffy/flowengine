@@ -3,7 +3,9 @@
 //
 //   fe.ref.counter_source  source; emits `count` packets: sequence i, event time i ms,
 //                          metadata "value" = start + i * step, optionally a payload of
-//                          `payload_bytes` bytes; output "out".
+//                          `payload_bytes` bytes; output "out". Its payload pool holds
+//                          at most 4096 buffers: a run that keeps more of its payloads
+//                          alive downstream at once fails (ResourceExhausted).
 //   fe.ref.passthrough     forwards every packet unchanged (shared, zero copy); "in" -> "out".
 //   fe.ref.fanout          forwards every packet to both outputs (one shared packet);
 //                          "in" -> "a", "b".

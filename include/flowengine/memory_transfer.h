@@ -46,7 +46,11 @@ namespace fe {
 // run and the node still waits for a second (a holder outside the graph, such as a recorder
 // or an output callback, may release one meanwhile), the run fails as a stall (Aborted,
 // naming the node and its pool; under drain() the run stays Drained); a packet needing more
-// buffers than max_blocks fails the run (ResourceExhausted).
+// buffers than max_blocks fails the run (ResourceExhausted). A consumer that takes write
+// access to a shared converted buffer (WritableLease::acquire with CopyOnWrite) copies it
+// into a block of the same pool, which the node's wait does not count: the node's next
+// conversion can then still fail the run (ResourceExhausted). Such a consumer should copy
+// into a pool of its own.
 inline constexpr std::string_view kTransferNodeType = "fe.transfer";
 
 // Converts payload buffers of one memory domain into another. Implementations must be

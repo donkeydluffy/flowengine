@@ -213,6 +213,11 @@ instead of buffering (NFR-STAB-003). Credit does not cover what consumers keep: 
 outputs stay in the engine's `receive_pool` while anything downstream holds them, and an
 output the full pool cannot take ends the host (`ResourceExhausted` naming the pool and
 `ProcessPluginOptions::receive_pool`), so size its `max_blocks` for what the consumers keep.
+The same holds on the host's side: inputs land in the host's own receive pool (not
+configurable: 4096 buffers up to 64 KiB, 1024 up to 1 MiB, fewer for larger payloads), and
+credit bounds only the inputs in flight. A plugin node that keeps inputs past its activation
+(in state or a cache) holds those buffers, and an input the full pool cannot take ends the
+host.
 
 **Zero-copy extension** (FR-IPC-004, optional, build option `FE_WITH_SHM_IPC`, **OFF by
 default** until it passes the PRD §24.3 admission on reference hardware:
