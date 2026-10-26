@@ -1,4 +1,5 @@
-// Platforms without a topology or affinity API: a CPU count, no binding, no QoS.
+// Platforms without a topology or affinity API: a CPU count, no binding, no QoS, no thread
+// names.
 #include <algorithm>
 #include <cstdint>
 #include <string>
@@ -53,6 +54,10 @@ std::int32_t current_cpu() noexcept {
 
 ThreadQos apply_current_thread_qos(ThreadQos /*qos*/, std::string& /*note*/) {
   return ThreadQos::Default;
+}
+
+bool set_current_thread_name(const std::string& /*name*/) noexcept {
+  return false;
 }
 
 }  // namespace fe::platform

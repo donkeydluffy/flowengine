@@ -3,6 +3,9 @@
 // until it breaks the rule the FE_BAD_HOST_MODE environment variable names:
 //   version    answers the handshake with protocol version 99
 //   old        answers as a protocol version 1 host (no transport fields), then serves
+//   v5         answers as a protocol version 5 host (payloads without chunk checksums), then
+//              serves; answers each activation with an output packet that has a payload
+//   badsum     answers each activation with a frame whose payload chunk fails its checksum
 //   refuse     refuses the handshake with an error status
 //   oversized  answers the first activation with a frame larger than the negotiated limit
 //   malformed  answers the first activation with a truncated Reply
@@ -23,16 +26,19 @@
 #include <utility>
 
 #include "flowengine/buffer.h"
+#include "flowengine/buffer_view.h"
 #include "flowengine/engine.h"
 #include "flowengine/hooks.h"
 #include "flowengine/node.h"
 #include "flowengine/packet.h"
 #include "flowengine/status.h"
 
+#include "flip_transport.h"
 #include "internal/engine_access.h"
 #include "internal/packet_codec.h"
 #include "platform/ipc.h"
 #include "platform/process.h"
+#include "platform/transport.h"
 #include "process_plugin/protocol.h"
 
 namespace pp = fe::process_plugin;
@@ -46,6 +52,15 @@ fe::NodeDescriptor forward_type() {
   d.inputs.push_back(fe::PortDescriptor::of("in"));
   d.outputs.push_back(fe::PortDescriptor::of("out"));
   return d;
+}
+
+// A payload of `size` bytes.
+fe::BufferView payload_of(const fe::BufferPool& pool, std::size_t size) {
+  auto lease = pool.acquire(size);
+  for (std::size_t i = 0; i < size; ++i) {
+    lease->data()[i] = static_cast<std::byte>(i & 0xFFU);
+  }
+  return fe::BufferView(std::move(lease).value().publish());
 }
 
 int fail(const char* what) {
@@ -72,8 +87,15 @@ int main(int argc, char** argv) {
   if (!pool.ok()) {
     return fail("no pool");
   }
-  pp::Channel channel(std::make_unique<fe::platform::IpcStream>(std::move(stream).value()),
-                      1U << 16U, nullptr);
+  auto transport = std::make_unique<fe::platform::IpcStream>(std::move(stream).value());
+  fe_test::FlippingTransport* flipper = nullptr;
+  std::unique_ptr<fe::platform::Transport> wire = std::move(transport);
+  if (mode == "badsum") {
+    auto flipping = std::make_unique<fe_test::FlippingTransport>(std::move(wire));
+    flipper = flipping.get();
+    wire = std::move(flipping);
+  }
+  pp::Channel channel(std::move(wire), 1U << 16U, nullptr);
   auto hello = channel.receive(pp::FrameLimits{}, *pool);
   if (!hello.ok()) {
     return fail("no hello");
@@ -90,7 +112,10 @@ int main(int argc, char** argv) {
   if (mode == "refuse") {
     reply.status = fe::Status(fe::StatusCode::PermissionDenied, "bad_host refuses to serve");
   } else {
-    reply.version = mode == "version" ? 99 : mode == "old" ? 1 : pp::kProtocolVersion;
+    reply.version = mode == "version" ? 99
+                    : mode == "old"   ? 1
+                    : mode == "v5"    ? 5
+                                      : pp::kProtocolVersion;
     reply.pid = fe::platform::current_process_id();
     reply.capabilities = {"cancel"};
     reply.name = "fe.bad";
@@ -103,6 +128,8 @@ int main(int argc, char** argv) {
   if (!channel.send(answer).ok()) {
     return fail("cannot answer");
   }
+  // Like the real host: payloads travel as checksummed chunks from version 6.
+  channel.set_chunk_checksums(reply.version >= pp::kChunkChecksumVersion);
   if (mode == "silent") {
     // Never answers; ends when the engine kills it.
     for (;;) {
@@ -188,6 +215,27 @@ int main(int argc, char** argv) {
       emit.call = message->call;
       emit.head.put(std::uint64_t{5});
       pp::put_packet(emit, fe::Packet());
+      static_cast<void>(channel.send(emit));
+    }
+    if (activation && mode == "badsum") {
+      // A Log frame (never routed: the frame fails before its type matters) with a payload.
+      pp::Outgoing bad;
+      bad.type = pp::MessageType::Log;
+      bad.call = message->call;
+      bad.payloads.push_back(payload_of(*pool, std::size_t{32} << 10U));
+      flipper->arm();
+      static_cast<void>(channel.send(bad));
+      std::this_thread::sleep_for(std::chrono::seconds(30));
+      return 0;
+    }
+    if (activation && mode == "v5") {
+      fe::Packet packet;
+      static_cast<void>(packet.add_payload(payload_of(*pool, std::size_t{20} << 10U)));
+      pp::Outgoing emit;
+      emit.type = pp::MessageType::Emit;
+      emit.call = message->call;
+      emit.head.put(std::uint64_t{0});
+      pp::put_packet(emit, packet);
       static_cast<void>(channel.send(emit));
     }
     pp::Outgoing ok;

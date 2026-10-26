@@ -442,6 +442,42 @@ TEST_CASE("Payloads of other pools are copied as before") {
   CHECK(counters().shared_sent == before.shared_sent);
 }
 
+TEST_CASE("A frame of shared and copied payloads numbers and checksums only the copied ones") {
+  // Protocol version 6 gives each copied payload a sequence number and its chunks a CRC32C; a
+  // payload sent as a location has neither. Frames that mix both, over several rounds with
+  // the segment already attached, keep the two ends in step and the bytes intact.
+  fe::CopyStats stats;
+  const fe::BufferPool shared = shared_pool();
+  const fe::BufferPool heap = fe_test::make_pool(kFrame, 8);
+  fe_test::ProcessPlugins plugins(fe_test::process_options(&stats));
+  CHECK(plugins.info.protocol_version >= pp::kChunkChecksumVersion);
+  auto engine = fe_test::make_engine();
+  auto forward = one_node(*engine, plugins.registry, "fe.test.forward");
+  REQUIRE(run_one(*forward, frame(shared, 0)).ok());
+  const std::uint64_t copies = stats.snapshot().ipc_copies;
+  const pp::SharedPayloadCounters before = counters();
+  for (std::uint64_t round = 1; round <= 3; ++round) {
+    fe::Packet packet;
+    packet.header().sequence = round;
+    REQUIRE(packet.add_payload(fe::BufferView(fe_test::make_filled(heap, 1000))).ok());
+    REQUIRE(packet.add_payload(fe::BufferView(fe_test::make_filled(shared, kFrame))).ok());
+    REQUIRE(packet.add_payload(fe::BufferView(fe_test::make_filled(heap, kFrame))).ok());
+    auto result = run_one(*forward, std::move(packet));
+    INFO(result.status().to_string());
+    REQUIRE(result.ok());
+    const auto& out = result->outputs.at("out");
+    REQUIRE(out.size() == 1);
+    REQUIRE(out[0]->payload_count() == 3);
+    CHECK(filled(out[0]->payload(0), 1000));
+    CHECK(filled(out[0]->payload(1), kFrame));
+    CHECK(filled(out[0]->payload(2), kFrame));
+    CHECK(out[0]->payload(1).memory_domain() == fe::MemoryDomain::SharedMemory);
+  }
+  // The two heap payloads of each round crossed by copy both ways; the shared one did not.
+  CHECK(stats.snapshot().ipc_copies == copies + (3 * 4));
+  CHECK(counters().shared_sent == before.shared_sent + 3);
+}
+
 // ---- Leases ----
 
 TEST_CASE("A shared buffer stays alive while the plugin holds it") {

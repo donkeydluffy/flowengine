@@ -158,6 +158,7 @@ Status Domain::rebind(ExecutionDomainOptions options, PlacementPlan plan) {
     restarting_ = false;
     options_ = std::move(options);
     plan_ = std::move(plan);
+    generation_.fetch_add(1, std::memory_order_acq_rel);
     effective_qos_ = plan_.qos;
     reasons_ = plan_.reasons;
     degradations_ += plan_.degradations;
@@ -176,6 +177,14 @@ ExecutionDomainOptions Domain::options() const {
 PlacementPlan Domain::plan() const {
   const std::scoped_lock lock(mutex_);
   return plan_;
+}
+
+void Domain::placement(PlacementPlan& plan, ExecutionDomainOptions& options,
+                       std::uint64_t& generation) const {
+  const std::scoped_lock lock(mutex_);
+  plan = plan_;
+  options = options_;
+  generation = generation_.load(std::memory_order_relaxed);
 }
 
 std::uint32_t Domain::max_inflight_per_node() const {

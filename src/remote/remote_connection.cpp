@@ -111,6 +111,7 @@ Status RemoteConnection::start(pp::HelloReply& reply) {
   // A capability is in use only when both ends set it.
   reply.transport_capabilities &= offer.transport_capabilities;
   FE_RETURN_IF_ERROR(pp::check_reply(reply, describe()));
+  control->set_chunk_checksums(reply.version >= pp::kChunkChecksumVersion);
   if (reply.version < pp::kSessionFieldsVersion || reply.session == 0) {
     return {StatusCode::FailedPrecondition,
             describe() + " chose protocol version " + std::to_string(reply.version) +
@@ -134,6 +135,7 @@ Status RemoteConnection::start(pp::HelloReply& reply) {
   if (attached->session != reply.session) {
     return {StatusCode::DataLoss, describe() + " answered the data connection for another session"};
   }
+  data->set_chunk_checksums(attached->version >= pp::kChunkChecksumVersion);
   serve(std::move(control), std::move(data), reply);
   return {};
 }

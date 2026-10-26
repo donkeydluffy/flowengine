@@ -201,7 +201,8 @@ connection (control or data) and a session token, which bind the two connections
 [remote node](remote-nodes.md) session. A plugin host has only one connection, so it states
 the control role and token 0. A remote node's control connection that presents a token asks
 the remote host to resume that session (C3). Protocol version 4 adds the further resource
-limits to the engine's `Hello` (D12, below). An older host or engine still connects and
+limits to the engine's `Hello` (D12, below), 5 the sandbox (D13), and 6 changes how payload
+bytes are written: sequence numbers and chunk checksums (below). An older host or engine still connects and
 omits the fields of the newer versions; the engine reports the limits an older host was not
 told of in `limits_unsupported`. Then every `fe::Node` call is a
 request with a reply carrying a Status code and message; heartbeats run both ways;
@@ -225,6 +226,32 @@ credit bounds only the inputs in flight. A plugin node that keeps inputs past it
 (in state or a cache) holds those buffers, and an input the full pool cannot take ends the
 host.
 
+**Sequence numbers and chunk checksums** (FR-DATA-021, protocol version 6). Each payload that
+travels through the channel gets a sequence number (counted per connection and direction,
+from 0, across frames), and each chunk it is written in carries a 20-byte header: the payload
+sequence number, the chunk's index within the payload, its length and a CRC32C
+(Castagnoli) of the header and the chunk's bytes. The receiver checks all four before it
+uses the bytes. A flipped bit, a repeated, skipped or reordered chunk, and a payload or frame
+that is lost, repeated or out of order are protocol violations like a malformed header:
+`DataLoss`, the connection is unusable, and the engine kills the host (`EventKind::PluginProcess`
+"broke the protocol") while a host ends with exit code 2 (a remote host ends the session).
+A stream socket does not reorder or corrupt bytes by itself; the checks catch a bug in a
+sender or a relay in between, and memory or link faults that slip past the transport's own
+checksum, before a damaged payload reaches a node. The cost is 20 bytes per chunk (0.008% of
+the default 256 KiB chunk) and one CRC32C pass over each payload on each side (hardware
+instructions on AArch64 builds that have them and on x86-64 CPUs with SSE4.2, a table-driven
+software loop elsewhere; [benchmarking.md](benchmarking.md#chunk-checksum-overhead-e3-protocol-version-6)
+lists the measured overhead).
+Negotiation is by version: both ends use the chunk headers when the `HelloReply` version is 6
+or later (the host answers the smaller of the engine's `max_version` and its own). A host or
+engine of version 5 or earlier neither writes nor expects them, so an older peer still
+connects and runs, without the checks; `ProcessPluginInfo::protocol_version` (and
+`RemotePeerInfo::protocol_version`) tells which one a session got, and
+`flowengine-remote-host --max-protocol-version 5` keeps a remote host on the old layout. The
+checksum protects the bytes between the two channel ends, not what a plugin does with them,
+and a CRC32C detects accidents, not an attacker (it is not a MAC; the transport's trust model
+is unchanged, see [remote-nodes.md](remote-nodes.md)).
+
 **Zero-copy extension** (FR-IPC-004, optional, build option `FE_WITH_SHM_IPC`, **OFF by
 default** until it passes the PRD §24.3 admission on reference hardware:
 [shm-ipc-admission.md](shm-ipc-admission.md)). In a build with it, `fe::BufferPool` also
@@ -236,7 +263,11 @@ pools reach the host without a copy: the host maps the segment read-only and the
 each buffer the host holds alive (a lease) until the host gives it back or ends. A payload the
 plugin forwards comes back as the engine's own buffer, again without a copy. Every other
 payload, and every payload to a host without the capability (an older version, a remote
-host), is copied as above; `ProcessPluginInfo::capabilities` then lacks `"shared-memory"`. The
+host), is copied as above; `ProcessPluginInfo::capabilities` then lacks `"shared-memory"`. A payload
+that travels as a reference has no bytes in the channel, so it has neither a sequence number
+nor a chunk checksum (nothing is copied that could be damaged; the segment is memory both
+processes map, and the receiver checks the location and length of every reference); payloads
+of the same frame that are copied keep both. The
 plugin sees no difference except that `WritableLease::acquire()` never takes over such an input
 (the engine shares it): `CopyOnWrite` copies it, `RequireExclusive` fails.
 
@@ -484,6 +515,11 @@ hosts at load time.
 - Artifact export from plugin nodes during a Finalize freeze. `prepare_freeze` and
   `abort_freeze` are supported.
 - State migrators for older state schema versions.
+- The Thread Service (`LifecycleContext::start_thread()`, FR-NODE-023). A plugin node runs on
+  the threads that call it; a plugin that starts threads of its own declares
+  `thread_model` `NodeManaged` (1) or `ExternalRuntime` (2), and the Control API and Studio
+  then report that CPU placement covers its entry thread only (`placementGuarantee`
+  `EntryThread`). `EngineManaged` (0) promises that the plugin starts no threads.
 - Code signing beyond the SHA-256 allowlist.
 - An explicit calling convention: the ABI uses the platform's default C convention, so on
   32-bit Windows neither side may change it (`/Gz`, `/Gr`). x64 and ARM64 have only one

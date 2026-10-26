@@ -33,6 +33,7 @@
 #include "internal/input_group.h"
 #include "internal/instance.h"
 #include "internal/memory_transfer.h"
+#include "internal/node_threads.h"
 #include "internal/phase_services.h"
 
 namespace fe::detail {
@@ -226,6 +227,11 @@ void InstanceCore::destroy_nodes() noexcept {
 }
 
 Status InstanceCore::start_nodes() {
+  for (const auto& node : nodes_) {
+    if (node->threads != nullptr) {
+      node->threads->begin_run();
+    }
+  }
   for (const std::size_t n : order_) {
     NodeRuntime& node = *nodes_[n];
     Status returned;
@@ -249,6 +255,15 @@ Status InstanceCore::start_nodes() {
 
 Status InstanceCore::stop_nodes(StopMode mode) {
   Status first;
+  if (mode != StopMode::Graceful) {
+    // Before stop(): also when no cancel reached notify_cancel() (a start() or a freeze
+    // failed, a cancel during the freeze).
+    for (const auto& node : nodes_) {
+      if (node->threads != nullptr) {
+        node->threads->request_run_stop();
+      }
+    }
+  }
   for (const std::size_t n : order_) {
     NodeRuntime& node = *nodes_[n];
     if (!node.started) {
@@ -264,12 +279,21 @@ Status InstanceCore::stop_nodes(StopMode mode) {
       first = lifecycle_error(n, "stop", status);
     }
   }
+  // Every node: one whose start() failed may have started threads too.
+  for (const auto& node : nodes_) {
+    if (node->threads != nullptr) {
+      node->threads->end_run();
+    }
+  }
   return first;
 }
 
 void InstanceCore::notify_cancel() noexcept {
   for (const auto& node : nodes_) {
     node->node->on_cancel();
+    if (node->threads != nullptr) {
+      node->threads->request_run_stop();
+    }
   }
 }
 

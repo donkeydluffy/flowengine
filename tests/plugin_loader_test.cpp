@@ -398,6 +398,11 @@ TEST_CASE("A plugin written in C loads and forwards packets") {
   INFO(loaded.status().to_string());
   REQUIRE(loaded.ok());
   CHECK(loaded->node_types == std::vector<std::string>{"fe.test.c_forward"});
+  // The declared thread model decides the placement guarantee (no Thread Service in the ABI).
+  const auto forward = registry.descriptor("fe.test.c_forward");
+  REQUIRE(forward.ok());
+  CHECK(forward->thread_model == fe::ThreadModel::NodeManaged);
+  CHECK(fe::placement_guarantee(forward->thread_model) == fe::PlacementGuarantee::EntryThread);
   REQUIRE(loader.load(FE_TEST_PLUGIN_PATH).ok());
 
   fe::GraphBuilder builder("c", registry);

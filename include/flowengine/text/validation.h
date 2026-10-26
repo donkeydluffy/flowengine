@@ -162,6 +162,9 @@ struct ReportPlacement {
   ConcurrencyModel concurrency = ConcurrencyModel::InstanceSerial;
   // Concurrent activations allowed (0 = bounded by the domain only).
   std::uint32_t max_concurrency = 1;
+  // The node type's thread model and what the domain's CPU placement covers (FR-CPU-008).
+  ThreadModel thread_model = ThreadModel::EngineManaged;
+  PlacementGuarantee guarantee = PlacementGuarantee::AllThreads;
 };
 
 // A place where payload bytes may be copied or moved.

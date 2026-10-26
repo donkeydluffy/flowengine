@@ -1,5 +1,6 @@
 // macOS and iOS: sysctl topology (synthetic CPU IDs, performance levels as core classes) and
-// pthread QoS classes. Darwin offers no thread-to-CPU binding and no CPU numbering.
+// pthread QoS classes and thread names. Darwin offers no thread-to-CPU binding and no CPU
+// numbering.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -143,6 +144,12 @@ ThreadQos apply_current_thread_qos(ThreadQos qos, std::string& note) {
     return ThreadQos::Default;
   }
   return qos;
+}
+
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
+bool set_current_thread_name(const std::string& name) noexcept {
+  constexpr std::size_t kMaxName = 63;  // MAXTHREADNAMESIZE - 1
+  return pthread_setname_np(name.substr(0, kMaxName).c_str()) == 0;
 }
 
 }  // namespace fe::platform

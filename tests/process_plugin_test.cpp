@@ -631,6 +631,59 @@ TEST_CASE("Malformed or oversized messages from the host are rejected") {
   }
 }
 
+TEST_CASE("A payload chunk that fails its checksum ends the connection to the host") {
+  fe::NodeRegistry registry;
+  fe::ProcessPluginLoader loader(registry);
+  auto loaded = loader.load(FE_TEST_PLUGIN_PATH, bad_host_options("badsum"));
+  INFO(loaded.status().to_string());
+  REQUIRE(loaded.ok());
+  CHECK(loaded->protocol_version == fe::kProcessPluginProtocolVersion);
+  const fe::Status status = run_bad_forward(registry);
+  INFO(status.to_string());
+  CHECK(status.code() == fe::StatusCode::DataLoss);
+  CHECK(status.message().find("broke the protocol") != std::string::npos);
+  CHECK(status.message().find("fails its checksum") != std::string::npos);
+  const auto info = loader.info("fe.bad");
+  REQUIRE(info.ok());
+  CHECK_FALSE(info->running);
+}
+
+TEST_CASE("A protocol version 5 host exchanges payloads without chunk checksums") {
+  fe::ProcessPluginOptions options = bad_host_options("v5");
+  options.max_message_bytes = std::size_t{1} << 20U;
+  // Several chunks per payload, in both directions.
+  options.chunk_bytes = 4096;
+  fe::NodeRegistry registry;
+  fe::ProcessPluginLoader loader(registry);
+  auto loaded = loader.load(FE_TEST_PLUGIN_PATH, options);
+  INFO(loaded.status().to_string());
+  REQUIRE(loaded.ok());
+  CHECK(loaded->protocol_version == 5);
+
+  fe::GraphBuilder builder("v5", registry);
+  builder.add_node("forward", "fe.bad.forward")
+      .add_input("in", {"forward", "in"})
+      .add_output("out", {"forward", "out"});
+  auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(fe_test::build(builder));
+  REQUIRE(instance.ok());
+  const fe::BufferPool pool = fe_test::make_pool(std::size_t{64} << 10U, 4);
+  fe::SingleShotRequest request;
+  fe::Packet packet;
+  REQUIRE(packet.add_payload(fe::BufferView(fe_test::make_filled(pool, 30000))).ok());
+  request.inputs["in"].push_back(std::move(packet));
+  const auto result = (*instance)->run_single_shot(std::move(request));
+  INFO(result.status().to_string());
+  REQUIRE(result.ok());
+  // bad_host emits one packet with a 20 KiB payload of bytes i mod 256.
+  const auto& out = result->outputs.at("out");
+  REQUIRE(out.size() == 1);
+  REQUIRE(out[0]->payload_count() == 1);
+  REQUIRE(out[0]->payload(0).length() == 20480);
+  CHECK(static_cast<int>(out[0]->payload(0).data()[300]) == 300 % 256);
+  CHECK(loader.info("fe.bad")->running);
+}
+
 TEST_CASE("A message beyond the negotiated limit is refused before it is sent") {
   fe::ProcessPluginOptions options = fe_test::process_options();
   options.max_message_bytes = std::size_t{64} << 10U;

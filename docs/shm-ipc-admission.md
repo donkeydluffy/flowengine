@@ -37,7 +37,12 @@ below are closed on the target platforms and reference hardware.
   has 4096 already) keeps being copied on that connection. A frame with locations sets a flag
   in the frame header's reserved field and carries a location table in its head; lengths,
   limits and credit costs stay those of the logical payloads, so flow control and backpressure
-  are identical whichever way a payload travels.
+  are identical whichever way a payload travels. The chunk checksums and payload sequence
+  numbers of protocol version 6 (E3, FR-DATA-021; [plugin-sdk.md](plugin-sdk.md)) apply to the
+  payloads that are copied, not to the ones that travel as locations: no bytes cross the
+  channel for them, so nothing in transit can be damaged or reordered, and the receiver
+  already checks every location (segment, offset, length) against what it attached. A frame
+  with both kinds numbers and checksums only its inline payloads.
 - **Leases.** For each location it sends, the engine holds a reference to the buffer until the
   host gives it back (`ShmRelease`, batched by a sender thread in the host as soon as the last
   local reference to the wrapped buffer goes). The buffer can therefore neither return to its

@@ -1,5 +1,5 @@
 // Linux and Android: sysfs topology, sched_setaffinity binding of the calling thread,
-// sched_getcpu, per-thread nice values.
+// sched_getcpu, per-thread nice values, pthread_setname_np.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE  // NOLINT(bugprone-reserved-identifier): CPU_* macros, sched_getcpu
 #endif
@@ -15,6 +15,7 @@
 #include "flowengine/status.h"
 
 #include "platform/cpu.h"
+#include <pthread.h>
 #include <sched.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -195,6 +196,12 @@ ThreadQos apply_current_thread_qos(ThreadQos qos, std::string& note) {
     return ThreadQos::Default;
   }
   return qos;
+}
+
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
+bool set_current_thread_name(const std::string& name) noexcept {
+  constexpr std::size_t kMaxName = 15;  // TASK_COMM_LEN - 1
+  return pthread_setname_np(pthread_self(), name.substr(0, kMaxName).c_str()) == 0;
 }
 
 }  // namespace fe::platform

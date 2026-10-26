@@ -3,6 +3,7 @@
 // replaces them with workers of another count and placement (Engine::update_domain()).
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -75,6 +76,14 @@ class Domain {
   // The options and placement plan in effect (rebind() replaces them).
   ExecutionDomainOptions options() const;
   PlacementPlan plan() const;
+  // Incremented by every rebind(): a Thread Service thread whose placement is of an older
+  // generation predates an update (internal/node_threads.h). placement() reads the three
+  // together.
+  std::uint64_t placement_generation() const noexcept {
+    return generation_.load(std::memory_order_acquire);
+  }
+  void placement(PlacementPlan& plan, ExecutionDomainOptions& options,
+                 std::uint64_t& generation) const;
   const std::string& name() const noexcept { return name_; }
   // The memory hint for the pools of the domain's nodes (PlacementPlan::memory).
   NumaPlacement numa_placement() const;
@@ -106,6 +115,8 @@ class Domain {
   bool dedicated_;
   std::int64_t created_ns_;
   PlacementPlan plan_;
+  // Written under mutex_ (rebind()); read without it by placement_generation().
+  std::atomic<std::uint64_t> generation_{0};
   platform::CpuSupport support_;
   LogSink* log_;
   std::shared_ptr<EventBus> events_;
