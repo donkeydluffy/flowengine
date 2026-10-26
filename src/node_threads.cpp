@@ -172,7 +172,9 @@ std::vector<NodeThreads::Entry> NodeThreads::take_locked(
 
 void NodeThreads::stop_and_join(std::vector<Entry>& entries) {
   for (const Entry& entry : entries) {
-    entry.state->request_stop();
+    if (!entry.state->finished()) {  // on_stop is for threads still running
+      entry.state->request_stop();
+    }
   }
   const std::thread::id self = std::this_thread::get_id();
   for (Entry& entry : entries) {

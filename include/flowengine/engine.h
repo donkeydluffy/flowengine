@@ -339,8 +339,9 @@ struct NodeThreadMetrics {
   // and their reasons. `supported`, `current_cpu` and `migrations` are not measured for these
   // threads.
   CpuMetrics cpu;
-  // The domain's placement changed since the thread applied it (Engine::update_domain()):
-  // `cpu` describes the placement the thread keeps, not the domain's current one.
+  // The domain's placement changed since the thread applied it (Engine::update_domain(); a
+  // placement restored after a failed update counts too): `cpu` describes the placement the
+  // thread keeps, not the domain's current one.
   bool predates_update = false;
 };
 
