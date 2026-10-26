@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "flowengine/node.h"
+#include "flowengine/schema_registry.h"
 #include "flowengine/status.h"
 
 namespace fe {
@@ -99,6 +100,12 @@ class NodeRegistry {
   // Registered type IDs in lexicographic order.
   std::vector<std::string> type_ids() const;
 
+  // The schemas ports of this registry's types refer to (PortDescriptor::schema_id). Graph
+  // builds, document validation and compile reports that use this registry match edges
+  // against it (FR-DATA-030); a registry without schemas keeps the exact-version rule.
+  SchemaRegistry& schemas() noexcept { return schemas_; }
+  const SchemaRegistry& schemas() const noexcept { return schemas_; }
+
   // First failure reported by FE_REGISTER_NODE (static initializers cannot return a
   // Status; the failure is also logged to the default log sink). OK if none.
   Status static_registration_status() const;
@@ -115,6 +122,7 @@ class NodeRegistry {
   mutable std::mutex mutex_;
   std::map<std::string, Entry, std::less<>> entries_;
   Status static_status_;
+  SchemaRegistry schemas_;
 };
 
 namespace detail {

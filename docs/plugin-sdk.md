@@ -49,6 +49,12 @@ plugin lists the host extensions it cannot work without in its manifest. The loa
 a plugin when a required extension is missing or when a descriptor and its extensions do
 not agree.
 
+Ports carry `schema_id` and `schema_version` in the descriptor. A plugin does not register
+schemas: the host registers them in the `NodeRegistry` the plugin's types are loaded into
+(`NodeRegistry::schemas()`), and an edge into a port of a registered schema reads older
+producer versions down to the schema's oldest readable one (FR-DATA-030; the compile report
+lists the match per edge). The plugin ABI is unchanged.
+
 ## Ownership and zero copy
 
 Packets and buffers cross the boundary as opaque handles to the engine's

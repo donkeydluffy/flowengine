@@ -16,6 +16,7 @@
 #include "flowengine/node.h"
 #include "flowengine/node_registry.h"
 #include "flowengine/packet.h"
+#include "flowengine/schema_registry.h"
 #include "flowengine/status.h"
 
 namespace fe {
@@ -208,6 +209,10 @@ struct GraphEdge {
   OutputPortRef from;
   InputPortRef to;
   EdgeOptions options;
+  // How the schemas of the two ports were matched (FR-DATA-030); kind None when a port has
+  // no schema ID. For an edge split by an inserted transfer node, the edge with the edge's
+  // ID carries the match.
+  SchemaMatch schema;
 };
 
 // A named graph input (fed by SingleShotRequest::inputs) or output (collected into

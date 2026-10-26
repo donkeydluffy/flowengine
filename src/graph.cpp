@@ -93,21 +93,20 @@ std::string type_text(const PortDescriptor& port) {
 }
 
 // Data types and schemas (memory domains are checked by the caller).
-Status check_compatible(const PortDescriptor& out, const PortDescriptor& in) {
+Result<SchemaMatch> check_compatible(const PortDescriptor& out, const PortDescriptor& in,
+                                     const SchemaRegistry& schemas) {
   const bool any = out.data_type == kAnyDataType || in.data_type == kAnyDataType;
   if (!any && out.data_type != in.data_type) {
     return invalid_argument_error("output type " + type_text(out) +
                                   " is not compatible with input type " + type_text(in));
   }
-  if (out.schema_id != 0 && in.schema_id != 0) {
-    const bool versions_differ = out.schema_version != 0 && in.schema_version != 0 &&
-                                 out.schema_version != in.schema_version;
-    if (out.schema_id != in.schema_id || versions_differ) {
-      return invalid_argument_error("output schema " + type_text(out) +
-                                    " does not match input schema " + type_text(in));
-    }
+  Result<SchemaMatch> match = schemas.match(out, in);
+  if (!match.ok()) {
+    return invalid_argument_error("output schema " + type_text(out) +
+                                  " does not match input schema " + type_text(in) + ": " +
+                                  match.status().message());
   }
-  return {};
+  return match;
 }
 
 // Ports of different memory domains with no converter registered for the pair.
@@ -186,8 +185,8 @@ namespace detail {
 // build() stops at the first).
 class Validator {
  public:
-  Validator(std::string graph_name, bool collect)
-      : prefix_("graph '" + std::move(graph_name) + "': "), collect_(collect) {}
+  Validator(std::string graph_name, bool collect, const SchemaRegistry& schemas)
+      : prefix_("graph '" + std::move(graph_name) + "': "), collect_(collect), schemas_(&schemas) {}
 
   const std::string& prefix() const noexcept { return prefix_; }
   std::vector<GraphIssue>& issues() noexcept { return issues_; }
@@ -275,9 +274,9 @@ class Validator {
                   not_found_error(where + "unknown node '" +
                                   (inserted(from.node) ? from.node : to.node) + "'"));
     }
-    const Status compatible = check_compatible(**out, **in);
+    Result<SchemaMatch> compatible = check_compatible(**out, **in, *schemas_);
     if (!compatible.ok()) {
-      return fail(GraphCheck::PortType, prefixed(compatible, where));
+      return fail(GraphCheck::PortType, prefixed(compatible.status(), where));
     }
     std::shared_ptr<const MemoryDomainConverter> converter;
     if ((*out)->memory_domain != (*in)->memory_domain) {
@@ -306,11 +305,12 @@ class Validator {
     if (converter != nullptr) {
       // Copies: the port pointers refer to nodes the insertion may move.
       return insert_transfer(std::move(id), {std::move(from), std::move(to)}, {**out, **in},
-                             std::move(converter), std::move(resolved).value(), index);
+                             std::move(converter), std::move(resolved).value(),
+                             std::move(compatible).value(), index);
     }
     count_upstream(to);
-    data_->edges.push_back(
-        GraphEdge{std::move(id), std::move(from), std::move(to), std::move(resolved).value()});
+    data_->edges.push_back(GraphEdge{std::move(id), std::move(from), std::move(to),
+                                     std::move(resolved).value(), std::move(compatible).value()});
     return true;
   }
 
@@ -572,7 +572,7 @@ class Validator {
   // edge decides the queueing.
   bool insert_transfer(std::string id, EdgeEnds ends, const EdgePorts& ports,
                        std::shared_ptr<const MemoryDomainConverter> converter, EdgeOptions options,
-                       std::size_t index) {
+                       SchemaMatch schema, std::size_t index) {
     const std::string base = "fe-transfer-" + ends.from.node + "-" + ends.from.port + "-" +
                              ends.to.node + "-" + ends.to.port;
     std::string node_id = base;
@@ -600,11 +600,14 @@ class Validator {
     const InputPortRef into{node_id, "in"};
     const OutputPortRef out_of{node_id, "out"};
     count_upstream(into);
-    data_->edges.push_back(GraphEdge{id, ends.from, into, std::move(options)});
+    data_->edges.push_back(GraphEdge{id, ends.from, into, std::move(options), std::move(schema)});
     count_upstream(ends.to);
     data_->edges.push_back(
-        GraphEdge{node_id + ".out->" + ends.to.node + "." + ends.to.port, out_of, ends.to,
-                  detail::default_edge_options(kTransferNodeType, output, ports.in)});
+        GraphEdge{node_id + ".out->" + ends.to.node + "." + ends.to.port,
+                  out_of,
+                  ends.to,
+                  detail::default_edge_options(kTransferNodeType, output, ports.in),
+                  {}});
     data_->transfers.push_back(GraphTransfer{std::move(node_id), std::move(id),
                                              std::move(ends.from), std::move(ends.to),
                                              ports.out.memory_domain, ports.in.memory_domain});
@@ -671,6 +674,7 @@ class Validator {
 
   std::string prefix_;
   bool collect_;
+  const SchemaRegistry* schemas_;
   std::vector<GraphIssue> issues_;
   std::shared_ptr<detail::GraphData> data_ = std::make_shared<detail::GraphData>();
   // Upstream edge count per node input port.
@@ -979,7 +983,7 @@ bool GraphBuilder::run_checks(detail::Validator& validator) const {
 }
 
 Result<GraphRevision> GraphBuilder::build() const {
-  detail::Validator validator(name_, /*collect=*/false);
+  detail::Validator validator(name_, /*collect=*/false, registry_->schemas());
   if (!run_checks(validator)) {
     return validator.issues().front().status;
   }
@@ -987,7 +991,7 @@ Result<GraphRevision> GraphBuilder::build() const {
 }
 
 std::vector<GraphIssue> GraphBuilder::check() const {
-  detail::Validator validator(name_, /*collect=*/true);
+  detail::Validator validator(name_, /*collect=*/true, registry_->schemas());
   run_checks(validator);
   return std::move(validator.issues());
 }

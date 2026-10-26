@@ -18,6 +18,7 @@
 #include "flowengine/node.h"
 #include "flowengine/node_registry.h"
 #include "flowengine/run_plan.h"
+#include "flowengine/schema_registry.h"
 #include "flowengine/text/documents.h"
 #include "flowengine/text/json.h"
 #include "flowengine/text/validation.h"
@@ -70,6 +71,7 @@ class GraphReporter {
     }
     copies(report);
     transfers(report);
+    schemas(report);
     budgets(report);
     for (const GraphNode& node : graph_->nodes()) {
       bottleneck(node, report);
@@ -278,6 +280,15 @@ class GraphReporter {
     }
   }
 
+  // The schema match each edge was accepted with when the graph was built.
+  void schemas(GraphReport& report) const {
+    for (const GraphEdge& edge : graph_->edges()) {
+      if (edge.schema.kind != SchemaMatchKind::None) {
+        report.schema_matches.push_back({edge.id, edge.schema});
+      }
+    }
+  }
+
   void budgets(GraphReport& report) const {
     const auto add = [&report](const EdgeOptions& options) {
       report.queue_packets = saturating_add(report.queue_packets, options.max_packets);
@@ -457,6 +468,38 @@ void format_remote_bandwidth(const GraphReport& g, std::string& out) {
   }
 }
 
+std::string version_text(std::uint32_t version) {
+  return version == 0 ? std::string("unspecified") : "v" + std::to_string(version);
+}
+
+// "schema 7 'frame' v2 -> v3, range (reads v1..v3)".
+std::string schema_match_text(const SchemaMatch& m) {
+  std::string out = "schema " + std::to_string(m.schema_id);
+  if (!m.name.empty()) {
+    out += " '" + printable(m.name) + "'";
+  }
+  out += " producer " + version_text(m.producer_version) + " -> consumer " +
+         version_text(m.consumer_version) + ", " + std::string(schema_match_kind_name(m.kind));
+  if (m.name.empty()) {
+    out += " (not registered)";
+  } else if (m.kind == SchemaMatchKind::Range) {
+    out += " (reads v" + std::to_string(m.min_readable_version) + ".." +
+           version_text(m.consumer_version) + ")";
+  }
+  return out;
+}
+
+void format_schema_matches(const GraphReport& g, std::string& out) {
+  if (g.schema_matches.empty()) {
+    out += "  schema matches: none (no edge between ports with schemas)\n";
+    return;
+  }
+  out += "  schema matches:\n";
+  for (const ReportSchemaMatch& m : g.schema_matches) {
+    out += "    " + printable(m.edge) + ": " + schema_match_text(m.match) + "\n";
+  }
+}
+
 // Expansion provenance: one line per instance or template item.
 void format_instances(const GraphReport& g, std::string& out) {
   if (g.instances.empty()) {
@@ -511,6 +554,7 @@ void format_graph(const GraphReport& g, std::string& out) {
              (t.inserted ? ", inserted on edge " + printable(t.edge) : std::string()) + "\n";
     }
   }
+  format_schema_matches(g, out);
   out += "  queue budget: " + std::to_string(g.queue_packets) + " packets, " +
          bytes_text(g.queue_bytes) + ", " + std::to_string(g.staged_packets) +
          " staged packets; spill " + std::to_string(g.spill_packets) + " packets, " +
@@ -664,6 +708,20 @@ JsonValue graph_json(const GraphReport& g) {
     transfers.push_back(std::move(item));
   }
   out.set("memoryDomainTransitions", std::move(transfers));
+  JsonValue schemas = JsonValue::array();
+  for (const ReportSchemaMatch& m : g.schema_matches) {
+    JsonValue item = JsonValue::object();
+    item.set("edge", str(m.edge));
+    item.set("schemaId", JsonValue::unsigned_integer(m.match.schema_id));
+    item.set("name", str(m.match.name));
+    item.set("registered", JsonValue::boolean(!m.match.name.empty()));
+    item.set("rule", str(schema_match_kind_name(m.match.kind)));
+    item.set("producerVersion", JsonValue::unsigned_integer(m.match.producer_version));
+    item.set("consumerVersion", JsonValue::unsigned_integer(m.match.consumer_version));
+    item.set("minReadableVersion", JsonValue::unsigned_integer(m.match.min_readable_version));
+    schemas.push_back(std::move(item));
+  }
+  out.set("schemaMatches", std::move(schemas));
   JsonValue queues = JsonValue::object();
   queues.set("packets", num(g.queue_packets));
   queues.set("bytes", num(g.queue_bytes));

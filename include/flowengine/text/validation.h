@@ -71,6 +71,7 @@
 #include "flowengine/node.h"
 #include "flowengine/node_registry.h"
 #include "flowengine/run_plan.h"
+#include "flowengine/schema_registry.h"
 #include "flowengine/text/documents.h"
 #include "flowengine/text/json.h"
 
@@ -217,6 +218,16 @@ struct ReportBoundary {
   std::string bandwidth;
 };
 
+// How the schemas of an edge's ports were matched (FR-DATA-030, FR-GRAPH-002): only edges
+// whose ports both declare a schema ID are listed.
+struct ReportSchemaMatch {
+  // The edge as connected ("from.port->to.port").
+  std::string edge;
+  // The rule used: kind Exact (equal versions, or one left unspecified; the only rule for a
+  // schema that is not registered) or Range (a registered schema read at an older version).
+  SchemaMatch match;
+};
+
 struct ReportBottleneck {
   std::string node;
   ConcurrencyModel concurrency = ConcurrencyModel::InstanceSerial;
@@ -244,6 +255,8 @@ struct GraphReport {
   std::vector<ReportCopy> copies;
   // Memory domain conversions, also listed in `copies` (kind "memory-domain").
   std::vector<ReportTransfer> transfers;
+  // The schema match used on each edge whose ports declare a schema.
+  std::vector<ReportSchemaMatch> schema_matches;
   // Queue budget: sums over every edge (graph input/output edges included) of
   // max_packets / max_bytes / max_staged_packets and of the SpillToDisk store bounds, and
   // the Input Group buffers (GraphRevision::matcher_demand()) against the graph budget.

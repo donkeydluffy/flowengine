@@ -138,6 +138,7 @@ add_library(fe_core
   src/phase_context.cpp
   src/run.cpp
   src/run_plan.cpp
+  src/schema_registry.cpp
   src/spill_store.cpp
   src/state.cpp
   src/state_services.cpp
