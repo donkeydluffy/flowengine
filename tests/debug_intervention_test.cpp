@@ -67,6 +67,9 @@ struct Chain {
     };
     fe::NodeDescriptor sink_type = fe_test::describe("i.sink", {"in"}, {});
     sink_type.inputs[0].schema_id = kSchema;
+    sink_type.inputs[0].schema_version = 3;
+    // Registered: the sink reads versions 2 and 3 (FR-DATA-030).
+    REQUIRE(registry.schemas().register_schema({kSchema, "chain-frame", 3, 2}).ok());
     fe_test::add_type(registry, sink_type, sink);
     fe::GraphBuilder builder("chain", registry);
     builder.add_node("fwd", "i.forward")
@@ -262,6 +265,22 @@ TEST_CASE("interventions validate the packet against the consuming port") {
   fe::Packet right_schema = c.packet(51, "x");
   right_schema.header().schema_id = kSchema;
   require_ok(session->inject(stop.id, kSinkEdge, right_schema));
+  // The version follows the compile rule: unspecified is not checked, the registered range
+  // 2..3 is accepted, anything else is not.
+  for (const std::uint32_t version : {2U, 3U}) {
+    fe::Packet in_range = c.packet(60 + version, "x");
+    in_range.header().schema_id = kSchema;
+    in_range.header().schema_version = version;
+    require_ok(session->inject(stop.id, kSinkEdge, in_range));
+  }
+  for (const std::uint32_t version : {1U, 4U}) {
+    fe::Packet out_of_range = c.packet(70 + version, "x");
+    out_of_range.header().schema_id = kSchema;
+    out_of_range.header().schema_version = version;
+    const fe::Status rejected = session->inject(stop.id, kSinkEdge, out_of_range);
+    CHECK(rejected.code() == StatusCode::InvalidArgument);
+    CHECK(rejected.message().find("does not match the port's schema 7 v3") != std::string::npos);
+  }
 
   const fe::Status control = session->inject(stop.id, kSinkEdge, fe::make_watermark(5));
   CHECK(control.code() == StatusCode::InvalidArgument);
@@ -275,7 +294,7 @@ TEST_CASE("interventions validate the packet against the consuming port") {
 
   require_ok(session->resume(stop.id));
   REQUIRE(fe_test::wait_result(*c.instance).status.ok());
-  CHECK(sequences(c.sorted()) == std::vector<std::uint64_t>{0, 1, 51});
+  CHECK(sequences(c.sorted()) == std::vector<std::uint64_t>{0, 1, 51, 62, 63});
 }
 
 TEST_CASE("replace, drop and duplicate need a stop that holds a packet in an edge") {

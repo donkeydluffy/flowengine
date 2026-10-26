@@ -38,6 +38,8 @@ struct GraphData {
   // Transfer nodes inserted on edges between memory domains (their nodes and edges are in
   // `nodes` and `edges`).
   std::vector<GraphTransfer> transfers;
+  // GraphRevision::schemas().
+  std::vector<SchemaInfo> schemas;
   std::vector<std::size_t> topological_order;
   MatcherBudget matcher_budget;
   // The canonical text document a graph with subgraph instances was loaded from (fe_text,

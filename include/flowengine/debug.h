@@ -349,7 +349,8 @@ class DebugSession {
   // ResourceExhausted when the edge has no room, or packets wait behind it in the spill
   // store or staged by backpressure. NotFound for an edge the instance does not have;
   // InvalidArgument for an edge into another node, a control packet, a schema ID / version
-  // (both non-zero) other than the consuming port's, or a payload outside the port's memory
+  // the consuming port does not take (the rule of an edge into it, GraphRevision::schemas()),
+  // or a payload outside the port's memory
   // domain; FailedPrecondition once the node took the edge's End-of-Stream.
   Status inject(std::uint64_t stop, std::string_view edge, Packet packet);
   // The packet an Edge or PacketId breakpoint holds in its edge (StopPoint::EdgePush; other

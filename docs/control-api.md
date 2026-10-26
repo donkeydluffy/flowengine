@@ -156,7 +156,7 @@ prints this list from the binary.
 | `documents.get` | read | `kind`, `name`, `revision` | `{kind, name, document}` |
 | `documents.put` | publish | `kind`, `name`, `document` (object or text) | `{}` |
 | `documents.validate` | read | `kind`, `name`, `profile` (optional, a deployment profile to check against) | the draft's diagnostics (`ok`, `errors`, `diagnostics`) |
-| `documents.report` | read | `kind`, `name`, `revision` (default the draft), `profile` (optional) | the compile report: per graph `boundaries` (process, network, serialization and trust boundaries of plugin, plugin host and remote nodes, with crossing edges and expected bandwidth; a plugin host's `sandbox`, and a plugin's or plugin host's code `signature`: `unchecked`, `signed (<signer>)`), `remoteBandwidth`, `copies`, `placements` (each node's domain, concurrency, `threadModel` and `placementGuarantee`), budgets, bottlenecks, `validation` |
+| `documents.report` | read | `kind`, `name`, `revision` (default the draft), `profile` (optional) | the compile report: per graph `boundaries` (process, network, serialization and trust boundaries of plugin, plugin host and remote nodes, with crossing edges and expected bandwidth; a plugin host's `sandbox`, and a plugin's or plugin host's code `signature`: `unchecked`, `signed (<signer>)`), `remoteBandwidth`, `copies`, `placements` (each node's domain, concurrency, `threadModel` and `placementGuarantee`), `schemaMatches` (per edge between ports that declare a schema: `edge`, `schemaId`, `name`, `registered`, `rule` `exact` or `range`, `producerVersion`, `consumerVersion`, `minReadableVersion`; see Schema versions below), budgets, bottlenecks, `validation` |
 | `documents.publish` | publish | `kind`, `name` | `{revision}` |
 | `documents.rollback` | publish | `kind`, `name`, `revision` | `{}` |
 | `documents.diff` | read | `kind`, `name`, `from`, `to` | semantic diff entries |
@@ -282,6 +282,21 @@ Notes:
   `recording.start` starts the new recording.
 - Config transactions use optimistic concurrency: read `progress.configEpoch` from
   `deployments.get`, then commit with `expectedEpoch`; a stale epoch is `409 EpochConflict`.
+
+### Schema versions (FR-DATA-030)
+
+A port names a schema by `schema_id` and `schema_version`. The host registers schemas in the
+`NodeRegistry` the plane uses (`NodeRegistry::schemas()`, `flowengine/schema_registry.h`): an
+ID with a name, the current version, and the oldest version a reader still reads. An edge
+between ports of the same schema ID is valid when the versions are equal or one is
+unspecified, or, for a registered schema, when the producer writes an older version than the
+consumer reads and not older than the oldest readable one; newer producer data and versions
+above the registered one are rejected. A schema that is not registered keeps the exact-version
+rule. `documents.validate` reports a rejected edge as `graph.port-type` naming the schema, both
+versions and the oldest readable one, and `documents.report` lists the rule used per edge in
+`schemaMatches` (`range` marks an edge accepted only through the registry). Debug packet injection and replay apply the same rule to the schemas that were registered
+when the graph was built (`GraphRevision::schemas()`). Schemas are host configuration, like node
+types, and are not part of graph documents, so saved documents do not change.
 
 ## Artifacts
 

@@ -138,9 +138,20 @@ void register_type(fe::NodeRegistry& registry, fe::NodeDescriptor descriptor) {
           .ok());
 }
 
-inline void register_line_types(fe::NodeRegistry& registry) {
-  register_type<GenNode>(registry, describe("t.gen", {}, {"out"}));
-  register_type<ScaleNode>(registry, describe("t.scale", {"in"}, {"out"}));
+// With `schemas`, gen writes schema 7 at version 2 and scale reads it at version 3, a version
+// range the registry declares (FR-DATA-030).
+inline void register_line_types(fe::NodeRegistry& registry, bool schemas = false) {
+  fe::NodeDescriptor gen = describe("t.gen", {}, {"out"});
+  fe::NodeDescriptor scale = describe("t.scale", {"in"}, {"out"});
+  if (schemas) {
+    gen.outputs[0].schema_id = 7;
+    gen.outputs[0].schema_version = 2;
+    scale.inputs[0].schema_id = 7;
+    scale.inputs[0].schema_version = 3;
+    REQUIRE(registry.schemas().register_schema({7, "line-frame", 3, 2}).ok());
+  }
+  register_type<GenNode>(registry, gen);
+  register_type<ScaleNode>(registry, scale);
   register_type<TagNode>(registry, describe("t.tag", {"in"}, {"out"}));
   fe::NodeDescriptor device = describe("t.device", {"in"}, {});
   device.side_effect = fe::SideEffect::DeviceWrite;

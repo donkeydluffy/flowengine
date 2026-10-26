@@ -126,7 +126,9 @@ struct PortDescriptor {
   std::string display_name;
   std::string data_type{kAnyDataType};
   // Schema identity; 0 means unspecified. When both ends of an edge specify a schema ID,
-  // the IDs must match, and so must the versions when both are non-zero.
+  // the IDs must match, and so must the versions when both are non-zero, unless the schema
+  // is registered (flowengine/schema_registry.h): then the consumer also reads older
+  // producer versions down to the schema's oldest readable one (FR-DATA-030).
   std::uint32_t schema_id = 0;
   std::uint32_t schema_version = 0;
   // Both ends of an edge must use the same memory domain (FR-DATA-011): conversions are

@@ -742,6 +742,42 @@ TEST_CASE("Control API reports name plugin libraries by file name, not by path")
   CHECK(text.find("/opt/acme") == std::string::npos);
 }
 
+TEST_CASE("documents.report and documents.validate use the registry's schema ranges") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  fe::NodeDescriptor producer = fe_test::describe("c.schema_out", {}, {"out"});
+  producer.outputs[0].schema_id = 7;
+  producer.outputs[0].schema_version = 2;
+  fe::NodeDescriptor consumer = fe_test::describe("c.schema_in", {"in"}, {});
+  consumer.inputs[0].schema_id = 7;
+  consumer.inputs[0].schema_version = 3;
+  fe_test::add_type(registry, producer, {});
+  fe_test::add_type(registry, consumer, {});
+  auto plane = fe_test::make_control(fe_test::control_options(registry));
+  REQUIRE(plane
+              ->put_draft(kAdmin, DocumentKind::Graph, "versions", R"({
+    "schemaVersion": 1, "kind": "flowengine.graph", "name": "versions",
+    "nodes": [ {"id": "a", "type": "c.schema_out"}, {"id": "b", "type": "c.schema_in"} ],
+    "edges": [ {"from": "a.out", "to": "b.in"} ]
+  })")
+              .ok());
+
+  // Unregistered: the versions must be equal.
+  const JsonValue before =
+      call(*plane, kAdmin, "documents.validate", R"({"kind": "graph", "name": "versions"})");
+  CHECK_FALSE(before.find("ok")->as_bool());
+
+  REQUIRE(registry.schemas().register_schema({7, "frame", 3, 1}).ok());
+  const JsonValue report =
+      call(*plane, kAdmin, "documents.report", R"({"kind": "graph", "name": "versions"})");
+  INFO(fe::text::write_json(report));
+  const JsonValue& matches = *report.find("graphs")->items().at(0).find("schemaMatches");
+  REQUIRE(matches.size() == 1);
+  CHECK(matches.items()[0].find("rule")->as_string() == "range");
+  CHECK(matches.items()[0].find("name")->as_string() == "frame");
+  CHECK(matches.items()[0].find("edge")->as_string() == "a.out->b.in");
+}
+
 TEST_CASE("A snapshot's event sequence lets a subscriber resume without losing events") {
   fe::NodeRegistry registry;
   fe_test::register_control_types(registry);

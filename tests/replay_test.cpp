@@ -42,8 +42,8 @@ using rec::ReplayTimeMode;
 // A recorded line graph and an engine to replay it on.
 struct Fixture {
   explicit Fixture(fe_test::LineOptions line = {},
-                   rec::RecordLevel level = rec::RecordLevel::FullPayload) {
-    fe_test::register_line_types(registry);
+                   rec::RecordLevel level = rec::RecordLevel::FullPayload, bool schemas = false) {
+    fe_test::register_line_types(registry, schemas);
     line.clock = &clock;
     graph.emplace(fe_test::line_graph(registry, line));
     original = fe_test::record_line(*graph, dir.path() + "/rec", clock, level);
@@ -341,6 +341,21 @@ TEST_CASE("interval, loop, seek bounds, step past the end and stop") {
                             }())
             .status()
             .code() == fe::StatusCode::InvalidArgument);
+}
+
+TEST_CASE("replay applies the registry's schema version ranges to the ports it feeds") {
+  // gen writes schema 7 v2 and scale reads it at v3 (registered range 2..3): the recorded
+  // graph is valid, so is replaying gen's packets into scale.in, both when Replay checks the
+  // channel against the port and when it builds the derived graph.
+  const Fixture f({}, rec::RecordLevel::FullPayload, /*schemas=*/true);
+  REQUIRE(f.graph->find_schema(7) != nullptr);
+  rec::ReplayOptions options;
+  options.speed = 0;
+  options.max_output_packets = 64;
+  options.injections = {{f.channel("gen"), "scale", "in"}};
+  const rec::ReplayResult result = f.run(options);
+  CHECK(result.run.state == fe::RunState::Completed);
+  CHECK(result.output("out")->digest == fe_test::digest_of(f.original));
 }
 
 TEST_CASE("mid-graph injection into a compatible input port; incompatible ports are rejected") {

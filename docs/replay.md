@@ -46,7 +46,8 @@ removed and stubbed nodes. Deployment and Run Config overrides of removed nodes 
 
 A channel can feed a port when the recorded port's data type and the target's are equal or
 either is `*`, their schema IDs are equal when both are set, and the schema versions are
-equal when both are set (the edge rules of `graph.h`); the target must take host memory,
+equal when both are set or, for a schema registered when the graph was built, within its
+readable range (the edge rules of `graph.h`, FR-DATA-030); the target must take host memory,
 where the reader restores payloads. A channel recorded below `FullPayload` (or a degraded
 packet) is refused unless `allow_partial_packets` is set, in which case packets are emitted
 with what was recorded. Errors name the channel, both port types and the target.

@@ -18,6 +18,7 @@
 #include "flowengine/log.h"
 #include "flowengine/node.h"
 #include "flowengine/packet.h"
+#include "flowengine/schema_registry.h"
 #include "flowengine/status.h"
 
 #include "internal/clock.h"
@@ -285,16 +286,18 @@ Status InstanceCore::debug_check_packet_locked(std::size_t e, const Packet& pack
                                   " packets");
   }
   const PacketHeader& header = packet.header();
-  if (header.schema_id != 0 && port.schema_id != 0 && header.schema_id != port.schema_id) {
-    return invalid_argument_error(where + ": packet schema " + std::to_string(header.schema_id) +
-                                  " does not match the port's schema " +
-                                  std::to_string(port.schema_id));
-  }
-  if (header.schema_version != 0 && port.schema_version != 0 &&
-      header.schema_version != port.schema_version) {
+  // The same rule as an edge into the port: the packet is the producer side.
+  PortDescriptor packet_port;
+  packet_port.schema_id = header.schema_id;
+  packet_port.schema_version = header.schema_version;
+  const Result<SchemaMatch> schema =
+      match_schema(packet_port, port, graph_.find_schema(port.schema_id));
+  if (!schema.ok()) {
     return invalid_argument_error(
-        where + ": packet schema version " + std::to_string(header.schema_version) +
-        " does not match the port's schema version " + std::to_string(port.schema_version));
+        where + ": packet schema " + std::to_string(header.schema_id) + " v" +
+        std::to_string(header.schema_version) + " does not match the port's schema " +
+        std::to_string(port.schema_id) + " v" + std::to_string(port.schema_version) + ": " +
+        schema.status().message());
   }
   for (std::size_t i = 0; i < packet.payload_count(); ++i) {
     const MemoryDomain domain = packet.payload(i).memory_domain();
