@@ -855,7 +855,10 @@ class Slow : public sdk::Node {
   // picks the thread that takes it, Linux picks this one), and the call fails as the write does.
   static Status fail_like_oversized_write() {
 #ifndef _WIN32
-    static_cast<void>(::kill(::getpid(), SIGXFSZ));
+    // The strict sandbox refuses kill(): signal this thread then, as Linux does for a write.
+    if (::kill(::getpid(), SIGXFSZ) != 0) {
+      static_cast<void>(std::raise(SIGXFSZ));
+    }
     return sdk::error(FE_STATUS_RESOURCE_EXHAUSTED,
                       std::string("cannot write: ") + std::strerror(EFBIG));
 #else
