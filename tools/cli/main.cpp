@@ -2485,6 +2485,7 @@ int cmd_capabilities(const Args& args) {
     out.set("dynamicPlugins", text::JsonValue::boolean(caps.dynamic_plugins));
     out.set("processPlugins", text::JsonValue::boolean(caps.process_plugins));
     out.set("remoteNodes", text::JsonValue::boolean(caps.remote_nodes));
+    out.set("debugger", text::JsonValue::boolean(caps.debugger));
     text::JsonValue cpus = text::JsonValue::object();
     cpus.set("source", text::JsonValue::string(topology.source));
     cpus.set("logical", text::JsonValue::unsigned_integer(topology.cpus.size()));
@@ -2509,6 +2510,7 @@ int cmd_capabilities(const Args& args) {
               << "dynamic plugins: " << support(caps.dynamic_plugins) << "\n"
               << "process plugins: " << support(caps.process_plugins) << "\n"
               << "remote nodes: " << support(caps.remote_nodes) << "\n"
+              << "debugger: " << support(caps.debugger) << "\n"
               << "cpu topology (" << topology.source << "): " << topology.cpus.size()
               << " logical CPUs, " << topology.physical_cores() << " cores, allowed "
               << fe::format_cpu_list(topology.allowed()) << "\n";

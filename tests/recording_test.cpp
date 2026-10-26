@@ -824,6 +824,7 @@ TEST_CASE("starting and stopping a recording publish Recording events (Web Studi
   CHECK(events[1].message == "recording stopped");
 }
 
+#ifdef FE_HAVE_DEBUG
 TEST_CASE("a debug-tainted run is marked in the recording by Debug entries") {
   fe::NodeRegistry registry;
   const fe::GraphRevision graph = fe_test::fan_graph(registry);
@@ -944,6 +945,7 @@ TEST_CASE("packet interventions are recorded as Intervention entries, their pack
         std::vector<fe::DebugAction>{fe::DebugAction::Injected, fe::DebugAction::Duplicated});
   CHECK(injected_packets == 1);  // the injected packet reached the tap of its edge
 }
+#endif  // FE_HAVE_DEBUG
 
 TEST_CASE(
     "a GpuDevice payload is recorded without its bytes; the host side of its transfer in full") {

@@ -27,6 +27,10 @@ else()
 endif()
 option(FE_WITH_PLUGINS "Build the optional fe_plugins module (dynamic library plugins, C ABI)"
        ${FE_PLUGINS_DEFAULT})
+# The debugger (breakpoints, stepping, inspection, packet injection; flowengine/debug.h). Off,
+# fe_core is built without its hooks (nothing is tested on the scheduler hot path) and every
+# debug entry point reports Unimplemented; the public headers and ABI do not change.
+option(FE_WITH_DEBUG "Build the debugger into fe_core (NFR-LIGHT-002)" ON)
 option(FE_WITH_RECORDING "Build the optional fe_recording module (recording container, recorder, reader)" ON)
 include(CMakeDependentOption)
 # Process plugins (plugin host processes with copy-based IPC) are a desktop capability like
@@ -200,6 +204,12 @@ if(FE_DEBUG_BUFFER_TRACKING)
   # Private on purpose: tracking lives entirely in src/ so the public ABI is identical
   # with and without it. Callers query fe::buffer_tracking_enabled() at run time.
   target_compile_definitions(fe_core PRIVATE FE_DEBUG_BUFFER_TRACKING=1)
+endif()
+
+if(FE_WITH_DEBUG)
+  # Public: tests and tools built on fe_core choose between the debugger and its absence.
+  # Never read by a public header, so the ABI is the same either way.
+  target_compile_definitions(fe_core PUBLIC FE_HAVE_DEBUG=1)
 endif()
 
 if(FE_NO_EXCEPTIONS)

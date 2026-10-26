@@ -96,7 +96,8 @@
       return this.session && this.session.open ? C.pickStop(this.session.stops, this.stopId, this.ctx.name) : null;
     }
     gate() {
-      return C.debugGate({ canDebug: can('debug'), session: this.session, stop: this.stop(), run: !!(this.t && this.t.run) });
+      const caps = S.info && S.info.capabilities;
+      return C.debugGate({ unbuilt: !!caps && caps.debugger === false, canDebug: can('debug'), session: this.session, stop: this.stop(), run: !!(this.t && this.t.run) });
     }
     marks() { this.ctx.canvas.setDebug(C.debugMarks(this.session, this.ctx.name)); }
 

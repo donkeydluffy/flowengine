@@ -475,6 +475,7 @@ TEST_CASE("A graph output bound to an fe.transfer node holds one packet unless c
   CHECK(configured.outputs()[0].options.max_packets == 16);
 }
 
+#ifdef FE_HAVE_DEBUG  // needs a debug session to stop at the edge
 TEST_CASE("The ID of an edge with an inserted transfer names the transfer's input edge") {
   const ScopedConverter converter;
   const fe::BufferPool pool = fe_test::make_pool(kPayload, 8);
@@ -529,6 +530,7 @@ TEST_CASE("The ID of an edge with an inserted transfer names the transfer's inpu
   REQUIRE(out != nullptr);
   CHECK(out->max_packets == 1);
 }
+#endif
 
 TEST_CASE("An explicit fe.transfer node needs valid domains and a converter") {
   fe::NodeRegistry registry;

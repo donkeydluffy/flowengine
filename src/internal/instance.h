@@ -64,7 +64,9 @@
 #include "flowengine/status.h"
 
 #include "internal/config_resolve.h"
+#ifdef FE_HAVE_DEBUG
 #include "internal/debug.h"
+#endif
 #include "internal/domain.h"
 #include "internal/edge_queue.h"
 #include "internal/event_bus.h"
@@ -123,8 +125,10 @@ class ActivationState : public std::enable_shared_from_this<ActivationState> {
   bool overdue_counts = false;
   // The node's error was counted (NodeMetrics::errors) when process() failed.
   bool error_counted = false;
+#ifdef FE_HAVE_DEBUG
   // Debugging (instance lock): set at dispatch while a session needs it (internal/debug.h).
   std::unique_ptr<ActivationDebug> debug;
+#endif
 };
 
 // Timeout of an activation of `kind` (0 = none).
@@ -343,9 +347,11 @@ struct NodeRuntime {
   // reads both: the step the node runs (StepKind + 1, 0 = none), a one-shot pass of the
   // BeforeActivation check for the bundle it was held before, and the stop holding the node
   // (0 = none; a held node starts no activation and takes no input).
+#ifdef FE_HAVE_DEBUG
   std::uint8_t debug_step = 0;
   bool debug_pass = false;
   std::uint64_t debug_stop = 0;
+#endif
   // Input ended at quiescence (see InstanceCore::force_next_locked): the remaining input
   // is ignored and the flush ignores backpressure.
   bool forced_end = false;
@@ -460,6 +466,7 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   void refresh_domain(const Domain& domain);
   bool uses_domain(const Domain* domain) const;
 
+#ifdef FE_HAVE_DEBUG
   // Debugging (instance_debug.cpp; flowengine/debug.h). attach_debug(): FailedPrecondition
   // when another open session is attached. detach_debug() resumes the session's stops.
   Status attach_debug(const std::shared_ptr<DebugCore>& core);
@@ -478,6 +485,7 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   Result<PacketRef> debug_intervene(const DebugCore* core, const DebugStop& stop,
                                     const PacketRef& held, Intervention kind, std::string_view edge,
                                     Packet* packet);
+#endif
 
   // A tap attached at run time (the shadow run of fe_recording; internal/engine_access.h),
   // beside the engine's: wants() is asked for every edge now, under the instance lock, and
@@ -864,6 +872,7 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   void drop_unrun_locked(ActivationState& state);
   Status annotate(std::size_t node, std::string_view what, const Status& status) const;
 
+#ifdef FE_HAVE_DEBUG
   // Debugging hooks (instance_debug.cpp), called only while debug_ is set. Hits are
   // suppressed while the run is not dispatching or is stopping.
   bool debug_hits_locked() const noexcept;
@@ -876,6 +885,7 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // A packet the activation emitted on `port` (after it was pushed).
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): state, port, packet.
   void debug_emitted_locked(ActivationState& state, std::size_t port, const PacketRef& packet);
+#endif
   // Hands `packet`, pushed into edge `e`, to the taps that want the edge.
   void tap_locked(std::size_t e, const PacketRef& packet) noexcept {
     if (tap_ != nullptr && edge_tap_[e] != kNoTap) {
@@ -885,6 +895,7 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
       runtime_tap_->on_packet(runtime_edge_tap_[e], packet);
     }
   }
+#ifdef FE_HAVE_DEBUG
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): state, port, packet.
   void debug_emit_hook_locked(ActivationState& state, std::size_t port, const PacketRef& packet) {
     if (debug_ != nullptr) {
@@ -914,6 +925,7 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
                                       Packet* packet, std::int64_t now);
   void debug_intervened_locked(std::size_t node, const DebugStop& stop, Intervention kind,
                                std::size_t edge, const Packet& packet);
+#endif
 
   GraphRevision graph_;
   EngineEnvironment environment_;
@@ -942,9 +954,11 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   std::vector<TapToken> runtime_edge_tap_;
   // The attached debug session (null = none: the hooks cost one test of it), the nodes it
   // holds and whether the current graph run was tainted (instance lock).
+#ifdef FE_HAVE_DEBUG
   std::shared_ptr<DebugCore> debug_;
   std::size_t debug_holds_ = 0;
   bool debug_tainted_ = false;
+#endif
   // Execution order for lifecycle calls and flush: graph inputs, graph topological
   // order, graph outputs.
   std::vector<std::size_t> order_;

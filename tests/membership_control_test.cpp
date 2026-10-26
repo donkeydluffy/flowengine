@@ -370,6 +370,7 @@ TEST_CASE("Control API membership: refusals and failures publish nothing") {
   const std::uint64_t before = f.outputs();
   wait_until([&] { return f.outputs() >= before + 10; });
 
+#ifdef FE_HAVE_DEBUG
   // A debug session holds the deployment.
   const fe::control::DebugTarget target{f.deployment, 0};
   REQUIRE(f.plane->debug_open(kAdmin, target).ok());
@@ -377,6 +378,7 @@ TEST_CASE("Control API membership: refusals and failures publish nothing") {
   request.add.push_back({"d1", {}});
   refused(request, fe::StatusCode::FailedPrecondition);
   REQUIRE(f.plane->debug_close(kAdmin, target).ok());
+#endif
 
   // A membership change edits the revision the deployment runs, which must be current.
   const std::uint64_t other = f.publish(devices_document(R"([{"key": "d0"}, {"key": "x"}])"));
@@ -388,7 +390,11 @@ TEST_CASE("Control API membership: refusals and failures publish nothing") {
   CHECK(f.revisions() == revisions + 1);
 
   const auto audits = f.audit();
+#ifdef FE_HAVE_DEBUG
   REQUIRE(audits.size() == 10);
+#else
+  REQUIRE(audits.size() == 9);  // without the debug-session refusal
+#endif
   for (const fe::control::AuditRecord& record : audits) {
     CHECK(record.audit_class == AuditClass::Publish);
     CHECK(record.outcome != fe::StatusCode::Ok);

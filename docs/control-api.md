@@ -258,6 +258,9 @@ Notes:
   diagnostics of `documents.validate` and `documents.report` and the budget refusals above
   (`plugin host for 'libacme.so'`). So are the results of `ControlPlane::validate_draft()` and
   `compile_report()`; the CLI's `flowengine validate` and `report` keep the path.
+- A build without the debugger (`FE_WITH_DEBUG=OFF`) answers `debug.open` with
+  `501 Unimplemented` (`capabilities.debugger` of `engine.info` is false); no session can exist,
+  so the other `debug.*` commands answer as when none was opened ([debugging.md](debugging.md)).
 - A build without `fe_recording` (`FE_WITH_RECORDING=OFF`) answers `recording.start`,
   `recording.validate` and `recording.timeline` with `501 Unimplemented`, before it reads
   their arguments; `recording.stop` is `409 FailedPrecondition` (no recording is active),
