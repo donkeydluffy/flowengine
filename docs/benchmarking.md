@@ -350,3 +350,54 @@ what the numbers look like; they are **not** acceptance evidence.
 The single-hop P99 is above the initial 200 µs target on both: neither is the reference
 machine nor tuned for latency (no isolated CPUs, a VM, desktop power management); NFR-PERF-003
 expects the threshold to be calibrated on the reference hardware.
+
+## Footprint: core size increment and idle memory
+
+`tools/perf/measure_footprint.py` measures NFR-LIGHT-004 (Embedded Core increment, target
+<= 8 MiB on x86_64 Release) and NFR-LIGHT-005 (idle resident memory of a Core with no
+graph, target <= 32 MiB). It runs on macOS and Linux and needs a Release build with
+`fe_core` (and `fe_service_bin` for the service figure):
+
+```sh
+cmake -S . -B build-rel -G Ninja -DCMAKE_BUILD_TYPE=Release -DFE_BUILD_TESTS=OFF
+cmake --build build-rel --target fe_core fe_service_bin
+python3 tools/perf/measure_footprint.py --build-dir build-rel --label "<hardware>" --report footprint.json
+```
+
+Definitions, chosen to follow the PRD wording:
+
+- **Core increment** = stripped size of `tools/perf/footprint/engine_probe.cpp` (links only
+  `fe_core`, creates an `Engine`) minus the stripped size of `baseline_probe.cpp` (the same
+  C++ runtime features, no FlowEngine). Both link with the linker's dead-strip option
+  (`-dead_strip` / `--gc-sections`). The C++ runtime is linked dynamically, so it is in
+  neither binary; optional modules are not linked. The static library is not the increment:
+  the linker takes only the objects the probe references.
+- **Idle RSS** = resident set size (`ps -o rss`) of `engine_probe` after 3 s holding an idle
+  `Engine` (no graph instantiated, no run), median of 3 runs, next to the process floor
+  (`baseline_probe`); and of `flowengine-service --port 0` idle (no client). NFR-LIGHT-005
+  gives the Engine Service its own budget, not set yet, so the 32 MiB target is applied to
+  the core only and the service number is reported without a verdict.
+
+The CI `perf-smoke` job runs it on `ubuntu-latest` (x86_64) and uploads
+`footprint-report.json` in `perf-smoke-reports`; that is the first x86_64 figure and, like
+all CI numbers, not reference hardware (unverified until CI runs again).
+
+### Developer measurements (not reference hardware)
+
+| | Apple M1 Mac |
+|---|---|
+| Hardware | Apple M1, 8 logical CPUs, 16 GiB, macOS 26 (Darwin 25.3.0), arm64 |
+| Build | Release (CMake default flags), Apple clang 17.0.0 |
+| `libfe_core.a` | 4.50 MiB (all objects; not the increment) |
+| **Core increment, stripped** | **0.40 MiB** (417 296 B; unstripped 0.48 MiB). Target <= 8 MiB: met on arm64; x86_64 not measured |
+| Idle RSS, process floor / `Engine` without graph | 1.2 / 0.9 MiB (page-granular `ps` values; differences below 1 MiB are noise). Target <= 32 MiB: met |
+| `flowengine-service` idle RSS | 6.7 MiB (no budget defined yet) |
+| `flowengine-service` binary, stripped | 4.76 MiB (all enabled modules and the reference nodes; not the core increment) |
+
+Caveats: arm64 rather than x86_64, and not the reference machine, so this run does not accept
+NFR-LIGHT-004. The increment depends on what the probe references (an `Engine` with the
+default options, no reference nodes, no JSON); a product that links more of the API
+(`instantiate`, run plans, state services) pulls in more of `fe_core`, so the figure shows
+the headroom (0.4 of 8 MiB), not the size of every product. Idle RSS is one `Engine` before
+any graph: it is a floor, not the working set of a loaded system (that is `flowengine-soak`'s
+RSS).
