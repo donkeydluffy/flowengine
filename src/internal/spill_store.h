@@ -20,6 +20,8 @@
 #include "flowengine/packet.h"
 #include "flowengine/status.h"
 
+#include "internal/packet_codec.h"
+
 namespace fe::detail {
 
 class SpillStore {
@@ -86,6 +88,10 @@ class SpillStore {
   static void close_and_remove(Segment& segment) noexcept;
   // Buffers released to the restore pool so far (acquisitions less those in use).
   std::uint64_t restore_pool_releases() const;
+  // Reads the next payload of a record from `source` into a restore pool buffer added to
+  // `packet`: false when the pool has no free buffer.
+  Result<bool> restore_payload(const Segment& source, const PayloadInfo& info,
+                               Packet& packet) const;
 
   std::string file_prefix_;
   SpillOptions limits_;

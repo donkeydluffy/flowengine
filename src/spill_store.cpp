@@ -121,6 +121,26 @@ bool SpillStore::may_restore() const {
   return !waiting_ || restore_pool_releases() != releases_at_wait_;
 }
 
+Result<bool> SpillStore::restore_payload(const Segment& source, const PayloadInfo& info,
+                                         Packet& packet) const {
+  const auto length = static_cast<std::size_t>(info.length);
+  Result<WritableLease> acquired = restore_pool_.acquire(length);
+  if (!acquired.ok() && acquired.status().code() == StatusCode::ResourceExhausted) {
+    return false;
+  }
+  FE_ASSIGN_OR_RETURN(WritableLease lease, std::move(acquired));
+  if (std::fread(lease.data(), 1, length, source.file) != length) {
+    return data_loss("cannot read spilled payload", source.path);
+  }
+  restore_pool_.copy_stats().record(CopyReason::Spill, length);
+  BufferView view(std::move(lease).publish());
+  if (info.layout.rank > 0) {
+    FE_ASSIGN_OR_RETURN(view, view.with_layout(info.layout));
+  }
+  FE_RETURN_IF_ERROR(packet.add_payload(view.with_plane(info.plane)));
+  return true;
+}
+
 Result<PacketRef> SpillStore::pop() {
   // Read before acquiring: a buffer released after a failed acquire then counts as released.
   const std::uint64_t releases = restore_pool_releases();
@@ -146,23 +166,12 @@ Result<PacketRef> SpillStore::pop() {
     if (!read_payload_info(in, info)) {
       return data_loss("corrupt spill record payload", source->path);
     }
-    const auto length = static_cast<std::size_t>(info.length);
-    Result<WritableLease> acquired = restore_pool_.acquire(length);
-    if (!acquired.ok() && acquired.status().code() == StatusCode::ResourceExhausted) {
+    FE_ASSIGN_OR_RETURN(const bool restored, restore_payload(*source, info, *packet));
+    if (!restored) {
       waiting_ = true;
       releases_at_wait_ = releases;
       return PacketRef();  // the restored packets still held downstream return buffers
     }
-    FE_ASSIGN_OR_RETURN(WritableLease lease, std::move(acquired));
-    if (std::fread(lease.data(), 1, length, source->file) != length) {
-      return data_loss("cannot read spilled payload", source->path);
-    }
-    restore_pool_.copy_stats().record(CopyReason::Spill, length);
-    BufferView view(std::move(lease).publish());
-    if (info.layout.rank > 0) {
-      FE_ASSIGN_OR_RETURN(view, view.with_layout(info.layout));
-    }
-    FE_RETURN_IF_ERROR(packet->add_payload(view.with_plane(info.plane)));
   }
 
   waiting_ = false;

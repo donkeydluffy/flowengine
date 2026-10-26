@@ -510,17 +510,7 @@ bool InstanceCore::pool_stall_locked(std::int64_t now, std::int64_t& wake, LoopS
     mark_dirty_locked(n);
     changed = true;
   }
-  const EdgeQueue* starved = nullptr;
-  for (const std::size_t e : spill_edges_) {
-    if (!edges_[e]->restore_waiting()) {
-      continue;
-    }
-    if (retry_restore_locked(e, now)) {
-      changed = true;
-    } else {
-      starved = starved != nullptr ? starved : edges_[e].get();
-    }
-  }
+  const EdgeQueue* starved = retry_restores_locked(now, changed);
   if (changed || (waiting == nullptr && starved == nullptr)) {
     pool_stall_since_ = kNever;
     if (changed) {
@@ -538,24 +528,41 @@ bool InstanceCore::pool_stall_locked(std::int64_t now, std::int64_t& wake, LoopS
   if (draining_) {
     return false;  // Drained, like a node behind a full Block edge
   }
+  fail_locked(pool_stall_error(waiting, starved));
+  step = LoopStep::Again;
+  return true;
+}
+
+const EdgeQueue* InstanceCore::retry_restores_locked(std::int64_t now, bool& changed) {
+  const EdgeQueue* starved = nullptr;
+  for (const std::size_t e : spill_edges_) {
+    if (!edges_[e]->restore_waiting()) {
+      continue;
+    }
+    if (retry_restore_locked(e, now)) {
+      changed = true;
+    } else {
+      starved = starved != nullptr ? starved : edges_[e].get();
+    }
+  }
+  return starved;
+}
+
+Status InstanceCore::pool_stall_error(const NodeRuntime* waiting, const EdgeQueue* starved) {
   const std::string held =
       " for " + milliseconds(kPoolGraceNs) + " while nothing else in the graph could run; ";
   if (waiting != nullptr) {
-    fail_locked(Status(StatusCode::Aborted,
-                       "run stalled: transfer node '" + waiting->id +
-                           "' waits for a converted buffer, but every buffer of its " +
-                           transfer_pool_text(waiting->node.get()) + " stayed in use" + held +
-                           "raise max_blocks or bound what the consumers keep"));
-  } else {
-    fail_locked(Status(StatusCode::Aborted,
-                       "run stalled: edge '" + starved->id() +
-                           "' waits to restore a spilled packet, but its restore pool '" +
-                           starved->restore_pool_name() + "' had no free buffer for it" + held +
-                           "give EngineOptions::spill_pool more max_blocks or bound what the "
-                           "consumers keep"));
+    return {StatusCode::Aborted, "run stalled: transfer node '" + waiting->id +
+                                     "' waits for a converted buffer, but every buffer of its " +
+                                     transfer_pool_text(waiting->node.get()) + " stayed in use" +
+                                     held + "raise max_blocks or bound what the consumers keep"};
   }
-  step = LoopStep::Again;
-  return true;
+  return {StatusCode::Aborted, "run stalled: edge '" + starved->id() +
+                                   "' waits to restore a spilled packet, but its restore pool '" +
+                                   starved->restore_pool_name() + "' had no free buffer for it" +
+                                   held +
+                                   "give EngineOptions::spill_pool more max_blocks or bound what "
+                                   "the consumers keep"};
 }
 
 void InstanceCore::force_next_locked() {

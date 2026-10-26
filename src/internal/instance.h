@@ -724,6 +724,11 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // drain() it stays Drained). Returns whether it decided the step (`step`).
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): time, then two outputs.
   bool pool_stall_locked(std::int64_t now, std::int64_t& wake, LoopStep& step);
+  // Retries every waiting spill restore (setting `changed` when one changed something);
+  // returns the first edge still waiting, or null.
+  const EdgeQueue* retry_restores_locked(std::int64_t now, bool& changed);
+  // The stall error of a transfer node (`waiting`), else of a spill restore (`starved`).
+  static Status pool_stall_error(const NodeRuntime* waiting, const EdgeQueue* starved);
   // Whether the group owning `edge`'s consumer port resolves incomplete matches at the end
   // of input (missing policy other than Wait), so the forced end of input drains the edge.
   bool resolves_at_end_locked(std::size_t edge) const;
