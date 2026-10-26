@@ -27,6 +27,7 @@
 #include "flowengine/status.h"
 
 #include "internal/clock.h"
+#include "internal/crc32c.h"
 #include "internal/packet_codec.h"
 #include "platform/transport.h"
 
@@ -342,6 +343,24 @@ Status corrupt(const std::string& what) {
   return {StatusCode::DataLoss, "plugin host protocol violation: " + what};
 }
 
+// The header of a payload chunk (version 6; layout at the top of protocol.h).
+using ChunkHeader = std::array<std::uint8_t, kChunkHeaderSize>;
+constexpr std::size_t kChunkCrcOffset = kChunkHeaderSize - sizeof(std::uint32_t);
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the payload's number, then the chunk's.
+ChunkHeader chunk_header(std::uint64_t sequence, std::uint32_t index, const std::byte* data,
+                         std::size_t size) {
+  ChunkHeader header{};
+  const auto length = static_cast<std::uint32_t>(size);
+  std::memcpy(header.data(), &sequence, sizeof(sequence));
+  std::memcpy(header.data() + 8, &index, sizeof(index));
+  std::memcpy(header.data() + 12, &length, sizeof(length));
+  const std::uint32_t crc =
+      detail::crc32c(data, size, detail::crc32c(header.data(), kChunkCrcOffset));
+  std::memcpy(header.data() + kChunkCrcOffset, &crc, sizeof(crc));
+  return header;
+}
+
 // The shared memory messages (C13), which the channel serves itself.
 bool shared_memory_message(MessageType type) noexcept {
   return type == MessageType::ShmAttach || type == MessageType::ShmDetach ||
@@ -620,10 +639,18 @@ Status Channel::write_payload(const BufferView& view) {
         "a " + std::string(memory_domain_name(view.memory_domain())) +
         " payload cannot cross a process or remote boundary; transfer it to HostHeap first");
   }
+  const bool checked = checksums_.load();
+  const std::uint64_t sequence = checked ? write_sequence_++ : 0;
+  std::uint32_t index = 0;
   const std::byte* data = view.data();
   std::size_t left = view.length();
   while (left > 0) {
-    const std::size_t n = std::min(left, chunk_bytes_);
+    // A chunk length is a u32 on the wire.
+    const auto n = std::min<std::size_t>({left, chunk_bytes_, 0xFFFFFFFFU});
+    if (checked) {
+      const ChunkHeader header = chunk_header(sequence, index++, data, n);
+      FE_RETURN_IF_ERROR(transport_->write_all(header.data(), header.size()));
+    }
     FE_RETURN_IF_ERROR(transport_->write_all(data, n));
     data += n;
     left -= n;
@@ -720,7 +747,9 @@ Status Channel::read_payloads(Incoming& message, const std::vector<std::uint64_t
       message.windows.push_back(std::move(window));
       continue;
     }
-    FE_ASSIGN_OR_RETURN(BufferHandle buffer, read_payload(static_cast<std::size_t>(length), pool));
+    const auto size = static_cast<std::size_t>(length);
+    FE_ASSIGN_OR_RETURN(BufferHandle buffer, checksums_.load() ? read_checked_payload(size, pool)
+                                                               : read_payload(size, pool));
     message.payloads.push_back(std::move(buffer));
     if (!places.empty()) {
       message.windows.emplace_back(message.payloads.back());
@@ -739,6 +768,56 @@ Result<BufferHandle> Channel::read_payload(std::size_t size, const BufferPool& p
   }
   if (size > 0) {
     // Copies into a pool are counted in that pool's CopyStats (flowengine/copy_stats.h).
+    pool.copy_stats().record(CopyReason::Ipc, size);
+  }
+  return std::move(lease).publish();
+}
+
+// A chunk header is checked field by field before the chunk's bytes are used: the payload is
+// the one the receiver expects next, the chunk the one after the previous, and the bytes fit
+// the payload; the checksum covers the header and the bytes.
+Result<BufferHandle> Channel::read_checked_payload(std::size_t size, const BufferPool& pool) {
+  const std::uint64_t sequence = read_sequence_++;
+  FE_ASSIGN_OR_RETURN(WritableLease lease, pool.acquire(size));
+  std::size_t done = 0;
+  std::uint32_t index = 0;
+  while (done < size) {
+    ChunkHeader raw{};
+    FE_RETURN_IF_ERROR(transport_->read_exact(raw.data(), raw.size()));
+    ByteReader header(raw.data(), raw.size());
+    std::uint64_t got_sequence = 0;
+    std::uint32_t got_index = 0;
+    std::uint32_t length = 0;
+    std::uint32_t crc = 0;
+    header.get(got_sequence);
+    header.get(got_index);
+    header.get(length);
+    header.get(crc);
+    if (got_sequence != sequence) {
+      return corrupt("payload chunk of sequence " + std::to_string(got_sequence) +
+                     " where payload " + std::to_string(sequence) + " was expected");
+    }
+    if (got_index != index) {
+      return corrupt("chunk " + std::to_string(got_index) + " of payload " +
+                     std::to_string(sequence) + " where chunk " + std::to_string(index) +
+                     " was expected");
+    }
+    if (length == 0 || length > size - done) {
+      return corrupt("chunk " + std::to_string(index) + " of payload " + std::to_string(sequence) +
+                     " of " + std::to_string(length) + " bytes with " +
+                     std::to_string(size - done) + " bytes to go");
+    }
+    FE_RETURN_IF_ERROR(transport_->read_exact(lease.data() + done, length));
+    const std::uint32_t expected =
+        detail::crc32c(lease.data() + done, length, detail::crc32c(raw.data(), kChunkCrcOffset));
+    if (crc != expected) {
+      return corrupt("chunk " + std::to_string(index) + " of payload " + std::to_string(sequence) +
+                     " fails its checksum");
+    }
+    done += length;
+    ++index;
+  }
+  if (size > 0) {
     pool.copy_stats().record(CopyReason::Ipc, size);
   }
   return std::move(lease).publish();

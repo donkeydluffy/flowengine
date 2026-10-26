@@ -46,8 +46,11 @@
 #include "internal/clock.h"
 #include "internal/endpoint.h"
 #include "internal/engine_access.h"
+#include "internal/packet_codec.h"
 #include "platform/process.h"
 #include "platform/socket.h"
+#include "platform/transport.h"
+#include "process_plugin/protocol.h"
 #include "remote_support.h"
 #include "stream_support.h"
 #include "test_support.h"
@@ -239,17 +242,20 @@ fe::GraphRevision slow_stream(fe::NodeRegistry& registry, fe_test::Observed& obs
   return fe_test::build(builder);
 }
 
-}  // namespace
-
-TEST_CASE("A remote node runs end to end and payloads round-trip in chunks") {
-  RemoteHost host;
+// A session against a host that speaks up to protocol `version`: 8 MiB payloads round-trip
+// intact in 128 chunks each way, with chunk checksums from version 6 and without before.
+void round_trip_in_chunks(std::uint32_t version) {
+  RemoteHost host(
+      version == fe::kRemoteProtocolVersion
+          ? std::vector<std::string>{}
+          : std::vector<std::string>{"--max-protocol-version", std::to_string(version)});
   fe::CopyStats ipc;
   fe::RemoteNodeOptions options = remote_options(&ipc);
   // 64 KiB chunks: the 8 MiB payload crosses in 128 chunks each way.
   options.chunk_bytes = std::size_t{64} << 10U;
   RemotePeer peer(host, options);
   CHECK(peer.info.connected);
-  CHECK(peer.info.protocol_version == fe::kRemoteProtocolVersion);
+  CHECK(peer.info.protocol_version == version);
   CHECK(peer.info.plugin == "fe.test");
   CHECK(peer.info.pid == host.pid());
   CHECK(std::find(peer.info.node_types.begin(), peer.info.node_types.end(), "fe.test.forward") !=
@@ -298,6 +304,104 @@ TEST_CASE("A remote node runs end to end and payloads round-trip in chunks") {
     total += size;
   }
   CHECK(ipc.snapshot().bytes_copied == 2 * total);
+}
+
+}  // namespace
+
+TEST_CASE("A remote node runs end to end and payloads round-trip in chunks") {
+  round_trip_in_chunks(fe::kRemoteProtocolVersion);
+}
+
+TEST_CASE("An engine of this version runs a remote node on a host of protocol version 5") {
+  static_assert(fe::kRemoteProtocolVersion == 6);
+  round_trip_in_chunks(5);
+}
+
+// An engine of protocol `version` opens both connections of a session by hand, and sends each
+// a call with payloads (no such node instance): the host must read the payloads as that
+// version lays them out and answer.
+TEST_CASE(
+    "A remote host serves engines of older protocol versions, with and without chunk headers") {
+  namespace pp = fe::process_plugin;
+  for (const std::uint32_t version :
+       {pp::kSessionFieldsVersion, pp::kChunkChecksumVersion - 1, pp::kChunkChecksumVersion}) {
+    CAPTURE(version);
+    RemoteHost host;
+    const std::string endpoint = host.endpoint();
+    const auto port =
+        static_cast<std::uint16_t>(std::stoi(endpoint.substr(endpoint.rfind(':') + 1)));
+    const fe::BufferPool pool = make_pool("remote_raw_engine");
+    pp::FrameLimits limits;
+    limits.max_head = std::size_t{1} << 20U;
+    limits.max_payload = std::uint64_t{64} << 20U;
+    const auto connect = [&](pp::ChannelRole role, std::uint64_t session, pp::HelloReply& reply) {
+      auto stream = platform::TcpStream::connect("127.0.0.1", port, 5 * kSecond);
+      REQUIRE(stream.ok());
+      auto channel = std::make_unique<pp::Channel>(
+          std::make_unique<platform::TcpTransport>(std::move(stream).value()),
+          std::size_t{1} << 16U, nullptr);
+      pp::Hello hello;
+      hello.min_version = pp::kSessionFieldsVersion;
+      hello.max_version = version;
+      hello.max_message_bytes = std::uint64_t{64} << 20U;
+      hello.chunk_bytes = std::uint64_t{1} << 16U;
+      hello.emit_window = std::uint64_t{1} << 20U;
+      hello.transport = platform::TransportKind::Tcp;
+      hello.channel = role;
+      hello.session = session;
+      pp::Outgoing message;
+      message.type = pp::MessageType::Hello;
+      pp::put_hello(message.head, hello);
+      REQUIRE(channel->send(message).ok());
+      auto answer = channel->receive(limits, pool);
+      REQUIRE(answer.ok());
+      fe::detail::ByteReader in = answer->reader();
+      REQUIRE(pp::get_hello_reply(in, reply));
+      INFO(reply.status.to_string());
+      REQUIRE(reply.status.ok());
+      CHECK(reply.version == version);
+      channel->set_chunk_checksums(reply.version >= pp::kChunkChecksumVersion);
+      return channel;
+    };
+    pp::HelloReply control_reply;
+    pp::HelloReply data_reply;
+    const auto control = connect(pp::ChannelRole::Control, 0, control_reply);
+    const auto data = connect(pp::ChannelRole::Data, control_reply.session, data_reply);
+    for (pp::Channel* channel : {control.get(), data.get()}) {
+      pp::Outgoing request;
+      request.type = pp::MessageType::Request;
+      request.call = 5;
+      request.head.put(static_cast<std::uint16_t>(pp::CallKind::Process));
+      request.head.put(std::uint64_t{99});
+      request.payloads = {pattern(pool, (std::size_t{1} << 16U) + 1000, 4), pattern(pool, 0, 5),
+                          pattern(pool, 9, 6)};
+      REQUIRE(channel->send(request).ok());
+      auto refused = channel->receive(limits, pool);
+      REQUIRE(refused.ok());
+      CHECK(refused->type == pp::MessageType::Reply);
+      CHECK(refused->call == 5);
+      fe::Status status;
+      fe::detail::ByteReader in = refused->reader();
+      REQUIRE(pp::get_status(in, status));
+      CHECK(status.code() == fe::StatusCode::NotFound);
+    }
+    // The session stays up: a host that misread the payloads would have ended it.
+    CHECK(host.child().wait(0).status().code() == fe::StatusCode::DeadlineExceeded);
+  }
+}
+
+TEST_CASE("The remote host refuses a --max-protocol-version below the session fields") {
+  // Below the session fields (version 3) a host cannot serve a session at all: the option
+  // is bounded and the host refuses to start.
+  platform::SpawnOptions spawn;
+  spawn.executable = FE_REMOTE_HOST_PATH;
+  spawn.args = {
+      "--listen", "127.0.0.1:0", "--plugin", FE_TEST_PLUGIN_PATH, "--max-protocol-version", "2"};
+  auto child = platform::ChildProcess::spawn(spawn);
+  REQUIRE(child.ok());
+  auto exited = child->wait(30 * kSecond);
+  REQUIRE(exited.ok());
+  CHECK(exited->code == 2);
 }
 
 TEST_CASE("The session bounds the input bytes in flight") {

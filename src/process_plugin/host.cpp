@@ -270,6 +270,11 @@ class Host {
   void end(int code) noexcept;
   // Answers a Hello with `reply` on `channel`.
   static Status answer(Channel& channel, const HelloReply& reply);
+  // The newest protocol version this host speaks.
+  std::uint32_t max_version() const noexcept {
+    return remote_ && setup_.max_protocol_version != 0 ? setup_.max_protocol_version
+                                                       : kProtocolVersion;
+  }
   // The node types this host serves: the plugin it loaded, or a remote host's.
   const NodeRegistry& types() const noexcept { return remote_ ? *setup_.registry : registry_; }
   // The control channel (remote: it changes when the session is resumed).
@@ -773,13 +778,13 @@ Status Host::confine(const Hello& hello, HelloReply& reply, PluginLoaderOptions&
 
 Status Host::handshake(const Hello& hello, HelloReply& reply) {
   reply.pid = platform::current_process_id();
-  if (hello.max_version < kOldestProtocolVersion || hello.min_version > kProtocolVersion ||
+  if (hello.max_version < kOldestProtocolVersion || hello.min_version > max_version() ||
       hello.min_version > hello.max_version) {
     return failed_precondition_error("protocol version mismatch: the engine speaks versions " +
                                      std::to_string(hello.min_version) + " to " +
                                      std::to_string(hello.max_version) + ", this plugin host " +
                                      std::to_string(kOldestProtocolVersion) + " to " +
-                                     std::to_string(kProtocolVersion));
+                                     std::to_string(max_version()));
   }
   if (remote_ && hello.max_version < kSessionFieldsVersion) {
     return failed_precondition_error(
@@ -789,7 +794,7 @@ Status Host::handshake(const Hello& hello, HelloReply& reply) {
   if (remote_ && hello.channel != ChannelRole::Control) {
     return failed_precondition_error("a session starts with its control connection");
   }
-  reply.version = std::min(hello.max_version, kProtocolVersion);
+  reply.version = std::min(hello.max_version, max_version());
   if (hello.max_message_bytes == 0 || hello.emit_window == 0) {
     return invalid_argument_error("Hello without message limits");
   }
@@ -798,6 +803,8 @@ Status Host::handshake(const Hello& hello, HelloReply& reply) {
   emit_window_ = hello.emit_window;
   heartbeat_timeout_ns_ = hello.heartbeat_timeout_ns;
   channel_->set_chunk_bytes(static_cast<std::size_t>(hello.chunk_bytes));
+  // From version 6 payloads travel as checksummed chunks (E3); an older engine gets none.
+  channel_->set_chunk_checksums(reply.version >= kChunkChecksumVersion);
   // Sent from version 2. The host has no message limit of its own yet: it accepts the
   // engine's. Payloads are copied unless both ends share memory (C13; never a remote host).
   reply.transport = channel_->transport_kind();
@@ -1959,9 +1966,10 @@ std::shared_ptr<Channel> Host::await_resume() {
       continue;
     }
     HelloReply reply = session_reply_;
-    reply.version = std::min(hello.max_version, kProtocolVersion);
+    reply.version = std::min(hello.max_version, max_version());
     reply.transport = next->transport_kind();
     next->set_chunk_bytes(static_cast<std::size_t>(hello.chunk_bytes));
+    next->set_chunk_checksums(reply.version >= kChunkChecksumVersion);
     {
       const std::scoped_lock lock(link_mutex_);
       if (ended_.load()) {
@@ -2027,11 +2035,12 @@ Status Host::attach(std::unique_ptr<Channel>& data, const Hello& hello) {
   // The control connection's Hello set the session's limits; the data Hello's are not read.
   HelloReply reply;
   reply.pid = platform::current_process_id();
-  reply.version = std::min(hello.max_version, kProtocolVersion);
+  reply.version = std::min(hello.max_version, max_version());
   reply.transport = data->transport_kind();
   reply.max_message_bytes = limits_.max_payload;
   reply.session = setup_.session;
   data->set_chunk_bytes(static_cast<std::size_t>(hello.chunk_bytes));
+  data->set_chunk_checksums(reply.version >= kChunkChecksumVersion);
   // Sent without the lock: a peer that does not read cannot hold finish() or the watchdog.
   const Status sent = answer(*data, reply);
   const std::scoped_lock lock(link_mutex_);

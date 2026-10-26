@@ -33,6 +33,7 @@
 #include "platform/process.h"
 #include "platform/socket.h"
 #include "platform/transport.h"
+#include "plugins/flip_transport.h"
 #include "process_plugin/protocol.h"
 #include "process_support.h"
 
@@ -368,7 +369,8 @@ TEST_CASE("This engine loads a plugin from a protocol version 1 host") {
 }
 
 TEST_CASE("The plugin host answers each engine protocol version it speaks") {
-  for (const std::uint32_t version : {std::uint32_t{1}, pp::kProtocolVersion}) {
+  for (const std::uint32_t version :
+       {std::uint32_t{1}, pp::kChunkChecksumVersion - 1, pp::kChunkChecksumVersion}) {
     CAPTURE(version);
     auto listener = platform::IpcListener::create();
     REQUIRE(listener.ok());
@@ -418,6 +420,26 @@ TEST_CASE("The plugin host answers each engine protocol version it speaks") {
     CHECK(reply.transport_capabilities == 0);
 #endif
 
+    // Payloads: with checksums (E3) from version 6, back to back before. The host reads
+    // them as the version it answered says, then refuses the call: no such node instance.
+    channel.set_chunk_checksums(version >= pp::kChunkChecksumVersion);
+    pp::Outgoing request;
+    request.type = pp::MessageType::Request;
+    request.call = 5;
+    request.head.put(static_cast<std::uint16_t>(pp::CallKind::Process));
+    request.head.put(std::uint64_t{99});
+    request.payloads = {pattern(pool, (std::size_t{1} << 16U) + 1000, 4), pattern(pool, 0, 5),
+                        pattern(pool, 9, 6)};
+    REQUIRE(channel.send(request).ok());
+    auto refused = channel.receive(big_limits(), pool);
+    REQUIRE(refused.ok());
+    CHECK(refused->type == pp::MessageType::Reply);
+    CHECK(refused->call == 5);
+    fe::Status status;
+    fe::detail::ByteReader refusal = refused->reader();
+    REQUIRE(pp::get_status(refusal, status));
+    CHECK(status.code() == fe::StatusCode::NotFound);
+
     pp::Outgoing shutdown;
     shutdown.type = pp::MessageType::Shutdown;
     REQUIRE(channel.send(shutdown).ok());
@@ -426,6 +448,49 @@ TEST_CASE("The plugin host answers each engine protocol version it speaks") {
     CHECK(exited->code == 0);
     CHECK(exited->signal == 0);
   }
+}
+
+TEST_CASE("The plugin host ends the connection on a corrupted payload chunk") {
+  auto listener = platform::IpcListener::create();
+  REQUIRE(listener.ok());
+  platform::SpawnOptions spawn;
+  spawn.executable = FE_PLUGIN_HOST_PATH;
+  spawn.args = {"--connect", listener->name()};
+  auto child = platform::ChildProcess::spawn(spawn);
+  REQUIRE(child.ok());
+  auto stream = listener->accept(fe_test::kHostStartTimeoutNs, child->pid());
+  REQUIRE(stream.ok());
+  auto flipping = std::make_unique<fe_test::FlippingTransport>(
+      std::make_unique<platform::IpcStream>(std::move(stream).value()));
+  fe_test::FlippingTransport* damage = flipping.get();
+  pp::Channel channel(std::move(flipping), std::size_t{1} << 16U, nullptr);
+  const fe::BufferPool pool = make_pool("corrupt_chunk_test");
+  pp::Outgoing hello;
+  hello.type = pp::MessageType::Hello;
+  pp::put_hello(hello.head, engine_hello(pp::kProtocolVersion));
+  REQUIRE(channel.send(hello).ok());
+  auto answer = channel.receive(big_limits(), pool);
+  REQUIRE(answer.ok());
+  pp::HelloReply reply;
+  fe::detail::ByteReader in = answer->reader();
+  REQUIRE(pp::get_hello_reply(in, reply));
+  REQUIRE(reply.status.ok());
+  CHECK(reply.version == pp::kProtocolVersion);
+
+  // The engine's end of the wire: the frame's single chunk, with a byte flipped on the way.
+  // A host that took it would go on; this one ends with the protocol exit code.
+  channel.set_chunk_checksums(true);
+  damage->arm();
+  pp::Outgoing request;
+  request.type = pp::MessageType::Request;
+  request.call = 5;
+  request.head.put(static_cast<std::uint16_t>(pp::CallKind::Process));
+  request.head.put(std::uint64_t{99});
+  request.payloads = {pattern(pool, 5000, 4)};
+  static_cast<void>(channel.send(request));
+  auto exited = child->wait(10 * kSecond);
+  REQUIRE(exited.ok());
+  CHECK(exited->code == 2);  // process_plugin::kExitProtocol
 }
 
 TEST_CASE("This engine and plugin host negotiate the current protocol version") {
