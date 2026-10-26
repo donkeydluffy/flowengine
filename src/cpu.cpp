@@ -552,10 +552,12 @@ void apply_failure_policy(const PlacementPlan& plan, const ExecutionDomainOption
 }  // namespace
 
 WorkerPlacement apply_worker_placement(const PlacementPlan& plan,
-                                       const ExecutionDomainOptions& options, std::uint32_t index) {
+                                       const ExecutionDomainOptions& options, std::uint32_t index,
+                                       std::string_view thread) {
   WorkerPlacement setup;
   setup.mode = plan.mode;
-  const std::string worker = "worker " + std::to_string(index) + ": ";
+  const std::string worker =
+      (thread.empty() ? "worker " + std::to_string(index) : std::string(thread)) + ": ";
   if (plan.mode == PlacementMode::Restrict) {
     const Status bound = platform::bind_current_thread(plan.resolved, index);
     const std::vector<std::uint32_t> effective =

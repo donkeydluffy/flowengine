@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "flowengine/buffer.h"
@@ -70,9 +71,11 @@ struct WorkerPlacement {
 // Applies `plan` (of the domain `options`) to the calling thread, worker `index` of the
 // domain: binds or hints its CPUs, applies the QoS, and degrades per the failure policy when
 // a Restrict binding fails or yields another set. Every worker of an execution domain (and
-// of a plugin host process, FR-CPU-009) calls it once when it starts.
+// of a plugin host process, FR-CPU-009) calls it once when it starts, and so does every
+// Thread Service thread (`thread` names it in the reasons instead of "worker <index>").
 WorkerPlacement apply_worker_placement(const PlacementPlan& plan,
-                                       const ExecutionDomainOptions& options, std::uint32_t index);
+                                       const ExecutionDomainOptions& options, std::uint32_t index,
+                                       std::string_view thread = {});
 
 // "Restrict placement of execution domain 'x'" etc. for messages.
 std::string placement_subject(const ExecutionDomainOptions& options);

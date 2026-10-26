@@ -55,6 +55,13 @@
 // Placement and worker counts are fixed for an engine's lifetime: changing them is a Cold
 // change that needs a new Engine created from the new deployment (FR-CPU-007).
 //
+// Node threads (FR-CPU-008): the threads a node gets from the Thread Service
+// (LifecycleContext::start_thread(), flowengine/node.h) apply the placement, failure policy
+// and QoS of the node's domain exactly as its workers do, and report their own Effective set
+// (NodeMetrics::threads). Threads a node creates itself are not placed: a node that does so
+// declares ThreadModel::NodeManaged or ExternalRuntime, whose guarantee covers the entry
+// thread only.
+//
 // QoS (FR-QOS-001/002) is independent of placement. Only classes that need no privilege are
 // requested: Background / Low lower the priority (Linux nice, Windows thread priority,
 // Darwin QoS class); High raises it where an unprivileged process may (Windows above-normal,

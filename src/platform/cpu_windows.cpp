@@ -1,5 +1,6 @@
 // Windows: GetLogicalProcessorInformationEx topology, processor-group affinity of the calling
-// thread, ideal processors, thread priorities. CPU IDs are group x 64 + index in the group.
+// thread, ideal processors, thread priorities, thread descriptions. CPU IDs are group x 64 + index
+// in the group.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -288,6 +289,22 @@ ThreadQos apply_current_thread_qos(ThreadQos qos, std::string& note) {
     return ThreadQos::Default;
   }
   return qos;
+}
+
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure terminates (no exceptions).
+bool set_current_thread_name(const std::string& name) noexcept {
+  // SetThreadDescription exists from Windows 10 1607 on: looked up, so older systems load.
+  using SetDescription = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+  const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+  const auto set =
+      kernel != nullptr
+          ? reinterpret_cast<SetDescription>(GetProcAddress(kernel, "SetThreadDescription"))
+          : nullptr;
+  if (set == nullptr) {
+    return false;
+  }
+  const std::wstring wide(name.begin(), name.end());  // the name is ASCII
+  return SUCCEEDED(set(GetCurrentThread(), wide.c_str()));
 }
 
 }  // namespace fe::platform

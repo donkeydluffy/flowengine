@@ -559,6 +559,13 @@
             h('label', { class: 'field full' }, h('span', { class: 'lbl' }, '端口角色（roles，JSON）'), jsonIn(cfg, 'roles', commit, 2))));
       });
     }
+    // Thread model and what the domain's CPU placement covers (FR-CPU-008), from engine.info.
+    const THREAD_MODEL_ZH = { EngineManaged: '引擎管理（engine_managed）', NodeManaged: '节点自管（node_managed）', ExternalRuntime: '外部运行时（external_runtime）' };
+    function threadRows(type) {
+      if (!type || !type.threadModel) return [['线程模型', '—（类型未注册）']];
+      return [['线程模型', THREAD_MODEL_ZH[type.threadModel] || type.threadModel],
+        ['CPU 放置保证', type.placementGuarantee === 'AllThreads' ? '全部线程：入口线程与 Thread Service 线程' : '仅入口线程：节点或其运行时自建的线程不受 Domain 放置约束']];
+    }
     function deployTab(node) {
       const b = boundaryOf(node.id);
       const G = root.FEGraph;
@@ -570,7 +577,7 @@
         : kv([['实现形态', ed.report ? '主进程 · 本地类型' : '—（保存后由编译报告给出）'], ['信任级别', ed.report ? '高信任 · 进程内' : '—']]);
       const domains = S.info.domains.map(d => d.name);
       const dom = selIn(node, 'domain', domains, () => { ed.dirty = true; drawBar(); canvas.rebuild(); }, 'default');
-      return [where, h('div', { class: 'fields' },
+      return [where, kv(threadRows(S.types.get(node.type))), h('div', { class: 'fields' },
         h('label', { class: 'field full' }, h('span', { class: 'lbl' }, 'Execution Domain'), dom),
         h('label', { class: 'field' }, h('span', { class: 'lbl' }, '优先级'), numIn(node, 'priority', () => { ed.dirty = true; drawBar(); })),
         h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'Activation 超时 ns'), numIn(node, 'activationTimeoutNs', () => { ed.dirty = true; drawBar(); })),
@@ -588,6 +595,13 @@
           ['输入', C.fmtCount(m.inputs)], ['输出', C.fmtCount(m.outputs)], ['在途', String(m.inFlight)]].map(([k, v]) => h('div', null, h('b', null, v), h('span', null, k))))
         : h('p', { class: 'muted' }, '等待指标…'));
       if (m) out.push(kv([['Domain', m.domain], ['Activations', C.fmtCount(m.activations)], ['最大时延', C.fmtNs(m.latency.maxNs)]]));
+      // Thread Service threads (FR-NODE-023) with the placement each applied (FR-CPU-005).
+      const threads = m && m.threads ? m.threads : [];
+      out.push(h('div', { class: 'sub blk' }, h('div', { class: 'h' }, h('h3', null, '线程'), h('span', { class: 'grow' }),
+        m ? h('span', { class: 'muted mono' }, `Thread Service ${threads.length} 运行 · 累计 ${m.threadsStarted || 0}`) : null),
+      kv(threadRows(type)),
+      threads.length ? kv(threads.map(t => [h('span', { class: 'mono' }, t.name),
+        `${t.cpu.effectivePlacement} · Effective ${t.cpu.effective.length ? t.cpu.effective.join(',') : '—（平台不可查询或 Automatic）'} · QoS ${t.cpu.effectiveQos} · ${t.runScoped ? '本次运行' : '实例生命周期'}${t.predatesUpdate ? ' · 早于 Domain 更新，保留旧放置' : ''}`])) : null));
       // Parameter provenance (FR-WEB-051) and a config transaction for runtime parameters.
       const prov = h('div', { class: 'blk' }, h('p', { class: 'muted' }, '读取参数来源…'));
       out.push(h('div', { class: 'sub blk' }, h('div', { class: 'h' }, h('h3', null, '参数来源'), h('span', { class: 'grow' }), h('span', { class: 'muted mono' }, `Epoch ${d.progress.configEpoch}`)), prov));

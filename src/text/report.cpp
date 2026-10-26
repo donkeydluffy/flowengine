@@ -211,9 +211,10 @@ class GraphReporter {
   }
 
   static void place(const GraphNode& node, GraphReport& report) {
-    report.placements.push_back({node.id, node.type_id, domain_of(node),
-                                 node.descriptor.concurrency.model,
-                                 max_concurrency(node.descriptor.concurrency)});
+    report.placements.push_back(
+        {node.id, node.type_id, domain_of(node), node.descriptor.concurrency.model,
+         max_concurrency(node.descriptor.concurrency), node.descriptor.thread_model,
+         placement_guarantee(node.descriptor.thread_model)});
   }
 
   void copies(GraphReport& report) const {
@@ -493,7 +494,10 @@ void format_graph(const GraphReport& g, std::string& out) {
            ", " + std::string(concurrency_model_name(p.concurrency)) + " (" +
            (p.max_concurrency == 0 ? std::string("domain-bounded")
                                    : "max " + std::to_string(p.max_concurrency)) +
-           ")\n";
+           "), " + std::string(thread_model_name(p.thread_model)) + " threads: placement covers " +
+           (p.guarantee == PlacementGuarantee::AllThreads ? "all threads (Thread Service)"
+                                                          : "the entry thread only") +
+           "\n";
   }
   out += "  potential copies:" + std::string(g.copies.empty() ? " none\n" : "\n");
   for (const ReportCopy& c : g.copies) {
@@ -641,6 +645,8 @@ JsonValue graph_json(const GraphReport& g) {
     item.set("domain", str(p.domain));
     item.set("concurrency", str(concurrency_model_name(p.concurrency)));
     item.set("maxConcurrency", num(p.max_concurrency));
+    item.set("threadModel", str(thread_model_name(p.thread_model)));
+    item.set("placementGuarantee", str(placement_guarantee_name(p.guarantee)));
     placements.push_back(std::move(item));
   }
   out.set("placements", std::move(placements));

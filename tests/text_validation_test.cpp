@@ -39,6 +39,7 @@ void populate(fe::NodeRegistry& registry) {
   fe::NodeDescriptor sink = describe("t.sink", {"in"}, {});
   fe::NodeDescriptor blocking = describe("t.blocking", {"in"}, {"out"});
   blocking.may_block = true;
+  blocking.thread_model = fe::ThreadModel::NodeManaged;
   fe::NodeDescriptor dedicated =
       describe("t.dedicated", {"in"}, {"out"}, fe::Concurrency::dedicated_thread());
   dedicated.may_block = true;  // runs on its own thread: low-latency domains do not apply
@@ -555,6 +556,11 @@ TEST_CASE("the compile report covers boundaries, copies, budgets, bottlenecks an
   CHECK(placed("b")->domain == "rt");
   CHECK(placed("p")->max_concurrency == 0);
   CHECK(placed("s")->max_concurrency == 1);
+  // What the domain's CPU placement covers (FR-CPU-008).
+  CHECK(placed("b")->thread_model == fe::ThreadModel::NodeManaged);
+  CHECK(placed("b")->guarantee == fe::PlacementGuarantee::EntryThread);
+  CHECK(placed("p")->thread_model == fe::ThreadModel::EngineManaged);
+  CHECK(placed("p")->guarantee == fe::PlacementGuarantee::AllThreads);
 
   const auto has_copy = [&g](const std::string& kind, const std::string& where) {
     return std::any_of(g.copies.begin(), g.copies.end(), [&](const fe::text::ReportCopy& c) {
@@ -595,9 +601,25 @@ TEST_CASE("the compile report covers boundaries, copies, budgets, bottlenecks an
   CHECK(rendered.find("spill a.out->p.in") != std::string::npos);
   CHECK(rendered.find("c.mode (Warm, Runtime)") != std::string::npos);
   CHECK(rendered.find("remote bandwidth: none") != std::string::npos);
+  CHECK(rendered.find("b (t.blocking) on rt, InstanceSerial (max 1), NodeManaged threads: "
+                      "placement covers the entry thread only") != std::string::npos);
+  CHECK(rendered.find("EngineManaged threads: placement covers all threads (Thread Service)") !=
+        std::string::npos);
   const fe::text::JsonValue json = fe::text::report_to_json(report);
   const fe::text::JsonValue& graph = json.find("graphs")->items()[0];
   CHECK(graph.find("queueBudget")->find("spillPackets")->as_int() == 4096);
+  bool listed = false;
+  for (const fe::text::JsonValue& p : graph.find("placements")->items()) {
+    if (p.find("node")->as_string() == "b") {
+      listed = true;
+      CHECK(p.find("threadModel")->as_string() == "NodeManaged");
+      CHECK(p.find("placementGuarantee")->as_string() == "EntryThread");
+    } else if (p.find("node")->as_string() == "p") {
+      CHECK(p.find("threadModel")->as_string() == "EngineManaged");
+      CHECK(p.find("placementGuarantee")->as_string() == "AllThreads");
+    }
+  }
+  CHECK(listed);
   CHECK(graph.find("bottlenecks")->size() == g.bottlenecks.size());
   CHECK(json.find("validation")->find("ok")->as_bool());
 

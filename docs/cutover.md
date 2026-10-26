@@ -131,6 +131,11 @@ unplaced nodes). Moving a node to another domain changes the graph: publish a re
 over to it. macOS and iOS cannot bind threads, so Restrict fails (`Unimplemented`) or degrades
 per the policy, and the Effective CPU Set stays empty there.
 
+Thread Service threads of the domain's nodes (`LifecycleContext::start_thread()`) are not
+restarted: the engine cannot restart node code, so they keep the placement they started with
+and report `NodeThreadMetrics::predates_update`. A placement restored after a failed update
+also counts as an update. Threads started afterwards apply the domain's current placement.
+
 ## Limitations
 
 - Whole-instance cutover only: the whole graph drains and pauses for the switch; the gap grows

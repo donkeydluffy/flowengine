@@ -40,6 +40,7 @@ static uint32_t forward_describe(const fe_host_api* api, fe_descriptor_builder* 
   info.version_major = 1;
   info.concurrency_model = 1; /* InstanceSerial */
   info.concurrency_limit = 1;
+  info.thread_model = 1; /* NodeManaged: placement is reported to cover its entry thread only */
   info.state_schema_version = 1;
   info.repeatable = 1;
   code = api->desc_set_info(builder, &info, error);

@@ -148,7 +148,7 @@ prints this list from the binary.
 
 | Command | Permission | Arguments | Result |
 |---|---|---|---|
-| `engine.info` | read | — | `apiVersion`, `engineId` (the engine's ID in artifact handles), `capabilities`, `domains`, `topology` (`source`, `cpus`, `notes`), `nodeTypes` (ports, parameters, Input Groups) |
+| `engine.info` | read | — | `apiVersion`, `engineId` (the engine's ID in artifact handles), `capabilities`, `domains`, `topology` (`source`, `cpus`, `notes`), `nodeTypes` (ports, parameters, Input Groups, `threadModel` and `placementGuarantee`: see [Thread model](#thread-model-and-placement-guarantee)) |
 | `session` | read | — | the caller's `name`, `role` and `permissions` |
 | `snapshot` | read | — | `eventSequence`, `deployments`, `runs`, `recording` |
 | `events.list` | read | `after`, `limit` (≤ 1000), `timeoutNs` (≤ 30 s), `kinds` | `events`, `lastSequence` |
@@ -156,7 +156,7 @@ prints this list from the binary.
 | `documents.get` | read | `kind`, `name`, `revision` | `{kind, name, document}` |
 | `documents.put` | publish | `kind`, `name`, `document` (object or text) | `{}` |
 | `documents.validate` | read | `kind`, `name`, `profile` (optional, a deployment profile to check against) | the draft's diagnostics (`ok`, `errors`, `diagnostics`) |
-| `documents.report` | read | `kind`, `name`, `revision` (default the draft), `profile` (optional) | the compile report: per graph `boundaries` (process, network, serialization and trust boundaries of plugin, plugin host and remote nodes, with crossing edges and expected bandwidth; a plugin host's `sandbox`, and a plugin's or plugin host's code `signature`: `unchecked`, `signed (<signer>)`), `remoteBandwidth`, `copies`, `placements`, budgets, bottlenecks, `validation` |
+| `documents.report` | read | `kind`, `name`, `revision` (default the draft), `profile` (optional) | the compile report: per graph `boundaries` (process, network, serialization and trust boundaries of plugin, plugin host and remote nodes, with crossing edges and expected bandwidth; a plugin host's `sandbox`, and a plugin's or plugin host's code `signature`: `unchecked`, `signed (<signer>)`), `remoteBandwidth`, `copies`, `placements` (each node's domain, concurrency, `threadModel` and `placementGuarantee`), budgets, bottlenecks, `validation` |
 | `documents.publish` | publish | `kind`, `name` | `{revision}` |
 | `documents.rollback` | publish | `kind`, `name`, `revision` | `{}` |
 | `documents.diff` | read | `kind`, `name`, `from`, `to` | semantic diff entries |
@@ -164,7 +164,7 @@ prints this list from the binary.
 | `deployments.delete` | publish | `id` | `{}` |
 | `deployments.list` | read | — | deployments |
 | `deployments.get` | read | `id` | `{id, graph, graphRevision, profile, runConfig, progress, result, outputs, lastCutover}`; `progress.membershipEpoch` is the instance's Membership Epoch, `progress.firstOutputNs` / `lastOutputNs` when the run first and last handed a packet to a graph output (monotonic, 0 = none); `lastCutover` the last [cutover](#revision-cutover)'s report (null = none) |
-| `deployments.metrics` | read | `id` | `{nodes, edges}` |
+| `deployments.metrics` | read | `id` | `{nodes, edges}`; each node's `threads` (its Thread Service threads) and `threadsStarted` |
 | `deployments.start` | operate | `id`, `mode` (`ContinuousStream`, `FiniteBatch`) | `{}` |
 | `deployments.pause` / `resume` / `drain` | operate | `id` | `{}` |
 | `deployments.stop` | operate | `id`, `mode` (`Graceful`, `Immediate`, `Abort`), `timeoutNs`, `escalateTo` | `{}` |
@@ -784,6 +784,32 @@ The result has `before` and `after` (the domain's metrics as in `engine.info`: `
 under `onPlacementFailure: "Fail"` with nothing changed (macOS and iOS cannot bind:
 `Unimplemented`); runs that do not drain within `timeoutNs` fail it with `DeadlineExceeded`.
 Moving a node to another domain is a graph change: publish a revision and cut over to it.
+Thread Service threads of the domain's nodes keep the placement they started with (the engine
+cannot restart node code); their `predatesUpdate` says so (see below).
+
+### Thread model and placement guarantee
+
+A node type declares its thread model (`ThreadModel`, FR-NODE-022), and that decides what its
+execution domain's CPU placement covers (FR-CPU-008). Both are in `engine.info` `nodeTypes`
+and in the `documents.report` `placements`:
+
+| `threadModel` | `placementGuarantee` | Meaning |
+|---|---|---|
+| `EngineManaged` | `AllThreads` | the node runs only on engine threads: the domain's workers (or its DedicatedThread) and threads from the Thread Service (`LifecycleContext::start_thread()`), which apply the domain's placement and QoS |
+| `NodeManaged`, `ExternalRuntime` | `EntryThread` | only the engine thread that calls `process()` is placed; threads the node or its runtime create are not |
+
+Plugin and plugin host node types report what they declare (`fe_node_info::thread_model`); the
+C plugin ABI has no Thread Service, so a plugin that starts threads declares `NodeManaged`
+([plugin-sdk.md](plugin-sdk.md#not-in-abi-version-1)). A plugin host process places its own
+workers (`host_domain`).
+
+`deployments.metrics` lists each node's running Thread Service threads in `threads`: `name`,
+`runScoped` (started during a run and stopped at its end, else stopped when the node is
+destroyed), `predatesUpdate` (the domain was updated after the thread started; `cpu`
+describes the placement it kept) and `cpu` (as a domain's: `requested`, `resolved`,
+`effective`, `effectivePlacement`, `effectiveQos`, `degradations`, `affinityFailures`,
+`reasons`; `effective` is empty on macOS and iOS, where placement is best effort, and for
+Automatic domains). `threadsStarted` counts the threads started since the instance was created.
 
 A domain's memory/NUMA hint (`ExecutionDomainOptions::memory`, `NumaPolicy` in
 `include/flowengine/buffer.h`) is an `executionDomains` item's `memory`:

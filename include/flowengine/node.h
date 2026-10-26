@@ -1,4 +1,5 @@
-// Node SDK: node descriptors, lifecycle and execution contexts (PRD §9, FR-NODE-001..022).
+// Node SDK: node descriptors, lifecycle and execution contexts, Thread Service (PRD §9,
+// FR-NODE-001..023).
 //
 // Lifecycle driven by the engine for every node instance (FR-NODE-010..016):
 //
@@ -49,6 +50,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -192,14 +194,32 @@ struct Concurrency {
   static Concurrency gpu_queue_bound() noexcept { return {ConcurrencyModel::GpuQueueBound, 1}; }
 };
 
-// Who owns the threads a node's work runs on (FR-NODE-022). For NodeManaged and
-// ExternalRuntime nodes the engine's placement guarantees cover only the entry thread
-// that calls process(), not threads the node or its runtime create.
+// Who owns the threads a node's work runs on (FR-NODE-022, FR-CPU-008). An EngineManaged
+// node runs only on engine threads: its execution domain's workers (or its DedicatedThread)
+// and the threads it gets from the Thread Service (LifecycleContext::start_thread()), which
+// inherit the domain's CPU placement and QoS. For NodeManaged and ExternalRuntime nodes the
+// engine's placement guarantees cover only the entry thread that calls process(), not
+// threads the node or its runtime create, even if some of them come from the Thread Service.
 enum class ThreadModel : std::uint8_t {
   EngineManaged = 0,
   NodeManaged = 1,
   ExternalRuntime = 2,
 };
+
+std::string_view thread_model_name(ThreadModel model) noexcept;
+
+// What the CPU placement of a node's execution domain covers (FR-CPU-008), shown by the
+// Control API and Studio next to the thread model.
+enum class PlacementGuarantee : std::uint8_t {
+  // Only the engine thread that calls process()/flush() (NodeManaged, ExternalRuntime).
+  EntryThread = 0,
+  // Every thread of the node: the entry thread and its Thread Service threads
+  // (EngineManaged).
+  AllThreads = 1,
+};
+
+PlacementGuarantee placement_guarantee(ThreadModel model) noexcept;
+std::string_view placement_guarantee_name(PlacementGuarantee guarantee) noexcept;
 
 // State classification (FR-NODE-020). Checkpoints call snapshot() on Checkpointable,
 // Persistent, Keyed and FinalizeCache nodes; Stateless and RunScoped nodes keep nothing
@@ -305,8 +325,80 @@ namespace detail {
 class InstanceCore;
 class RestoreView;
 class SnapshotWriter;
+class ServiceThread;
 struct ContextAccess;
 }  // namespace detail
+
+// ---- Thread Service (FR-NODE-023, FR-CPU-008) ----
+//
+// A node that needs threads of its own asks the engine for them
+// (LifecycleContext::start_thread()) instead of creating std::threads. Each thread:
+//   - applies the CPU placement and QoS of the node's execution domain when it starts, as
+//     the domain's workers do (flowengine/cpu.h; a DedicatedThread node's private thread is
+//     Automatic), with the same failure policy: under CpuFailurePolicy::Fail a binding that
+//     fails refuses the thread, the other policies degrade it and say why. Its Requested,
+//     Resolved and Effective CPU Sets are in NodeMetrics::threads (flowengine/engine.h);
+//     Effective is empty where the platform cannot query it (macOS/iOS, best effort). Unlike
+//     a worker, the thread is not checked for a binding the OS revokes later (Android);
+//   - keeps the placement it started with when Engine::update_domain() changes the domain:
+//     the update replaces the domain's workers with new threads, but the engine cannot
+//     restart node code, and the platform calls only place the calling thread and cannot
+//     return every QoS class to Default. Its metrics then say that its placement predates the
+//     update (NodeThreadMetrics::predates_update); threads started afterwards (a run-scoped
+//     thread, at the next run) apply the new placement;
+//   - is named (`NodeThreadOptions::name`, also given to the OS where it supports thread
+//     names) and counted in NodeMetrics;
+//   - is stopped and joined by the engine. A thread started during a run (from start(),
+//     apply_update(), snapshot(), a freeze call or stop()) belongs to that run: a cancel or
+//     failure of the run, or a stop that is not Graceful, asks it to stop before the node's
+//     stop() is called (a thread started after that is asked at once), and the engine joins
+//     it after the node's stop() returned (a Graceful end asks it only then). A thread started
+//     outside a run (prepare(), initialize_state(), warmup(), a Warm update applied between runs)
+//     lives until the node is destroyed: the engine asks it to stop and joins it before the node's
+//     destructor runs.
+// Asking a thread to stop sets stop_requested(), wakes wait_for_stop() and calls
+// NodeThreadOptions::on_stop. Joining waits for the body to return: like on_cancel(), the
+// body must notice the request and return promptly, or the stop (or destruction) waits for it.
+// A thread body must not destroy the graph instance or the engine, nor wait for its run to end
+// (the engine joins the thread before the run ends): no GraphInstance::wait(), and no Warm
+// config transaction on its own instance, which waits for the run to quiesce.
+// A new thread starts with the affinity and priority of the thread that created it (the
+// lifecycle call's), as the domain's workers do; on an Automatic domain with Default QoS
+// nothing is applied over that.
+
+// Passed to a Thread Service thread's body; used only by that thread.
+class ThreadContext {
+ public:
+  ThreadContext(const ThreadContext&) = delete;
+  ThreadContext& operator=(const ThreadContext&) = delete;
+  ThreadContext(ThreadContext&&) = delete;
+  ThreadContext& operator=(ThreadContext&&) = delete;
+  ~ThreadContext() = default;
+
+  std::string_view name() const noexcept;
+  std::string_view instance_id() const noexcept;
+  // True once the engine asked the thread to stop.
+  bool stop_requested() const noexcept;
+  // Waits until the engine asks the thread to stop or `timeout_ns` passes (negative: no
+  // limit); returns stop_requested().
+  bool wait_for_stop(std::int64_t timeout_ns) const noexcept;
+
+ private:
+  friend class detail::ServiceThread;
+  explicit ThreadContext(detail::ServiceThread* thread) noexcept : thread_(thread) {}
+
+  detail::ServiceThread* thread_;
+};
+
+struct NodeThreadOptions {
+  // 1..32 letters, digits, '_', '-', '.'; shown in metrics and given to the OS (truncated
+  // to 15 characters on Linux and Android).
+  std::string name;
+  // Called once, on the engine's thread, when the engine asks the thread to stop (before it
+  // joins it), e.g. to wake a body that waits on the node's own condition variable. Must
+  // not block; may be empty.
+  std::function<void()> on_stop;
+};
 
 // Context for lifecycle calls other than process/flush.
 class LifecycleContext {
@@ -339,6 +431,15 @@ class LifecycleContext {
   // (other nodes, no backend, a context built outside an engine).
   DeviceBackend* device_backend() const noexcept;
   DeviceQueue device_queue() const noexcept;
+  // Thread Service (see above): starts a thread running `body`, placed like the node's
+  // execution domain, and returns once it applied its placement (the body may already run).
+  // InvalidArgument for a bad name or an empty body; the placement's FailedPrecondition when
+  // a Restrict binding fails under CpuFailurePolicy::Fail (the body does not run);
+  // FailedPrecondition once the node is being destroyed, or for a context constructed outside
+  // an engine, which has no Thread Service (NodeTestHarness runs a real engine: it has one).
+  // Call it from the lifecycle call that received the context, not from a thread body that
+  // kept a copy (a thread started once its run ends lives until the node is destroyed).
+  Status start_thread(NodeThreadOptions options, std::function<void(ThreadContext&)> body) const;
 
  private:
   friend struct detail::ContextAccess;
