@@ -583,7 +583,18 @@ Result<std::vector<RecordingEntry>> RecordingReader::read_chunk(std::size_t inde
   while (!in_chunk.at_end()) {
     RecordingEntry entry;
     bool known = true;
-    FE_RETURN_IF_ERROR(detail::decode_entry(in_chunk, options_.pool, entry, known));
+    const Status decoded = detail::decode_entry(in_chunk, options_.pool, entry, known);
+    if (decoded.code() == StatusCode::ResourceExhausted) {
+      // A chunk's payloads are restored at once, and what reads them (a replay's graph) may
+      // hold them meanwhile: nothing can wait for a buffer here.
+      return Status(StatusCode::ResourceExhausted,
+                    "recording '" + segment.path + "': chunk at offset " +
+                        std::to_string(chunk.offset) + ": the reader's pool has no free buffer " +
+                        "for a recorded payload (" + decoded.message() +
+                        "); a chunk's payloads are restored at once and stay alive while the "
+                        "packets are held: give ReaderOptions::pool more max_blocks");
+    }
+    FE_RETURN_IF_ERROR(decoded);
     if (known && entry_matches(entry, query)) {
       entries.push_back(std::move(entry));
     }
