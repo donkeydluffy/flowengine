@@ -233,8 +233,9 @@ A stream socket does not reorder or corrupt bytes by itself; the checks catch a 
 sender or a relay in between, and memory or link faults that slip past the transport's own
 checksum, before a damaged payload reaches a node. The cost is 20 bytes per chunk (0.008% of
 the default 256 KiB chunk) and one CRC32C pass over each payload on each side (hardware
-instructions on AArch64 builds that have them, a table-driven software loop elsewhere;
-[benchmarking.md](benchmarking.md#flowengine-ipc-bench) lists the measured overhead).
+instructions on AArch64 builds that have them and on x86-64 CPUs with SSE4.2, a table-driven
+software loop elsewhere; [benchmarking.md](benchmarking.md#chunk-checksum-overhead-e3-protocol-version-6)
+lists the measured overhead).
 Negotiation is by version: both ends use the chunk headers when the `HelloReply` version is 6
 or later (the host answers the smaller of the engine's `max_version` and its own). A host or
 engine of version 5 or earlier neither writes nor expects them, so an older peer still

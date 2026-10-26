@@ -233,12 +233,12 @@ cmake --build build-rel --target fe_ipc_bench fe_example_plugin fe_plugin_host
 
 From protocol version 6 every copied payload chunk is summed with CRC32C on the sending and
 the receiving side ([plugin-sdk.md](plugin-sdk.md), FR-DATA-021); payloads that travel through
-shared memory are not. The CRC32C runs at about 8 GB/s per core with hardware instructions
-(AArch64 with the CRC32 extension, x86-64 with SSE4.2) and about 1 to 2 GB/s in the table
-fallback (MSVC, other CPUs), so the cost per copied GiB is two passes of 0.13 s (hardware) or
-0.5 to 1 s (fallback) of CPU, one per side, against the copy itself. Measured on an Apple M-series
-laptop (macOS, arm64, Release, busy with other builds, so absolute figures are low and noisy;
-not reference hardware):
+shared memory are not. Measured on an Apple M-series laptop (macOS, arm64, Release, busy with
+other builds, so absolute figures are low and noisy; not reference hardware): the CRC32C runs at
+7.8 GB/s per core with the AArch64 hardware instructions and 1.1 to 1.8 GB/s with the table
+fallback, so a copied GiB costs about 0.13 s (hardware) or 0.6 to 0.9 s (fallback) of CPU for
+the checksum on each side. The x86-64 SSE4.2 path was checked for correctness only (under
+Rosetta), not timed:
 
 | Case | Without (version 5) | With (version 6) |
 |---|---|---|
@@ -251,8 +251,9 @@ throughput; with a plugin that reads every byte (`example.checksum`) and the eng
 the difference falls inside the run-to-run noise of a shared machine (the two builds swapped
 places between runs). Build the commit before E3 next to this one and run the same command
 on each, on a quiet machine, to measure it for a configuration. Shared memory (`--modes
-shm`) is unaffected. A three-way interleaved CRC loop (about 3x faster) is the next step if a
-reference measurement shows the cost to matter.
+shm`) is unaffected. The checksum loop is one dependent chain of CRC instructions; interleaving
+several independent streams is the way to make it faster if a reference measurement shows the
+cost to matter.
 
 ## CI
 
