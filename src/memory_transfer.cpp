@@ -137,6 +137,7 @@ class TransferNode final : public Node {
       options.numa = ctx.numa_placement();
     }
     FE_ASSIGN_OR_RETURN(pool_, BufferPool::create(std::move(options)));
+    known_free_.store(0, std::memory_order_relaxed);
     return {};
   }
 
@@ -169,6 +170,38 @@ class TransferNode final : public Node {
     return {conversions_.load(std::memory_order_relaxed), bytes_.load(std::memory_order_relaxed)};
   }
 
+  // Whether the pool has a free buffer for every payload buffer of `packet` (views of one
+  // buffer share one), so that process() cannot exhaust it. Called by the scheduler while no
+  // activation runs: nothing else acquires from the pool, and releases only add room.
+  Result<bool> has_room(const Packet& packet) {
+    std::uint64_t needed = 0;
+    for (std::size_t i = 0; i < packet.payload_count(); ++i) {
+      const void* key = storage(packet.payload(i).buffer());
+      bool shared = false;
+      for (std::size_t j = 0; j < i && !shared; ++j) {
+        shared = storage(packet.payload(j).buffer()) == key;
+      }
+      needed += shared ? 0 : 1;
+    }
+    if (needed <= known_free_.load(std::memory_order_relaxed)) {
+      return true;  // free at the last look, less what process() took since
+    }
+    const BufferPoolStats stats = pool_.stats();
+    if (needed > stats.capacity_blocks) {
+      return resource_exhausted_error("pool '" + pool_.name() + "' cannot hold the " +
+                                      std::to_string(needed) +
+                                      " converted buffers of one packet (max_blocks " +
+                                      std::to_string(stats.capacity_blocks) + ")");
+    }
+    known_free_.store(stats.capacity_blocks - stats.in_use_blocks, std::memory_order_relaxed);
+    return needed <= stats.capacity_blocks - stats.in_use_blocks;
+  }
+
+  std::string pool_text() const {
+    return "pool '" + pool_.name() + "' (max_blocks " +
+           std::to_string(pool_.stats().capacity_blocks) + ")";
+  }
+
  private:
   // The storage `source` refers to: its bytes, or its device memory (GpuDevice buffers have
   // no host bytes).
@@ -195,6 +228,8 @@ class TransferNode final : public Node {
                             pair_text(converter_->from(), converter_->to()) +
                             " returned a buffer of another domain or size");
     }
+    const std::uint64_t free = known_free_.load(std::memory_order_relaxed);
+    known_free_.store(free != 0 ? free - 1 : 0, std::memory_order_relaxed);
     pool_.copy_stats().record(CopyReason::Transfer, source.size());
     conversions_.fetch_add(1, std::memory_order_relaxed);
     bytes_.fetch_add(source.size(), std::memory_order_relaxed);
@@ -208,6 +243,8 @@ class TransferNode final : public Node {
   BufferPool pool_;
   std::atomic<std::uint64_t> conversions_{0};
   std::atomic<std::uint64_t> bytes_{0};
+  // A lower bound of the pool's free buffers (has_room() refreshes it from the pool).
+  std::atomic<std::uint64_t> known_free_{0};
 };
 
 }  // namespace
@@ -369,6 +406,16 @@ Result<std::shared_ptr<const MemoryDomainConverter>> find_converter(MemoryDomain
 TransferCounts transfer_counts(const Node* node) noexcept {
   const auto* transfer = dynamic_cast<const TransferNode*>(node);
   return transfer != nullptr ? transfer->counts() : TransferCounts{};
+}
+
+Result<bool> transfer_has_room(Node* node, const Packet& packet) {
+  auto* transfer = dynamic_cast<TransferNode*>(node);
+  return transfer != nullptr ? transfer->has_room(packet) : Result<bool>(true);
+}
+
+std::string transfer_pool_text(const Node* node) {
+  const auto* transfer = dynamic_cast<const TransferNode*>(node);
+  return transfer != nullptr ? transfer->pool_text() : std::string();
 }
 
 }  // namespace detail

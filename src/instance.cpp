@@ -432,6 +432,10 @@ Status InstanceCore::add_user_node(const GraphNode& node, NodeFactory factory) {
   runtime->slot_limit = slot_limit_for(concurrency, *runtime->domain);
   runtime->key_serial = concurrency.model == ConcurrencyModel::KeySerial;
   runtime->external_async = concurrency.model == ConcurrencyModel::ExternalAsync;
+  runtime->transfer = node.descriptor.type_id == kTransferNodeType;
+  if (runtime->transfer) {
+    transfer_nodes_.push_back(nodes_.size());
+  }
   runtime->input_edges.resize(node.descriptor.inputs.size());
   runtime->output_edges.resize(node.descriptor.outputs.size());
   nodes_.push_back(std::move(runtime));
@@ -819,8 +823,9 @@ bool InstanceCore::next_bundle_locked(std::size_t n, std::int64_t now) {
 }
 
 void InstanceCore::schedule_locked(std::size_t n) {
-  const NodeRuntime& node = *nodes_[n];
+  NodeRuntime& node = *nodes_[n];
   for (;;) {
+    node.pool_wait = false;
     // Timers re-arm when the node becomes schedulable again (slot freed, key released,
     // outputs drained, new input, resume), which always marks it dirty.
     if (!dispatching_ || cancelled() || paused_ || node.phase == NodePhase::Finished ||
@@ -886,6 +891,18 @@ bool InstanceCore::schedule_inputs_locked(std::size_t n, std::int64_t now) {
         set_deadline_locked(n, kNever);
         return false;  // the parked bundle waits for room or for its key
       }
+      const Result<bool> room = transfer_room_locked(n);
+      if (!room.ok()) {
+        fail_locked(annotate(n, "cannot convert its input", room.status()));
+        return false;
+      }
+      if (!*room) {
+        // Like Block backpressure: wake_transfers_locked() re-evaluates the node when an
+        // activation ends (releasing its inputs), transfer_stall_locked() at quiescence.
+        nodes_[n]->pool_wait = true;
+        set_deadline_locked(n, kNever);
+        return false;
+      }
       return dispatch_locked(n, Readiness::Inputs, now);
     }
     if (cancelled()) {
@@ -901,6 +918,23 @@ bool InstanceCore::schedule_inputs_locked(std::size_t n, std::int64_t now) {
   }
   set_deadline_locked(n, deadline);
   return false;
+}
+
+Result<bool> InstanceCore::transfer_room_locked(std::size_t n) const {
+  const NodeRuntime& node = *nodes_[n];
+  if (!node.transfer || node.parked == nullptr || node.parked->inputs.empty() ||
+      node.parked->inputs[0].empty()) {
+    return true;
+  }
+  return transfer_has_room(node.node.get(), *node.parked->inputs[0][0]);
+}
+
+void InstanceCore::wake_transfers_locked() {
+  for (const std::size_t n : transfer_nodes_) {
+    if (nodes_[n]->pool_wait) {
+      mark_dirty_locked(n);
+    }
+  }
 }
 
 bool InstanceCore::node_key_busy_locked(std::size_t n) const {
@@ -1086,6 +1120,7 @@ void InstanceCore::finalize_locked(ActivationState& state, const Status& status)
     state.inputs.clear();
   }
   mark_dirty_locked(state.node);
+  wake_transfers_locked();
   release_slot_locked(state);
   drain_locked();
 }

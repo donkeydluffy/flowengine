@@ -32,6 +32,7 @@
 #include "internal/graph_io_nodes.h"
 #include "internal/input_group.h"
 #include "internal/instance.h"
+#include "internal/memory_transfer.h"
 #include "internal/phase_services.h"
 
 namespace fe::detail {
@@ -86,6 +87,10 @@ bool wait_until(std::condition_variable& cv, std::unique_lock<std::mutex>& lock,
 }
 
 constexpr std::size_t kMaxBarrierRecords = 256;
+// A transfer node waiting for converted buffers at quiescence: how often its pool is checked
+// again, and how long before the run fails as a stall.
+constexpr std::int64_t kTransferPollNs = 1'000'000;
+constexpr std::int64_t kTransferGraceNs = 1'000'000'000;
 
 }  // namespace
 
@@ -485,6 +490,53 @@ void InstanceCore::detect_stall_locked() {
   }
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): time, then two outputs.
+bool InstanceCore::transfer_stall_locked(std::int64_t now, std::int64_t& wake, LoopStep& step) {
+  bool changed = false;
+  const NodeRuntime* waiting = nullptr;
+  for (const std::size_t n : transfer_nodes_) {
+    const NodeRuntime& node = *nodes_[n];
+    if (!node.pool_wait) {
+      continue;
+    }
+    // A buffer may have been released outside an activation (a packet dropped by an edge
+    // or Input Group, one a recorder or the output callback kept): then the node goes on.
+    const Result<bool> room = transfer_room_locked(n);
+    if (room.ok() && !*room) {
+      waiting = waiting != nullptr ? waiting : &node;
+      continue;
+    }
+    mark_dirty_locked(n);
+    changed = true;
+  }
+  if (changed || waiting == nullptr) {
+    transfer_stall_since_ = kNever;
+    if (changed) {
+      drain_locked();
+      step = LoopStep::Again;
+    }
+    return changed;
+  }
+  transfer_stall_since_ = std::min(transfer_stall_since_, now);
+  if (now - transfer_stall_since_ < kTransferGraceNs) {
+    wake = std::min(wake, saturating_add(now, kTransferPollNs));
+    step = LoopStep::Wait;
+    return true;
+  }
+  if (draining_) {
+    return false;  // Drained, like a node behind a full Block edge
+  }
+  fail_locked(Status(StatusCode::Aborted,
+                     "run stalled: transfer node '" + waiting->id +
+                         "' waits for a converted buffer, but every buffer of its " +
+                         transfer_pool_text(waiting->node.get()) + " stayed in use for " +
+                         milliseconds(kTransferGraceNs) +
+                         " while nothing else in the graph could run; raise max_blocks or "
+                         "bound what the consumers keep"));
+  step = LoopStep::Again;
+  return true;
+}
+
 void InstanceCore::force_next_locked() {
   for (const std::size_t n : order_) {
     NodeRuntime& node = *nodes_[n];
@@ -566,6 +618,9 @@ InstanceCore::LoopStep InstanceCore::step_running(std::unique_lock<std::mutex>& 
     return LoopStep::Again;
   }
   wake = std::min({wake, timers, stop_deadline_, on_progress_ ? next_progress_ns_ : kNever});
+  if (paused_ || debug_holds_ != 0 || in_flight_ != 0 || timers != kNever) {
+    transfer_stall_since_ = kNever;
+  }
   if (paused_) {
     if (in_flight_ == 0 && state_ == RunState::Pausing) {
       set_state_locked(RunState::Paused);
@@ -581,6 +636,10 @@ InstanceCore::LoopStep InstanceCore::step_running(std::unique_lock<std::mutex>& 
   // Quiescent: nothing in flight and no Input Group timer pending.
   if (finished_nodes_ == nodes_.size()) {
     return LoopStep::Exit;
+  }
+  LoopStep step = LoopStep::Again;
+  if (transfer_stall_locked(now, wake, step)) {
+    return step;
   }
   if (draining_) {
     if (state_ == RunState::Draining) {
@@ -663,6 +722,7 @@ Status InstanceCore::begin_run_locked(RunMode mode,
   stopping_ = false;
   stop_deadline_ = kNever;
   forcing_ = false;
+  transfer_stall_since_ = kNever;
   finished_nodes_ = 0;
   activations_ = 0;
   unconsumed_ = 0;
@@ -682,6 +742,7 @@ Status InstanceCore::begin_run_locked(RunMode mode,
     node->source_done = false;
     node->phase = NodePhase::Active;
     node->forced_end = false;
+    node->pool_wait = false;
     node->open_input_edges = node->input_edge_count;
     node->pending_watermark = kNoWatermark;
     node->forwarded_watermark = kNoWatermark;

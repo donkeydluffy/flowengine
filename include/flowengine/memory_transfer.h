@@ -30,16 +30,23 @@ namespace fe {
 //   to          Enum, required: the output's memory domain.
 //   block_size  Int, default 1 MiB: the largest payload buffer it converts, in bytes.
 //   max_blocks  Int, default 16: converted buffers alive at once (a SharedMemory target
-//               maps block_size x max_blocks bytes).
+//               maps block_size x max_blocks bytes). While they are all alive the node
+//               is not dispatched: its next packet waits, like Block backpressure, until
+//               consumers release enough of them.
 // `from` and `to` are read from the graph's own values (NodeOptions::config): they set the
 // port domains, so a deployment or run config cannot change them. The type is resolved by
 // GraphBuilder itself, whatever registry it uses, and fails to build when no converter is
 // registered for the pair. Packets keep their header and metadata; every payload buffer is
 // converted (views of one buffer share the converted buffer), packets without payloads are
 // forwarded as they are. An edge or graph output out of the node connected without options
-// is Block with one packet, as out of an inserted node, so a slow consumer holds at most a
-// few converted buffers; one given options keeps them (size max_blocks for its capacity
-// then).
+// is Block with one packet, as out of an inserted node; one given options keeps them.
+// Converted buffers stay alive while anything downstream holds them (queues after a node
+// that forwards them, bundles, collected single-shot outputs), so the pool, not the edge,
+// bounds them: the node waits for one to be released. When nothing else in the graph can
+// run and the node still waits for a second (a holder outside the graph, such as a recorder
+// or an output callback, may release one meanwhile), the run fails as a stall (Aborted,
+// naming the node and its pool; under drain() the run stays Drained); a packet needing more
+// buffers than max_blocks fails the run (ResourceExhausted).
 inline constexpr std::string_view kTransferNodeType = "fe.transfer";
 
 // Converts payload buffers of one memory domain into another. Implementations must be
