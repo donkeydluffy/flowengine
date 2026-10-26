@@ -1817,6 +1817,17 @@ text::JsonValue output_diff_json(const rec::OutputDiff& diff) {
   text::JsonValue out = text::JsonValue::object();
   out.set("name", text::JsonValue::string(diff.name));
   out.set("comparator", text::JsonValue::string(diff.comparator));
+  out.set("comparatorSource",
+          text::JsonValue::string(std::string(rec::comparator_source_name(diff.source))));
+  if (diff.source == rec::ComparatorSource::Declared) {
+    text::JsonValue declared = text::JsonValue::object();
+    declared.set("nodeType", text::JsonValue::string(diff.declared_by));
+    declared.set("determinism",
+                 text::JsonValue::string(std::string(fe::determinism_name(diff.determinism))));
+    declared.set("absTolerance", text::JsonValue::number(diff.tolerance.abs));
+    declared.set("relTolerance", text::JsonValue::number(diff.tolerance.rel));
+    out.set("declared", std::move(declared));
+  }
   out.set("pass", text::JsonValue::boolean(diff.pass));
   out.set("base", diff.in_base ? digest_json(diff.pairing.base) : text::JsonValue());
   out.set("candidate", diff.in_candidate ? digest_json(diff.pairing.candidate) : text::JsonValue());
@@ -1859,6 +1870,20 @@ text::JsonValue comparison_json(const Args& args, const rec::CompareOptions& opt
   return out;
 }
 
+// The comparator cell: a comparator picked by a node type's declaration says so, and for
+// Numeric the tolerance it applied.
+std::string comparator_cell(const rec::OutputDiff& diff) {
+  if (diff.source != rec::ComparatorSource::Declared) {
+    return diff.comparator;
+  }
+  std::string cell = diff.comparator + " (declared by " + text::printable(diff.declared_by) + ": " +
+                     std::string(fe::determinism_name(diff.determinism));
+  if (diff.determinism == fe::Determinism::Numeric) {
+    cell += ", " + fe::tolerance_text(diff.tolerance);
+  }
+  return cell + ")";
+}
+
 // The outputs table: one row per candidate and output.
 std::vector<std::vector<std::string>> output_rows(const rec::RevisionComparison& comparison) {
   std::vector<std::vector<std::string>> rows = {
@@ -1873,7 +1898,7 @@ std::vector<std::vector<std::string>> output_rows(const rec::RevisionComparison&
         detail = "digest " + hex(diff.pairing.base.hash);
       }
       const bool packets = diff.comparator != "exact" && diff.comparator != "missing";
-      rows.push_back({std::to_string(c + 1), diff.name, diff.comparator,
+      rows.push_back({std::to_string(c + 1), diff.name, comparator_cell(diff),
                       std::to_string(diff.pairing.base.packets) + "/" +
                           std::to_string(diff.pairing.candidate.packets),
                       packets ? std::to_string(diff.pairing.pairs) : "-",

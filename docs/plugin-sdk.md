@@ -201,8 +201,9 @@ connection (control or data) and a session token, which bind the two connections
 [remote node](remote-nodes.md) session. A plugin host has only one connection, so it states
 the control role and token 0. A remote node's control connection that presents a token asks
 the remote host to resume that session (C3). Protocol version 4 adds the further resource
-limits to the engine's `Hello` (D12, below), 5 the sandbox (D13), and 6 changes how payload
-bytes are written: sequence numbers and chunk checksums (below). An older host or engine still connects and
+limits to the engine's `Hello` (D12, below), 5 the sandbox (D13), 6 changes how payload
+bytes are written: sequence numbers and chunk checksums (below), and 7 appends the
+[determinism declaration](#declared-non-determinism) of every node type to `HelloReply`. An older host or engine still connects and
 omits the fields of the newer versions; the engine reports the limits an older host was not
 told of in `limits_unsupported`. Then every `fe::Node` call is a
 request with a reply carrying a Status code and message; heartbeats run both ways;
@@ -532,3 +533,28 @@ engine resend it after the reconnection (at-least-once); with any other value, t
 `None` included, it is lost and reported (at-most-once). Declare it only when processing the
 same inputs again has no visible effect.
 
+## Declared non-determinism
+
+A node type whose output can differ between runs on the same inputs (NFR-DET-002)
+declares it, so that a [replay comparison](replay.md#version-comparison-fr-replay-004)
+judges its outputs by the right comparator. In C, set the members appended to
+`fe_node_info`:
+
+| Member | Value |
+|---|---|
+| `determinism` | `fe::Determinism`: 0 deterministic (the default), 1 order only, 2 numeric, 3 arbitrary |
+| `abs_tolerance`, `rel_tolerance` | for 2 only: finite, >= 0, the default tolerance of the float comparator |
+
+They were appended after ABI version 1 was fixed, under the [versioning policy](#versioning-nfr-comp-002): the ABI version is
+unchanged. The host reads them only when `struct_size` covers them, so a plugin built against
+the older header (or one that does not set them: `sdk::node_info()` zero-fills) is
+deterministic. A tolerance on a kind other than numeric, a negative or non-finite tolerance
+and a determinism above 3 are refused (`desc_set_info`, `validate_descriptor`).
+
+Process and remote plugin hosts carry the same two values to the engine at the end of
+`HelloReply` from protocol version 7 (`kDeterminismFieldsVersion`), one block per node type in
+the order of the types. A host of version 6 or older cannot send them, and an engine of
+version 6 or older does not read them (it never asked for version 7): in either pairing
+the types are deterministic and everything else works as before. The declaration is
+informational for the engine's run time; only replay comparison, `engine.info` and the compile
+report read it.

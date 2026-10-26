@@ -566,6 +566,13 @@
       return [['线程模型', THREAD_MODEL_ZH[type.threadModel] || type.threadModel],
         ['CPU 放置保证', type.placementGuarantee === 'AllThreads' ? '全部线程：入口线程与 Thread Service 线程' : '仅入口线程：节点或其运行时自建的线程不受 Domain 放置约束']];
     }
+    // Declared output determinism and the default tolerance of replay comparison (NFR-DET-002).
+    const DETERMINISM_ZH = { Deterministic: '确定（逐字节一致）', OrderOnly: '仅顺序不定（按集合比较）', Numeric: '数值容差', Arbitrary: '载荷不可复现（仅比较包数与头部）' };
+    function determinismRows(type) {
+      if (!type || !type.determinism) return [];
+      const tol = type.determinism === 'Numeric' && type.tolerance ? ` · abs ${type.tolerance.abs} · rel ${type.tolerance.rel}` : '';
+      return [['输出确定性', (DETERMINISM_ZH[type.determinism] || type.determinism) + tol]];
+    }
     function deployTab(node) {
       const b = boundaryOf(node.id);
       const G = root.FEGraph;
@@ -577,7 +584,8 @@
         : kv([['实现形态', ed.report ? '主进程 · 本地类型' : '—（保存后由编译报告给出）'], ['信任级别', ed.report ? '高信任 · 进程内' : '—']]);
       const domains = S.info.domains.map(d => d.name);
       const dom = selIn(node, 'domain', domains, () => { ed.dirty = true; drawBar(); canvas.rebuild(); }, 'default');
-      return [where, kv(threadRows(S.types.get(node.type))), h('div', { class: 'fields' },
+      const declared = S.types.get(node.type);
+      return [where, kv(threadRows(declared).concat(determinismRows(declared))), h('div', { class: 'fields' },
         h('label', { class: 'field full' }, h('span', { class: 'lbl' }, 'Execution Domain'), dom),
         h('label', { class: 'field' }, h('span', { class: 'lbl' }, '优先级'), numIn(node, 'priority', () => { ed.dirty = true; drawBar(); })),
         h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'Activation 超时 ns'), numIn(node, 'activationTimeoutNs', () => { ed.dirty = true; drawBar(); })),

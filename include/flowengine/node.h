@@ -252,6 +252,38 @@ enum class SideEffect : std::uint8_t {
 
 std::string_view side_effect_name(SideEffect effect) noexcept;
 
+// How the output of a node type may differ between two runs on the same inputs (NFR-DET-002).
+// A node that runs concurrently or uses threads, floating-point reductions or randomness can
+// make a replay of a recording differ from the original without being wrong; it declares so,
+// and the version comparison (flowengine/recording/compare.h) then compares the outputs it
+// produces with the matching comparator unless the caller names one. Nothing else in the
+// engine treats the declaration differently. Appended to the plugin ABI and the plugin
+// protocol; a type from an older peer is read as Deterministic.
+enum class Determinism : std::uint8_t {
+  // The same inputs give the same output bytes (the default).
+  Deterministic = 0,
+  // The same packets, in any order (concurrent producers): compared as a multiset.
+  OrderOnly = 1,
+  // Packet payloads are arrays of floats that agree within NodeDescriptor::tolerance.
+  Numeric = 2,
+  // Payload bytes are not reproducible: only the number of packets, their header content and
+  // metadata are compared.
+  Arbitrary = 3,
+};
+
+std::string_view determinism_name(Determinism determinism) noexcept;
+
+// The default tolerance of a Determinism::Numeric type, as the float comparator reads it
+// (FloatToleranceOptions): an element is within it when |a - b| <= abs or
+// |a - b| <= rel * max(|a|, |b|).
+struct ComparisonTolerance {
+  double abs = 0.0;
+  double rel = 0.0;
+};
+
+// "abs=<abs> rel=<rel>", 6 significant digits, locale independent.
+std::string tolerance_text(const ComparisonTolerance& tolerance);
+
 // Static description of a node type (FR-NODE-001).
 struct NodeDescriptor {
   static constexpr std::size_t kNoPort = static_cast<std::size_t>(-1);
@@ -295,6 +327,11 @@ struct NodeDescriptor {
   // External effects of process(), flush() and the operations (FR-REPLAY-005). After
   // `recovery`, so aggregate initializers of the fields above keep their meaning.
   SideEffect side_effect = SideEffect::None;
+  // Whether the node's outputs are reproducible (NFR-DET-002), and for Numeric the default
+  // tolerance of replay comparison. After `side_effect`, so aggregate initializers of the
+  // fields above keep their meaning. `tolerance` is zero unless `determinism` is Numeric.
+  Determinism determinism = Determinism::Deterministic;
+  ComparisonTolerance tolerance;
 
   // Index of the port with `id`, or kNoPort.
   std::size_t input_index(std::string_view id) const noexcept;
@@ -307,7 +344,8 @@ struct NodeDescriptor {
 // default configurations valid and within the declared limits, custom matchers with
 // unique IDs and a factory), the parameter schema
 // (validate_param_specs) and operation IDs, a state schema version >= 1 and migrators that
-// step forward (from < to <= state_schema_version). Port and group IDs use letters,
+// step forward (from < to <= state_schema_version), and a tolerance that is finite, >= 0 and
+// zero unless the type declares Determinism::Numeric. Port and group IDs use letters,
 // digits, '_' and '-'.
 Status validate_descriptor(const NodeDescriptor& descriptor);
 

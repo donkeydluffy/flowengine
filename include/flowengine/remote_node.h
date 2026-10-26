@@ -96,7 +96,7 @@ enum class RemoteFailurePolicy : std::uint8_t {
 
 // Protocol version of the engine/remote host session (the process plugin protocol) and the
 // oldest one a remote host speaks (the one that gained the session fields).
-inline constexpr std::uint32_t kRemoteProtocolVersion = 6;
+inline constexpr std::uint32_t kRemoteProtocolVersion = 7;
 inline constexpr std::uint32_t kOldestRemoteProtocolVersion = 3;
 
 struct RemoteNodeOptions {

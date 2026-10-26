@@ -866,6 +866,10 @@ TEST_CASE("Recording control starts and stops a recording of new instances") {
 TEST_CASE("session reports the caller's role; engine.info lists node types and CPUs") {
   fe::NodeRegistry registry;
   fe_test::register_control_types(registry);
+  fe::NodeDescriptor noisy = fe_test::describe("d.noisy", {"in"}, {"out"});
+  noisy.determinism = fe::Determinism::Numeric;
+  noisy.tolerance = {1e-3, 1e-6};
+  fe_test::add_type(registry, noisy, fe_test::NodeHooks{});
   auto plane = fe_test::make_control(fe_test::control_options(registry));
   const JsonValue viewer = call(*plane, fe_test::as(Role::ReadOnly), "session", "{}");
   CHECK(viewer.find("role")->as_string() == "read-only");
@@ -877,13 +881,20 @@ TEST_CASE("session reports the caller's role; engine.info lists node types and C
 
   const JsonValue info = call(*plane, fe_test::as(Role::ReadOnly), "engine.info", "{}");
   const JsonValue& types = *info.find("nodeTypes");
-  REQUIRE(types.size() == 2);
+  REQUIRE(types.size() == 3);
   CHECK(types.items()[0].find("type")->as_string() == "c.sink");
   CHECK(types.items()[0].find("inputs")->items()[0].find("id")->as_string() == "in");
   CHECK(types.items()[1].find("outputs")->items()[0].find("id")->as_string() == "out");
   // Thread model and what CPU placement covers (FR-CPU-008).
   CHECK(types.items()[0].find("threadModel")->as_string() == "EngineManaged");
   CHECK(types.items()[0].find("placementGuarantee")->as_string() == "AllThreads");
+  // Declared determinism and tolerance (NFR-DET-002).
+  CHECK(types.items()[0].find("determinism")->as_string() == "Deterministic");
+  CHECK(types.items()[0].find("tolerance")->find("abs")->as_double() == 0.0);
+  CHECK(types.items()[2].find("type")->as_string() == "d.noisy");
+  CHECK(types.items()[2].find("determinism")->as_string() == "Numeric");
+  CHECK(types.items()[2].find("tolerance")->find("abs")->as_double() == 1e-3);
+  CHECK(types.items()[2].find("tolerance")->find("rel")->as_double() == 1e-6);
   const JsonValue& cpus = *info.find("topology")->find("cpus");
   CHECK(cpus.size() >= 1);
   CHECK(cpus.items()[0].find("coreClass")->is_string());
@@ -1690,6 +1701,14 @@ TEST_CASE("Applying a recording policy needs the debug permission; refusals are 
 TEST_CASE("replay.compare replays a recording into published revisions; debug only, audited") {
   fe::NodeRegistry registry;
   fe_test::register_control_types(registry);
+  // A forwarder that declares its output order-only (NFR-DET-002): the comparison applies
+  // that to the graph output bound to it. (A replayed graph's sources are replaced by the
+  // recording, so a source's declaration never applies.)
+  fe::NodeDescriptor pass = fe_test::describe("c.pass", {"in"}, {"out"});
+  pass.determinism = fe::Determinism::OrderOnly;
+  fe_test::NodeHooks forward;
+  forward.process = [](fe::ProcessContext& ctx) { return ctx.emit(0, ctx.input_ref(0)); };
+  fe_test::add_type(registry, pass, forward);
   TempDir dir("fe-control-compare");
   fe::control::ControlOptions options = fe_test::control_options(registry);
   options.recording_root = dir.file("recordings");
@@ -1702,13 +1721,14 @@ TEST_CASE("replay.compare replays a recording into published revisions; debug on
   const fs::path in_flight = fs::path(dir.file("artifacts")) / ".staging" / "run-1-1-main-a1-x.tmp";
   fs::create_directories(in_flight.parent_path());
   std::ofstream(in_flight) << "the live engine's";
-  // Revision 2 of "scan" adds a graph output on the source's port.
+  // Revision 2 of "scan" adds a forwarder behind the source with a graph output.
   REQUIRE(plane
               ->put_draft(kAdmin, DocumentKind::Graph, "scan", R"({
     "schemaVersion": 1, "kind": "flowengine.graph", "name": "scan",
-    "nodes": [ {"id": "source", "type": "c.source"}, {"id": "sink", "type": "c.sink"} ],
-    "edges": [ {"from": "source.out", "to": "sink.in"} ],
-    "outputs": [ {"name": "frames", "from": "source.out"} ]
+    "nodes": [ {"id": "source", "type": "c.source"}, {"id": "sink", "type": "c.sink"},
+               {"id": "pass", "type": "c.pass"} ],
+    "edges": [ {"from": "source.out", "to": "sink.in"}, {"from": "source.out", "to": "pass.in"} ],
+    "outputs": [ {"name": "frames", "from": "pass.out"} ]
   })")
               .ok());
   REQUIRE(plane->publish(kAdmin, DocumentKind::Graph, "scan").ok());
@@ -1754,7 +1774,14 @@ TEST_CASE("replay.compare replays a recording into published revisions; debug on
   REQUIRE(same.find("outputs")->size() == 1);
   const JsonValue& frames = same.find("outputs")->items()[0];
   CHECK(frames.find("name")->as_string() == "frames");
-  CHECK(frames.find("comparator")->as_string() == "exact");
+  CHECK(frames.find("comparator")->as_string() == "unordered");
+  CHECK(frames.find("comparatorSource")->as_string() == "declared");
+  REQUIRE(frames.find("declared") != nullptr);
+  const JsonValue& declared = *frames.find("declared");
+  CHECK(declared.find("nodeType")->as_string() == "c.pass");
+  CHECK(declared.find("determinism")->as_string() == "OrderOnly");
+  CHECK(declared.find("absTolerance")->as_double() == 0.0);
+  CHECK(declared.find("relTolerance")->as_double() == 0.0);
   CHECK(frames.find("base")->find("packets")->as_uint() == base.find("packets")->as_uint());
   CHECK(same.find("delta")->find("allocatorPeakBytes") != nullptr);
   CHECK(same.find("truncatedOutputs")->as_uint() == 0);
@@ -1762,6 +1789,16 @@ TEST_CASE("replay.compare replays a recording into published revisions; debug on
   CHECK_FALSE(older.find("pass")->as_bool());
   CHECK(older.find("outputs")->items()[0].find("comparator")->as_string() == "missing");
   CHECK(older.find("outputs")->items()[0].find("candidate")->is_null());
+
+  // A comparator named for the output wins over the declaration and says so.
+  const JsonValue named = call(*plane, fe_test::as(Role::Debug), "replay.compare",
+                               R"({"recording": "cmp", "base": {"graph": "scan", "revision": 2},
+                "candidates": [{"graph": "scan", "revision": 2}],
+                "comparators": [{"output": "frames", "kind": "exact"}]})");
+  const JsonValue& exact = named.find("candidates")->items()[0].find("outputs")->items()[0];
+  CHECK(exact.find("comparator")->as_string() == "exact");
+  CHECK(exact.find("comparatorSource")->as_string() == "rule");
+  CHECK(exact.find("declared") == nullptr);
 
   // A float comparator on an output whose layout it does not know; bad requests.
   const auto code = [&](const std::string& args) {
@@ -1817,7 +1854,7 @@ TEST_CASE("replay.compare replays a recording into published revisions; debug on
     });
   };
   CHECK(count("Access", "PermissionDenied") == 4);
-  CHECK(count("Debug", "Ok") == 2);
+  CHECK(count("Debug", "Ok") == 3);
   CHECK(count("Debug", "InvalidArgument") == 7);
   CHECK(count("Debug", "NotFound") == 1);
   const auto ok = std::find_if(lines.begin(), lines.end(), [](const JsonValue& line) {

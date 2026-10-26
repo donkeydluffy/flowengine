@@ -127,6 +127,44 @@ class Forward : public sdk::Node {
   }
 };
 
+// ---- fe.test.numeric, fe.test.old-abi ----
+
+Status describe_forwarder(fe_descriptor_builder* b, const fe_node_info& info) {
+  Status s = set_info(b, info);
+  if (s.ok()) {
+    s = add_port(b, FE_PORT_INPUT, "in");
+  }
+  if (s.ok()) {
+    s = add_port(b, FE_PORT_OUTPUT, "out");
+  }
+  return s;
+}
+
+// A forwarder that declares its output numeric with a tolerance (NFR-DET-002).
+class NumericForward : public Forward {
+ public:
+  static Status describe(const fe_host_api& /*api*/, fe_descriptor_builder* b) {
+    fe_node_info info = sdk::node_info("fe.test.numeric", 1, 0, 0);
+    info.determinism = 2;  // Numeric
+    info.abs_tolerance = 1e-3;
+    info.rel_tolerance = 1e-6;
+    return describe_forwarder(b, info);
+  }
+};
+
+// A forwarder from a plugin built against the version 1 header: its fe_node_info ends before
+// the determinism members, which hold arbitrary values the host must not read.
+class OldAbiForward : public Forward {
+ public:
+  static Status describe(const fe_host_api& /*api*/, fe_descriptor_builder* b) {
+    fe_node_info info = sdk::node_info("fe.test.old-abi", 1, 0, 0);
+    info.determinism = 3;  // Arbitrary
+    info.abs_tolerance = 5.0;
+    info.struct_size = offsetof(fe_node_info, determinism);
+    return describe_forwarder(b, info);
+  }
+};
+
 // ---- fe.test.hold ----
 
 class Hold : public sdk::Node {
@@ -1072,5 +1110,6 @@ class ReadArtifact : public sdk::Node {
 
 FE_PLUGIN_ENTRY {
   return fe::plugin::manifest<Forward, Hold, Annotate, Produce, Counter, Throw, Join, Stash, Slow,
-                              SlowIdempotent, ReadArtifact>("fe.test", "1.0.0", "FlowEngine tests");
+                              SlowIdempotent, ReadArtifact, NumericForward, OldAbiForward>(
+      "fe.test", "1.0.0", "FlowEngine tests");
 }

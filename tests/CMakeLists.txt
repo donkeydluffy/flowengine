@@ -565,7 +565,7 @@ if(TARGET fe_cli)
     # Several candidates; JSON output; comparator selection and its errors.
     fe_add_cli_test(replay_compare_many_json 1
                     "${fe_replay}|${fe_examples}/basic_plan.json|--compare|${fe_examples}/basic_graph.json|--compare|replay_changed_graph.json|--comparator|sum=exact|--pairing|frame|--format|json"
-                    JSON "pass=OFF|pairing=StreamFrame|candidates.0.pass=ON|candidates.1.pass=OFF|candidates.0.outputs.0.comparator=exact|candidates.1.outputs.0.candidate.packets=10|candidates.1.outputs.0.unpairedCandidate=5|base.cost.payloadCopies=0|candidates.1.delta.payloadCopies=0")
+                    JSON "pass=OFF|pairing=StreamFrame|candidates.0.pass=ON|candidates.1.pass=OFF|candidates.0.outputs.0.comparator=exact|candidates.0.outputs.0.comparatorSource=rule|candidates.1.outputs.0.candidate.packets=10|candidates.1.outputs.0.unpairedCandidate=5|base.cost.payloadCopies=0|candidates.1.delta.payloadCopies=0")
     fe_add_cli_test(replay_compare_unknown_layout 1
                     "${fe_replay}|${fe_examples}/basic_plan.json|--compare|${fe_examples}/basic_graph.json|--comparator|sum=float:abs=0.1"
                     EXPECT "InvalidArgument: candidate 1 .*float comparator: output 'sum' \\(data type 'fe\\.ref\\.counter'.*unknown payload layout")

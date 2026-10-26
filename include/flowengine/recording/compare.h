@@ -20,6 +20,19 @@
 // InvalidArgument, for example a payload layout it does not know), which fails the call before
 // any replay runs.
 //
+// Declared non-determinism (NFR-DET-002). An output no rule names is compared by the
+// declaration of the node type its graph output is bound to (NodeDescriptor::determinism,
+// OutputDescription::determinism), before the exact comparator would apply:
+//   Deterministic  exact_comparator()
+//   OrderOnly      unordered_comparator()
+//   Numeric        float_tolerance_comparator() with the node type's abs / rel tolerance
+//   Arbitrary      header_only_comparator()
+// When the base's node type declares one it applies, else the candidate's. A rule of
+// CompareOptions::comparators always wins, whatever the node declares. Only the node a graph
+// output is bound to is consulted: a deterministic node downstream of a non-deterministic one
+// is not inferred non-deterministic. OutputDiff::source and the members after it report which
+// comparator choice applied and what it declared.
+//
 // Pairing. Packet comparators (OutputComparator::needs_packets()) get the packets of an output
 // in pairs, base and candidate:
 //   Order        the i-th packet of the base with the i-th of the candidate (what the digest
@@ -72,12 +85,18 @@ inline constexpr std::string_view kFloat32ArrayType = "fe.float32[]";
 inline constexpr std::string_view kFloat64ArrayType = "fe.float64[]";
 inline constexpr std::string_view kPointsXyzF32Type = "fe.points.xyz_f32";
 
-// A graph output as one replayed graph has it: the type of the port it is bound to.
+// A graph output as one replayed graph has it: the type of the port it is bound to, and the
+// determinism declared by the type of the node it is bound to.
 struct OutputDescription {
   std::string name;
   std::string data_type;
   std::uint32_t schema_id = 0;
   std::uint32_t schema_version = 0;
+  // NodeDescriptor::type_id, ::determinism and ::tolerance of the bound node (the defaults:
+  // unknown or deterministic).
+  std::string node_type;
+  Determinism determinism = Determinism::Deterministic;
+  ComparisonTolerance tolerance;
 };
 
 // One named figure of a comparison, e.g. {"max_abs_error", 1e-7}.
@@ -146,6 +165,18 @@ struct ComparatorRule {
 
 // Packet digests (PacketDigest) of the whole output must be equal.
 ComparatorFactory exact_comparator();
+
+// The same packets, in any order: the packets of the output (header content, metadata and
+// payload bytes, as packet_hash() covers them) must form the same multiset in the base and the
+// candidate. Metrics: packets, unmatched (packets without an equal one on the other side).
+// An output beyond max_compared_packets or max_compared_bytes cannot be compared this way and
+// is compared by its digests (which depend on order), with a detail saying so.
+ComparatorFactory unordered_comparator();
+
+// Payload bytes are ignored: the paired packets must have equal header content and metadata,
+// as packet_hash() covers them, and the outputs equal packet counts (unpaired packets fail the
+// output). Metrics: packets, mismatched_packets.
+ComparatorFactory header_only_comparator();
 
 enum class FloatElement : std::uint8_t {
   // From the output's data type: kFloat32ArrayType or kFloat64ArrayType.
@@ -263,6 +294,18 @@ struct ReplayCostDelta {
   std::int64_t queue_peak_bytes = 0;
 };
 
+// Where the comparator of an output came from.
+enum class ComparatorSource : std::uint8_t {
+  // No rule and no declaration: exact_comparator().
+  Default = 0,
+  // A rule of CompareOptions::comparators.
+  Rule = 1,
+  // The determinism declared by the node type the output is bound to.
+  Declared = 2,
+};
+
+std::string_view comparator_source_name(ComparatorSource source) noexcept;
+
 // One graph output of a candidate against the base.
 struct OutputDiff {
   std::string name;
@@ -275,6 +318,12 @@ struct OutputDiff {
   OutputPairing pairing;
   std::vector<ComparisonMetric> metrics;
   std::string detail;
+  // Which choice picked the comparator. For Declared: the node type that declared it, what it
+  // declared and the tolerance applied (zero unless Numeric).
+  ComparatorSource source = ComparatorSource::Default;
+  std::string declared_by;
+  Determinism determinism = Determinism::Deterministic;
+  ComparisonTolerance tolerance;
 };
 
 // One replayed revision.

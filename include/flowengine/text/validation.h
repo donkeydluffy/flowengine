@@ -165,6 +165,10 @@ struct ReportPlacement {
   // The node type's thread model and what the domain's CPU placement covers (FR-CPU-008).
   ThreadModel thread_model = ThreadModel::EngineManaged;
   PlacementGuarantee guarantee = PlacementGuarantee::AllThreads;
+  // The node type's declared determinism and tolerance (NFR-DET-002): what replay comparison
+  // applies to the node's graph outputs unless the caller names a comparator.
+  Determinism determinism = Determinism::Deterministic;
+  ComparisonTolerance tolerance;
 };
 
 // A place where payload bytes may be copied or moved.

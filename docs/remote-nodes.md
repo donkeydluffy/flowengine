@@ -31,7 +31,7 @@ flowengine-remote-host --listen 127.0.0.1:7000 --plugin ./libacme_vision.so
 | `--require-signed-plugin` | the library needs a valid code signature (macOS, Windows; Linux has none), see [plugin-sdk.md](plugin-sdk.md#signatures) |
 | `--plugin-requirement <text>` | what the signature must meet (implies `--require-signed-plugin`): macOS a code requirement, Windows the signer certificate's SHA-256 |
 | `--trusted-network` | allows a non-loopback address (see [Security](#security)) |
-| `--max-protocol-version <n>` | the newest protocol version the host speaks (3 or later; default the newest, 6): `5` serves engines without the chunk checksums of version 6, see [Session and protocol](#session-and-protocol) |
+| `--max-protocol-version <n>` | the newest protocol version the host speaks (3 or later; default the newest, 7): `5` serves engines without the chunk checksums of version 6, `6` without the determinism declarations of version 7, see [Session and protocol](#session-and-protocol) |
 | `--max-sessions <n>` | exits with code 0 after `n` sessions (tests, supervised restarts) |
 | `--max-concurrent-sessions <n>` | engine sessions served at once (default 1); see [Limits](#limits) |
 | `--resume-window-ms <ms>` | how long a session whose connections were lost waits to be resumed (default 30000; 0 = never) |
@@ -85,7 +85,7 @@ the field is unknown to it.
 ## Session and protocol
 
 A session uses two TCP connections (FR-REMOTE-001). Both use the frame format of process
-plugins (protocol version 6, `fe::kRemoteProtocolVersion`; a remote host speaks version 3,
+plugins (protocol version 7, `fe::kRemoteProtocolVersion`; a remote host speaks version 3,
 which added the session fields, and later), so there is one protocol and one
 set of credit and cancellation semantics:
 
@@ -120,6 +120,11 @@ later. A host of version 5 or 4 (down to 3) still serves an engine of this versi
 engine of version 5 or older still connects to this host; neither side then writes or expects
 chunk headers. `flowengine-remote-host --max-protocol-version <n>` (3 or later) keeps a
 host on an older version, for instance to roll back.
+
+**Determinism declarations** (E6, NFR-DET-002, protocol version 7). The host's `HelloReply` ends
+with each node type's `NodeDescriptor::determinism` and default tolerance
+([plugin-sdk.md](plugin-sdk.md#declared-non-determinism)). With a session of version 6 or
+older they are not sent and the types read as deterministic.
 
 **Artifact reads** (D8, FR-ART-005). During an activation the plugin can read a committed
 artifact of the engine by its handle, `artifact://<engine>/<id>`, through the artifacts host
