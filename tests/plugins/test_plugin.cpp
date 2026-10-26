@@ -15,7 +15,9 @@
 //                     plugin host crash tests only) and logs every packet when `verbose`;
 //                     per packet, holds `open_files` more open files meanwhile (failing
 //                     when one cannot be opened) and first writes `write_bytes` bytes to
-//                     the file at `path` (resource limit tests); with `escape`, first tries
+//                     the file at `path` (resource limit tests); with `raise_xfsz`, first sends
+//                     SIGXFSZ to its own process as the kernel does for a write past the file
+//                     size limit, then fails with ResourceExhausted; with `escape`, first tries
 //                     what a sandbox refuses (D13) and fails with PermissionDenied and the OS
 //                     error when refused: "write" or "read" the file at `path`, "connect" to
 //                     TCP `port` on 127.0.0.1, "unix" to the Unix socket at `path`, "exec"
@@ -688,7 +690,7 @@ class Slow : public sdk::Node {
       s = add_port(b, FE_PORT_OUTPUT, "out");
     }
     for (const char* id : {"delay_ms", "crash_at", "verbose", "open_files", "write_bytes", "port",
-                           "warmup_ms", "warmup_steps"}) {
+                           "warmup_ms", "warmup_steps", "raise_xfsz"}) {
       if (s.ok()) {
         fe_param_desc p = sdk::param(id, kParamInt);
         const fe_value fallback = sdk::int_value(std::string(id) == "crash_at" ? -1 : 0);
@@ -721,6 +723,7 @@ class Slow : public sdk::Node {
     path_ = sdk::get_string(values, "path", "");
     escape_ = sdk::get_string(values, "escape", "");
     port_ = sdk::get_int(values, "port", 0);
+    raise_xfsz_ = sdk::get_int(values, "raise_xfsz", 0) != 0;
     warmup_ms_ = sdk::get_int(values, "warmup_ms", 0);
     warmup_steps_ = sdk::get_int(values, "warmup_steps", 0);
     return {};
@@ -772,6 +775,9 @@ class Slow : public sdk::Node {
       if (!escaped.ok()) {
         return escaped;
       }
+    }
+    if (raise_xfsz_) {
+      return fail_like_oversized_write();
     }
     Status written = write_file();
     if (!written.ok()) {
@@ -843,6 +849,18 @@ class Slow : public sdk::Node {
       return sdk::error(FE_STATUS_RESOURCE_EXHAUSTED, message);
     }
     return {};
+  }
+
+  // A write past the file size limit, without the file: the signal goes to the process (macOS
+  // picks the thread that takes it, Linux picks this one), and the call fails as the write does.
+  static Status fail_like_oversized_write() {
+#ifndef _WIN32
+    static_cast<void>(::kill(::getpid(), SIGXFSZ));
+    return sdk::error(FE_STATUS_RESOURCE_EXHAUSTED,
+                      std::string("cannot write: ") + std::strerror(EFBIG));
+#else
+    return sdk::error(FE_STATUS_UNIMPLEMENTED, "raise_xfsz: not on Windows");
+#endif
   }
 
   // What `escape` names; PermissionDenied with the OS error when it is refused.
@@ -931,6 +949,7 @@ class Slow : public sdk::Node {
   std::string path_;
   std::string escape_;
   std::int64_t port_ = 0;
+  bool raise_xfsz_ = false;
   std::int64_t warmup_ms_ = 0;
   std::int64_t warmup_steps_ = 0;
   std::atomic<bool> cancelled_{false};

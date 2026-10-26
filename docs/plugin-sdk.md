@@ -325,7 +325,11 @@ them, and listed in `ProcessPluginInfo::limits_applied`; the others are reported
 - A write past `max_file_bytes` raises `SIGXFSZ`, which ends the host; the failure policy
   below handles it like any crash (`last_failure`: "signal 25 (SIGXFSZ)"). It bounds each
   file, not the sum of all files; on Linux a shared memory segment the host creates
-  (`FE_WITH_SHM_IPC`) counts as a file too.
+  (`FE_WITH_SHM_IPC`) counts as a file too. The write itself fails with `EFBIG` in the thread
+  that made it. The host blocks `SIGXFSZ` on all its threads except the one running a call
+  (macOS would hand the signal to another thread, and the plugin could report the failed write
+  before the host ends), so plugin code that runs outside a call, such as the library's load
+  and unload, sees `EFBIG` only.
 - `RLIMIT_NPROC` is not used for `max_processes`: it counts every process of the user, not
   the host's.
 - Linux cgroup v2: the engine puts each plugin host in a cgroup of its own,

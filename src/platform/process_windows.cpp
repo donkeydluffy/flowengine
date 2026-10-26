@@ -191,6 +191,10 @@ LimitReport apply_limits_to_self(const ProcessLimits& limits) {
   return report;
 }
 
+FileSizeSignalScope::FileSizeSignalScope() noexcept = default;
+
+FileSizeSignalScope::~FileSizeSignalScope() = default;
+
 ChildProcess::ChildProcess(ChildProcess&& other) noexcept
     : pid_(std::exchange(other.pid_, 0)),
       process_(std::exchange(other.process_, -1)),

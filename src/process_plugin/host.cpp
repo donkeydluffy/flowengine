@@ -1061,6 +1061,9 @@ void Host::execute(const Job& job) {
   if (!in.get(raw_kind) || raw_kind > kMaxCallKind || !in.get(id)) {
     status = Status(StatusCode::DataLoss, "malformed request");
   } else {
+    // A write past the file size limit ends the host in the thread that wrote, before the
+    // plugin can report the failed write as its own error.
+    const platform::FileSizeSignalScope file_size_signal;
     status = call(static_cast<CallKind>(raw_kind), id, in, job, results);
   }
   t_call = 0;
