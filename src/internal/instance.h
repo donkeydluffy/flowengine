@@ -72,6 +72,7 @@
 #include "internal/log_context.h"
 #include "internal/node_threads.h"
 #include "internal/state_services.h"
+#include "internal/warmup.h"
 
 namespace fe::detail {
 
@@ -289,6 +290,8 @@ struct NodeRuntime {
   // User nodes: the Thread Service (LifecycleContext::start_thread()); null for graph
   // input/output nodes.
   std::unique_ptr<NodeThreads> threads;
+  // What the node reported during warmup() (LifecycleContext::report_warmup_*).
+  WarmupTracker warmup;
   bool dedicated = false;
   std::uint32_t slot_limit = 1;
   bool key_serial = false;
@@ -517,6 +520,15 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Node `id` (nullptr when none has it) / `node`, for the contexts' device queue accessors.
   const NodeRuntime* node_runtime(std::string_view id) const noexcept;
   const NodeRuntime& node_runtime(std::size_t node) const noexcept { return *nodes_[node]; }
+  // LifecycleContext::report_warmup_estimate() / _progress() for node `id`: records the report
+  // and publishes it as a WarmupProgress event unless one was published recently. It reports
+  // the progress when `has_progress`, else the estimate.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): estimate, flag, then progress.
+  Status report_warmup(std::string_view id, std::int64_t estimated_ns, bool has_progress,
+                       std::uint64_t done, std::uint64_t total) const;
+  // Warmup of node `n` returned `status`: publishes the final WarmupProgress event when the
+  // node reported.
+  void finish_warmup(std::size_t n, const Status& status) const;
   // Writes `record` with `context` to the engine's log sink and publishes it: as `typed`
   // when given, else as an Alert when it is Warn or above (internal/event_bus.h report()).
   void report(const LogRecord& record, const LogContext& context,

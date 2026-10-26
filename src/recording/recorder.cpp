@@ -1198,7 +1198,8 @@ void RecorderCore::pump_events() {
 
 Status RecorderCore::attach(Engine& engine) {
   SubscribeOptions options;
-  options.kinds = kAllEventKinds & ~event_kind_bit(EventKind::Recording);
+  options.kinds = kAllEventKinds & ~(event_kind_bit(EventKind::Recording) |
+                                     event_kind_bit(EventKind::WarmupProgress));
   options.capacity = kEventSubscriptionCapacity;
   options.replay = true;
   {

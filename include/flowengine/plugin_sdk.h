@@ -286,6 +286,29 @@ inline Status check(std::uint32_t code, const fe_error& message) {
   return {code, &message.message[0]};
 }
 
+// Warmup reports (FE_HOST_EXT_WARMUP), for warmup(). Unimplemented when the host predates the
+// extension; a node can ignore any non-OK result.
+inline Status report_warmup_estimate(fe_lifecycle_ctx* ctx, std::int64_t estimated_ns) {
+  const auto* ext =
+      static_cast<const fe_host_warmup_ext*>(api().get_extension(host(), FE_HOST_EXT_WARMUP));
+  if (ext == nullptr || ext->struct_size < sizeof(fe_host_warmup_ext)) {
+    return {FE_STATUS_UNIMPLEMENTED, "the host does not report warmup"};
+  }
+  fe_error error{};
+  return check(ext->report_estimate(ctx, estimated_ns, &error), error);
+}
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): done, then total.
+inline Status report_warmup_progress(fe_lifecycle_ctx* ctx, std::uint64_t done,
+                                     std::uint64_t total) {
+  const auto* ext =
+      static_cast<const fe_host_warmup_ext*>(api().get_extension(host(), FE_HOST_EXT_WARMUP));
+  if (ext == nullptr || ext->struct_size < sizeof(fe_host_warmup_ext)) {
+    return {FE_STATUS_UNIMPLEMENTED, "the host does not report warmup"};
+  }
+  fe_error error{};
+  return check(ext->report_progress(ctx, done, total, &error), error);
+}
+
 // ---- Node base class ----
 
 // Extensions a node type provides (Node::kExtensions bit set).

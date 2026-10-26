@@ -35,6 +35,7 @@
 #include "flowengine/debug.h"
 #include "flowengine/engine.h"
 #include "flowengine/log.h"
+#include "flowengine/node.h"
 #include "flowengine/operation.h"
 #include "flowengine/run_plan.h"
 #include "flowengine/status.h"
@@ -91,9 +92,14 @@ enum class EventKind : std::uint8_t {
   // or the update failed (severity Warn, Event::error). Event::domain names it; Event::message
   // has the Effective CPU Set.
   DomainUpdated = 14,
+  // A node reported its warmup estimate or progress, or its warmup() ended after it reported
+  // (Event::warmup; Event::node and Event::graph name it; Event::error is the failure when
+  // the state is Failed). Published at most every 250 ms per node while warmup() runs, with
+  // the last report always published when it ends; recordings do not store them.
+  WarmupProgress = 15,
 };
 
-inline constexpr std::size_t kEventKindCount = 15;
+inline constexpr std::size_t kEventKindCount = 16;
 
 std::string_view event_kind_name(EventKind kind) noexcept;
 
@@ -143,6 +149,7 @@ struct Event {
   std::optional<OperationRecord> operation;
   std::optional<CheckpointInfo> checkpoint;
   std::optional<DebugEvent> debug;
+  std::optional<WarmupInfo> warmup;
   // Gap: events this subscription lost here. For the Gap leading a replay it is an upper
   // bound: the sequences after SubscribeOptions::replay_after that are not retained
   // (evicted, Alerts, which are never retained, or all of them without a history),

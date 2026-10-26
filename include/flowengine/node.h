@@ -402,6 +402,36 @@ struct NodeThreadOptions {
   std::function<void()> on_stop;
 };
 
+// What a node reported about its warmup (FR-NODE-014), as shown in NodeMetrics::warmup and
+// in EventKind::WarmupProgress events.
+enum class WarmupState : std::uint8_t {
+  // The node reported neither an estimate nor progress (warmup() may not have run yet, or the
+  // node does not report: plugin nodes of process hosts and remote nodes never do).
+  Unknown = 0,
+  // warmup() is running and the node reported.
+  Running = 1,
+  // warmup() returned OK after the node reported. `done` equals `total` when it is known.
+  Done = 2,
+  // warmup() failed after the node reported.
+  Failed = 3,
+};
+
+std::string_view warmup_state_name(WarmupState state) noexcept;
+
+struct WarmupInfo {
+  WarmupState state = WarmupState::Unknown;
+  // The node's estimate of the whole warmup() call (0 = none reported).
+  std::int64_t estimated_ns = 0;
+  // Work units done and in total (0 total = unknown).
+  std::uint64_t done = 0;
+  std::uint64_t total = 0;
+  // From the start of warmup() until now, or until it returned (0 while Unknown).
+  std::int64_t elapsed_ns = 0;
+
+  // done / total in [0, 1]; negative when the total is unknown.
+  double fraction() const noexcept;
+};
+
 // Context for lifecycle calls other than process/flush.
 class LifecycleContext {
  public:
@@ -442,6 +472,20 @@ class LifecycleContext {
   // Call it from the lifecycle call that received the context, not from a thread body that
   // kept a copy (a thread started once its run ends lives until the node is destroyed).
   Status start_thread(NodeThreadOptions options, std::function<void(ThreadContext&)> body) const;
+
+  // Warmup reporting (FR-NODE-014), meant for warmup(); both calls may come from any thread
+  // (a Thread Service thread may keep a copy of the context). The engine publishes the latest
+  // report as EventKind::WarmupProgress events, at most one per node every 250 ms (the first
+  // report, and the end of warmup() are always published), and keeps it in
+  // NodeMetrics::warmup. A node that reports nothing stays WarmupState::Unknown.
+  // Reports the node's estimate of the whole warmup() call, in nanoseconds (>= 0, 0 = none).
+  // InvalidArgument for a negative value; FailedPrecondition while warmup() is not running
+  // (other lifecycle calls, after it returned) and for a context constructed outside an
+  // engine.
+  Status report_warmup_estimate(std::int64_t estimated_ns) const;
+  // Reports `done` of `total` work units finished (`total` 0 = unknown). InvalidArgument for
+  // done > total with a known total; FailedPrecondition as above.
+  Status report_warmup_progress(std::uint64_t done, std::uint64_t total) const;
 
  private:
   friend struct detail::ContextAccess;
@@ -698,6 +742,8 @@ class Node {
   virtual Status configure(const NodeConfig& /*config*/) { return {}; }
   virtual Status prepare(LifecycleContext& /*ctx*/) { return {}; }
   virtual Status initialize_state(InitializeStateContext& /*ctx*/) { return {}; }
+  // Warms up without business output; may report its estimated duration and progress
+  // (LifecycleContext::report_warmup_estimate() / report_warmup_progress()).
   virtual Status warmup(LifecycleContext& /*ctx*/) { return {}; }
   virtual Status start(LifecycleContext& /*ctx*/) { return {}; }
   // A non-OK status fails the run; the engine prefixes the message with the instance ID.

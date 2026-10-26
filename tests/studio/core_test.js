@@ -577,5 +577,24 @@ test('Overview counts deployments by state and Runs in progress', () => {
   assert.deepStrictEqual(plain(C.engineSummary(null)), { deployments: 0, states: {}, runs: 0, activeRuns: 0 });
 });
 
+test('Warmup reports show state, percentage and times; no report is Unknown', () => {
+  assert.deepStrictEqual(plain(C.warmupView({ state: 'Running', estimatedNs: 2e9, done: 1, total: 4, fraction: 0.25, elapsedNs: 5e8 })),
+    { state: 'Running', label: '预热中', pct: 25, text: '25%（1/4） · 已用 500 ms · 预计 2.00 s' });
+  assert.deepStrictEqual(plain(C.warmupView({ state: 'Running', estimatedNs: 0, done: 3, total: 0, fraction: null, elapsedNs: 1e9 })),
+    { state: 'Running', label: '预热中', pct: null, text: '已完成 3 项 · 已用 1.00 s' });
+  assert.strictEqual(C.warmupView({ state: 'Done', estimatedNs: 0, done: 4, total: 4, fraction: 1, elapsedNs: 2e9 }).text, '100%（4/4） · 用时 2.00 s');
+  assert.deepStrictEqual(plain(C.warmupView({ state: 'Unknown', estimatedNs: 0, done: 0, total: 0, fraction: null, elapsedNs: 0 })),
+    { state: 'Unknown', label: '未上报', pct: null, text: '' });
+  assert.strictEqual(C.warmupView(undefined).state, 'Unknown');
+});
+
+test('Running warmups: the latest report of each node of the graph, newer than the deploy started', () => {
+  const ev = (sequence, node, state, graph = 'scan') => ({ kind: 'WarmupProgress', sequence, graph, node, warmup: { state, done: sequence, total: 10, fraction: sequence / 10, estimatedNs: 0, elapsedNs: 1e6 } });
+  const events = [ev(1, 'old', 'Running'), ev(5, 'a', 'Running'), ev(6, 'b', 'Running'), ev(7, 'a', 'Done'), ev(8, 'c', 'Running', 'other'), ev(9, 'b', 'Running'), { kind: 'Alert', sequence: 10, graph: 'scan' }];
+  assert.deepStrictEqual(plain(C.runningWarmups(events, 'scan', 4).map(r => [r.node, r.sequence, r.pct])), [['b', 9, 90]]);
+  assert.deepStrictEqual(plain(C.runningWarmups(events, 'scan', 0).map(r => r.node)), ['old', 'b']);
+  assert.deepStrictEqual(plain(C.runningWarmups([], 'scan', 0)), []);
+});
+
 if (failures) { console.log(`${failures} failed`); process.exit(1); }
 console.log('all passed');

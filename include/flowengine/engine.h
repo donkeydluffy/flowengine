@@ -378,6 +378,8 @@ struct NodeMetrics {
   // started over the instance lifetime (refused ones not counted).
   std::vector<NodeThreadMetrics> threads;
   std::uint64_t threads_started = 0;
+  // What the node reported about its warmup (FR-NODE-014); Unknown when it reported nothing.
+  WarmupInfo warmup;
   // Nodes that run out of process (process plugins, remote nodes; FR-OBS-006): the transport
   // of their connection, shared by every node of the same plugin or peer. Unset for other
   // nodes.

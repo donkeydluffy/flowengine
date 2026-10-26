@@ -256,6 +256,22 @@ Status LifecycleContext::start_thread(NodeThreadOptions options,
   return node->threads->start(std::move(options), std::move(body));
 }
 
+Status LifecycleContext::report_warmup_estimate(std::int64_t estimated_ns) const {
+  if (instance_ == nullptr) {
+    return failed_precondition_error("node '" + std::string(instance_id_) +
+                                     "': no warmup reporting outside an engine");
+  }
+  return instance_->report_warmup(instance_id_, estimated_ns, false, 0, 0);
+}
+
+Status LifecycleContext::report_warmup_progress(std::uint64_t done, std::uint64_t total) const {
+  if (instance_ == nullptr) {
+    return failed_precondition_error("node '" + std::string(instance_id_) +
+                                     "': no warmup reporting outside an engine");
+  }
+  return instance_->report_warmup(instance_id_, -1, true, done, total);
+}
+
 NumaPlacement LifecycleContext::numa_placement() const {
   return instance_ != nullptr ? instance_->numa_placement(instance_id_) : NumaPlacement{};
 }
