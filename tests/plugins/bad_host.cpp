@@ -5,6 +5,7 @@
 //   old        answers as a protocol version 1 host (no transport fields), then serves
 //   v5         answers as a protocol version 5 host (payloads without chunk checksums), then
 //              serves; answers each activation with an output packet that has a payload
+//   v6         answers as a protocol version 6 host (no determinism declaration), then serves
 //   badsum     answers each activation with a frame whose payload chunk fails its checksum
 //   refuse     refuses the handshake with an error status
 //   oversized  answers the first activation with a frame larger than the negotiated limit
@@ -51,6 +52,9 @@ fe::NodeDescriptor forward_type() {
   d.version = {1, 0, 0};
   d.inputs.push_back(fe::PortDescriptor::of("in"));
   d.outputs.push_back(fe::PortDescriptor::of("out"));
+  // Declared numeric (E6): it reaches the engine only over protocol version 7.
+  d.determinism = fe::Determinism::Numeric;
+  d.tolerance = {0.25, 0.5};
   return d;
 }
 
@@ -115,6 +119,7 @@ int main(int argc, char** argv) {
     reply.version = mode == "version" ? 99
                     : mode == "old"   ? 1
                     : mode == "v5"    ? 5
+                    : mode == "v6"    ? 6
                                       : pp::kProtocolVersion;
     reply.pid = fe::platform::current_process_id();
     reply.capabilities = {"cancel"};

@@ -121,6 +121,70 @@ class ExactComparator final : public OutputComparator {
   }
 };
 
+// ---- Unordered ----
+
+class UnorderedComparator final : public OutputComparator {
+ public:
+  std::string_view name() const noexcept override { return "unordered"; }
+  Status begin(const OutputDescription& /*base*/, const OutputDescription& /*candidate*/) override {
+    return {};
+  }
+  void compare(const Packet& base, const Packet& candidate) override {
+    ++packets_;
+    ++balance_[packet_hash(base)];
+    --balance_[packet_hash(candidate)];
+  }
+  ComparatorVerdict finish(const OutputPairing& /*pairing*/) override {
+    std::uint64_t unmatched = 0;
+    for (const auto& [hash, count] : balance_) {
+      unmatched += static_cast<std::uint64_t>(count < 0 ? -count : count);
+    }
+    ComparatorVerdict verdict;
+    verdict.pass = unmatched == 0;
+    verdict.metrics = {{"packets", static_cast<double>(packets_)},
+                       {"unmatched", static_cast<double>(unmatched)}};
+    if (!verdict.pass) {
+      verdict.detail = "the packets are not the same set: " + std::to_string(unmatched) +
+                       " without an equal packet on the other side";
+    }
+    return verdict;
+  }
+
+ private:
+  std::uint64_t packets_ = 0;
+  // Base packets seen minus candidate packets seen, per packet hash.
+  std::map<std::uint64_t, std::int64_t> balance_;
+};
+
+// ---- Header only ----
+
+class HeaderOnlyComparator final : public OutputComparator {
+ public:
+  std::string_view name() const noexcept override { return "header-only"; }
+  Status begin(const OutputDescription& /*base*/, const OutputDescription& /*candidate*/) override {
+    return {};
+  }
+  void compare(const Packet& base, const Packet& candidate) override {
+    ++packets_;
+    if (!same_header_and_metadata(base, candidate) && mismatched_++ == 0) {
+      detail_ = "pair " + std::to_string(packets_) + ": header or metadata differ";
+    }
+  }
+  ComparatorVerdict finish(const OutputPairing& /*pairing*/) override {
+    ComparatorVerdict verdict;
+    verdict.pass = mismatched_ == 0;
+    verdict.metrics = {{"packets", static_cast<double>(packets_)},
+                       {"mismatched_packets", static_cast<double>(mismatched_)}};
+    verdict.detail = detail_;
+    return verdict;
+  }
+
+ private:
+  std::uint64_t packets_ = 0;
+  std::uint64_t mismatched_ = 0;
+  std::string detail_;
+};
+
 // ---- Float tolerance ----
 
 class FloatComparator final : public OutputComparator {
@@ -693,6 +757,9 @@ Result<std::map<std::string, OutputDescription>> describe_outputs(const Recordin
     if (node == nullptr) {
       continue;
     }
+    description.node_type = node->type_id;
+    description.determinism = node->descriptor.determinism;
+    description.tolerance = node->descriptor.tolerance;
     for (const PortDescriptor& port : node->descriptor.outputs) {
       if (port.id == binding.port) {
         description.data_type = port.data_type;
@@ -741,7 +808,31 @@ struct Planned {
   bool in_base = false;
   bool in_candidate = false;
   std::unique_ptr<OutputComparator> comparator;
+  ComparatorSource source = ComparatorSource::Default;
+  // The declaration that picked the comparator (source Declared).
+  std::string declared_by;
+  Determinism determinism = Determinism::Deterministic;
+  ComparisonTolerance tolerance;
 };
+
+// The comparator for a node type's declaration; exact for Deterministic.
+ComparatorFactory declared_comparator(const OutputDescription& declared) {
+  switch (declared.determinism) {
+    case Determinism::Deterministic:
+      return exact_comparator();
+    case Determinism::OrderOnly:
+      return unordered_comparator();
+    case Determinism::Numeric: {
+      FloatToleranceOptions options;
+      options.abs_tolerance = declared.tolerance.abs;
+      options.rel_tolerance = declared.tolerance.rel;
+      return float_tolerance_comparator(options);
+    }
+    case Determinism::Arbitrary:
+      return header_only_comparator();
+  }
+  return exact_comparator();
+}
 
 // The i-th base packet with the i-th candidate packet.
 // False once the deadline passed (the pairing is incomplete).
@@ -792,6 +883,44 @@ bool pair_by_frame(OutputComparator& comparator, const std::vector<PacketRef>& b
   return true;
 }
 
+// The comparator of an output both sides have, begun: a rule's, else the one the base's node
+// type declares, else the candidate's, else the exact one (see the header comment).
+Status choose_comparator(const OutputDescription& base, const OutputDescription& candidate,
+                         const CompareOptions& options, Planned& planned) {
+  const ComparatorRule* rule = detail::find_comparator_rule(options.comparators, base);
+  const OutputDescription* declared = nullptr;
+  if (rule != nullptr) {
+    planned.source = ComparatorSource::Rule;
+    planned.comparator = rule->factory();
+  } else {
+    for (const OutputDescription* side : {&base, &candidate}) {
+      if (declared == nullptr && side->determinism != Determinism::Deterministic) {
+        declared = side;
+      }
+    }
+    if (declared != nullptr) {
+      planned.source = ComparatorSource::Declared;
+      planned.declared_by = declared->node_type;
+      planned.determinism = declared->determinism;
+      planned.tolerance = declared->tolerance;
+      planned.comparator = declared_comparator(*declared)();
+    } else {
+      planned.comparator = exact_comparator()();
+    }
+  }
+  if (planned.comparator == nullptr) {
+    return invalid_argument_error("the comparator factory for output '" + planned.name +
+                                  "' returned nothing");
+  }
+  Status begun = planned.comparator->begin(base, candidate);
+  if (!begun.ok() && declared != nullptr) {
+    return {begun.code(), "node type '" + declared->node_type + "' declares " +
+                              std::string(determinism_name(declared->determinism)) +
+                              " output: " + begun.message()};
+  }
+  return begun;
+}
+
 // The comparators of a candidate's outputs (every output of either side, by name), begun.
 Result<std::vector<Planned>> plan_outputs(const std::map<std::string, OutputDescription>& base,
                                           const std::map<std::string, OutputDescription>& candidate,
@@ -812,14 +941,8 @@ Result<std::vector<Planned>> plan_outputs(const std::map<std::string, OutputDesc
     planned.in_base = in_base != base.end();
     planned.in_candidate = in_candidate != candidate.end();
     if (planned.in_base && planned.in_candidate) {
-      const ComparatorRule* rule =
-          detail::find_comparator_rule(options.comparators, in_base->second);
-      planned.comparator = rule != nullptr ? rule->factory() : exact_comparator()();
-      if (planned.comparator == nullptr) {
-        return invalid_argument_error("the comparator factory for output '" + name +
-                                      "' returned nothing");
-      }
-      FE_RETURN_IF_ERROR(planned.comparator->begin(in_base->second, in_candidate->second));
+      FE_RETURN_IF_ERROR(
+          choose_comparator(in_base->second, in_candidate->second, options, planned));
     }
     out.push_back(std::move(planned));
   }
@@ -854,6 +977,10 @@ Result<OutputDiff> compare_output(Planned& planned, const ReplayOutput* base,
   diff.name = planned.name;
   diff.in_base = planned.in_base;
   diff.in_candidate = planned.in_candidate;
+  diff.source = planned.source;
+  diff.declared_by = planned.declared_by;
+  diff.determinism = planned.determinism;
+  diff.tolerance = planned.tolerance;
   diff.pairing.base = base != nullptr ? base->digest : PacketDigest{};
   diff.pairing.candidate = candidate != nullptr ? candidate->digest : PacketDigest{};
   if (planned.comparator == nullptr) {
@@ -1022,6 +1149,26 @@ ComparatorRule ComparatorRule::for_data_type(std::string data_type, ComparatorFa
   rule.data_type = std::move(data_type);
   rule.factory = std::move(factory);
   return rule;
+}
+
+ComparatorFactory unordered_comparator() {
+  return [] { return std::make_unique<UnorderedComparator>(); };
+}
+
+ComparatorFactory header_only_comparator() {
+  return [] { return std::make_unique<HeaderOnlyComparator>(); };
+}
+
+std::string_view comparator_source_name(ComparatorSource source) noexcept {
+  switch (source) {
+    case ComparatorSource::Default:
+      return "default";
+    case ComparatorSource::Rule:
+      return "rule";
+    case ComparatorSource::Declared:
+      return "declared";
+  }
+  return "unknown";
 }
 
 ComparatorFactory exact_comparator() {

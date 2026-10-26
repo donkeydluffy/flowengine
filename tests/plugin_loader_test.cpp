@@ -81,6 +81,20 @@ void check_descriptors(const fe::NodeRegistry& registry) {
   CHECK(forward->inputs[0].data_type == "test.frame");
   REQUIRE(forward->outputs.size() == 1);
 
+  // Determinism is declared through the appended fe_node_info members (NFR-DET-002); a type
+  // without them, or from a plugin whose struct_size ends before them, is deterministic.
+  CHECK(forward->determinism == fe::Determinism::Deterministic);
+  CHECK(forward->tolerance.abs == 0.0);
+  const auto numeric = registry.descriptor("fe.test.numeric");
+  REQUIRE(numeric.ok());
+  CHECK(numeric->determinism == fe::Determinism::Numeric);
+  CHECK(numeric->tolerance.abs == 1e-3);
+  CHECK(numeric->tolerance.rel == 1e-6);
+  const auto old_abi = registry.descriptor("fe.test.old-abi");
+  REQUIRE(old_abi.ok());
+  CHECK(old_abi->determinism == fe::Determinism::Deterministic);
+  CHECK(old_abi->tolerance.abs == 0.0);
+
   const auto counter = registry.descriptor("fe.test.counter");
   REQUIRE(counter.ok());
   CHECK(counter->state == fe::StateKind::Checkpointable);
@@ -125,7 +139,8 @@ TEST_CASE("A plugin loads, registers its node types like local ones and unloads"
         std::vector<std::string>{"fe.test.forward", "fe.test.hold", "fe.test.annotate",
                                  "fe.test.produce", "fe.test.counter", "fe.test.throw",
                                  "fe.test.join", "fe.test.stash", "fe.test.slow",
-                                 "fe.test.slow-idempotent", "fe.test.read-artifact"});
+                                 "fe.test.slow-idempotent", "fe.test.read-artifact",
+                                 "fe.test.numeric", "fe.test.old-abi"});
   REQUIRE(loader.plugins().size() == 1);
 
   check_descriptors(registry);

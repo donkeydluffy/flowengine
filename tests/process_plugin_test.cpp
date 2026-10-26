@@ -662,6 +662,45 @@ TEST_CASE("A payload chunk that fails its checksum ends the connection to the ho
   CHECK_FALSE(info->running);
 }
 
+TEST_CASE("A node type's determinism declaration crosses protocol version 7 only") {
+  // Version 7 carries it; a version 6 or 5 host cannot, and its types are deterministic.
+  for (const char* mode : {"serve", "v6", "v5"}) {
+    INFO(mode);
+    fe::NodeRegistry registry;
+    fe::ProcessPluginLoader loader(registry);
+    auto loaded = loader.load(FE_TEST_PLUGIN_PATH, bad_host_options(mode));
+    INFO(loaded.status().to_string());
+    REQUIRE(loaded.ok());
+    const auto type = registry.descriptor("fe.bad.forward");
+    REQUIRE(type.ok());
+    if (loaded->protocol_version >= 7) {
+      CHECK(type->determinism == fe::Determinism::Numeric);
+      CHECK(type->tolerance.abs == 0.25);
+      CHECK(type->tolerance.rel == 0.5);
+    } else {
+      CHECK(loaded->protocol_version == (std::string_view(mode) == "v6" ? 6 : 5));
+      CHECK(type->determinism == fe::Determinism::Deterministic);
+      CHECK(type->tolerance.abs == 0.0);
+    }
+  }
+}
+
+TEST_CASE("A process plugin's determinism declaration reaches the engine's registry") {
+  fe_test::ProcessPlugins plugins;
+  CHECK(plugins.info.protocol_version >= 7);
+  const auto numeric = plugins.registry.descriptor("fe.test.numeric");
+  REQUIRE(numeric.ok());
+  CHECK(numeric->determinism == fe::Determinism::Numeric);
+  CHECK(numeric->tolerance.abs == 1e-3);
+  CHECK(numeric->tolerance.rel == 1e-6);
+  const auto old_abi = plugins.registry.descriptor("fe.test.old-abi");
+  REQUIRE(old_abi.ok());
+  CHECK(old_abi->determinism == fe::Determinism::Deterministic);
+  const auto forward = plugins.registry.descriptor("fe.test.forward");
+  REQUIRE(forward.ok());
+  CHECK(forward->determinism == fe::Determinism::Deterministic);
+}
+
 TEST_CASE("A protocol version 5 host exchanges payloads without chunk checksums") {
   fe::ProcessPluginOptions options = bad_host_options("v5");
   options.max_message_bytes = std::size_t{1} << 20U;

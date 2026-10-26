@@ -367,6 +367,13 @@ typedef struct fe_node_info {
   uint32_t repeatable;
   uint32_t recovery;        /* fe::RecoveryCapability */
   uint32_t source_recovery; /* fe::SourceRecovery */
+  /* Appended after ABI version 1 was fixed (NFR-DET-002); read only when struct_size covers
+   * them, so a plugin built against the older header is deterministic. Zero-initialized
+   * fields declare a deterministic node. */
+  uint32_t determinism; /* fe::Determinism: 0 deterministic, 1 order only, 2 numeric, 3 arbitrary */
+  uint32_t reserved2;
+  double abs_tolerance; /* determinism 2 only: finite, >= 0 (fe::ComparisonTolerance) */
+  double rel_tolerance;
 } fe_node_info;
 
 typedef struct fe_port_desc {

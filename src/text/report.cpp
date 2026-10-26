@@ -216,7 +216,8 @@ class GraphReporter {
     report.placements.push_back(
         {node.id, node.type_id, domain_of(node), node.descriptor.concurrency.model,
          max_concurrency(node.descriptor.concurrency), node.descriptor.thread_model,
-         placement_guarantee(node.descriptor.thread_model)});
+         placement_guarantee(node.descriptor.thread_model), node.descriptor.determinism,
+         node.descriptor.tolerance});
   }
 
   void copies(GraphReport& report) const {
@@ -523,6 +524,19 @@ void format_instances(const GraphReport& g, std::string& out) {
   }
 }
 
+// "; outputs <kind> (<tolerance>) in replay comparison" for a node type that declares
+// non-determinism (NFR-DET-002), else nothing.
+std::string determinism_note(const ReportPlacement& p) {
+  if (p.determinism == Determinism::Deterministic) {
+    return {};
+  }
+  std::string note = "; outputs " + std::string(determinism_name(p.determinism));
+  if (p.determinism == Determinism::Numeric) {
+    note += " (" + tolerance_text(p.tolerance) + ")";
+  }
+  return note + " in replay comparison";
+}
+
 // Names and messages come from documents: printable() keeps them on one line.
 void format_graph(const GraphReport& g, std::string& out) {
   out += "graph '" + printable(g.graph) + "'";
@@ -539,8 +553,8 @@ void format_graph(const GraphReport& g, std::string& out) {
                                    : "max " + std::to_string(p.max_concurrency)) +
            "), " + std::string(thread_model_name(p.thread_model)) + " threads: placement covers " +
            (p.guarantee == PlacementGuarantee::AllThreads ? "all threads (Thread Service)"
-                                                          : "the entry thread only") +
-           "\n";
+                                                          : "the entry thread only");
+    out += determinism_note(p) + "\n";
   }
   out += "  potential copies:" + std::string(g.copies.empty() ? " none\n" : "\n");
   for (const ReportCopy& c : g.copies) {
@@ -691,6 +705,11 @@ JsonValue graph_json(const GraphReport& g) {
     item.set("maxConcurrency", num(p.max_concurrency));
     item.set("threadModel", str(thread_model_name(p.thread_model)));
     item.set("placementGuarantee", str(placement_guarantee_name(p.guarantee)));
+    item.set("determinism", str(determinism_name(p.determinism)));
+    JsonValue tolerance = JsonValue::object();
+    tolerance.set("abs", JsonValue::number(p.tolerance.abs));
+    tolerance.set("rel", JsonValue::number(p.tolerance.rel));
+    item.set("tolerance", std::move(tolerance));
     placements.push_back(std::move(item));
   }
   out.set("placements", std::move(placements));

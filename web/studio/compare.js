@@ -32,6 +32,14 @@
     return withCurrent ? [['', '当前版本'], ...revs] : revs;
   };
   const pass = (ok, yes, no) => h('span', { class: `pill ${ok ? 'st-good' : 'st-crit'}` }, h('i', { class: 'dot' }), ok ? yes || '通过' : no || '不通过');
+  // The comparator of an output; one picked by a node type's declared non-determinism says so,
+  // with the tolerance it applied (NFR-DET-002).
+  const comparatorText = o => {
+    const d = o.comparatorSource === 'declared' ? o.declared : null;
+    if (!d) return o.comparator;
+    const tol = d.determinism === 'Numeric' ? ` · abs ${d.absTolerance} · rel ${d.relTolerance}` : '';
+    return `${o.comparator}（${d.nodeType} 声明 ${d.determinism}${tol}）`;
+  };
   const digest = d => (d ? h('span', { class: 'mono', title: d.digest }, `${d.packets} · ${String(d.digest).slice(0, 10)}…`) : h('span', { class: 'muted' }, '无'));
 
   // Comparator rows (shared by replay.compare and shadow.start).
@@ -137,7 +145,7 @@
             c.outputs.length ? h('div', { class: 'tscroll' }, h('table', { class: 't' },
               h('thead', null, h('tr', null, ['输出', '比较器', '结果', '基线', '候选', '配对', '未配对 基线/候选', '指标', '说明'].map(x => h('th', null, x)))),
               h('tbody', null, c.outputs.map(o => h('tr', { class: o.pass ? '' : 'warnrow' },
-                h('td', { class: 'mono' }, o.name), h('td', null, o.comparator), h('td', null, pass(o.pass)), h('td', null, digest(o.base)), h('td', null, digest(o.candidate)),
+                h('td', { class: 'mono' }, o.name), h('td', null, comparatorText(o)), h('td', null, pass(o.pass)), h('td', null, digest(o.base)), h('td', null, digest(o.candidate)),
                 h('td', { class: 'r mono' }, String(o.pairs)), h('td', { class: 'r mono' }, `${o.unpairedBase} / ${o.unpairedCandidate}`),
                 h('td', { class: 'mono muted wrap' }, C.fmtMetrics(o.metrics)), h('td', { class: 'wrap' }, o.detail || '')))))) : empty('没有图输出。'),
             c.truncatedOutputs ? h('p', { class: 'muted note' }, `另有 ${c.truncatedOutputs} 个输出未列出（每个候选最多 256 个）。`) : null))));

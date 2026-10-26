@@ -43,6 +43,7 @@ void populate(fe::NodeRegistry& registry) {
   fe::NodeDescriptor dedicated =
       describe("t.dedicated", {"in"}, {"out"}, fe::Concurrency::dedicated_thread());
   dedicated.may_block = true;  // runs on its own thread: low-latency domains do not apply
+  dedicated.determinism = fe::Determinism::OrderOnly;
   fe::NodeDescriptor gpu = describe("t.gpu", {"in"}, {"out"}, fe::Concurrency::gpu_queue_bound());
 
   fe::NodeDescriptor configured = describe("t.configured", {"in"}, {"out"});
@@ -57,6 +58,8 @@ void populate(fe::NodeRegistry& registry) {
   mode.type = fe::ParamType::String;  // no default: some layer must set it
   mode.update_mode = fe::UpdateMode::Warm;
   configured.params = {threshold, mode};
+  configured.determinism = fe::Determinism::Numeric;
+  configured.tolerance = {0.001, 0.0};
   configured.validate_params = [](const fe::ParamSet& values) {
     const auto* m = values.get<std::string>("mode");
     const auto* t = values.get<double>("threshold");
@@ -561,6 +564,11 @@ TEST_CASE("the compile report covers boundaries, copies, budgets, bottlenecks an
   CHECK(placed("b")->guarantee == fe::PlacementGuarantee::EntryThread);
   CHECK(placed("p")->thread_model == fe::ThreadModel::EngineManaged);
   CHECK(placed("p")->guarantee == fe::PlacementGuarantee::AllThreads);
+  // Declared non-determinism and the tolerance replay comparison applies (NFR-DET-002).
+  CHECK(placed("p")->determinism == fe::Determinism::Deterministic);
+  CHECK(placed("d")->determinism == fe::Determinism::OrderOnly);
+  CHECK(placed("c")->determinism == fe::Determinism::Numeric);
+  CHECK(placed("c")->tolerance.abs == 0.001);
 
   const auto has_copy = [&g](const std::string& kind, const std::string& where) {
     return std::any_of(g.copies.begin(), g.copies.end(), [&](const fe::text::ReportCopy& c) {
@@ -605,6 +613,10 @@ TEST_CASE("the compile report covers boundaries, copies, budgets, bottlenecks an
                       "placement covers the entry thread only") != std::string::npos);
   CHECK(rendered.find("EngineManaged threads: placement covers all threads (Thread Service)") !=
         std::string::npos);
+  CHECK(rendered.find("c (t.configured) on default, ") != std::string::npos);
+  CHECK(rendered.find("outputs Numeric (abs=0.001 rel=0) in replay comparison") !=
+        std::string::npos);
+  CHECK(rendered.find("outputs OrderOnly in replay comparison") != std::string::npos);
   const fe::text::JsonValue json = fe::text::report_to_json(report);
   const fe::text::JsonValue& graph = json.find("graphs")->items()[0];
   CHECK(graph.find("queueBudget")->find("spillPackets")->as_int() == 4096);
@@ -617,6 +629,11 @@ TEST_CASE("the compile report covers boundaries, copies, budgets, bottlenecks an
     } else if (p.find("node")->as_string() == "p") {
       CHECK(p.find("threadModel")->as_string() == "EngineManaged");
       CHECK(p.find("placementGuarantee")->as_string() == "AllThreads");
+      CHECK(p.find("determinism")->as_string() == "Deterministic");
+    } else if (p.find("node")->as_string() == "c") {
+      CHECK(p.find("determinism")->as_string() == "Numeric");
+      CHECK(p.find("tolerance")->find("abs")->as_double() == 0.001);
+      CHECK(p.find("tolerance")->find("rel")->as_double() == 0.0);
     }
   }
   CHECK(listed);

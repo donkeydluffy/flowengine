@@ -106,8 +106,10 @@ namespace fe::process_plugin {
 // 6 adds the sequence numbers and chunk checksums of payloads (E3), which change the bytes
 // of a frame, not its message fields: both ends use them when the HelloReply version is 6 or
 // later (the host answers min(engine's max_version, its own)); with an older peer neither
-// end writes or expects chunk headers, and the connection works as version 5 did.
-inline constexpr std::uint32_t kProtocolVersion = 6;
+// end writes or expects chunk headers, and the connection works as version 5 did. Version 7
+// appends the determinism declaration of every node type (E6, NFR-DET-002) to HelloReply;
+// with an older peer a type is deterministic.
+inline constexpr std::uint32_t kProtocolVersion = 7;
 inline constexpr std::uint32_t kOldestProtocolVersion = 1;
 // The first version whose Hello and HelloReply carry the transport fields.
 inline constexpr std::uint32_t kTransportFieldsVersion = 2;
@@ -120,6 +122,8 @@ inline constexpr std::uint32_t kLimitFieldsVersion = 4;
 inline constexpr std::uint32_t kSandboxFieldsVersion = 5;
 // The first version whose inline payloads travel as chunks with sequence number and CRC32C.
 inline constexpr std::uint32_t kChunkChecksumVersion = 6;
+// The first version whose HelloReply carries the determinism and tolerance of its node types.
+inline constexpr std::uint32_t kDeterminismFieldsVersion = 7;
 
 // Transport capability bits of Hello and HelloReply (version 2). A capability is used only
 // when both ends set it; unknown bits are ignored.
@@ -427,9 +431,15 @@ bool get_metadata(detail::ByteReader& in, Metadata& metadata);
 
 // The descriptor fields the plugin C ABI can express (see src/plugin/descriptor.cpp);
 // `has_validator` tells whether the type has a parameter validator. The receiver must
-// validate the result (validate_descriptor()).
+// validate the result (validate_descriptor()). The determinism declaration is not among
+// them: it travels at the end of HelloReply from kDeterminismFieldsVersion, where a peer of a
+// newer version is still refused with its version named.
 void put_descriptor(detail::ByteWriter& out, const NodeDescriptor& descriptor, bool has_validator);
 bool get_descriptor(detail::ByteReader& in, NodeDescriptor& descriptor, bool& has_validator);
+
+// The determinism and default tolerance of a descriptor (NodeDescriptor::determinism).
+void put_determinism(detail::ByteWriter& out, const NodeDescriptor& descriptor);
+bool get_determinism(detail::ByteReader& in, NodeDescriptor& descriptor);
 
 void put_match(detail::ByteWriter& out, const MatchInfo& match);
 // `group_id` keeps the bytes MatchInfo::group_id views.

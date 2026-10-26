@@ -1,6 +1,7 @@
 // Version comparison over N graph revisions (flowengine/recording/compare.h): output
 // comparators (exact digest, float tolerance, point cloud), packet pairing, memory peaks and
-// cost deltas, and the grid nearest-neighbour search against brute force.
+// cost deltas, declared non-determinism (NFR-DET-002) and the grid nearest-neighbour search
+// against brute force.
 #include "flowengine/recording/compare.h"
 
 #include <atomic>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -103,7 +105,8 @@ class FloatGen final : public fe::Node {
 
 // "v.perturb": adds param "add" (double, default 0) to every value with an x coordinate
 // (index % 3 == 0) and drops every param "drop_every"-th packet (0 = none), into a buffer of
-// its own pool (RuntimeHooks::allocator).
+// its own pool (RuntimeHooks::allocator). With param "swap" != 0 it emits each pair of packets
+// in the other order (an even number of packets).
 class Perturb final : public fe::Node {
  public:
   fe::Status configure(const fe::NodeConfig& config) override {
@@ -111,6 +114,8 @@ class Perturb final : public fe::Node {
     add_ = add != nullptr ? *add : 0.0;
     const std::int64_t* drop = config.params.get<std::int64_t>("drop_every");
     drop_every_ = drop != nullptr ? *drop : 0;
+    const std::int64_t* swap = config.params.get<std::int64_t>("swap");
+    swap_ = swap != nullptr && *swap != 0;
     return {};
   }
   fe::Status prepare(fe::LifecycleContext& ctx) override {
@@ -130,11 +135,23 @@ class Perturb final : public fe::Node {
       values[v] = static_cast<float>(static_cast<double>(values[v]) + add_);
     }
     FE_RETURN_IF_ERROR(out.add_payload(fe::BufferView(floats_buffer(pool_, values))));
-    return ctx.emit(0, std::move(out));
+    if (swap_ && !held_.has_value()) {
+      held_ = std::move(out);
+      return {};
+    }
+    FE_RETURN_IF_ERROR(ctx.emit(0, std::move(out)));
+    if (held_.has_value()) {
+      fe::Packet later = std::move(*held_);
+      held_.reset();
+      return ctx.emit(0, std::move(later));
+    }
+    return {};
   }
 
  private:
   double add_ = 0.0;
+  bool swap_ = false;
+  std::optional<fe::Packet> held_;
   std::int64_t drop_every_ = 0;
   std::int64_t seen_ = 0;
   fe::BufferPool pool_;
@@ -152,6 +169,13 @@ fe::NodeDescriptor typed(std::string type_id, bool input, const std::string& dat
 struct Revision {
   double add = 0.0;
   std::int64_t drop_every = 0;
+  bool swap = false;
+};
+
+// What the "perturb" node type declares about its outputs.
+struct Declaration {
+  fe::Determinism determinism = fe::Determinism::Deterministic;
+  fe::ComparisonTolerance tolerance;
 };
 
 // gen -> perturb -> output "out", of `data_type`.
@@ -160,6 +184,7 @@ fe::GraphRevision vector_graph(const fe::NodeRegistry& registry, const std::stri
   fe::NodeOptions perturb;
   REQUIRE(perturb.params.set_double("add", revision.add).ok());
   REQUIRE(perturb.params.set_int("drop_every", revision.drop_every).ok());
+  REQUIRE(perturb.params.set_int("swap", revision.swap ? 1 : 0).ok());
   fe::GraphBuilder builder("vec", registry);
   builder.add_node("gen", "v.gen" + type_suffix)
       .add_node("perturb", "v.perturb" + type_suffix, perturb)
@@ -168,20 +193,24 @@ fe::GraphRevision vector_graph(const fe::NodeRegistry& registry, const std::stri
   return fe_test::build(builder);
 }
 
-void register_vector_types(fe::NodeRegistry& registry) {
+void register_vector_types(fe::NodeRegistry& registry, const Declaration& declared) {
   for (const auto& [suffix, data_type] :
        {std::pair<std::string, std::string>{"", std::string(rec::kFloat32ArrayType)},
         {".cloud", std::string(rec::kPointsXyzF32Type)},
         {".raw", "test.raw"}}) {
     fe_test::register_type<FloatGen>(registry, typed("v.gen" + suffix, false, data_type));
-    fe_test::register_type<Perturb>(registry, typed("v.perturb" + suffix, true, data_type));
+    fe::NodeDescriptor perturb = typed("v.perturb" + suffix, true, data_type);
+    perturb.determinism = declared.determinism;
+    perturb.tolerance = declared.tolerance;
+    fe_test::register_type<Perturb>(registry, std::move(perturb));
   }
 }
 
 // A recording of the base revision of the "vec" graph with outputs of `suffix`'s data type.
 struct VectorFixture {
-  explicit VectorFixture(std::string type_suffix = "") : suffix(std::move(type_suffix)) {
-    register_vector_types(registry);
+  explicit VectorFixture(std::string type_suffix = "", const Declaration& declared = {})
+      : suffix(std::move(type_suffix)) {
+    register_vector_types(registry, declared);
     const fe::GraphRevision graph = vector_graph(registry, suffix);
     fe_test::record_line(graph, dir.path() + "/rec", clock);
     reader = fe_test::open_recording(dir.path() + "/rec");
@@ -274,6 +303,163 @@ TEST_CASE("three revisions: identical, within and beyond the float tolerance") {
   CHECK(by_type.candidates[0].pass);
   CHECK(by_type.candidates[2].outputs[0].comparator == "float");
   CHECK_FALSE(by_type.candidates[2].pass);
+}
+
+TEST_CASE("a node's declared tolerance applies to its outputs when no rule names them") {
+  const std::vector<Revision> revisions = {{}, {1e-4, 0}, {0.5, 0}};
+
+  // Declared numeric with an absolute tolerance of 1e-3: the small perturbation is within it,
+  // the large one is not.
+  const VectorFixture numeric("", {fe::Determinism::Numeric, {1e-3, 0.0}});
+  const rec::RevisionComparison within =
+      numeric.compare({numeric.revision(revisions[0]), numeric.revision(revisions[1]),
+                       numeric.revision(revisions[2])});
+  CHECK(within.candidates[0].pass);
+  CHECK(within.candidates[1].pass);
+  CHECK_FALSE(within.candidates[2].pass);
+  CHECK_FALSE(within.pass);
+  const rec::OutputDiff& small = within.candidates[1].outputs[0];
+  CHECK(small.comparator == "float");
+  CHECK(small.source == rec::ComparatorSource::Declared);
+  CHECK(rec::comparator_source_name(small.source) == "declared");
+  CHECK(small.declared_by == "v.perturb");
+  CHECK(small.determinism == fe::Determinism::Numeric);
+  CHECK(small.tolerance.abs == 1e-3);
+  CHECK(small.tolerance.rel == 0.0);
+  CHECK(small.pairing.pairs == 8);
+  CHECK(metric(small, "over_tolerance") == 0);
+  CHECK(metric(small, "max_abs_error") > 0.0);
+  const rec::OutputDiff& large = within.candidates[2].outputs[0];
+  CHECK(large.source == rec::ComparatorSource::Declared);
+  CHECK(metric(large, "over_tolerance") == 8 * (kValues / 3));
+  CHECK(large.detail.find("outside the tolerance") != std::string::npos);
+
+  // The same revisions of a deterministic node: exact digests, nothing declared.
+  const VectorFixture exact;
+  const rec::RevisionComparison strict =
+      exact.compare({exact.revision(revisions[0]), exact.revision(revisions[1])});
+  CHECK(strict.candidates[0].pass);
+  CHECK_FALSE(strict.candidates[1].pass);
+  const rec::OutputDiff& undeclared = strict.candidates[1].outputs[0];
+  CHECK(undeclared.comparator == "exact");
+  CHECK(undeclared.source == rec::ComparatorSource::Default);
+  CHECK(undeclared.declared_by.empty());
+  CHECK(undeclared.determinism == fe::Determinism::Deterministic);
+  CHECK(undeclared.tolerance.abs == 0.0);
+}
+
+TEST_CASE("an explicit comparator rule overrides the declared tolerance") {
+  const VectorFixture f("", {fe::Determinism::Numeric, {1e-3, 0.0}});
+  const std::vector<fe::GraphRevision> candidates = {f.revision({1e-4, 0}), f.revision({0.5, 0})};
+
+  // A wider rule lets the large perturbation pass; the report names the rule, not the node.
+  rec::CompareOptions wide;
+  rec::FloatToleranceOptions tolerance;
+  tolerance.abs_tolerance = 1.0;
+  wide.comparators.push_back(
+      rec::ComparatorRule::for_output("out", rec::float_tolerance_comparator(tolerance)));
+  const rec::RevisionComparison wider = f.compare(candidates, wide);
+  CHECK(wider.pass);
+  for (const rec::CandidateComparison& candidate : wider.candidates) {
+    CHECK(candidate.outputs[0].source == rec::ComparatorSource::Rule);
+    CHECK(candidate.outputs[0].declared_by.empty());
+    CHECK(candidate.outputs[0].tolerance.abs == 0.0);
+  }
+
+  // An exact rule makes the small perturbation differ although the node tolerates it.
+  rec::CompareOptions strict;
+  strict.comparators.push_back(rec::ComparatorRule::for_output("out", rec::exact_comparator()));
+  const rec::RevisionComparison exact = f.compare(candidates, strict);
+  CHECK_FALSE(exact.candidates[0].pass);
+  CHECK(exact.candidates[0].outputs[0].comparator == "exact");
+  CHECK(exact.candidates[0].outputs[0].source == rec::ComparatorSource::Rule);
+
+  // Rules by data type win too.
+  rec::CompareOptions by_type;
+  by_type.comparators.push_back(rec::ComparatorRule::for_data_type(
+      std::string(rec::kFloat32ArrayType), rec::exact_comparator()));
+  CHECK_FALSE(f.compare(candidates, by_type).candidates[0].pass);
+
+  // A rule for another output leaves the declaration in force.
+  rec::CompareOptions other;
+  other.comparators.push_back(
+      rec::ComparatorRule::for_output("elsewhere", rec::exact_comparator()));
+  const rec::RevisionComparison declared = f.compare(candidates, other);
+  CHECK(declared.candidates[0].pass);
+  CHECK(declared.candidates[0].outputs[0].source == rec::ComparatorSource::Declared);
+}
+
+TEST_CASE("an order-only node's outputs compare as a set") {
+  const VectorFixture f("", {fe::Determinism::OrderOnly, {}});
+  const rec::RevisionComparison swapped = f.compare(
+      {f.revision({0.0, 0, true}), f.revision({1e-4, 0, true}), f.revision({0.0, 4, false})});
+  const rec::OutputDiff& same = swapped.candidates[0].outputs[0];
+  CHECK(same.comparator == "unordered");
+  CHECK(same.source == rec::ComparatorSource::Declared);
+  CHECK(same.determinism == fe::Determinism::OrderOnly);
+  CHECK(same.pass);
+  CHECK(same.pairing.pairs == 8);
+  CHECK(metric(same, "packets") == 8);
+  CHECK(metric(same, "unmatched") == 0);
+
+  // Another packet content is not another order.
+  const rec::OutputDiff& changed = swapped.candidates[1].outputs[0];
+  CHECK_FALSE(changed.pass);
+  CHECK(metric(changed, "unmatched") == 16);
+  CHECK(changed.detail.find("not the same set") != std::string::npos);
+  // Missing packets are unpaired, whatever the comparator says.
+  const rec::OutputDiff& dropped = swapped.candidates[2].outputs[0];
+  CHECK_FALSE(dropped.pass);
+  CHECK(dropped.pairing.unpaired_base == 2);
+
+  // The same reordering of a deterministic node differs: output order is part of the digest.
+  const VectorFixture exact;
+  const rec::RevisionComparison strict = exact.compare({exact.revision({0.0, 0, true})});
+  CHECK_FALSE(strict.pass);
+  CHECK(strict.candidates[0].outputs[0].comparator == "exact");
+}
+
+TEST_CASE("an arbitrary node's payload bytes are ignored, its packet count is not") {
+  const VectorFixture f("", {fe::Determinism::Arbitrary, {}});
+  const rec::RevisionComparison compared =
+      f.compare({f.revision({0.5, 0}), f.revision({0.0, 4}), f.revision()});
+  const rec::OutputDiff& changed = compared.candidates[0].outputs[0];
+  CHECK(changed.comparator == "header-only");
+  CHECK(changed.source == rec::ComparatorSource::Declared);
+  CHECK(changed.pass);
+  CHECK(metric(changed, "packets") == 8);
+  CHECK(metric(changed, "mismatched_packets") == 0);
+  CHECK_FALSE(compared.candidates[1].outputs[0].pass);
+  CHECK(compared.candidates[1].outputs[0].pairing.unpaired_base == 2);
+  CHECK(compared.candidates[2].pass);
+
+  // The payload layout does not matter: no layout is read.
+  const VectorFixture raw(".raw", {fe::Determinism::Arbitrary, {}});
+  CHECK(raw.compare({raw.revision({0.5, 0})}).pass);
+}
+
+TEST_CASE(
+    "a declared numeric tolerance on an unknown payload layout is refused before any replay") {
+  const VectorFixture f(".raw", {fe::Determinism::Numeric, {1e-3, 0.0}});
+  rec::CompareOptions options;
+  options.replay.time_mode = rec::ReplayTimeMode::DeterministicStep;
+  fe::Result<rec::RevisionComparison> refused =
+      rec::compare_revisions(*f.reader, f.revision(), {f.revision()}, options);
+  REQUIRE(refused.status().code() == fe::StatusCode::InvalidArgument);
+  CHECK(refused.status().message().find("node type 'v.perturb.raw' declares Numeric output") !=
+        std::string::npos);
+  CHECK(refused.status().message().find("unknown payload layout") != std::string::npos);
+
+  // A rule for the output is the way around it.
+  rec::FloatToleranceOptions declared;
+  declared.element = rec::FloatElement::Float32;
+  declared.abs_tolerance = 1e-3;
+  options.comparators.push_back(
+      rec::ComparatorRule::for_output("out", rec::float_tolerance_comparator(declared)));
+  fe::Result<rec::RevisionComparison> accepted =
+      rec::compare_revisions(*f.reader, f.revision(), {f.revision({1e-4, 0})}, options);
+  REQUIRE(accepted.ok());
+  CHECK(accepted->pass);
 }
 
 TEST_CASE("memory peaks, copies and latency are reported with deltas against the base") {

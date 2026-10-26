@@ -313,8 +313,31 @@ TEST_CASE("A remote node runs end to end and payloads round-trip in chunks") {
 }
 
 TEST_CASE("An engine of this version runs a remote node on a host of protocol version 5") {
-  static_assert(fe::kRemoteProtocolVersion == 6);
+  static_assert(fe::kRemoteProtocolVersion == 7);
   round_trip_in_chunks(5);
+}
+
+TEST_CASE("A remote node type's determinism declaration arrives over protocol version 7 only") {
+  for (const std::uint32_t version : {fe::kRemoteProtocolVersion, std::uint32_t{6}}) {
+    CAPTURE(version);
+    RemoteHost host(
+        version == fe::kRemoteProtocolVersion
+            ? std::vector<std::string>{}
+            : std::vector<std::string>{"--max-protocol-version", std::to_string(version)});
+    fe::CopyStats ipc;
+    RemotePeer peer(host, remote_options(&ipc));
+    CHECK(peer.info.protocol_version == version);
+    const auto numeric = peer.registry.descriptor("fe.test.numeric");
+    REQUIRE(numeric.ok());
+    // A host of version 6 cannot send it: the type reads as deterministic.
+    const bool carried = version >= 7;
+    CHECK((numeric->determinism == fe::Determinism::Numeric) == carried);
+    CHECK(numeric->tolerance.abs == (carried ? 1e-3 : 0.0));
+    CHECK(numeric->tolerance.rel == (carried ? 1e-6 : 0.0));
+    const auto forward = peer.registry.descriptor("fe.test.forward");
+    REQUIRE(forward.ok());
+    CHECK(forward->determinism == fe::Determinism::Deterministic);
+  }
 }
 
 // An engine of protocol `version` opens both connections of a session by hand, and sends each

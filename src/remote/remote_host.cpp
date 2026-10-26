@@ -98,7 +98,7 @@ int usage(const std::string& problem) {
       "(implies it) is what the signature must meet: macOS a code requirement, Windows the\n"
       "signer certificate's SHA-256. --max-protocol-version pins the newest protocol version\n"
       "the host speaks (3 or later; default the newest): 5 serves engines without the chunk\n"
-      "checksums of version 6.\n",
+      "checksums of version 6, 6 without the determinism declarations of version 7.\n",
       stderr);
   return pp::kExitProtocol;
 }

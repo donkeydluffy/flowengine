@@ -1123,6 +1123,16 @@ JsonValue output_json(const ControlPlane& plane, const recording::OutputDiff& di
   JsonValue out = JsonValue::object();
   out.set("name", JsonValue::string(diff.name));
   out.set("comparator", JsonValue::string(diff.comparator));
+  out.set("comparatorSource",
+          JsonValue::string(std::string(recording::comparator_source_name(diff.source))));
+  if (diff.source == recording::ComparatorSource::Declared) {
+    JsonValue declared = JsonValue::object();
+    declared.set("nodeType", JsonValue::string(bounded(plane, diff.declared_by)));
+    declared.set("determinism", detail::string_json(determinism_name(diff.determinism)));
+    declared.set("absTolerance", JsonValue::number(diff.tolerance.abs));
+    declared.set("relTolerance", JsonValue::number(diff.tolerance.rel));
+    out.set("declared", std::move(declared));
+  }
   out.set("pass", JsonValue::boolean(diff.pass));
   out.set("base", diff.in_base ? digest_json(diff.pairing.base) : JsonValue::null());
   out.set("candidate", diff.in_candidate ? digest_json(diff.pairing.candidate) : JsonValue::null());

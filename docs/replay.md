@@ -4,7 +4,7 @@ Replay plays the packets of a recording (`docs/recording-format.md`) back into a
 revision: the same revision that was recorded or a newer one, from its sources or into any
 compatible input port. API: `include/flowengine/recording/replay.h` (module `fe_recording`,
 `FE_WITH_RECORDING`); implementation: `src/recording/replay*.cpp`; CLI: `flowengine replay`.
-Requirements: PRD §16.2 (FR-REPLAY-001..005), NFR-DET-003, §23.5, §24.1 #17.
+Requirements: PRD §16.2 (FR-REPLAY-001..005), NFR-DET-002, NFR-DET-003, §23.5, §24.1 #17.
 
 ## The replayed graph
 
@@ -118,7 +118,9 @@ deadline with `DeadlineExceeded`, never with a result. The two-revision `compare
 
 **Comparators.** Each output is compared by an `OutputComparator`, chosen by the first
 `ComparatorRule` that names the output, else the first that names the schema ID of the port
-the output is bound to, else the first that names its data type, else `exact_comparator()`.
+the output is bound to, else the first that names its data type, else the comparator the
+node type behind the output declares ([Declared non-determinism](#declared-non-determinism-nfr-det-002)),
+else `exact_comparator()`.
 A comparator sees the output's port type in both replayed graphs (`OutputDescription`) and
 may refuse it in `begin()`: every comparator is resolved and begun before any replay runs, so
 an unknown payload layout fails the call at once with `InvalidArgument` naming the output, its
@@ -128,6 +130,8 @@ data type and schema. Built-ins:
 |---|---|---|---|
 | `exact_comparator()` | any (keeps no packets) | equal `PacketDigest`s (header content, metadata, payload bytes) | — |
 | `float_tolerance_comparator()` | every payload a packed float32 / float64 array in host byte order: data type `fe.float32[]` / `fe.float64[]`, or `FloatToleranceOptions::element` declared | every element within `abs_tolerance` or `rel_tolerance × max(|a|, |b|)`; NaN only equals NaN, an infinity the same infinity; equal payload and element counts | `elements`, `max_abs_error`, `max_rel_error` (finite elements), `over_tolerance`, `mismatched_packets` |
+| `unordered_comparator()` | any (keeps packets) | the packets (header content, metadata, payload bytes) form the same multiset in the base and the candidate, in any order | `packets`, `unmatched` |
+| `header_only_comparator()` | any (payload bytes are not read) | every pair has equal header content and metadata | `packets`, `mismatched_packets` |
 | `point_cloud_comparator()` | xyz float32 points, all payloads of a packet concatenated (each a whole number of 12-byte points): data type `fe.points.xyz_f32`, or `PointCloudOptions::declared_layout` | per packet, Chamfer ≤ `max_chamfer` and Hausdorff ≤ `max_hausdorff`; no non-finite coordinate; both clouds empty or both not | `points`, `max_chamfer`, `mean_chamfer`, `max_hausdorff`, `over_threshold`, `mismatched_packets` |
 
 The float and point cloud comparators also require each pair's header content and metadata
@@ -135,6 +139,38 @@ The float and point cloud comparators also require each pair's header content an
 `compare_header_and_metadata` is off. With `d(p, S)` the distance from `p` to the nearest
 point of `S`, Chamfer(A, B) = (mean over A of d(a, B) + mean over B of d(b, A)) / 2 and
 Hausdorff(A, B) = the larger of the two maxima.
+
+**Declared non-determinism (NFR-DET-002).** A node that runs concurrently or uses threads,
+floating-point reductions or randomness can make a replay differ from the original without
+being wrong. Its node type says so in `NodeDescriptor::determinism` (default `Deterministic`)
+and, for `Numeric`, `NodeDescriptor::tolerance` (`abs`, `rel`, as `FloatToleranceOptions`
+reads them; zero for any other kind):
+
+| `determinism` | Comparator when no rule names the output | Meaning |
+|---|---|---|
+| `Deterministic` | `exact_comparator()` | the same inputs give the same bytes |
+| `OrderOnly` | `unordered_comparator()` | the same packets, in any order |
+| `Numeric` | `float_tolerance_comparator()` with the declared `abs` / `rel` | float payloads agree within the tolerance (the output needs a float layout, as for the rule) |
+| `Arbitrary` | `header_only_comparator()` | payload bytes are not reproducible; the packet count, header content and metadata are still compared |
+
+The node type consulted is the one a graph output is bound to. When the base's declares
+something other than `Deterministic` it applies, else the candidate's does. A rule of
+`CompareOptions::comparators` always wins, so a caller can tighten or relax a declaration.
+`OutputDiff::source` says which applied (`default`, `rule` or `declared`), and for `declared`
+`declared_by` (the node type), `determinism` and `tolerance` say what was applied; the table
+of `flowengine replay --compare`, its JSON (`comparatorSource`, `declared`) and
+`replay.compare` show the same. A declaration the output cannot be compared by (a `Numeric`
+output of an unknown payload layout) fails the call with `InvalidArgument` naming the node type
+before any replay runs, as an unreadable rule does. Limits: only the node bound to the output
+is consulted (a deterministic node downstream of a non-deterministic one is not inferred
+non-deterministic: declare it, or give a rule); the node must actually run in the replay (a
+replayed graph's sources are replaced by the recording, so a source's declaration never applies);
+an output compared by its digests because it exceeded `max_compared_packets` or
+`max_compared_bytes` cannot use a tolerance, an `OrderOnly` one then fails if the order differs;
+shadow runs ([shadow-run.md](shadow-run.md)) do not read declarations yet. The compile report
+(`documents.report` `placements`, `flowengine report`) and `engine.info` `nodeTypes`
+list each node's declaration. The declaration travels the plugin C ABI and protocol version 7 as
+described in [plugin-sdk.md](plugin-sdk.md#declared-non-determinism).
 
 **Nearest neighbours.** Clouds with |A| × |B| ≤ `kPointCloudBruteForcePairs` (2²² ≈ 4.2 M
 point pairs, a few milliseconds) are compared by brute force, O(|A| |B|). Larger ones use a

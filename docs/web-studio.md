@@ -97,7 +97,7 @@ in the browser, and at most 120 samples per node or edge are kept. The browser k
 |---|---|
 | 工作空间 | documents by kind (revisions, drafts, rollback, new), deployments, Run Plan runs, endpoint and capabilities, node types (FR-WEB-001/002) |
 | Run Plan | phase flow (Prepare → Main → Finalize, Cleanup lane), phase policies (timeout, retries, skip conditions, Main's freeze and device template, cleanup trigger), Phase Bindings with a live type check against the producing phase's declarations, raw JSON (FR-WEB-010..012) |
-| 图编辑 | canvas with node library (`engine.info` node types), port-to-port wiring, Input Group brackets and editor, parameters, domains, edge queue options, validation drawer, revision picker; monitor mode with node state and latency and edge rate, queue, back-pressure and drops; node inspector with parameter provenance, config transactions, Operations and events, the node type's thread model and CPU placement guarantee and its Thread Service threads; process, network, serialization and trust boundaries from the compile report (FR-WEB-020..023, 050, 051, FR-PLUGIN-003) |
+| 图编辑 | canvas with node library (`engine.info` node types), port-to-port wiring, Input Group brackets and editor, parameters, domains, edge queue options, validation drawer, revision picker; monitor mode with node state and latency and edge rate, queue, back-pressure and drops; node inspector with parameter provenance, config transactions, Operations and events, the node type's thread model and CPU placement guarantee, its declared output determinism and tolerance, and its Thread Service threads; process, network, serialization and trust boundaries from the compile report (FR-WEB-020..023, 050, 051, FR-PLUGIN-003) |
 | 部署与 CPU | engine domains, live domain updates (`domains.update`), CPU topology (package, NUMA, core, SMT, P/E, allowed), Requested / Resolved / Effective with reasons, a domain's memory/NUMA hint (Requested nodes, binding, reasons; `domains.update` sends it back unchanged), Domain inspector (its sparkline plots utilization per 2 s poll from `busyNs`; the table's `utilization` is the average since the domain was created), Deployment Profile editor (FR-WEB-030..032, 052) |
 | 发布 | Draft (semantic diff) → Validate → Publish → Deploy → Start for graphs, and Publish → Start for Run Plans; rollback (FR-WEB-040) |
 | 运行 | start, pause, resume, drain, stop, delete; revision cutover and membership changes with the last cutover's report; Run Plan stop-phase and cancel; progress, node and edge status, alerts, events (FR-WEB-041/042) |
@@ -189,7 +189,9 @@ the node type's thread model and what its domain's CPU placement covers (FR-CPU-
 `engine.info` `nodeTypes` (`threadModel`, `placementGuarantee`), so it needs no saved draft:
 `EngineManaged` reads 全部线程 (the entry thread and the node's Thread Service threads),
 `NodeManaged` and `ExternalRuntime` read 仅入口线程 (threads the node or its runtime create
-are not placed). In monitor mode the 线程 block lists the node's running Thread Service
+are not placed). The same tab's 输出确定性 row shows `engine.info` `determinism` and `tolerance`
+(NFR-DET-002): what version comparison applies to the node's outputs. The comparison view
+names a comparator picked by such a declaration with the node type and tolerance. In monitor mode the 线程 block lists the node's running Thread Service
 threads from `deployments.metrics` with the placement each applied (Effective mode and CPUs,
 QoS), whether it belongs to the run or the instance, and whether it predates a domain update.
 
