@@ -141,7 +141,7 @@ Plan phases, the nodes, the edges and the alerts on one page, refreshed from the
     last second) and 空闲. A card shows the node's Thread Service thread count; its tooltip names
     the node's type, Domain and the type's placement guarantee.
   - Edge 速率与队列: 仅异常 (default) or 全部, worst first: 丢弃 (drops in the last second),
-    背压 (blocked time in the last second), 队列将满 (depth at 80% of `maxPackets`) or 正常.
+    背压 (a producer blocked for at least 1% of the last second), 队列将满 (depth at 80% of `maxPackets`) or 正常.
   - 关键告警: `Alert` events and warnings and errors of the deployment's graph and Run and of
     the chosen Run, the latest 8.
 - **Metrics that stop arriving.** The view says how old the numbers are (more than 3 s: the

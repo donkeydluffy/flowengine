@@ -862,7 +862,9 @@
     if (n.inFlight > 0 || n.activationsRate > 0) return 'active';
     return 'idle';
   }
-  // An edge's health. `backpressureRate` is the nanoseconds blocked per second (1e9 = always).
+  // An edge's health. `backpressureRate` is the nanoseconds blocked per second (1e9 = always); a
+  // producer that waited for under 1% of the time is not reported (every busy Block queue waits
+  // a little).
   const EDGE_STATUS = {
     dropping: { rank: 0, zh: '丢弃', cls: 'crit', problem: true },
     backpressured: { rank: 1, zh: '背压', cls: 'warn', problem: true },
@@ -870,9 +872,10 @@
     ok: { rank: 3, zh: '正常', cls: 'good', problem: false },
   };
   const FULL_QUEUE = 0.8;
+  const BACKPRESSURE_MIN = 1e7;
   function edgeStatus(e) {
     if (e.droppedRate > 0) return 'dropping';
-    if (e.backpressureRate > 0) return 'backpressured';
+    if (e.backpressureRate >= BACKPRESSURE_MIN) return 'backpressured';
     if (e.maxPackets > 0 && e.depth >= FULL_QUEUE * e.maxPackets) return 'full';
     return 'ok';
   }

@@ -619,6 +619,8 @@ test('edge status: drops, back-pressure, near-full queue, else ok', () => {
   assert.strictEqual(C.edgeStatus(medge('e', { depth: 8 })), 'full');
   assert.strictEqual(C.edgeStatus(medge('e', { maxPackets: 0, depth: 8 })), 'ok');
   assert.strictEqual(C.edgeStatus(medge('e', { depth: 10, backpressureRate: 1e8 })), 'backpressured');
+  assert.strictEqual(C.edgeStatus(medge('e', { backpressureRate: 9.9e6 })), 'ok');
+  assert.strictEqual(C.edgeStatus(medge('e', { backpressureRate: 1e7 })), 'backpressured');
   assert.strictEqual(C.edgeStatus(medge('e', { backpressureRate: 1e8, droppedRate: 2 })), 'dropping');
 });
 
@@ -656,7 +658,7 @@ test('node filter: problems only, warming only, ID search, and big graphs open o
 });
 
 test('edge filter keeps the edges with something to report', () => {
-  const ov = C.statusOverview(sample([], [medge('ok'), medge('bp', { backpressureRate: 1 }), medge('full', { depth: 10 })]));
+  const ov = C.statusOverview(sample([], [medge('ok'), medge('bp', { backpressureRate: 1e7 }), medge('full', { depth: 10 })]));
   assert.deepStrictEqual(plain(C.filterEdges(ov.edges, false).map(x => x.id)), ['bp', 'full']);
   assert.deepStrictEqual(plain(C.filterEdges(ov.edges, true).map(x => x.id)), ['bp', 'full', 'ok']);
 });

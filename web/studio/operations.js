@@ -311,7 +311,7 @@
 
   // nodeFilter null = by graph size (C.defaultNodeFilter); ovRun / ovDep: what the overview
   // shows (undefined = the newest running Run, the first running deployment).
-  const runState = { nodePage: 0, edgePage: 0, evPage: 0, evKind: '', nodeQ: '', nodeFilter: null, edgeAll: false, ovRun: undefined, ovDep: undefined };
+  const runState = { nodePage: 0, edgePage: 0, evPage: 0, evKind: '', nodeQ: '', nodeFilter: null, edgeAll: false, ovRun: undefined, ovDep: undefined, engine: undefined };
   App.views.run = function (el) {
     const arg = S.arg;
     const planId = arg.startsWith('plan-') ? Number(arg.slice(5)) : null;
@@ -334,10 +334,14 @@
 
     // What the overview (no deployment or Run chosen in the list) shows: the chosen or newest
     // running Run and the chosen or first running deployment.
-    const overviewPick = () => ({
-      run: S.runs.get(runState.ovRun) || C.pickRun(S.runs.values()),
-      dep: S.deployments.get(runState.ovDep) || C.pickDeployment(S.deployments.values()),
-    });
+    const overviewPick = () => {
+      // IDs belong to an engine: another one was selected since the choice was made.
+      if (runState.engine !== S.engine) { runState.engine = S.engine; runState.ovRun = runState.ovDep = undefined; }
+      return {
+        run: S.runs.get(runState.ovRun) || C.pickRun(S.runs.values()),
+        dep: S.deployments.get(runState.ovDep) || C.pickDeployment(S.deployments.values()),
+      };
+    };
     const watchedId = () => (depId != null ? (S.deployments.has(depId) ? depId : null) : planId == null && overviewPick().dep ? overviewPick().dep.id : null);
     function syncWatch() {
       const want = watchedId();
