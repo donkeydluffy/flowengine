@@ -173,7 +173,8 @@ While a stop holds a node, the session can change what that node receives (FR-DE
 - Interventions are intrusive: refused in safe mode like breakpoints, and with the Control API
   they need the `debug` permission and are audited `Debug` (refusals included).
 - Packets are checked against the consuming port: data packets only (no control flags), a
-  schema ID / version that matches the port's when both are set, payloads in the port's memory
+  schema ID / version that equals the port's when both are set (exactly: the version ranges of
+  the Schema Registry apply to compiled edges, not to injected packets), payloads in the port's memory
   domain. The port's data type is not carried by a packet and is not checked. Violations are
   `InvalidArgument` naming the edge and port.
 - No queue-full policy applies: an injection or duplicate that does not fit the edge's
