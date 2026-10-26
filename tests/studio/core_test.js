@@ -596,5 +596,123 @@ test('Running warmups: the latest report of each node of the graph, newer than t
   assert.deepStrictEqual(plain(C.runningWarmups([], 'scan', 0)), []);
 });
 
+// ---- status overview (FR-WEB-042) ----
+const mnode = (id, o = {}) => Object.assign({ id, typeId: 'fe.x', domain: 'default', errors: 0, errorsRate: 0, inFlight: 0, activationsRate: 0, p95Ns: 0, threads: [], warmup: { state: 'Unknown' } }, o);
+const medge = (id, o = {}) => Object.assign({ id, policy: 'Block', maxPackets: 10, depth: 0, pushedRate: 0, droppedRate: 0, backpressureRate: 0 }, o);
+const sample = (nodes, edges) => ({ nodes: Object.fromEntries(nodes.map(n => [n.id, n])), edges: Object.fromEntries(edges.map(e => [e.id, e])) });
+
+test('node status: failing beats faulted beats warming beats active beats idle', () => {
+  assert.strictEqual(C.nodeStatus(mnode('a')), 'idle');
+  assert.strictEqual(C.nodeStatus(mnode('a', { inFlight: 1 })), 'active');
+  assert.strictEqual(C.nodeStatus(mnode('a', { activationsRate: 30 })), 'active');
+  assert.strictEqual(C.nodeStatus(mnode('a', { warmup: { state: 'Running' }, activationsRate: 30 })), 'warming');
+  assert.strictEqual(C.nodeStatus(mnode('a', { warmup: { state: 'Done' } })), 'idle');
+  assert.strictEqual(C.nodeStatus(mnode('a', { errors: 3, activationsRate: 30, warmup: { state: 'Running' } })), 'faulted');
+  assert.strictEqual(C.nodeStatus(mnode('a', { errors: 3, errorsRate: 0.5 })), 'failing');
+  assert.strictEqual(C.nodeStatus(mnode('a', { warmup: { state: 'Failed' } })), 'failing');
+  assert.strictEqual(C.nodeStatus({ id: 'bare' }), 'idle');
+});
+
+test('edge status: drops, back-pressure, near-full queue, else ok', () => {
+  assert.strictEqual(C.edgeStatus(medge('e')), 'ok');
+  assert.strictEqual(C.edgeStatus(medge('e', { depth: 7 })), 'ok');
+  assert.strictEqual(C.edgeStatus(medge('e', { depth: 8 })), 'full');
+  assert.strictEqual(C.edgeStatus(medge('e', { maxPackets: 0, depth: 8 })), 'ok');
+  assert.strictEqual(C.edgeStatus(medge('e', { depth: 10, backpressureRate: 1e8 })), 'backpressured');
+  assert.strictEqual(C.edgeStatus(medge('e', { backpressureRate: 1e8, droppedRate: 2 })), 'dropping');
+});
+
+test('status overview counts, sorts worst first and totals threads and rates', () => {
+  const m = sample([mnode('c'), mnode('b', { activationsRate: 5, threads: [{ name: 't' }, { name: 'u' }] }), mnode('a', { errors: 1 }), mnode('d', { errorsRate: 1 }), mnode('w', { warmup: { state: 'Running' } })],
+    [medge('e1', { pushedRate: 10 }), medge('e2', { backpressureRate: 5e8, pushedRate: 20 }), medge('e3', { backpressureRate: 1e8 }), medge('e4', { droppedRate: 4, pushedRate: 1 }), medge('e5', { depth: 9 })]);
+  const ov = C.statusOverview(m);
+  assert.deepStrictEqual(plain(ov.nodes.map(x => x.id)), ['d', 'a', 'w', 'b', 'c']);
+  assert.deepStrictEqual(plain(ov.nodeCounts), { failing: 1, faulted: 1, warming: 1, active: 1, idle: 1 });
+  assert.deepStrictEqual(plain(ov.edges.map(x => x.id)), ['e4', 'e2', 'e3', 'e5', 'e1']);
+  assert.deepStrictEqual(plain(ov.edgeCounts), { dropping: 1, backpressured: 2, full: 1, ok: 1 });
+  assert.strictEqual(ov.threads, 2);
+  assert.strictEqual(ov.pushedRate, 31);
+  assert.strictEqual(ov.droppedRate, 4);
+});
+
+test('status overview of no metrics is empty with zero counts', () => {
+  for (const m of [null, undefined, {}, { nodes: {}, edges: {} }]) {
+    const ov = C.statusOverview(m);
+    assert.deepStrictEqual(plain([ov.nodes, ov.edges, ov.threads]), [[], [], 0]);
+    assert.strictEqual(Object.values(ov.nodeCounts).reduce((a, b) => a + b, 0), 0);
+  }
+});
+
+test('node filter: problems only, warming only, ID search, and big graphs open on problems', () => {
+  const ov = C.statusOverview(sample([mnode('cam-1'), mnode('cam-2', { errors: 2 }), mnode('Fuse', { warmup: { state: 'Running' } }), mnode('z', { errorsRate: 3 })], []));
+  const ids = f => plain(C.filterNodes(ov.nodes, f.filter, f.q).map(x => x.id));
+  assert.deepStrictEqual(ids({ filter: 'all' }), ['z', 'cam-2', 'Fuse', 'cam-1']);
+  assert.deepStrictEqual(ids({ filter: 'problem' }), ['z', 'cam-2']);
+  assert.deepStrictEqual(ids({ filter: 'warming' }), ['Fuse']);
+  assert.deepStrictEqual(ids({ filter: 'all', q: ' CAM' }), ['cam-2', 'cam-1']);
+  assert.deepStrictEqual(ids({ filter: 'problem', q: 'cam-1' }), []);
+  assert.strictEqual(C.defaultNodeFilter(C.OVERVIEW_BIG), 'all');
+  assert.strictEqual(C.defaultNodeFilter(C.OVERVIEW_BIG + 1), 'problem');
+});
+
+test('edge filter keeps the edges with something to report', () => {
+  const ov = C.statusOverview(sample([], [medge('ok'), medge('bp', { backpressureRate: 1 }), medge('full', { depth: 10 })]));
+  assert.deepStrictEqual(plain(C.filterEdges(ov.edges, false).map(x => x.id)), ['bp', 'full']);
+  assert.deepStrictEqual(plain(C.filterEdges(ov.edges, true).map(x => x.id)), ['bp', 'full', 'ok']);
+});
+
+test('500 nodes: healthy graph summarises to counts, the problem filter lists only the bad few', () => {
+  const nodes = [], edges = [];
+  for (let i = 0; i < 500; i++) nodes.push(mnode(`n${i}`, { activationsRate: i % 7 ? 10 : 0, errors: i === 42 ? 1 : 0, errorsRate: i === 7 ? 1 : 0 }));
+  for (let i = 1; i < 500; i++) edges.push(medge(`n${i - 1}->n${i}`, { pushedRate: 10, backpressureRate: i === 100 ? 1e7 : 0 }));
+  const ov = C.statusOverview(sample(nodes, edges));
+  assert.strictEqual(ov.nodes.length, 500);
+  assert.strictEqual(C.defaultNodeFilter(ov.nodes.length), 'problem');
+  assert.deepStrictEqual(plain(C.filterNodes(ov.nodes, 'problem').map(x => x.id)), ['n7', 'n42']);
+  assert.deepStrictEqual(plain(C.filterEdges(ov.edges, false).map(x => x.id)), ['n99->n100']);
+  assert.strictEqual(ov.pushedRate, 4990);
+});
+
+test('recent alerts: warnings and errors of the scope, newest first, limited', () => {
+  const ev = (sequence, o) => Object.assign({ sequence, kind: 'Alert', severity: 'WARN' }, o);
+  const events = [ev(1, { graph: 'g' }), ev(2, { graph: 'other' }), ev(3, { kind: 'RunStateChanged', severity: 'INFO', graph: 'g' }), ev(4, { kind: 'WarmupProgress', graph: 'g' }),
+    ev(5, { kind: 'RunPlan', severity: 'ERROR', planRunId: 7 }), ev(6, { runId: 9, severity: 'ERROR' }), ev(7, { graph: 'g' })];
+  assert.deepStrictEqual(plain(C.recentAlerts(events, { graph: 'g', runId: 9, planRunId: 7 }, 10).map(e => e.sequence)), [7, 6, 5, 4, 1]);
+  assert.deepStrictEqual(plain(C.recentAlerts(events, { graph: 'g' }, 2).map(e => e.sequence)), [7, 4]);
+  assert.deepStrictEqual(plain(C.recentAlerts(events, {}, 10)), []);
+  assert.deepStrictEqual(plain(C.recentAlerts([], { graph: 'g' }, 8)), []);
+  assert.strictEqual(C.isAlert({ kind: 'RunStateChanged', severity: 'INFO' }), false);
+});
+
+test('run phases: the latest report of each phase; the current phase without one is Running', () => {
+  const rp = (sequence, planRunId, phase, state, attempt = 1) => ({ kind: 'RunPlan', sequence, planRunId, runEvent: { phase, state, attempt, kind: 'PhaseState' } });
+  const events = [rp(1, 3, 'Prepare', 'Running'), rp(2, 3, 'Prepare', 'Succeeded'), rp(3, 4, 'Prepare', 'Failed'), rp(4, 3, 'Main', 'Running', 2), { kind: 'RunPlan', sequence: 5, planRunId: 3 }];
+  const ph = C.runPhases(events, { id: 3, currentPhase: 'Main' });
+  assert.deepStrictEqual(plain(ph.map(p => [p.kind, p.state])), [['Prepare', 'Succeeded'], ['Main', 'Running'], ['Finalize', '—'], ['Cleanup', '—']]);
+  assert.strictEqual(ph[1].ev.attempt, 2);
+  assert.deepStrictEqual(plain(C.runPhases([], { id: 3, currentPhase: 'Finalize' }).map(p => p.state)), ['—', '—', 'Running', '—']);
+  // Phases that began before the page loaded have no event: flagged, not shown as not started.
+  assert.deepStrictEqual(plain(C.runPhases([], { id: 3, currentPhase: 'Finalize' }).map(p => p.unseen)), [true, true, false, false]);
+  assert.deepStrictEqual(plain(C.runPhases([], { id: 3, currentPhase: null, done: true }).map(p => p.unseen)), [true, true, true, false]);
+  assert.deepStrictEqual(plain(C.runPhases([], { id: 3, currentPhase: 'Prepare' }).map(p => p.unseen)), [false, false, false, false]);
+  assert.deepStrictEqual(plain(ph.map(p => p.unseen)), [false, false, false, false]);
+});
+
+test('the overview opens on the newest running Run and the first running deployment', () => {
+  assert.strictEqual(C.pickRun([]), null);
+  assert.strictEqual(C.pickRun([{ id: 1, done: false }, { id: 3, done: true }, { id: 2, done: false }]).id, 2);
+  assert.strictEqual(C.pickRun(new Map([[1, { id: 1, done: true }], [4, { id: 4, done: true }]]).values()).id, 4);
+  const dep = (id, state) => ({ id, progress: { state } });
+  assert.strictEqual(C.pickDeployment([]), null);
+  assert.strictEqual(C.pickDeployment([dep(5, 'Paused'), dep(3, 'Stopped'), dep(4, 'Running')]).id, 4);
+  assert.strictEqual(C.pickDeployment([dep(5, 'Paused'), dep(3, 'Stopped')]).id, 3);
+});
+
+test('metrics are stale after three missed polls', () => {
+  assert.strictEqual(C.metricsStale(10000, 12999), false);
+  assert.strictEqual(C.metricsStale(10000, 13001), true);
+  assert.strictEqual(C.metricsStale(0, 5), true);
+});
+
 if (failures) { console.log(`${failures} failed`); process.exit(1); }
 console.log('all passed');
