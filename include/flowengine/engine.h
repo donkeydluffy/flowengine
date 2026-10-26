@@ -125,7 +125,9 @@ struct EngineOptions {
   // up to 256 MiB alive at once). Restored payloads stay alive while anything downstream
   // holds them; while the pool has no free buffer for the next one, the edge keeps it
   // spilled and its consumer waits (see the scheduling model above). A payload larger than
-  // the largest size class fails the run with a status naming the edge.
+  // the largest size class fails the run with a status naming the edge. The payloads of
+  // Input Group buffers restored from a checkpoint are copied into it too, all at once: a
+  // restore they do not fit fails with ResourceExhausted naming the node and the pool.
   BufferPool spill_pool;
   // Engine-wide bound on group buffers (FR-MATCH-023): instantiate() reserves each graph's
   // GraphRevision::matcher_demand() against it until the instance is destroyed.

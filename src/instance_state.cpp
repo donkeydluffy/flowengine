@@ -860,6 +860,14 @@ Status InstanceCore::load_node_restore(NodeRuntime& node, const ManifestNode& sa
     return {StatusCode::DataLoss, where + ": Input Group record: " + data.status().message()};
   }
   Result<std::vector<GroupSnapshot>> groups = decode_groups(*data, environment_.spill_pool);
+  if (!groups.ok() && groups.status().code() == StatusCode::ResourceExhausted) {
+    // Every buffered payload is restored at once (and the pool is shared with the engine's
+    // spill restores), so nothing can wait for a buffer here.
+    return {StatusCode::ResourceExhausted,
+            where + ": the payloads of its Input Group buffers do not fit the engine's spill " +
+                "pool (" + groups.status().message() +
+                "); give EngineOptions::spill_pool more max_blocks"};
+  }
   if (!groups.ok()) {
     return {groups.status().code(), where + ": " + groups.status().message()};
   }
