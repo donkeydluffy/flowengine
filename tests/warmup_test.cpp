@@ -216,6 +216,44 @@ TEST_CASE("A failed warmup publishes its last report as Failed") {
   CHECK(last.error.code() == fe::StatusCode::Unavailable);
 }
 
+TEST_CASE("A warmup that overruns its timeout publishes Failed, or Done under Warn") {
+  const auto engine = fe_test::make_engine();
+  const auto events = watch(*engine);
+  fe::NodeRegistry registry;
+  fe_test::NodeHooks hooks;
+  hooks.warmup = [](fe::LifecycleContext& ctx) {
+    CHECK(ctx.report_warmup_progress(1, 2).ok());
+    std::this_thread::sleep_for(milliseconds(100));
+    return fe::Status();  // the node itself succeeds
+  };
+  fe_test::add_type(registry, fe_test::describe("t.w", {"in"}, {}), hooks);
+  fe::NodeOptions options;
+  options.lifecycle.warmup_ns = 20'000'000;
+  fe::GraphBuilder builder("warm", registry);
+  builder.add_node("w", "t.w", options).add_input("in", {"w", "in"});
+  const fe::GraphRevision graph = fe_test::build(builder);
+
+  SUBCASE("Fail: instantiation fails and so does the report") {
+    auto instance = engine->instantiate(graph);
+    REQUIRE(!instance.ok());
+    CHECK(instance.status().code() == fe::StatusCode::DeadlineExceeded);
+    const std::vector<fe::Event> published = drain(*events);
+    REQUIRE(!published.empty());
+    CHECK(published.back().warmup->state == fe::WarmupState::Failed);
+    CHECK(published.back().error.code() == fe::StatusCode::DeadlineExceeded);
+  }
+  SUBCASE("Warn: the node's own result counts") {
+    options.lifecycle.action = fe::TimeoutAction::Warn;
+    fe::GraphBuilder warn("warm", registry);
+    warn.add_node("w", "t.w", options).add_input("in", {"w", "in"});
+    auto instance = engine->instantiate(fe_test::build(warn));
+    REQUIRE(instance.ok());
+    const std::vector<fe::Event> published = drain(*events);
+    REQUIRE(!published.empty());
+    CHECK(published.back().warmup->state == fe::WarmupState::Done);
+  }
+}
+
 TEST_CASE("A Thread Service thread may report while warmup() runs") {
   const auto engine = fe_test::make_engine();
   fe::NodeRegistry registry;

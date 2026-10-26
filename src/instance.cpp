@@ -552,14 +552,16 @@ Status InstanceCore::run_lifecycle_setup() {
     node->restore.records.clear();
   }
   return each("warmup", [this](std::size_t n, NodeRuntime& node) {
-    return call_node(n, "warmup", node.options.lifecycle.warmup_ns, [this, n, &node] {
+    node.warmup.begin(monotonic_ns());
+    const Status status = call_node(n, "warmup", node.options.lifecycle.warmup_ns, [this, &node] {
       LifecycleContext ctx(node.id, environment_.hooks, services_.get(), node.config);
       ContextAccess::attach(ctx, this);
-      node.warmup.begin(monotonic_ns());
-      const Status status = node.node->warmup(ctx);
-      finish_warmup(n, status);
-      return status;
+      return node.node->warmup(ctx);
     });
+    // After call_node(): a timeout (TimeoutAction::Fail) makes the step fail whatever the
+    // node returned, and the report must say so.
+    finish_warmup(n, status);
+    return status;
   });
   // NOLINTEND(bugprone-easily-swappable-parameters)
 }
