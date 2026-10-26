@@ -46,6 +46,8 @@ class ServiceThread {
   bool wait_for_stop(std::int64_t timeout_ns) const noexcept;
   // The body returned (or never ran): joining does not wait for node code.
   bool finished() const noexcept { return finished_.load(std::memory_order_acquire); }
+  // Placed, not refused, body not returned: listed in NodeMetrics::threads.
+  bool running() const;
 
   const std::string& name() const noexcept { return name_; }
   const std::string& instance_id() const noexcept { return instance_id_; }
@@ -90,7 +92,8 @@ class NodeThreads {
 
   // Threads started between begin_run() and end_run() belong to the run.
   void begin_run();
-  // The run is cancelled or failed: asks its threads to stop, without joining them.
+  // The run is cancelled, failed or stopping without draining: asks its threads to stop,
+  // without joining them; threads it starts from now on are asked at once.
   void request_run_stop();
   // After the nodes' stop(): asks the run's threads to stop and joins them.
   void end_run();
@@ -118,6 +121,8 @@ class NodeThreads {
   mutable std::mutex mutex_;
   std::vector<Entry> threads_;
   bool run_open_ = false;
+  // request_run_stop() was called for the open run.
+  bool run_stopping_ = false;
   bool closed_ = false;
   std::uint32_t next_index_ = 0;
   std::uint64_t started_ = 0;

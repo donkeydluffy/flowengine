@@ -90,6 +90,10 @@ void ServiceThread::run(const std::function<void(ThreadContext&)>& body) {
     generation_ = generation;
     fatal_ = std::move(setup.fatal);
     placed_ = true;
+    if (refused) {
+      // Before wait_placed() wakes: a refused thread is never asked to stop (no on_stop).
+      finished_.store(true, std::memory_order_release);
+    }
   }
   cv_.notify_all();
   if (!refused) {
@@ -127,9 +131,16 @@ bool ServiceThread::wait_for_stop(std::int64_t timeout_ns) const noexcept {
   if (timeout_ns < 0) {
     cv_.wait(lock, stopped);
   } else if (timeout_ns > 0) {
-    cv_.wait_for(lock, std::chrono::nanoseconds(timeout_ns), stopped);
+    // Bounded so that now() + timeout cannot overflow (libstdc++ does not saturate).
+    constexpr std::int64_t kMaxWaitNs = std::int64_t{365} * 24 * 3600 * 1'000'000'000;
+    cv_.wait_for(lock, std::chrono::nanoseconds(std::min(timeout_ns, kMaxWaitNs)), stopped);
   }
   return stop_requested();
+}
+
+bool ServiceThread::running() const {
+  const std::scoped_lock lock(mutex_);
+  return placed_ && fatal_.ok() && !finished();
 }
 
 NodeThreadMetrics ServiceThread::metrics() const {
@@ -198,6 +209,7 @@ Status NodeThreads::start(NodeThreadOptions options, std::function<void(ThreadCo
   }
   std::shared_ptr<ServiceThread> state;
   std::vector<Entry> finished;
+  bool stop_now = false;
   {
     const std::scoped_lock lock(mutex_);
     if (closed_) {
@@ -207,6 +219,7 @@ Status NodeThreads::start(NodeThreadOptions options, std::function<void(ThreadCo
     // Threads whose body returned are joined here, so a node that starts many short-lived
     // threads does not accumulate them until its run ends.
     finished = take_locked([](const ServiceThread& thread) { return thread.finished(); });
+    stop_now = run_open_ && run_stopping_;
     state = std::make_shared<ServiceThread>(options.name, instance_id_, domain_, next_index_++,
                                             run_open_, std::move(options.on_stop));
     threads_.push_back({state, std::thread([state, body = std::move(body)] { state->run(body); })});
@@ -227,6 +240,9 @@ Status NodeThreads::start(NodeThreadOptions options, std::function<void(ThreadCo
   {
     const std::scoped_lock lock(mutex_);
     ++started_;
+  }
+  if (stop_now) {
+    state->request_stop();  // its run is already being cancelled or stopped
   }
   // Degradations are reported as a domain worker's are (Domain::warn()).
   for (const std::string& reason : reasons) {
@@ -249,12 +265,14 @@ Status NodeThreads::start(NodeThreadOptions options, std::function<void(ThreadCo
 void NodeThreads::begin_run() {
   const std::scoped_lock lock(mutex_);
   run_open_ = true;
+  run_stopping_ = false;
 }
 
 void NodeThreads::request_run_stop() {
   std::vector<std::shared_ptr<ServiceThread>> run;
   {
     const std::scoped_lock lock(mutex_);
+    run_stopping_ = run_open_;
     for (const Entry& entry : threads_) {
       if (entry.state->run_scoped()) {
         run.push_back(entry.state);
@@ -271,6 +289,7 @@ void NodeThreads::end_run() {
   {
     const std::scoped_lock lock(mutex_);
     run_open_ = false;
+    run_stopping_ = false;
     run = take_locked([](const ServiceThread& thread) { return thread.run_scoped(); });
   }
   stop_and_join(run);
@@ -292,7 +311,7 @@ void NodeThreads::metrics(NodeMetrics& out) const {
   const std::scoped_lock lock(mutex_);
   out.threads_started = started_;
   for (const Entry& entry : threads_) {
-    if (!entry.state->finished()) {
+    if (entry.state->running()) {
       out.threads.push_back(entry.state->metrics());
     }
   }

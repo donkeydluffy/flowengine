@@ -350,15 +350,21 @@ struct ContextAccess;
 //     names) and counted in NodeMetrics;
 //   - is stopped and joined by the engine. A thread started during a run (from start(),
 //     apply_update(), snapshot(), a freeze call or stop()) belongs to that run: a cancel or
-//     failure of the run asks it to stop at once, and the engine joins it after the node's
-//     stop() returned. A thread started outside a run (prepare(), initialize_state(),
-//     warmup(), a Warm update applied between runs) lives until the node is destroyed: the
-//     engine asks it to stop and joins it before the node's destructor runs.
+//     failure of the run, or a stop that is not Graceful, asks it to stop before the node's
+//     stop() is called (a thread started after that is asked at once), and the engine joins
+//     it after the node's stop() returned (a Graceful end asks it only then). A thread started
+//     outside a run (prepare(), initialize_state(), warmup(), a Warm update applied between runs)
+//     lives until the node is destroyed: the engine asks it to stop and joins it before the node's
+//     destructor runs.
 // Asking a thread to stop sets stop_requested(), wakes wait_for_stop() and calls
 // NodeThreadOptions::on_stop. Joining waits for the body to return: like on_cancel(), the
 // body must notice the request and return promptly, or the stop (or destruction) waits for it.
 // A thread body must not destroy the graph instance or the engine, nor wait for its run to end
-// (the engine joins the thread before the run ends).
+// (the engine joins the thread before the run ends): no GraphInstance::wait(), and no Warm
+// config transaction on its own instance, which waits for the run to quiesce.
+// A new thread starts with the affinity and priority of the thread that created it (the
+// lifecycle call's), as the domain's workers do; on an Automatic domain with Default QoS
+// nothing is applied over that.
 
 // Passed to a Thread Service thread's body; used only by that thread.
 class ThreadContext {
@@ -431,6 +437,8 @@ class LifecycleContext {
   // a Restrict binding fails under CpuFailurePolicy::Fail (the body does not run);
   // FailedPrecondition once the node is being destroyed, or for a context constructed outside
   // an engine, which has no Thread Service (NodeTestHarness runs a real engine: it has one).
+  // Call it from the lifecycle call that received the context, not from a thread body that
+  // kept a copy (a thread started once its run ends lives until the node is destroyed).
   Status start_thread(NodeThreadOptions options, std::function<void(ThreadContext&)> body) const;
 
  private:

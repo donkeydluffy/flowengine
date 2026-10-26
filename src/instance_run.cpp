@@ -255,6 +255,15 @@ Status InstanceCore::start_nodes() {
 
 Status InstanceCore::stop_nodes(StopMode mode) {
   Status first;
+  if (mode != StopMode::Graceful) {
+    // Before stop(): also when no cancel reached notify_cancel() (a start() or a freeze
+    // failed, a cancel during the freeze).
+    for (const auto& node : nodes_) {
+      if (node->threads != nullptr) {
+        node->threads->request_run_stop();
+      }
+    }
+  }
   for (const std::size_t n : order_) {
     NodeRuntime& node = *nodes_[n];
     if (!node.started) {

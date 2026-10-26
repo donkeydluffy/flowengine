@@ -228,6 +228,35 @@ TEST_CASE("A run's threads are joined after stop(); a cancel asks them to stop a
   }
 }
 
+TEST_CASE("A failed start() asks the run's threads to stop before the nodes' stop()") {
+  const auto engine = fe_test::make_engine();
+  const auto probe = std::make_shared<Probe>();
+  fe::NodeRegistry registry;
+  fe_test::NodeHooks first = probe_hooks(probe);
+  first.start = [probe](fe::LifecycleContext& ctx) { return start_waiter(ctx, probe, "first"); };
+  fe_test::add_type(registry, fe_test::describe("t.first", {"in"}, {"out"}), first);
+  fe_test::NodeHooks failing;
+  failing.start = [](fe::LifecycleContext&) {
+    return fe::Status(fe::StatusCode::Internal, "start failed");
+  };
+  fe_test::add_type(registry, fe_test::describe("t.failing", {"in"}, {}), failing);
+  fe::GraphBuilder builder("failing", registry);
+  builder.add_node("a", "t.first")
+      .add_node("b", "t.failing")
+      .connect({"a", "out"}, {"b", "in"})
+      .add_input("in", {"a", "in"});
+  auto instance = engine->instantiate(fe_test::build(builder));
+  REQUIRE(instance.ok());
+  const auto result = (*instance)->run_finite_batch(finite_batch(1));
+  REQUIRE(result.ok());
+  CHECK(result->state == fe::RunState::Failed);
+  // No cancel reached the run: the Abort stop asked the thread before "a"'s stop() ran.
+  CHECK(probe->stops == 1);
+  CHECK(probe->on_stop_before_stop);
+  CHECK(probe->exited);
+  CHECK(node_metrics(**instance, "a").threads.empty());
+}
+
 TEST_CASE("Threads started outside a run live until the node is destroyed") {
   const auto engine = fe_test::make_engine();
   const auto probe = std::make_shared<Probe>();
