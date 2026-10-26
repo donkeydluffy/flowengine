@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <string_view>
 
 #include "flowengine/buffer.h"
@@ -11,6 +12,7 @@
 #include "flowengine/memory_transfer.h"
 #include "flowengine/node.h"
 #include "flowengine/node_registry.h"
+#include "flowengine/packet.h"
 #include "flowengine/status.h"
 
 namespace fe::detail {
@@ -42,5 +44,14 @@ struct TransferCounts {
 
 // The conversions of `node` when it is a transfer node instance, else zeros.
 TransferCounts transfer_counts(const Node* node) noexcept;
+
+// Whether a transfer node instance has a free converted buffer for every payload buffer of
+// `packet` (true for other nodes); ResourceExhausted when one packet needs more than its
+// max_blocks. The scheduler asks before dispatching the node and holds the packet back
+// otherwise (no activation of the node may be running).
+Result<bool> transfer_has_room(Node* node, const Packet& packet);
+
+// "pool '<name>' (max_blocks N)" of a transfer node instance, for errors; empty otherwise.
+std::string transfer_pool_text(const Node* node);
 
 }  // namespace fe::detail

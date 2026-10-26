@@ -290,6 +290,9 @@ struct NodeRuntime {
   bool key_serial = false;
   bool external_async = false;
   bool is_source = false;
+  // An fe.transfer node (flowengine/memory_transfer.h): dispatched only while its pool has
+  // room for the parked bundle's converted buffers.
+  bool transfer = false;
   // Edge indices per input / output port.
   std::vector<std::vector<std::size_t>> input_edges;
   std::vector<std::vector<std::size_t>> output_edges;
@@ -321,6 +324,9 @@ struct NodeRuntime {
   bool started = false;
   // A formed bundle waiting for its KeySerial key (or a free slot).
   std::unique_ptr<MatchBundle> parked;
+  // Transfer nodes: the parked bundle waits for converted buffers to be released (set by
+  // the last evaluation of the node).
+  bool pool_wait = false;
   // Earliest Input Group timeout while the node is schedulable, else kNever.
   std::int64_t deadline = kNever;
 
@@ -710,6 +716,10 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   // Ends the input of the first unfinished node in lifecycle order (quiescence fallback).
   void force_next_locked();
   void detect_stall_locked();
+  // At quiescence: re-evaluates the transfer nodes waiting for converted buffers, failing the
+  // run when one still has no room (nothing in the graph can release a buffer any more).
+  // Returns whether it changed anything.
+  bool transfer_stall_locked();
   // Whether the group owning `edge`'s consumer port resolves incomplete matches at the end
   // of input (missing policy other than Wait), so the forced end of input drains the edge.
   bool resolves_at_end_locked(std::size_t edge) const;
@@ -781,6 +791,10 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   bool outputs_accept_quiet_locked(std::size_t node) const;
   bool has_pending_input_locked(std::size_t node) const;
   bool node_key_busy_locked(std::size_t node) const;
+  // Transfer nodes: whether the pool has room for the parked bundle (true for other nodes).
+  Result<bool> transfer_room_locked(std::size_t node) const;
+  // Re-evaluates the transfer nodes waiting for converted buffers (one may have been released).
+  void wake_transfers_locked();
   // Makes sure the node has a parked bundle (ingesting and polling its groups); false when
   // none can be formed now or the run failed.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
@@ -897,6 +911,7 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   std::vector<std::size_t> order_;
   std::vector<std::size_t> input_nodes_;
   std::vector<std::size_t> output_nodes_;
+  std::vector<std::size_t> transfer_nodes_;
   std::vector<std::shared_ptr<Domain>> domains_used_;
   // Number of nodes created by run_lifecycle_setup (destroyed in reverse order).
   std::vector<std::size_t> created_;

@@ -74,13 +74,14 @@ struct Seen {
   std::atomic<fe::MemoryDomain> domain{fe::MemoryDomain::RemoteBlob};
 };
 
-// A source of kPackets packets with one kPayload payload each (byte i == (seq + i) % 251) on a
-// port in `source_domain`, and a sink in `sink_domain` checking the bytes.
+// A source of `packets` packets with one kPayload payload each (byte i == (seq + i) % 251) on
+// a port in `source_domain`, and a sink in `sink_domain` checking the bytes.
 void add_types(fe::NodeRegistry& registry, const fe::BufferPool& pool,
-               fe::MemoryDomain source_domain, fe::MemoryDomain sink_domain, Seen& seen) {
+               fe::MemoryDomain source_domain, fe::MemoryDomain sink_domain, Seen& seen,
+               std::uint64_t packets = kPackets) {
   auto next = std::make_shared<std::atomic<std::uint64_t>>(0);
   fe_test::NodeHooks source;
-  source.process = [&pool, next](fe::ProcessContext& ctx) {
+  source.process = [&pool, next, packets](fe::ProcessContext& ctx) {
     const std::uint64_t seq = next->fetch_add(1);
     FE_ASSIGN_OR_RETURN(fe::WritableLease lease, pool.acquire(kPayload));
     for (std::size_t i = 0; i < kPayload; ++i) {
@@ -92,7 +93,7 @@ void add_types(fe::NodeRegistry& registry, const fe::BufferPool& pool,
     FE_ASSIGN_OR_RETURN(fe::BufferView view,
                         fe::BufferView::create(std::move(lease).publish(), 0, kPayload));
     FE_RETURN_IF_ERROR(packet.add_payload(view.with_plane(1)));
-    if (seq + 1 == kPackets) {
+    if (seq + 1 == packets) {
       ctx.source_done();
     }
     return ctx.emit(0, std::move(packet));
@@ -574,6 +575,119 @@ TEST_CASE("A deployment value cannot change a transfer node's domains") {
   REQUIRE_FALSE(instance.ok());
   CHECK(instance.status().message().find("from and to must stay ExternalDevice -> HostHeap") !=
         std::string::npos);
+}
+
+TEST_CASE("An exhausted transfer pool holds the transfer node back until a buffer returns") {
+  // The node converts into 4 buffers; downstream, a pass-through node forwards them zero-copy
+  // into a 16-packet edge while the sink holds its first packet, so more converted buffers
+  // would be alive at once than the pool has.
+  constexpr std::uint64_t kMany = 40;
+  const ScopedConverter converter;
+  const fe::BufferPool pool = fe_test::make_pool(kPayload, 64);
+  Seen seen;
+  Seen unused;
+  fe::NodeRegistry registry;
+  add_types(registry, pool, fe::MemoryDomain::ExternalDevice, fe::MemoryDomain::HostHeap, seen,
+            kMany);
+  add_slow_sink(registry, unused);
+  fe_test::NodeHooks forward;
+  forward.process = [](fe::ProcessContext& ctx) { return ctx.emit(0, ctx.input_ref(0)); };
+  fe_test::add_type(registry, fe_test::describe("t.forward", {"in"}, {"out"}), forward);
+  fe::NodeOptions transfer;
+  transfer.config.set("from", fe::ParamValue{std::string("ExternalDevice")})
+      .set("to", fe::ParamValue{std::string("HostHeap")})
+      .set("max_blocks", fe::ParamValue{std::int64_t{4}});
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("src", "t.source")
+      .add_node("move", std::string(fe::kTransferNodeType), transfer)
+      .add_node("fwd", "t.forward")
+      .add_node("slow", "t.slow_sink")
+      .add_node("sink", "t.sink")
+      .connect({"src", "out"}, {"move", "in"})
+      .connect({"move", "out"}, {"fwd", "in"})
+      .connect({"fwd", "out"}, {"slow", "in"})
+      .connect({"fwd", "out"}, {"sink", "in"});
+  const auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(fe_test::build(builder));
+  REQUIRE(instance.ok());
+  const fe::Result<fe::SingleShotResult> result = (*instance)->run_single_shot({});
+  INFO(result.status().to_string());
+  REQUIRE(result.ok());
+  CHECK(seen.packets.load() == static_cast<int>(kMany));
+  CHECK(seen.wrong.load() == 0);
+  CHECK(unused.packets.load() == static_cast<int>(kMany));
+  const std::vector<fe::NodeMetrics> metrics = (*instance)->node_metrics();
+  const fe::NodeMetrics* move = find_metrics(metrics, "move");
+  REQUIRE(move != nullptr);
+  CHECK(move->conversions == kMany);
+  CHECK(move->errors == 0);
+}
+
+TEST_CASE("A transfer node whose buffers nothing releases fails the run as a stall") {
+  // A single-shot run keeps every output until it ends: the third conversion can never get a
+  // buffer, and the run must fail rather than wait forever or drop the packets.
+  const ScopedConverter converter;
+  const fe::BufferPool pool = fe_test::make_pool(kPayload, 8);
+  Seen seen;
+  fe::NodeRegistry registry;
+  add_types(registry, pool, fe::MemoryDomain::ExternalDevice, fe::MemoryDomain::HostHeap, seen);
+  fe::NodeOptions transfer;
+  transfer.config.set("from", fe::ParamValue{std::string("ExternalDevice")})
+      .set("to", fe::ParamValue{std::string("HostHeap")})
+      .set("max_blocks", fe::ParamValue{std::int64_t{2}});
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("src", "t.source")
+      .add_node("move", std::string(fe::kTransferNodeType), transfer)
+      .connect({"src", "out"}, {"move", "in"})
+      .add_output("frames", {"move", "out"});
+  const auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(fe_test::build(builder));
+  REQUIRE(instance.ok());
+  const fe::Result<fe::SingleShotResult> result = (*instance)->run_single_shot({});
+  REQUIRE_FALSE(result.ok());
+  CHECK(result.status().code() == fe::StatusCode::Aborted);
+  CHECK(result.status().message() ==
+        "run stalled: transfer node 'move' waits for a converted buffer, but every buffer of "
+        "its pool 'move.transfer' (max_blocks 2) is held downstream and nothing in the graph "
+        "releases one; raise max_blocks or bound what the consumers keep");
+}
+
+TEST_CASE("A packet needing more converted buffers than max_blocks fails the run") {
+  const ScopedConverter converter;
+  const fe::BufferPool pool = fe_test::make_pool(kPayload, 8);
+  fe::NodeRegistry registry;
+  fe_test::NodeHooks source;
+  source.process = [&pool](fe::ProcessContext& ctx) {
+    fe::Packet packet;
+    for (int i = 0; i < 2; ++i) {
+      FE_ASSIGN_OR_RETURN(fe::WritableLease lease, pool.acquire(kPayload));
+      FE_ASSIGN_OR_RETURN(fe::BufferView view,
+                          fe::BufferView::create(std::move(lease).publish(), 0, kPayload));
+      FE_RETURN_IF_ERROR(packet.add_payload(view));
+    }
+    ctx.source_done();
+    return ctx.emit(0, std::move(packet));
+  };
+  fe::NodeDescriptor source_type = fe_test::describe("t.pair_source", {}, {"out"});
+  source_type.outputs[0].memory_domain = fe::MemoryDomain::ExternalDevice;
+  fe_test::add_type(registry, source_type, source);
+  fe::NodeOptions transfer;
+  transfer.config.set("from", fe::ParamValue{std::string("ExternalDevice")})
+      .set("to", fe::ParamValue{std::string("HostHeap")})
+      .set("max_blocks", fe::ParamValue{std::int64_t{1}});
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("src", "t.pair_source")
+      .add_node("move", std::string(fe::kTransferNodeType), transfer)
+      .connect({"src", "out"}, {"move", "in"})
+      .add_output("frames", {"move", "out"});
+  const auto engine = fe_test::make_engine();
+  const fe::Result<fe::SingleShotResult> result =
+      engine->run_single_shot(fe_test::build(builder), {});
+  REQUIRE_FALSE(result.ok());
+  CHECK(result.status().code() == fe::StatusCode::ResourceExhausted);
+  CHECK(result.status().message() ==
+        "graph 'g': node 'move' (type fe.transfer) cannot convert its input: pool "
+        "'move.transfer' cannot hold the 2 converted buffers of one packet (max_blocks 1)");
 }
 
 #ifdef FE_WITH_SHM_IPC

@@ -3,7 +3,8 @@
 // Scheduling model (FR-SCHED-001): the unit of scheduling is an Activation = node instance
 // + its consumed input packets + priority. An Activation is created only when the node is
 // started, its inputs are ready, a concurrency slot is free and every Block edge it
-// produces into has room. Activations are queued on the node's execution domain, whose
+// produces into has room (and, for an fe.transfer node, its pool has the converted buffers:
+// flowengine/memory_transfer.h). Activations are queued on the node's execution domain, whose
 // persistent workers run them. Each domain has its own ready queue, worker count and
 // per-node concurrency limit (FR-EXEC-001..003); it serves nodes round-robin within the
 // highest pending priority so one busy source or long queue cannot monopolize it

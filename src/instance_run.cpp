@@ -32,6 +32,7 @@
 #include "internal/graph_io_nodes.h"
 #include "internal/input_group.h"
 #include "internal/instance.h"
+#include "internal/memory_transfer.h"
 #include "internal/phase_services.h"
 
 namespace fe::detail {
@@ -485,6 +486,34 @@ void InstanceCore::detect_stall_locked() {
   }
 }
 
+bool InstanceCore::transfer_stall_locked() {
+  bool changed = false;
+  for (const std::size_t n : transfer_nodes_) {
+    const NodeRuntime& node = *nodes_[n];
+    if (!node.pool_wait) {
+      continue;
+    }
+    // A buffer may have been released outside an activation (a packet dropped by an edge
+    // or Input Group, or one the output callback kept): then the node goes on.
+    const Result<bool> room = transfer_room_locked(n);
+    if (room.ok() && !*room) {
+      fail_locked(Status(StatusCode::Aborted,
+                         "run stalled: transfer node '" + node.id +
+                             "' waits for a converted buffer, but every buffer of its " +
+                             transfer_pool_text(node.node.get()) +
+                             " is held downstream and nothing in the graph releases one; "
+                             "raise max_blocks or bound what the consumers keep"));
+      return true;
+    }
+    mark_dirty_locked(n);
+    changed = true;
+  }
+  if (changed) {
+    drain_locked();
+  }
+  return changed;
+}
+
 void InstanceCore::force_next_locked() {
   for (const std::size_t n : order_) {
     NodeRuntime& node = *nodes_[n];
@@ -588,6 +617,9 @@ InstanceCore::LoopStep InstanceCore::step_running(std::unique_lock<std::mutex>& 
     }
     return LoopStep::Wait;
   }
+  if (transfer_stall_locked()) {
+    return LoopStep::Again;
+  }
   if (!forcing_) {
     // Sources that cannot make progress are a stall; otherwise end the input of the nodes
     // still waiting for it, one at a time in lifecycle order.
@@ -682,6 +714,7 @@ Status InstanceCore::begin_run_locked(RunMode mode,
     node->source_done = false;
     node->phase = NodePhase::Active;
     node->forced_end = false;
+    node->pool_wait = false;
     node->open_input_edges = node->input_edge_count;
     node->pending_watermark = kNoWatermark;
     node->forwarded_watermark = kNoWatermark;
