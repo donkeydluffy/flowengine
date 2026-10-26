@@ -279,6 +279,9 @@ JsonValue node_type_json(const NodeDescriptor& descriptor) {
   out.set("outputs", ports(descriptor.outputs));
   out.set("params", std::move(params));
   out.set("inputGroups", std::move(groups));
+  out.set("threadModel", string_json(thread_model_name(descriptor.thread_model)));
+  out.set("placementGuarantee",
+          string_json(placement_guarantee_name(placement_guarantee(descriptor.thread_model))));
   return out;
 }
 
@@ -296,6 +299,17 @@ JsonValue node_metrics_json(const NodeMetrics& node) {
   out.set("timestampNs", i64(node.timestamp_ns));
   out.set("conversions", u64(node.conversions));
   out.set("conversionBytes", u64(node.conversion_bytes));
+  JsonValue threads = JsonValue::array();
+  for (const NodeThreadMetrics& thread : node.threads) {
+    JsonValue item = JsonValue::object();
+    item.set("name", JsonValue::string(thread.name));
+    item.set("runScoped", JsonValue::boolean(thread.run_scoped));
+    item.set("predatesUpdate", JsonValue::boolean(thread.predates_update));
+    item.set("cpu", cpu_metrics_json(thread.cpu));
+    threads.push_back(std::move(item));
+  }
+  out.set("threads", std::move(threads));
+  out.set("threadsStarted", u64(node.threads_started));
   return out;
 }
 

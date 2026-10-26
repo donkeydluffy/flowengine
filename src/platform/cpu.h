@@ -1,6 +1,6 @@
 // Platform CPU topology, thread affinity and QoS. The only place that calls OS scheduling
 // and topology APIs (sched_*, sysfs, GetLogicalProcessorInformationEx, SetThreadGroupAffinity,
-// sysctl, pthread QoS). One implementation per platform is compiled (cpu_linux.cpp,
+// sysctl, pthread QoS, thread names). One implementation per platform is compiled (cpu_linux.cpp,
 // cpu_windows.cpp, cpu_darwin.cpp, cpu_generic.cpp); linux_topology.cpp is compiled
 // everywhere so its parser can be tested on any host.
 #pragma once
@@ -52,6 +52,9 @@ std::int32_t current_cpu() noexcept;
 // Applies `qos` to the calling thread and returns the class in effect; `note` explains a
 // difference.
 ThreadQos apply_current_thread_qos(ThreadQos qos, std::string& note);
+// Gives the calling thread `name` (ASCII) as its OS name, truncated to the platform's limit
+// (15 characters on Linux/Android); false where threads cannot be named.
+bool set_current_thread_name(const std::string& name) noexcept;
 
 // ---- Linux sysfs / procfs parsing (linux_topology.cpp, every platform) ----
 

@@ -613,6 +613,8 @@ TEST_CASE("Deployments run, pause, drain and stop; runs report their outcome") {
   CHECK(fe::text::write_json(provenance).find(fe_test::kDeviceSecret) == std::string::npos);
   const JsonValue metrics = call(*plane, kAdmin, "deployments.metrics", target + "}");
   CHECK(metrics.find("nodes")->size() == 2);
+  CHECK(metrics.find("nodes")->items()[0].find("threads")->size() == 0);
+  CHECK(metrics.find("nodes")->items()[0].find("threadsStarted")->as_int() == 0);
   CHECK(call(*plane, kAdmin, "deployments.list").size() == 1);
   call(*plane, kAdmin, "deployments.delete", target + "}");
   CHECK(call(*plane, kAdmin, "deployments.list").size() == 0);
@@ -843,6 +845,9 @@ TEST_CASE("session reports the caller's role; engine.info lists node types and C
   CHECK(types.items()[0].find("type")->as_string() == "c.sink");
   CHECK(types.items()[0].find("inputs")->items()[0].find("id")->as_string() == "in");
   CHECK(types.items()[1].find("outputs")->items()[0].find("id")->as_string() == "out");
+  // Thread model and what CPU placement covers (FR-CPU-008).
+  CHECK(types.items()[0].find("threadModel")->as_string() == "EngineManaged");
+  CHECK(types.items()[0].find("placementGuarantee")->as_string() == "AllThreads");
   const JsonValue& cpus = *info.find("topology")->find("cpus");
   CHECK(cpus.size() >= 1);
   CHECK(cpus.items()[0].find("coreClass")->is_string());
@@ -951,6 +956,32 @@ TEST_CASE("The remote peer allow-list bounds the hosts a published profile conne
       CHECK(plane.status().code() == fe::StatusCode::InvalidArgument);
     }
   }
+}
+
+TEST_CASE("Node metrics list Thread Service threads with their placement") {
+  fe::NodeMetrics node;
+  node.id = "w";
+  node.threads_started = 3;
+  fe::NodeThreadMetrics thread;
+  thread.name = "io";
+  thread.run_scoped = true;
+  thread.predates_update = true;
+  thread.cpu.effective_placement = fe::PlacementMode::Restrict;
+  thread.cpu.requested = {2};
+  thread.cpu.resolved = {2};
+  thread.cpu.effective = {2};
+  thread.cpu.effective_qos = fe::ThreadQos::Low;
+  node.threads.push_back(thread);
+  const JsonValue json = fe::control::detail::node_metrics_json(node);
+  CHECK(json.find("threadsStarted")->as_int() == 3);
+  REQUIRE(json.find("threads")->size() == 1);
+  const JsonValue& item = json.find("threads")->items()[0];
+  CHECK(item.find("name")->as_string() == "io");
+  CHECK(item.find("runScoped")->as_bool());
+  CHECK(item.find("predatesUpdate")->as_bool());
+  CHECK(item.find("cpu")->find("effectivePlacement")->as_string() == "Restrict");
+  CHECK(item.find("cpu")->find("effective")->items()[0].as_int() == 2);
+  CHECK(item.find("cpu")->find("effectiveQos")->as_string() == "Low");
 }
 
 TEST_CASE("Redaction replaces every value under a credential key but SecretRefs") {

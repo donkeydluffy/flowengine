@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -126,6 +127,33 @@ std::string_view concurrency_model_name(ConcurrencyModel model) noexcept {
   return "Unknown";
 }
 
+std::string_view thread_model_name(ThreadModel model) noexcept {
+  switch (model) {
+    case ThreadModel::EngineManaged:
+      return "EngineManaged";
+    case ThreadModel::NodeManaged:
+      return "NodeManaged";
+    case ThreadModel::ExternalRuntime:
+      return "ExternalRuntime";
+  }
+  return "Unknown";
+}
+
+PlacementGuarantee placement_guarantee(ThreadModel model) noexcept {
+  return model == ThreadModel::EngineManaged ? PlacementGuarantee::AllThreads
+                                             : PlacementGuarantee::EntryThread;
+}
+
+std::string_view placement_guarantee_name(PlacementGuarantee guarantee) noexcept {
+  switch (guarantee) {
+    case PlacementGuarantee::EntryThread:
+      return "EntryThread";
+    case PlacementGuarantee::AllThreads:
+      return "AllThreads";
+  }
+  return "Unknown";
+}
+
 std::string_view side_effect_name(SideEffect effect) noexcept {
   switch (effect) {
     case SideEffect::None:
@@ -215,6 +243,17 @@ DeviceQueue LifecycleContext::device_queue() const noexcept {
   const detail::NodeRuntime* node =
       instance_ != nullptr ? instance_->node_runtime(instance_id_) : nullptr;
   return node != nullptr ? node->device_queue : DeviceQueue{};
+}
+
+Status LifecycleContext::start_thread(NodeThreadOptions options,
+                                      std::function<void(ThreadContext&)> body) const {
+  const detail::NodeRuntime* node =
+      instance_ != nullptr ? instance_->node_runtime(instance_id_) : nullptr;
+  if (node == nullptr || node->threads == nullptr) {
+    return failed_precondition_error("node '" + std::string(instance_id_) +
+                                     "': no Thread Service outside an engine");
+  }
+  return node->threads->start(std::move(options), std::move(body));
 }
 
 NumaPlacement LifecycleContext::numa_placement() const {

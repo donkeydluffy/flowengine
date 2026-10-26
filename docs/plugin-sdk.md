@@ -478,6 +478,11 @@ hosts at load time.
 - Artifact export from plugin nodes during a Finalize freeze. `prepare_freeze` and
   `abort_freeze` are supported.
 - State migrators for older state schema versions.
+- The Thread Service (`LifecycleContext::start_thread()`, FR-NODE-023). A plugin node runs on
+  the threads that call it; a plugin that starts threads of its own declares
+  `thread_model` `NodeManaged` (1) or `ExternalRuntime` (2), and the Control API and Studio
+  then report that CPU placement covers its entry thread only (`placementGuarantee`
+  `EntryThread`). `EngineManaged` (0) promises that the plugin starts no threads.
 - Code signing beyond the SHA-256 allowlist.
 - An explicit calling convention: the ABI uses the platform's default C convention, so on
   32-bit Windows neither side may change it (`/Gz`, `/Gr`). x64 and ARM64 have only one

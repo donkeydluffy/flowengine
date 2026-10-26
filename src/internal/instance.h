@@ -70,6 +70,7 @@
 #include "internal/event_bus.h"
 #include "internal/input_group.h"
 #include "internal/log_context.h"
+#include "internal/node_threads.h"
 #include "internal/state_services.h"
 
 namespace fe::detail {
@@ -285,6 +286,9 @@ struct NodeRuntime {
   // before it and destroyed after it (LifecycleContext / ProcessContext::device_queue()).
   std::shared_ptr<DeviceBackend> device_backend;
   DeviceQueue device_queue;
+  // User nodes: the Thread Service (LifecycleContext::start_thread()); null for graph
+  // input/output nodes.
+  std::unique_ptr<NodeThreads> threads;
   bool dedicated = false;
   std::uint32_t slot_limit = 1;
   bool key_serial = false;

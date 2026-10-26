@@ -30,6 +30,7 @@
 #include "internal/input_group.h"
 #include "internal/input_group_config.h"
 #include "internal/memory_transfer.h"
+#include "internal/node_threads.h"
 #include "internal/phase_services.h"
 
 namespace fe::detail {
@@ -429,6 +430,7 @@ Status InstanceCore::add_user_node(const GraphNode& node, NodeFactory factory) {
         node.options.domain.empty() ? std::string(kDefaultDomain) : node.options.domain;
     runtime->domain = environment_.domains.find(name)->second;  // checked above
   }
+  runtime->threads = std::make_unique<NodeThreads>(this, node.id, runtime->domain);
   runtime->slot_limit = slot_limit_for(concurrency, *runtime->domain);
   runtime->key_serial = concurrency.model == ConcurrencyModel::KeySerial;
   runtime->external_async = concurrency.model == ConcurrencyModel::ExternalAsync;
@@ -562,6 +564,9 @@ Status InstanceCore::run_lifecycle_setup() {
 void InstanceCore::destroy_nodes_reverse() noexcept {
   for (auto it = created_.rbegin(); it != created_.rend(); ++it) {
     NodeRuntime& node = *nodes_[*it];
+    if (node.threads != nullptr) {
+      node.threads->stop_all();  // their bodies may use the node
+    }
     node.node.reset();
     if (node.device_backend != nullptr) {
       node.device_backend->destroy_queue(node.device_queue);
@@ -610,8 +615,9 @@ void InstanceCore::record_latency_locked(const ActivationState& state, std::int6
 
 std::vector<NodeMetrics> InstanceCore::node_metrics() const {
   std::vector<NodeMetrics> metrics;
+  std::vector<const NodeThreads*> threads;
   const std::int64_t now = monotonic_ns();
-  const std::scoped_lock lock(mutex_);
+  std::unique_lock lock(mutex_);
   for (const auto& node : nodes_) {
     if (node->role != NodeRole::User) {
       continue;
@@ -631,6 +637,11 @@ std::vector<NodeMetrics> InstanceCore::node_metrics() const {
     m.conversions = transfers.conversions;
     m.conversion_bytes = transfers.bytes;
     metrics.push_back(std::move(m));
+    threads.push_back(node->threads.get());
+  }
+  lock.unlock();
+  for (std::size_t i = 0; i < metrics.size(); ++i) {
+    threads[i]->metrics(metrics[i]);
   }
   return metrics;
 }

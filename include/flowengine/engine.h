@@ -327,6 +327,23 @@ struct DomainMetrics {
   NumaMetrics memory;
 };
 
+// A Thread Service thread of a node (LifecycleContext::start_thread(), flowengine/node.h).
+struct NodeThreadMetrics {
+  std::string name;
+  // Started during a run (stopped at its end) rather than outside one (stopped when the node
+  // is destroyed).
+  bool run_scoped = false;
+  // The placement the thread applied, from the node's execution domain (FR-CPU-005):
+  // Requested / Resolved CPU Sets of the domain's plan, the thread's Effective set (empty on
+  // macOS/iOS and for Automatic), the mode and QoS in effect, degradations, failed bindings
+  // and their reasons. `supported`, `current_cpu` and `migrations` are not measured for these
+  // threads.
+  CpuMetrics cpu;
+  // The domain's placement changed since the thread applied it (Engine::update_domain()):
+  // `cpu` describes the placement the thread keeps, not the domain's current one.
+  bool predates_update = false;
+};
+
 // Node instance metrics (FR-OBS-002). Counters are cumulative over the instance lifetime;
 // rates are the differences between two snapshots divided by their timestamps' difference.
 struct NodeMetrics {
@@ -355,6 +372,10 @@ struct NodeMetrics {
   // target memory domain and their bytes; 0 for other nodes.
   std::uint64_t conversions = 0;
   std::uint64_t conversion_bytes = 0;
+  // Thread Service threads whose body has not returned, in start order, and the threads
+  // started over the instance lifetime (refused ones not counted).
+  std::vector<NodeThreadMetrics> threads;
+  std::uint64_t threads_started = 0;
 };
 
 // Edge queue metrics (FR-QUEUE-006). Counters are cumulative over the instance lifetime.
@@ -1068,7 +1089,9 @@ class Engine {
   // `options.name` (FR-CPU-007, PRD §23.3), on the Warm config update path: every graph
   // instance with nodes on the domain is drained and paused (as for a Warm transaction),
   // the domain's workers are stopped and started again with the new placement, the
-  // Effective CPU Set is queried, and the runs resume as they were. The default domain
+  // Effective CPU Set is queried, and the runs resume as they were. Thread Service threads
+  // of the domain's nodes keep running with the placement they started with
+  // (NodeThreadMetrics::predates_update; see flowengine/node.h). The default domain
   // takes a worker count and QoS only (it cannot be Restricted). InvalidArgument for bad
   // options (validate_execution_domain()) or a change of low_latency; NotFound for an
   // unknown domain; the placement's error under CpuFailurePolicy::Fail (nothing changed);
