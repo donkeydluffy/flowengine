@@ -55,7 +55,20 @@ Domain::Domain(ExecutionDomainOptions options, bool dedicated, PlacementPlan pla
       events_(std::move(events)),
       effective_qos_(plan_.qos),
       reasons_(plan_.reasons),
-      degradations_(plan_.degradations) {}
+      degradations_(plan_.degradations),
+      active_(options_.active_phases.empty()),
+      bind_target_(plan_.resolved) {
+  note_unbound_borrower_locked();  // no worker exists yet
+}
+
+void Domain::note_unbound_borrower_locked() {
+  if (options_.use_released_cpus && plan_.mode != PlacementMode::Restrict) {
+    add_reason_locked(
+        "use_released_cpus is not applied: the workers are not bound (effective placement " +
+        std::string(placement_mode_name(plan_.mode)) +
+        "), so released CPUs are left to the OS scheduler (best effort)");
+  }
+}
 
 Domain::~Domain() {
   stop();
@@ -92,15 +105,16 @@ void Domain::warn(const std::string& message) const noexcept {
   report(log_ != nullptr ? *log_ : default_log_sink(), events_.get(), record, LogContext{}, &event);
 }
 
-void Domain::handle_revocation(std::uint32_t index, std::int32_t cpu) {
+void Domain::handle_revocation(std::uint32_t index, std::int32_t cpu,
+                               const std::vector<std::uint32_t>& cpus) {
   const std::vector<std::uint32_t> revoked = platform::current_thread_affinity();
-  const Status rebound = platform::bind_current_thread(plan_.resolved, index);
+  const Status rebound = platform::bind_current_thread(cpus, index);
   const std::vector<std::uint32_t> effective = platform::current_thread_affinity();
-  const bool restored = rebound.ok() && !effective.empty() && subset_of(effective, plan_.resolved);
+  const bool restored = rebound.ok() && !effective.empty() && subset_of(effective, cpus);
   const std::string reason =
       "execution domain '" + name_ + "': worker " + std::to_string(index) + " ran on CPU " +
-      std::to_string(cpu) + ", outside its Restrict set " + format_cpu_list(plan_.resolved) +
-      " (affinity " + format_cpu_list(revoked) + "): the binding was revoked at run time; " +
+      std::to_string(cpu) + ", outside its Restrict set " + format_cpu_list(cpus) + " (affinity " +
+      format_cpu_list(revoked) + "): the binding was revoked at run time; " +
       (restored ? std::string("rebound")
                 : "rebinding failed (" +
                       (rebound.ok() ? "the OS reports CPUs " + format_cpu_list(effective)
@@ -117,6 +131,73 @@ void Domain::handle_revocation(std::uint32_t index, std::int32_t cpu) {
     add_reason_locked(reason);
   }
   warn(reason);
+}
+
+bool Domain::retarget_worker(std::uint32_t index, const std::vector<std::uint32_t>& target,
+                             std::vector<std::uint32_t>& cpus) {
+  const Status bound = platform::bind_current_thread(target, index);
+  std::vector<std::uint32_t> effective = platform::current_thread_affinity();
+  if (bound.ok() && !effective.empty() && subset_of(effective, target)) {
+    cpus = target;
+    const std::scoped_lock lock(mutex_);
+    worker_effective_[index] = std::move(effective);
+    return true;
+  }
+  // Back to the previous binding, else the worker continues unbound (as after a revocation).
+  const Status restored = platform::bind_current_thread(cpus, index);
+  const std::vector<std::uint32_t> now = platform::current_thread_affinity();
+  const bool kept = restored.ok() && !now.empty() && subset_of(now, cpus);
+  const std::string reason =
+      "execution domain '" + name_ + "': worker " + std::to_string(index) + ": binding to CPUs " +
+      format_cpu_list(target) + " (with released CPUs) failed: " +
+      (bound.ok() ? "the OS reports CPUs " + format_cpu_list(effective) : bound.message()) +
+      (kept ? "; it stays on " + format_cpu_list(cpus) : "; the worker continues unbound");
+  {
+    const std::scoped_lock lock(mutex_);
+    ++degradations_;
+    ++affinity_failures_;
+    worker_effective_[index] = now;
+    if (!kept) {
+      worker_modes_[index] = PlacementMode::Automatic;
+    }
+    add_reason_locked(reason);
+  }
+  warn(reason);
+  return kept;
+}
+
+void Domain::set_phase_state(bool active, std::vector<std::uint32_t> borrowed,
+                             std::vector<DomainPhasePlacement> phases) {
+  bool wake = false;
+  {
+    const std::scoped_lock lock(mutex_);
+    if (active_ != active) {
+      deactivations_ += active ? 0 : 1;
+      active_ = active;
+      wake = active;
+    }
+    if (borrowed != borrowed_) {
+      borrowed_ = std::move(borrowed);
+      if (plan_.mode == PlacementMode::Restrict) {
+        bind_target_ = plan_.resolved;
+        bind_target_.insert(bind_target_.end(), borrowed_.begin(), borrowed_.end());
+        std::sort(bind_target_.begin(), bind_target_.end());
+        ++bind_epoch_;
+        // Thread Service threads keep the binding they started with (predates_update).
+        generation_.fetch_add(1, std::memory_order_acq_rel);
+        wake = true;
+      }
+    }
+    phase_table_ = std::move(phases);
+  }
+  if (wake) {
+    ready_.notify_all();
+  }
+}
+
+bool Domain::active() const {
+  const std::scoped_lock lock(mutex_);
+  return active_;
 }
 
 void Domain::stop() noexcept {
@@ -161,7 +242,12 @@ Status Domain::rebind(ExecutionDomainOptions options, PlacementPlan plan) {
     generation_.fetch_add(1, std::memory_order_acq_rel);
     effective_qos_ = plan_.qos;
     reasons_ = plan_.reasons;
+    note_unbound_borrower_locked();
     degradations_ += plan_.degradations;
+    // DomainPhases::refresh() recomputes the released CPUs for the new resolved set.
+    bind_target_ = plan_.resolved;
+    borrowed_.clear();
+    ++bind_epoch_;
     current_cpu_ = -1;
     started_ = 0;
     start_status_ = {};
@@ -183,6 +269,7 @@ void Domain::placement(PlacementPlan& plan, ExecutionDomainOptions& options,
                        std::uint64_t& generation) const {
   const std::scoped_lock lock(mutex_);
   plan = plan_;
+  plan.resolved = bind_target_;  // with the released CPUs a bound domain uses now
   options = options_;
   generation = generation_.load(std::memory_order_relaxed);
 }
@@ -195,7 +282,7 @@ std::uint32_t Domain::max_inflight_per_node() const {
 bool Domain::enqueue(ReadyItem& item) {
   {
     const std::scoped_lock lock(mutex_);
-    if (stopping_) {
+    if (stopping_ || !active_) {
       return false;
     }
     queue_.push(std::move(item));
@@ -207,6 +294,32 @@ bool Domain::enqueue(ReadyItem& item) {
 std::vector<ReadyItem> Domain::purge(const void* owner) {
   const std::scoped_lock lock(mutex_);
   return queue_.purge(owner);
+}
+
+Domain::Dispatch Domain::dispatch_locked(const ReadyItem& item, bool bound,
+                                         const std::vector<std::uint32_t>& cpus,
+                                         std::int32_t& last_cpu) {
+  Dispatch dispatch;
+  if (support_.current_cpu) {
+    dispatch.cpu = platform::current_cpu();
+    if (dispatch.cpu >= 0) {
+      migrations_ += last_cpu >= 0 && dispatch.cpu != last_cpu ? 1 : 0;
+      last_cpu = dispatch.cpu;
+      current_cpu_ = dispatch.cpu;
+      dispatch.revoked = bound && !std::binary_search(cpus.begin(), cpus.end(),
+                                                      static_cast<std::uint32_t>(dispatch.cpu));
+    }
+  }
+  ++running_;
+  // Counted at dispatch: a run may observe its own completion (and read these metrics)
+  // before this worker returns from execute_activation().
+  ++activations_;
+  dispatch.started = monotonic_ns();
+  const auto waited =
+      static_cast<std::uint64_t>(std::max<std::int64_t>(0, dispatch.started - item.enqueued_ns));
+  total_queue_latency_ns_ += waited;
+  max_queue_latency_ns_ = std::max(max_queue_latency_ns_, waited);
+  return dispatch;
 }
 
 void Domain::run_worker(std::uint32_t index) {
@@ -232,42 +345,47 @@ void Domain::run_worker(std::uint32_t index) {
     ++started_;
   }
   started_cv_.notify_all();
-  // Revocation is watched while this worker's binding holds (Restrict).
+  // Revocation is watched while this worker's binding holds (Restrict), on `cpus`.
   bool bound = setup.mode == PlacementMode::Restrict;
+  std::vector<std::uint32_t> cpus = plan_.resolved;
+  // The bind_epoch_ `cpus` follows; none yet, so the first pass compares with bind_target_.
+  std::uint64_t epoch = ~std::uint64_t{0};
   std::int32_t last_cpu = -1;
   for (;;) {
     ReadyItem item;
-    std::int64_t started = 0;
-    bool revoked = false;
-    std::int32_t cpu = -1;
+    Dispatch dispatch;
+    std::vector<std::uint32_t> target;
+    bool retarget = false;
     {
       std::unique_lock lock(mutex_);
-      ready_.wait(lock, [this] { return stopping_ || restarting_ || !queue_.empty(); });
-      if (restarting_ || !queue_.pop(item)) {
-        return;  // rebinding, or stopping and drained
+      // Parked (phase activation): queued activations wait for the domain to be active again,
+      // except while stopping, which drains them.
+      ready_.wait(lock, [this, epoch] {
+        return stopping_ || restarting_ || epoch != bind_epoch_ || (active_ && !queue_.empty());
+      });
+      if (restarting_) {
+        return;  // rebinding
       }
-      if (support_.current_cpu) {
-        cpu = platform::current_cpu();
-        if (cpu >= 0) {
-          migrations_ += last_cpu >= 0 && cpu != last_cpu ? 1 : 0;
-          last_cpu = cpu;
-          current_cpu_ = cpu;
-          revoked = bound && !std::binary_search(plan_.resolved.begin(), plan_.resolved.end(),
-                                                 static_cast<std::uint32_t>(cpu));
-        }
+      if (epoch != bind_epoch_) {
+        // The bind target changed (released CPUs): rebind before the next activation.
+        epoch = bind_epoch_;
+        target = bind_target_;
+        retarget = true;
+      } else if (!queue_.pop(item)) {
+        return;  // stopping and drained
+      } else {
+        dispatch = dispatch_locked(item, bound, cpus, last_cpu);
       }
-      ++running_;
-      // Counted at dispatch: a run may observe its own completion (and read these metrics)
-      // before this worker returns from execute_activation().
-      ++activations_;
-      started = monotonic_ns();
-      const auto waited =
-          static_cast<std::uint64_t>(std::max<std::int64_t>(0, started - item.enqueued_ns));
-      total_queue_latency_ns_ += waited;
-      max_queue_latency_ns_ = std::max(max_queue_latency_ns_, waited);
     }
-    if (revoked) {
-      handle_revocation(index, cpu);
+    if (retarget) {
+      if (bound && target != cpus) {
+        bound = retarget_worker(index, target, cpus);
+      }
+      continue;
+    }
+    const std::int64_t started = dispatch.started;
+    if (dispatch.revoked) {
+      handle_revocation(index, dispatch.cpu, cpus);
       const std::scoped_lock lock(mutex_);
       bound = worker_modes_[index] == PlacementMode::Restrict;
     }
@@ -320,6 +438,12 @@ DomainMetrics Domain::metrics() const {
   cpu.effective_qos = effective_qos_;
   cpu.reasons = reasons_;
   m.memory = plan_.memory.metrics;
+  m.active_phases = options_.active_phases;
+  m.active = active_;
+  m.deactivations = deactivations_;
+  m.use_released_cpus = options_.use_released_cpus;
+  m.borrowed_cpus = borrowed_;
+  m.phases = phase_table_;
   return m;
 }
 

@@ -952,6 +952,17 @@
       return { kind, ev, state: ev ? ev.state : (run.currentPhase === kind ? 'Running' : '—'), unseen: !ev && (run.done ? kind !== 'Cleanup' : i < at) };
     });
   }
+  // Why phase `kind` of Run `run` cannot be rerun alone now (runs.rerun, FR-RUN-008), or null
+  // when it can be tried: the server still checks the inputs (artifacts, snapshot, plan) and
+  // answers with the reason, which the caller shows. Only the cases the Run itself shows are
+  // decided here: a Run that has not finished, and Finalize after a Prepare or Main that failed.
+  const RERUN_PHASES = ['Finalize', 'Cleanup'];
+  function rerunGate(run, kind) {
+    if (!RERUN_PHASES.includes(kind)) return `${kind} 不能单独重跑，只有 Finalize 和 Cleanup 可以`;
+    if (!run || !run.done) return 'Run 尚未结束';
+    if (kind === 'Finalize' && (run.outcome === 'PrepareFailed' || run.outcome === 'MainFailed')) return `${run.outcome === 'MainFailed' ? 'Main' : 'Prepare'} 未成功，Finalize 没有可用的输入`;
+    return null;
+  }
   // The Run the overview opens on: the newest one still running, else the newest.
   function pickRun(runs) {
     const all = [...runs].sort((a, b) => b.id - a.id);
@@ -968,7 +979,7 @@
   const metricsStale = (at, now) => !at || now - at > STALE_MS;
 
   root.FECore = {
-    NODE_STATUS, EDGE_STATUS, nodeStatus, edgeStatus, statusOverview, NODE_FILTERS, OVERVIEW_BIG, defaultNodeFilter, filterNodes, filterEdges, isAlert, recentAlerts, PHASE_ORDER, runPhases, pickRun, pickDeployment, STALE_MS, metricsStale,
+    NODE_STATUS, EDGE_STATUS, nodeStatus, edgeStatus, statusOverview, NODE_FILTERS, OVERVIEW_BIG, defaultNodeFilter, filterNodes, filterEdges, isAlert, recentAlerts, PHASE_ORDER, runPhases, RERUN_PHASES, rerunGate, pickRun, pickDeployment, STALE_MS, metricsStale,
     LOCAL_ONLY, forwardable, engineArgs, engineFromSearch, engineSearch, enginesFrom, errorScope, ROLE_PERMS, effectivePerms, ENGINE_STATUS, engineSummary,
     warmupView, runningWarmups, SseParser, EventSync, recordingEvent, recordingKey, liveRefresh, planGraph, cutoverGate, cutoverView, cutoverDowngradable, membershipTemplates, deviceTemplateChoices, membershipArgs,
     PLACEMENTS, QOS, PLACEMENT_FAILURE, domainUpdateForm, domainUpdateArgs, splitRef, edgeKey, groupOf, groups, collapse, layout, cull, Rates, page, fmtNs, fmtRate, fmtBytes, fmtCount,

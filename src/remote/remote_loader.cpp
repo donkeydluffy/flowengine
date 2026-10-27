@@ -166,6 +166,11 @@ Result<RemotePeerInfo> RemoteNodeLoader::connect(const std::string& endpoint,
     return invalid_argument_error("remote node options out of range for '" + endpoint + "'");
   }
   FE_RETURN_IF_ERROR(validate_execution_domain(options.host_domain));
+  if (!options.host_domain.active_phases.empty() || options.host_domain.use_released_cpus) {
+    return invalid_argument_error(
+        "host_domain: active_phases and use_released_cpus apply to the engine's execution "
+        "domains only; a remote host's workers are always active");
+  }
   remote::Endpoint target;
   target.text = endpoint;
   FE_RETURN_IF_ERROR(detail::split_endpoint(endpoint, false, target.host, target.port));

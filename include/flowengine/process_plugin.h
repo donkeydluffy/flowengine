@@ -197,7 +197,8 @@ struct ProcessPluginOptions {
   SandboxOptions sandbox;
   // The host's worker threads (`workers`, >= 1) and their CPU placement and QoS, applied in
   // the host exactly as for an execution domain (flowengine/cpu.h; FR-CPU-009). The
-  // Restrict failure policy Fail makes the load fail.
+  // Restrict failure policy Fail makes the load fail. active_phases and use_released_cpus
+  // must stay unset (InvalidArgument): the host's workers are always active.
   ExecutionDomainOptions host_domain = default_host_domain();
   // Receives the host's stdout/stderr lines and the loader's process messages; null = the
   // default sink.

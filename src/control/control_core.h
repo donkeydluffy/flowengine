@@ -373,6 +373,9 @@ struct PlanRunEntry {
   // Repository revision.
   std::uint64_t plan_revision = 0;
   RunPlan plan;
+  // A rerun (ControlPlane::rerun_phase): the Run it reran a phase of, and the phase.
+  std::optional<std::uint64_t> rerun_of;
+  std::optional<PhaseKind> rerun_phase;
   // The open debug session (debug_control.cpp), if any.
   mutable std::mutex debug_mutex;
   std::shared_ptr<DebugSession> debug;
@@ -411,6 +414,8 @@ class ControlCore {
 
   Result<std::shared_ptr<Deployment>> find_deployment(std::uint64_t id) const;
   Result<std::shared_ptr<PlanRunEntry>> find_run(std::uint64_t id) const;
+  // Keeps `entry` and forgets the oldest finished Runs beyond ControlOptions::run_history.
+  void add_run(std::shared_ptr<PlanRunEntry> entry);
   static DeploymentInfo describe(Deployment& deployment);
   static PlanRunInfo describe(const PlanRunEntry& entry);
   RecordingInfo recording_info() const;

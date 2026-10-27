@@ -331,6 +331,9 @@ struct PlanRunInfo {
   // A debug breakpoint hit or step happened in the Run (PlanRunResult::debug_tainted, or
   // seen by its open debug session).
   bool debug_tainted = false;
+  // A rerun (runs.rerun): the Run it reran a phase of, and the phase.
+  std::optional<std::uint64_t> rerun_of;
+  std::optional<PhaseKind> rerun_phase;
 };
 
 // ---- Recording ----
@@ -860,6 +863,12 @@ class ControlPlane {
   Result<std::uint64_t> start_run(const Principal& caller, const PlanRunRequest& request);
   Status cancel_run(const Principal& caller, std::uint64_t id);
   Status stop_phase(const Principal& caller, std::uint64_t id, std::int64_t timeout_ns = 0);
+  // Starts a Run that executes only `phase` (Finalize or Cleanup) of the finished Run `id`
+  // (Engine::rerun_phase) and returns its ID. NotFound for an unknown or forgotten Run or a plan
+  // without the phase; FailedPrecondition when the Run has not finished, Main did not succeed
+  // (Finalize), an input artifact was removed or is not Ok, or Main's State Snapshot was
+  // released; InvalidArgument for another phase. Audited as RunStart.
+  Result<std::uint64_t> rerun_phase(const Principal& caller, std::uint64_t id, PhaseKind phase);
   Result<std::vector<PlanRunInfo>> runs(const Principal& caller);
   Result<PlanRunInfo> run(const Principal& caller, std::uint64_t id);
   // Run::wait; DeadlineExceeded on timeout.

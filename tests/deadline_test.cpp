@@ -16,10 +16,12 @@
 #include "flowengine/node.h"
 #include "flowengine/node_registry.h"
 #include "flowengine/packet.h"
+#include "flowengine/run_plan.h"
 #include "flowengine/status.h"
 
 #include "doctest/doctest.h"
 #include "engine_support.h"
+#include "run_support.h"
 
 namespace {
 
@@ -375,4 +377,80 @@ TEST_CASE("validate_descriptor checks a type's Deadline Hint") {
   source.deadline = {kMs, DeadlineMissPolicy::Fail};
   CHECK(fe::validate_descriptor(source).ok());
   CHECK(fe::deadline_miss_policy_name(DeadlineMissPolicy::Degrade) == "Degrade");
+}
+
+TEST_CASE(
+    "On a domain active only in Main, deadlines order and miss in Main, nothing runs parked") {
+  // "solo" (one worker) is active in Main only (FR-EXEC-004); Prepare runs on "default".
+  fe::EngineOptions options;
+  options.domains.push_back(fe_test::domain("solo", 1));
+  options.domains.back().active_phases = {fe::PhaseKind::Main};
+  const auto engine = fe_test::make_engine(std::move(options));
+  const auto solo_metrics = [&engine] {
+    for (const fe::DomainMetrics& m : engine->domain_metrics()) {
+      if (m.name == "solo") {
+        return m;
+      }
+    }
+    FAIL("no domain solo");
+    return fe::DomainMetrics{};
+  };
+
+  fe::NodeRegistry registry;
+  fe::DomainMetrics in_prepare;
+  fe_test::add_step_type(registry, "t.look", [&](fe::ProcessContext& /*ctx*/) {
+    in_prepare = solo_metrics();
+    return fe::Status();
+  });
+  // Main: one source activation emits to "a" (no deadline) then "b" (1 ms, Degrade) and holds
+  // the only worker 5 ms, so both queue behind it, "a" first, and "b" starts late.
+  fe_test::add_emitter_type(registry, "t.burst", [](fe::ProcessContext& ctx) {
+    const fe::Status emitted = ctx.emit(0, fe_test::seq_packet(0));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return emitted;
+  });
+  fe_test::Recorder<std::string> order;
+  fe_test::Recorder<Seen> seen_b;
+  fe_test::NodeHooks a;
+  a.process = [&order](fe::ProcessContext& /*ctx*/) {
+    order.add("a");
+    return fe::Status();
+  };
+  fe_test::NodeHooks b;
+  b.process = [&order, &seen_b](fe::ProcessContext& ctx) {
+    order.add("b");
+    seen_b.add({ctx.has_deadline(), ctx.lateness_ns(), ctx.degraded()});
+    return fe::Status();
+  };
+  fe_test::add_type(registry, describe("t.a", {"in"}, {}), a);
+  fe_test::add_type(registry, describe("t.b", {"in"}, {}), b);
+  fe::GraphBuilder main("main", registry);
+  main.add_node("src", "t.burst", solo())
+      .add_node("a", "t.a", solo())
+      .add_node("b", "t.b", solo(DeadlineHint{kMs, DeadlineMissPolicy::Degrade}))
+      .connect({"src", "out"}, {"a", "in"})
+      .connect({"src", "out"}, {"b", "in"});
+  fe::RunPlanBuilder plan("phased");
+  plan.set_phase(fe::PhaseKind::Prepare, fe_test::step_graph(registry, "prep", "t.look"))
+      .set_phase(fe::PhaseKind::Main, fe_test::build(main));
+  const fe::PlanRunResult result = fe_test::run_to_end(*engine, fe_test::build_plan(plan));
+  INFO(result.status.to_string());
+  REQUIRE(result.outcome == fe::RunOutcome::Succeeded);
+
+  // Parked in Prepare: no activation reached it.
+  CHECK_FALSE(in_prepare.active);
+  CHECK(in_prepare.activations == 0);
+  // Main: earliest deadline first, and the miss applied its policy.
+  CHECK(order.values() == std::vector<std::string>{"b", "a"});
+  REQUIRE(seen_b.size() == 1);
+  CHECK(seen_b.values()[0].has_deadline);
+  CHECK(seen_b.values()[0].degraded);
+  CHECK(seen_b.values()[0].lateness_ns >= 3 * kMs);
+  // Parked again after Main, nothing queued or run since.
+  const fe::DomainMetrics after = solo_metrics();
+  CHECK_FALSE(after.active);
+  CHECK(after.queued == 0);
+  const std::uint64_t ran = after.activations;
+  CHECK(ran >= 3);  // the source, "a" and "b" (and flushes)
+  CHECK(solo_metrics().activations == ran);
 }

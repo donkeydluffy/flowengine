@@ -1,11 +1,13 @@
 #include "flowengine/engine.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -99,7 +101,16 @@ EngineCore::EngineCore(EngineEnvironment environment, std::string artifact_direc
             record.message = message;
             report(hooks.log_sink_or_default(), events.get(), record, {});
           },
-          std::move(engine_id))) {}
+          std::move(engine_id))),
+      snapshots_(environment_.state_store),
+      domain_phases_([this] {
+        std::vector<std::shared_ptr<Domain>> domains;
+        domains.reserve(environment_.domains.size());
+        for (const auto& entry : environment_.domains) {
+          domains.push_back(entry.second);
+        }
+        return domains;
+      }()) {}
 
 EngineCore::~EngineCore() {
   shutdown();
@@ -109,6 +120,7 @@ Status EngineCore::start() {
   for (const auto& entry : environment_.domains) {
     FE_RETURN_IF_ERROR(entry.second->start());
   }
+  domain_phases_.refresh();
   return {};
 }
 
@@ -520,6 +532,26 @@ Status validate_execution_domain(const ExecutionDomainOptions& options) {
                                   "': memory FollowDomain takes no nodes and needs Prefer or "
                                   "Restrict placement (it follows the domain's CPUs)");
   }
+  std::array<bool, kPhaseCount> listed{};
+  for (const PhaseKind phase : options.active_phases) {
+    const auto index = static_cast<std::size_t>(phase);
+    if (index >= kPhaseCount || listed[index]) {
+      return invalid_argument_error("execution domain '" + options.name +
+                                    "': active_phases lists a phase twice or an unknown phase");
+    }
+    listed[index] = true;
+  }
+  if (!options.active_phases.empty() && options.name == kDefaultDomain) {
+    return invalid_argument_error(
+        "execution domain 'default' cannot have active phases: graph inputs/outputs and "
+        "unplaced nodes of every graph run on it");
+  }
+  if (options.use_released_cpus && options.placement != PlacementMode::Restrict) {
+    return invalid_argument_error("execution domain '" + options.name +
+                                  "': use_released_cpus needs Restrict placement (other modes "
+                                  "do not confine the workers, so released CPUs are reachable "
+                                  "already)");
+  }
   if (options.placement == PlacementMode::Automatic) {
     if (!options.cpus.empty()) {
       return invalid_argument_error("execution domain '" + options.name +
@@ -538,6 +570,19 @@ Status validate_execution_domain(const ExecutionDomainOptions& options) {
     return invalid_argument_error("execution domain '" + options.name + "': " + selector.message());
   }
   return {};
+}
+
+Status check_domain_phase(const ExecutionDomainOptions& domain, std::optional<PhaseKind> phase) {
+  if (domain.active_phases.empty() ||
+      (phase.has_value() && std::find(domain.active_phases.begin(), domain.active_phases.end(),
+                                      *phase) != domain.active_phases.end())) {
+    return {};
+  }
+  return failed_precondition_error(
+      "execution domain '" + domain.name + "' is active only in Run phase(s) " +
+      detail::phase_list(domain.active_phases) + ", not " +
+      (phase.has_value() ? "in phase " + std::string(phase_kind_name(*phase))
+                         : std::string("outside a Run")));
 }
 
 std::uint32_t default_domain_workers(std::uint32_t requested) noexcept {

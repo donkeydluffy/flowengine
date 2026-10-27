@@ -148,7 +148,7 @@ prints this list from the binary.
 
 | Command | Permission | Arguments | Result |
 |---|---|---|---|
-| `engine.info` | read | — | `apiVersion`, `engineId` (the engine's ID in artifact handles), `capabilities`, `domains`, `topology` (`source`, `cpus`, `notes`), `nodeTypes` (ports, parameters, Input Groups, `threadModel` and `placementGuarantee`: see [Thread model](#thread-model-and-placement-guarantee); `determinism` (`Deterministic`, `OrderOnly`, `Numeric` or `Arbitrary`) and `tolerance` (`{abs, rel}`, zero unless `Numeric`): what replay comparison applies to the node's outputs, see [Version comparison](#version-comparison); `deadline` (`{budgetNs, onMiss}`: the type's default Deadline Hint, see [Deadline Hint](#deadline-hint))) |
+| `engine.info` | read | — | `apiVersion`, `engineId` (the engine's ID in artifact handles), `capabilities`, `domains` (with their [phase activation](#phase-activation)), `topology` (`source`, `cpus`, `notes`), `nodeTypes` (ports, parameters, Input Groups, `threadModel` and `placementGuarantee`: see [Thread model](#thread-model-and-placement-guarantee); `determinism` (`Deterministic`, `OrderOnly`, `Numeric` or `Arbitrary`) and `tolerance` (`{abs, rel}`, zero unless `Numeric`): what replay comparison applies to the node's outputs, see [Version comparison](#version-comparison); `deadline` (`{budgetNs, onMiss}`: the type's default Deadline Hint, see [Deadline Hint](#deadline-hint))) |
 | `session` | read | — | the caller's `name`, `role` and `permissions` |
 | `snapshot` | read | — | `eventSequence`, `deployments`, `runs`, `recording` |
 | `events.list` | read | `after`, `limit` (≤ 1000), `timeoutNs` (≤ 30 s), `kinds` | `events`, `lastSequence` |
@@ -174,13 +174,14 @@ prints this list from the binary.
 | `deployments.watchOperation` | read | `id`, `operation`, `timeoutNs` (≤ 30 s) | the Operation record (`504` while it runs) |
 | `deployments.cutover` | publish | `id`, `revision` (of the deployment's graph; 0 = current), `allowStopStart` (default false), `timeoutNs` (per step, 1 ns..30 s; default 30 s) | the cutover report (see [Revision cutover](#revision-cutover)) |
 | `deployments.membership` | publish | `id`, `instance` (a device template of the deployment's graph), `add` (`[{key, params}]`), `remove` (item keys), `allowStopStart` (default false), `timeoutNs` (per step, 1 ns..30 s; default 30 s) | `{instance, added, removed, fromRevision, revision, previousMembershipEpoch, membershipEpoch, cutover}` (see [Membership changes](#membership-changes)) |
-| `domains.update` | configure | `domain` (an `executionDomains` item of a deployment document: `name`, `workers`, `lowLatency`, `maxInflightPerNode`, `placement`, `cpus`, `onPlacementFailure`, `qos`, `memory`), `timeoutNs` (1 ns..30 s; default 30 s) | `{before, after, instances, heldNs}` (see [Execution domains](#execution-domains)) |
+| `domains.update` | configure | `domain` (an `executionDomains` item of a deployment document: `name`, `workers`, `lowLatency`, `maxInflightPerNode`, `placement`, `cpus`, `onPlacementFailure`, `qos`, `memory`, `activePhases`, `useReleasedCpus`), `timeoutNs` (1 ns..30 s; default 30 s) | `{before, after, instances, heldNs}` (see [Execution domains](#execution-domains)) |
 | `runs.start` | operate | `plan`, `revision`, `profile`, `runConfig` (a name or a run config document) | `{id}` |
 | `runs.cancel` | operate | `id` | `{}` |
 | `runs.stopPhase` | operate | `id`, `timeoutNs` | `{}` |
+| `runs.rerun` | operate | `run` (a finished Run), `phase` (`Finalize` or `Cleanup`) | `{id}`: the new Run (see [Rerunning a phase](#rerunning-a-phase)) |
 | `runs.list` | read | — | runs |
-| `runs.get` | read | `id` | `{id, plan, planRevision, outcome, currentPhase, done, status, debugTainted}` |
-| `runs.wait` | read | `id`, `timeoutNs` (≤ 30 s) | `{runId, outcome, status, debugTainted, phases}` (`504` while it runs) |
+| `runs.get` | read | `id` | `{id, plan, planRevision, outcome, currentPhase, done, status, debugTainted, rerunOf, rerunPhase}` (`rerunOf`, `rerunPhase`: the Run and phase a rerun reran, else `null`) |
+| `runs.wait` | read | `id`, `timeoutNs` (≤ 30 s) | `{runId, outcome, status, debugTainted, rerunOf, rerunPhase, phases}`; each phase has `phase`, `state`, `status`, `attempts`, `detail` (why it was skipped, or `reused from run <id>`) and `outputs` (`504` while it runs) |
 | `artifacts.list` | read | `name`, `type`, `runId`, `storage` (`Memory`, `File`), `state` (`Ok`, `Missing`, `Damaged`), `pinned` (bool), `after` (an id), `limit` (1..1000, default 100) | `{artifacts, next}` (`next`: the `after` of the next page, 0 = last page; see [Artifacts](#artifacts)) |
 | `artifacts.get` | read | `id` | one artifact |
 | `artifacts.pin` / `unpin` | operate | `id` | `{}` (unpin: `FailedPrecondition` when not pinned) |
@@ -451,6 +452,40 @@ in 10 minutes needs a larger `peer_fetch_timeout_ns`. Cached copies never count 
 versions for this engine's `keepLast`. There is no replication or consistency protocol:
 the artifact stays the peer's; the copy is a verified cache. Two Runs that miss the cache at
 the same time each fetch a copy.
+
+## Rerunning a phase
+
+`runs.rerun {"run": 7, "phase": "Finalize"}` (FR-RUN-008) starts a new Run that executes only
+`Finalize` or `Cleanup` of finished Run 7, without executing Main again, and returns its `{id}`
+at once; `runs.wait` and `runs.get` follow it like any Run. It needs `operate`.
+
+- The new Run has the plan, deployment and run config of its source. The phases before the
+  rerun phase are reused as the source ended them (`runs.wait` lists them with their source
+  state and `detail` `reused from run 7`; the Run's events have one `PhaseReused` record each):
+  their values, packets and artifacts feed the phase's bindings, and `PhaseContext::input_snapshot()`
+  gives it the point and State Snapshot of Main's freeze. A Finalize rerun does not start
+  Cleanup, and no failure of the rerun runs another phase; a Cleanup rerun ends with the
+  source's outcome and status (the failure it compensates), with its own result in the Cleanup
+  phase's `state` and `status`. A rerun can itself be rerun.
+- Its artifacts are its own (`runId` of the new Run); the source's stay. `runs.get` of the new
+  Run shows `rerunOf` and `rerunPhase`.
+- The new Run holds, until it ends, a reference on every artifact the phase's bindings consume
+  from the reused phases (as a cross-Run binding does), and on the State Snapshot of Main's
+  freeze. A State Snapshot is released with `Engine::release_snapshot()` (embedding API);
+  releasing one that a Run holds takes effect when the last such Run ends, and the Run that
+  froze it holds it until it ends.
+
+Refusals leave nothing started or held. The status says why:
+
+| Code | When |
+|---|---|
+| `400 InvalidArgument` | `phase` is not `Finalize` or `Cleanup` (Prepare and Main cannot run alone), an unknown member |
+| `404 NotFound` | no Run with that ID (also a Run the history bound forgot), or the plan has no such phase |
+| `409 FailedPrecondition` | the Run has not finished; Main (a plan without Main: Prepare) did not succeed, for `Finalize` (`Cleanup` may follow a failed Main); an input artifact was removed (`artifacts.delete`, a retention sweep, `keepForNs` or `keepLast`), is `Missing` or `Damaged`, or no longer has the binding's type, schema version and storage; the State Snapshot of Main's freeze was released or removed from the state store |
+
+The embedding API's `RerunOptions::plan` can run the phase with another plan; it is refused
+(`FailedPrecondition`) when the graph of a reused phase is not the one that ran. The Control API
+always uses the source's plan.
 
 ## Engine manager
 
@@ -803,13 +838,54 @@ are restarted with the new placement, the Effective CPU Set is queried, and the 
 
 The result has `before` and `after` (the domain's metrics as in `engine.info`: `workers`,
 `placement`, `onPlacementFailure`, `cpu.requested`, `cpu.resolved`, `cpu.effective`, `cpu.reasons`, `memory`, ...),
-`instances` (graph instances held) and `heldNs`. `lowLatency` and `memory` cannot change (`400`); the
+`instances` (graph instances held) and `heldNs`. `lowLatency`, `memory`, `activePhases` and
+`useReleasedCpus` cannot change (`400`; repeat them as declared); the
 `default` domain takes worker count and QoS only; a placement the platform cannot honour fails
 under `onPlacementFailure: "Fail"` with nothing changed (macOS and iOS cannot bind:
 `Unimplemented`); runs that do not drain within `timeoutNs` fail it with `DeadlineExceeded`.
 Moving a node to another domain is a graph change: publish a revision and cut over to it.
 Thread Service threads of the domain's nodes keep the placement they started with (the engine
 cannot restart node code); their `predatesUpdate` says so (see below).
+
+### Phase activation
+
+A deployment's `executionDomains` item may list the Run phases the domain is active in
+(`ExecutionDomainOptions::active_phases`, FR-EXEC-004): `"activePhases": ["Main"]`. Without it
+the domain is always active, as before. A domain with phases is active only while some Run of
+the engine is in one of them (from entering the phase until the Run enters another phase or
+ends; concurrent Runs activate the union of their phases); otherwise it is parked: its workers
+stay alive but take no activation, and its CPUs count as released. A phase graph with a node
+on a domain inactive in that phase fails to instantiate (`FailedPrecondition`), and so does a
+deployment (`deployments.create`) or any other graph instance outside a Run that places a node
+on it. `documents.validate` and `documents.report` report it as `domain.inactive-phase` (an
+error in a Run Plan; a warning for a graph document) and list such nodes in `domainConflicts`.
+The `default` domain cannot have phases.
+
+`"useReleasedCpus": true` (Restrict domains only) also binds the domain's workers, while it is
+active, to the released CPUs: the resolved CPUs of parked Prefer or Restrict domains that no
+active domain resolved to. The workers rebind themselves between activations, so a domain that
+becomes active again shares its CPUs with a borrower's busy workers until each finishes its
+current activation; Thread Service threads keep the binding they started with
+(`predatesUpdate`), borrowed CPUs included. Where workers cannot be
+bound (macOS and iOS, or a placement degraded by `onPlacementFailure`), nothing is reassigned:
+placement there is best effort, and `cpu.reasons` says `use_released_cpus is not applied`.
+
+Each domain in `engine.info` (and `snapshot`, `domains.update`) reports:
+
+| Field | Meaning |
+|---|---|
+| `activePhases` | the declared phases (empty: always active) |
+| `active` | whether the workers take activations now |
+| `deactivations` | times the domain went from active to parked (a domain with phases starts parked) |
+| `useReleasedCpus` | as declared |
+| `borrowedCpus` | released CPUs the workers are asked to use now, on top of `cpu.resolved`; `cpu.effective` is what the OS gave them (empty on macOS and iOS) |
+| `phases` | per phase (`Prepare`, `Main`, `Finalize`, `Cleanup`): `{phase, active, cpus}`, the domain while one Run is in that phase and no other Run is in another phase; empty `cpus` means any CPU (Automatic) |
+
+Asynchronous Finalize (FR-RUN-007): once `runs.get` reports `currentPhase: "Finalize"`, Main's
+nodes were already stopped and destroyed (after its freeze and commit) and domains active only
+in Main are parked; Finalize runs in the background on Main's frozen exports and State
+Snapshot only, so another Run's Main may take the devices meanwhile. The exact ordering is in `include/flowengine/run_plan.h` ("Asynchronous
+Finalize").
 
 ### Thread model and placement guarantee
 
@@ -1086,7 +1162,7 @@ skipped):
 |---|---|
 | `Publish` | `documents.put`, `documents.publish`, `deployments.create`, `deployments.cutover`, `deployments.membership`, `deployments.delete` |
 | `Rollback` | `documents.rollback` |
-| `RunStart` | `deployments.start`, `deployments.resume`, `runs.start` |
+| `RunStart` | `deployments.start`, `deployments.resume`, `runs.start`, `runs.rerun` (the target is the new Run; a refusal names the source Run, the detail `rerun of run <id> phase <phase>`) |
 | `RunStop` | `deployments.pause`, `deployments.drain`, `deployments.stop`, `runs.cancel`, `runs.stopPhase` |
 | `Config` | `deployments.config`, `domains.update` |
 | `Operation` | `deployments.operation` |

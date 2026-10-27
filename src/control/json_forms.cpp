@@ -246,6 +246,25 @@ JsonValue domain_metrics_json(const DomainMetrics& domain) {
   out.set("maxExecLatencyNs", u64(domain.max_exec_latency_ns));
   out.set("cpu", cpu_metrics_json(domain.cpu));
   out.set("memory", numa_metrics_json(domain.memory));
+  // Phase activation (FR-EXEC-004).
+  JsonValue phases = JsonValue::array();
+  for (const PhaseKind phase : domain.active_phases) {
+    phases.push_back(string_json(phase_kind_name(phase)));
+  }
+  out.set("activePhases", std::move(phases));
+  out.set("active", JsonValue::boolean(domain.active));
+  out.set("deactivations", u64(domain.deactivations));
+  out.set("useReleasedCpus", JsonValue::boolean(domain.use_released_cpus));
+  out.set("borrowedCpus", cpu_list(domain.borrowed_cpus));
+  JsonValue table = JsonValue::array();
+  for (const DomainPhasePlacement& entry : domain.phases) {
+    JsonValue item = JsonValue::object();
+    item.set("phase", string_json(phase_kind_name(entry.phase)));
+    item.set("active", JsonValue::boolean(entry.active));
+    item.set("cpus", cpu_list(entry.cpus));
+    table.push_back(std::move(item));
+  }
+  out.set("phases", std::move(table));
   return out;
 }
 
@@ -535,6 +554,10 @@ JsonValue plan_run_json(const PlanRunInfo& info) {
   out.set("done", JsonValue::boolean(info.done));
   out.set("status", info.done ? status_to_json(info.status) : JsonValue::null());
   out.set("debugTainted", JsonValue::boolean(info.debug_tainted));
+  out.set("rerunOf", info.rerun_of.has_value() ? u64(*info.rerun_of) : JsonValue::null());
+  out.set("rerunPhase", info.rerun_phase.has_value()
+                            ? string_json(phase_kind_name(*info.rerun_phase))
+                            : JsonValue::null());
   return out;
 }
 
@@ -544,6 +567,10 @@ JsonValue plan_run_result_json(const PlanRunResult& result) {
   out.set("outcome", string_json(run_outcome_name(result.outcome)));
   out.set("status", status_to_json(result.status));
   out.set("debugTainted", JsonValue::boolean(result.debug_tainted));
+  out.set("rerunOf", result.rerun_of.has_value() ? u64(*result.rerun_of) : JsonValue::null());
+  out.set("rerunPhase", result.rerun_phase.has_value()
+                            ? string_json(phase_kind_name(*result.rerun_phase))
+                            : JsonValue::null());
   JsonValue phases = JsonValue::array();
   for (const PhaseResult& phase : result.phases) {
     JsonValue item = JsonValue::object();
@@ -551,6 +578,7 @@ JsonValue plan_run_result_json(const PlanRunResult& result) {
     item.set("state", string_json(phase_state_name(phase.state)));
     item.set("status", status_to_json(phase.status));
     item.set("attempts", u64(phase.attempts));
+    item.set("detail", JsonValue::string(phase.detail));
     JsonValue outputs = JsonValue::object();
     for (const auto& [name, packets] : phase.outputs) {
       outputs.set(name, u64(packets.size()));

@@ -305,7 +305,9 @@ std::string tolerance_text(const ComparisonTolerance& tolerance);
 // reorders only activations already dispatched: admission, serialization, input matching and
 // backpressure decide as without it. After 8 consecutive activations ran out of round-robin
 // order, the round-robin turn is served, so a node instance without a deadline waits at most
-// 8 extra activations per turn ahead of it.
+// 8 extra activations per turn ahead of it. A domain parked outside its Run phases
+// (ExecutionDomainOptions::active_phases) runs nothing, deadline or not; its queue order and
+// the overtake count are kept across the park.
 //
 // Misses: an activation that starts after its deadline missed it (NodeMetrics::deadline); the
 // node's DeadlineMissPolicy decides what happens. In a debug-tainted run (flowengine/debug.h)

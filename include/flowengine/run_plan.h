@@ -12,7 +12,11 @@
 // Every phase is optional (FR-RUN-002): Main-only, Prepare->Main, Main->Finalize,
 // Prepare->Finalize, ... Each phase references a GraphRevision and runs it in one of the
 // three run modes with the same scheduling semantics as a directly run graph
-// (FR-SCHED-002); phases may place their nodes on different execution domains.
+// (FR-SCHED-002); phases may place their nodes on different execution domains. A domain may
+// be active in some phases only (ExecutionDomainOptions::active_phases, FR-EXEC-004): it is
+// active while some Run of the engine executes one of them, from entering the phase (before
+// its graph is instantiated) until the Run enters another phase or ends; a phase graph with a
+// node on a domain inactive in that phase fails to instantiate (FailedPrecondition).
 //
 // Control flow (FR-RUN-003) is finite: the sequence above, conditional skips
 // (PhaseOptions::skip_if, declarative conditions on an earlier phase's state or values),
@@ -82,6 +86,42 @@
 // atomically for every phase (FR-FINAL-007): outputs are candidates in a temporary area,
 // validated, then registered in the catalog in one step, so readers of the catalog or the
 // Run's results never see a partial result.
+//
+// Asynchronous Finalize (FR-RUN-007). Phases run on the Run's driver thread: start_run()
+// returns at once and Finalize runs in the background. A Main attempt ends in this order,
+// before Main is recorded Succeeded and before Finalize is entered:
+//   1. the graph run drains; with PhaseOptions::freeze the participants freeze (State
+//      Snapshot written, exports staged) while every node is still started;
+//   2. the attempt commits (the exports are registered in the catalog);
+//   3. every node of Main's graph is stopped (Node::stop()), its Thread Service threads are
+//      stopped and joined, and the nodes are destroyed: the devices, real-time resources and
+//      pools a node owns are released by its stop() and destructor;
+//   4. Main is recorded Succeeded (wait_for_phase_state(Main, Succeeded) returns from here);
+//   5. Finalize is entered: domains active only in Main are parked and their CPUs released
+//      (ExecutionDomainOptions::active_phases, FR-EXEC-004), then Finalize's graph is
+//      instantiated.
+// A failed or canceled attempt runs step 3 too, before it is rolled back. So no node of Main
+// exists while Finalize runs, and another Run's Main may acquire the same devices meanwhile.
+// Finalize reaches Main's results only through its bindings: committed artifacts (a freeze's
+// exports carry the FreezePoint; its snapshot_location names the State Snapshot in the
+// instance's state store, readable with read_checkpoint() and restorable while the store
+// keeps it), values and collected packets, valid while the Run holds them (until it ends)
+// and, for artifacts, in the catalog per their ArtifactPolicy. Not covered: resources a node
+// hands to something that outlives it (a thread or process it creates itself).
+//
+// Rerunning a phase (FR-RUN-008, Engine::rerun_phase): a finished Run's Finalize or Cleanup can
+// run again without executing Main. The rerun is a new Run (own ID, own artifacts, audit trail
+// and result; PlanRunResult::rerun_of names the source) of the same plan. It executes the one
+// phase; the phases before it are reused from the source (state and results as the source
+// ended them, one PhaseReused record each, so bindings, conditions and PhaseContext::
+// input_snapshot() see what the source's phases produced) and the phases after it are Skipped:
+// a Finalize rerun does not start Cleanup, and a failure of the rerun never runs a phase
+// again. It is refused with the source untouched (see Engine::rerun_phase) unless its inputs
+// are still valid: the source finished, Main succeeded (Finalize), the graphs of the reused
+// phases are the plan's, every artifact a binding into the phase consumes is still in the
+// catalog (Ok, and then referenced by the rerun like a cross-Run binding until it ends) and
+// the State Snapshot of Main's freeze was not released (Engine::release_snapshot; every Run
+// that binds it holds it, so a release during a Run takes effect when the Run ends).
 //
 // Isolation (FR-MAIN-002): every Run instantiates its own graph instances, so node state,
 // collected outputs, context values, artifacts (file paths embed the Run ID) and
@@ -388,6 +428,8 @@ enum class RunEventKind : std::uint8_t {
   // The freeze was aborted, or completed but Main did not commit it (error: why); nothing
   // was exported.
   FreezeAborted = 13,
+  // A rerun reuses a phase of its source Run instead of executing it (detail: the source).
+  PhaseReused = 14,
 };
 
 std::string_view run_event_kind_name(RunEventKind kind) noexcept;
@@ -405,7 +447,8 @@ struct RunEvent {
   std::int64_t time_ns = 0;
   std::int64_t wall_time_ns = 0;
   // What caused the event: "plan", "retry", "cancel", "stop", "timeout", "failure",
-  // "condition", "retry-policy", "shutdown".
+  // "condition", "retry-policy", "shutdown", "rerun" (a rerun's RunStarted and PhaseReused
+  // records, and the skip of the phases it does not rerun).
   std::string trigger;
   // Input versions: "plan <name>@<revision>", "graph <name>@<revision>",
   // "artifact <name>#<id>", "value <name>", "packets <input>".
@@ -435,6 +478,17 @@ struct RunRequest {
   // node; a node ID no phase graph has fails start_run() with NotFound.
   DeploymentProfile deployment;
   ConfigOverlay run_config;
+};
+
+// Options of Engine::rerun_phase(). Deployment and Run Config layers and the request inputs
+// are those of the source Run.
+struct RerunOptions {
+  // The plan to run the phase of; unset = the source Run's plan. A plan built apart (e.g. with a
+  // new Finalize graph) must keep the graphs of every phase before the rerun phase: the same
+  // GraphRevision (RunPlan::phase()->graph.revision()), else the rerun is refused.
+  std::optional<RunPlan> plan;
+  // Called as RunRequest::on_event is; the source's callback is not inherited.
+  RunEventCallback on_event;
 };
 
 // Aggregate result of a Run (FR-RUN-004, FR-FINAL-006).
@@ -496,6 +550,9 @@ struct PlanRunResult {
   // A debug breakpoint hit or step happened in the Run (a phase stop, or a tainted graph
   // run: PhaseResult::stats.debug_tainted); flowengine/debug.h.
   bool debug_tainted = false;
+  // A rerun (Engine::rerun_phase): the Run it reran a phase of, and the phase.
+  std::optional<std::uint64_t> rerun_of;
+  std::optional<PhaseKind> rerun_phase;
 
   // nullptr when the plan omits `kind`.
   const PhaseResult* phase(PhaseKind kind) const noexcept;

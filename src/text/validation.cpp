@@ -195,6 +195,11 @@ class Checker {
 
   const NodeRegistry& registry() const noexcept { return *registry_; }
   const ValidationOptions& options() const noexcept { return *options_; }
+  // The Run Plan phases that run the graph check_graph() checks next (nullopt: a graph
+  // document, which runs outside a Run unless a plan uses it).
+  void set_graph_phases(std::optional<std::vector<PhaseKind>> phases) {
+    graph_phases_ = std::move(phases);
+  }
 
   void add(Severity severity, std::string code, std::string path, std::string message,
            std::string_view document = {}) {
@@ -635,8 +640,12 @@ class Checker {
           "node '" + node.id + "' runs on its own DedicatedThread; domain '" + node.options.domain +
               "' is not used for its placement");
     }
-    const Status placement = check_node_placement(descriptor, node.options, engine_domains());
+    const std::vector<ExecutionDomainOptions> domains = engine_domains();
+    const Status placement = check_node_placement(descriptor, node.options, domains);
     if (placement.ok()) {
+      if (descriptor.concurrency.model != ConcurrencyModel::DedicatedThread) {
+        check_node_phases(node, domains);
+      }
       return;
     }
     const std::string message = "node '" + node.id + "': " + placement.message();
@@ -649,6 +658,34 @@ class Checker {
           message +
               " (no deployment was given; Engine::instantiate() fails unless the engine "
               "defines it)");
+    }
+  }
+
+  // Phase activation (FR-EXEC-004) as Engine::instantiate() checks it (check_domain_phase()):
+  // every phase running the graph must be one its node's domain is active in.
+  void check_node_phases(const NodeSpec& node, const std::vector<ExecutionDomainOptions>& domains) {
+    const std::string name =
+        node.options.domain.empty() ? std::string(kDefaultDomain) : node.options.domain;
+    const auto domain =
+        std::find_if(domains.begin(), domains.end(),
+                     [&name](const ExecutionDomainOptions& d) { return d.name == name; });
+    if (domain == domains.end() || domain->active_phases.empty()) {
+      return;
+    }
+    const std::string path = member_path(node.path, "domain");
+    if (!graph_phases_.has_value()) {
+      add(Severity::Warning, "domain.inactive-phase", path,
+          "node '" + node.id + "': " + check_domain_phase(*domain, std::nullopt).message() +
+              "; the graph runs only as a phase of a Run Plan that the domain is active in");
+      return;
+    }
+    for (const PhaseKind phase : *graph_phases_) {
+      const Status active = check_domain_phase(*domain, phase);
+      if (!active.ok()) {
+        error("domain.inactive-phase", path,
+              "node '" + node.id + "' must run in phase " + std::string(phase_kind_name(phase)) +
+                  ": " + active.message());
+      }
     }
   }
 
@@ -798,6 +835,7 @@ class Checker {
   const ValidationOptions* options_;
   const NodeRegistry* registry_;
   ValidationReport* report_;
+  std::optional<std::vector<PhaseKind>> graph_phases_;
 };
 
 std::vector<InstanceExpansion> infos(const detail::Expansion& expansion) {
@@ -826,6 +864,17 @@ void validate_graph_document(Checker& checker, const JsonValue& document, detail
   if (graph.has_value()) {
     out.graphs.push_back({std::move(*graph), {}, infos(expansion)});
   }
+}
+
+// The phases of `plan` that run graph `name`, in plan order.
+std::vector<PhaseKind> phases_running(const PlanSpec& plan, std::string_view name) {
+  std::vector<PhaseKind> phases;
+  for (const detail::PhaseSpec& phase : plan.phases) {
+    if (phase.graph == name) {
+      phases.push_back(phase.kind);
+    }
+  }
+  return phases;
 }
 
 void validate_plan_document(Checker& checker, const JsonValue& document, detail::Validated& out) {
@@ -863,7 +912,9 @@ void validate_plan_document(Checker& checker, const JsonValue& document, detail:
     if (instantiated) {
       specs.push_back(&expansions[i].flat);
     }
+    checker.set_graph_phases(phases_running(plan, entry.spec.name));
     std::optional<GraphRevision> graph = checker.check_graph(expansions[i].flat, instantiated);
+    checker.set_graph_phases(std::nullopt);
     if (!graph.has_value()) {
       all_built = false;
       continue;
@@ -881,12 +932,7 @@ void validate_plan_document(Checker& checker, const JsonValue& document, detail:
   }
   checker.check_plan(plan, graphs);
   for (auto& [name, graph] : graphs) {
-    std::vector<PhaseKind> phases;
-    for (const detail::PhaseSpec& phase : plan.phases) {
-      if (phase.graph == name) {
-        phases.push_back(phase.kind);
-      }
-    }
+    std::vector<PhaseKind> phases = phases_running(plan, name);
     if (!phases.empty()) {
       out.graphs.push_back({graph, std::move(phases), instances[name]});
     }

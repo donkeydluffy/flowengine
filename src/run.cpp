@@ -147,13 +147,38 @@ std::vector<std::string> artifact_labels(
 
 }  // namespace
 
-RunCore::RunCore(std::shared_ptr<EngineCore> engine, RunPlan plan, RunRequest request)
+RunCore::RunCore(std::shared_ptr<EngineCore> engine, RunPlan plan, RunRequest request,
+                 std::optional<RerunSeed> rerun)
     : engine_(std::move(engine)),
       plan_(std::move(plan)),
       request_(std::move(request)),
-      id_(next_run_id()) {
+      id_(next_run_id()),
+      rerun_(std::move(rerun)) {
   for (std::size_t i = 0; i < kPhaseCount; ++i) {
     results_[i].phase = static_cast<PhaseKind>(i);
+  }
+  if (!rerun_.has_value()) {
+    return;
+  }
+  const RerunSeed& seed = *rerun_;
+  // The phases before the rerun phase stand as the source ended them; the driver does not
+  // execute them again.
+  for (std::size_t i = 0; i < phase_index(seed.phase); ++i) {
+    results_[i] = seed.results[i];
+    std::string reused = "reused from run " + std::to_string(seed.source);
+    if (!results_[i].detail.empty()) {
+      reused += "; ";
+      reused += results_[i].detail;
+    }
+    results_[i].detail = std::move(reused);
+  }
+  prepared_ = seed.prepared;
+  if (seed.phase == PhaseKind::Cleanup) {
+    // Cleanup compensates the failure the source ended with, and the rerun ends with it too.
+    root_cause_ = seed.root_cause;
+    failed_phase_ = seed.failed_phase;
+    run_canceled_ = seed.canceled;
+    stopped_ = seed.failed_phase.has_value() || seed.canceled;
   }
 }
 
@@ -477,15 +502,60 @@ void RunCore::set_state(PhaseKind kind, PhaseState state, const std::string& tri
 
 // ---- Driver ----
 
-void RunCore::drive() {
-  {
-    RunEvent event = make_event(RunEventKind::RunStarted, std::nullopt);
-    event.trigger = "plan";
-    event.inputs.push_back("plan " + plan_.name() + "@" + std::to_string(plan_.revision()));
-    emit(std::move(event));
+void RunCore::announce_start() {
+  RunEvent event = make_event(RunEventKind::RunStarted, std::nullopt);
+  event.trigger = "plan";
+  event.inputs.push_back("plan " + plan_.name() + "@" + std::to_string(plan_.revision()));
+  if (rerun_.has_value()) {
+    event.trigger = "rerun";
+    event.inputs.push_back("run " + std::to_string(rerun_->source));
+    event.detail = "rerun of phase " + phase_name(rerun_->phase);
   }
+  emit(std::move(event));
+  if (!rerun_.has_value()) {
+    return;
+  }
+  const PhaseKind target = rerun_->phase;
   for (const PhaseKind kind : kWorkPhases) {
-    if (plan_.phase(kind) == nullptr) {
+    if (plan_.phase(kind) == nullptr || phase_index(kind) >= phase_index(target)) {
+      continue;
+    }
+    RunEvent reused = make_event(RunEventKind::PhaseReused, kind);
+    {
+      const std::scoped_lock lock(mutex_);
+      reused.state = results_[phase_index(kind)].state;
+      reused.detail = results_[phase_index(kind)].detail;
+    }
+    reused.trigger = "rerun";
+    emit(std::move(reused));
+  }
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): reason, then trigger.
+void RunCore::cleanup_skip_locked(std::string& why, std::string& trigger) const {
+  const bool always =
+      plan_.phase(PhaseKind::Cleanup)->options.cleanup_trigger == CleanupTrigger::Always;
+  // A rerun of Cleanup runs it whatever the source's outcome; a rerun of Finalize does not.
+  const bool rerun_cleanup = rerun_.has_value() && rerun_->phase == PhaseKind::Cleanup;
+  if (rerun_.has_value() && !rerun_cleanup) {
+    why = "only phase " + phase_name(rerun_->phase) + " is rerun";
+    trigger = "rerun";
+  } else if (!rerun_cleanup && !stopped_ && !always) {
+    why = "no phase failed and the run was not canceled";
+    trigger = "plan";
+  } else if (cancel_reason_ == CancelReason::Shutdown) {
+    why = "the engine is shutting down";
+    trigger = "shutdown";
+  } else if (skip_condition_locked(PhaseKind::Cleanup, nullptr, why)) {
+    trigger = "condition";
+  }
+}
+
+void RunCore::drive() {
+  announce_start();
+  for (const PhaseKind kind : kWorkPhases) {
+    // A rerun executes its one phase; the ones before it are reused.
+    if (plan_.phase(kind) == nullptr || (rerun_.has_value() && kind != rerun_->phase)) {
       continue;
     }
     std::string why;
@@ -522,17 +592,7 @@ void RunCore::drive() {
     std::string trigger;
     {
       const std::scoped_lock lock(mutex_);
-      const bool always =
-          plan_.phase(PhaseKind::Cleanup)->options.cleanup_trigger == CleanupTrigger::Always;
-      if (!stopped_ && !always) {
-        why = "no phase failed and the run was not canceled";
-        trigger = "plan";
-      } else if (cancel_reason_ == CancelReason::Shutdown) {
-        why = "the engine is shutting down";
-        trigger = "shutdown";
-      } else if (skip_condition_locked(PhaseKind::Cleanup, nullptr, why)) {
-        trigger = "condition";
-      }
+      cleanup_skip_locked(why, trigger);
     }
     if (!trigger.empty()) {
       skip(PhaseKind::Cleanup, why, trigger);
@@ -563,6 +623,10 @@ void RunCore::skip(PhaseKind kind, const std::string& why, const std::string& tr
 }
 
 void RunCore::execute_phase(PhaseKind kind) {
+  // Phase activation (FR-EXEC-004): domains inactive in `kind` park, before its graph is
+  // instantiated; the previous phase's instance was destroyed when its attempt returned.
+  engine_->domain_phases().move(held_phase_, kind);
+  held_phase_ = kind;
   const PhasePlan& phase = *plan_.phase(kind);
   const std::uint32_t max_attempts = phase.repeatable ? phase.options.max_retries + 1 : 1;
   for (std::uint32_t attempt = 1;; ++attempt) {
@@ -1102,6 +1166,15 @@ std::map<std::string, Result<Artifact>> RunCore::bind_handles(PhaseKind kind) {
   return out;
 }
 
+std::shared_ptr<const FreezePoint> RunCore::snapshot_locked(PhaseKind kind,
+                                                            const Overrides* overrides) const {
+  if (kind != PhaseKind::Finalize && kind != PhaseKind::Cleanup) {
+    return nullptr;
+  }
+  const PhaseResult& main = result_locked(PhaseKind::Main, overrides);
+  return main.freeze.has_value() ? std::make_shared<const FreezePoint>(*main.freeze) : nullptr;
+}
+
 Result<RunCore::Inputs> RunCore::resolve_inputs(
     PhaseKind kind, std::uint32_t attempt, const Overrides* overrides,
     std::shared_ptr<const PreparedRunContext> prepared) {
@@ -1126,6 +1199,7 @@ Result<RunCore::Inputs> RunCore::resolve_inputs(
   if (kind == PhaseKind::Cleanup) {
     setup.failure = root_cause_;
   }
+  setup.snapshot = snapshot_locked(kind, overrides);
   for (const PhaseBinding& binding : plan_.bindings()) {
     if (binding.to != kind) {
       continue;
@@ -1200,6 +1274,7 @@ Status RunCore::commit(PhaseKind kind, PhaseServices& services, GraphRun& graph)
       const std::scoped_lock lock(mutex_);
       results_[phase_index(kind)].freeze = freeze.point;
     }
+    hold_snapshot(freeze.point.snapshot_location);
     RunEvent event = make_event(RunEventKind::FreezeCommitted, kind);
     event.state = PhaseState::Draining;
     event.attempt = services.attempt();
@@ -1440,12 +1515,94 @@ RunOutcome RunCore::compute_outcome_locked() const {
   return run_canceled_ ? RunOutcome::Canceled : RunOutcome::Succeeded;
 }
 
+void RunCore::hold_snapshot(const std::string& location) {
+  // The snapshot was written moments ago, so a refusal means it was removed meanwhile: there is
+  // nothing to hold then.
+  if (engine_->snapshots().hold(location).ok()) {
+    held_snapshots_.push_back(location);
+  }
+}
+
+Status RunCore::retain_rerun_artifacts() {
+  if (!rerun_.has_value()) {
+    return {};
+  }
+  const RerunSeed& seed = *rerun_;
+  CatalogCore& catalog = *engine_->catalog();
+  Status status;
+  for (const PhaseBinding& binding : plan_.bindings()) {
+    if (binding.to != seed.phase || binding.kind != BindingKind::Artifact || binding.cross_run) {
+      continue;
+    }
+    const PhaseResult& producer = seed.results[phase_index(binding.from)];
+    const auto bound = producer.artifacts.find(binding.source);
+    if (bound == producer.artifacts.end()) {
+      continue;
+    }
+    const ArtifactInfo& info = bound->second.info();
+    const std::string label = "artifact " + info.name + "#" + std::to_string(info.id);
+    if (info.type != binding.artifact_type || info.schema_version != binding.schema_version ||
+        info.storage != binding.storage) {
+      status = failed_precondition_error(label + " does not have the contract of binding " +
+                                         binding_label(binding));
+    } else if (const Result<CatalogEntry> entry = catalog.entry(info.id); !entry.ok()) {
+      status = failed_precondition_error(label + " was released or expired");
+    } else if (entry->info.state != ArtifactState::Ok) {
+      status = failed_precondition_error(
+          label + " is " + std::string(artifact_state_name(entry->info.state)) +
+          (entry->info.problem.empty() ? "" : ": " + entry->info.problem));
+    } else if (!catalog.retain(info.id).ok()) {
+      status = failed_precondition_error(label + " was released or expired meanwhile");
+    } else {
+      retained_.push_back(info.id);
+    }
+    if (!status.ok()) {
+      break;
+    }
+  }
+  return status;
+}
+
+Status RunCore::bind_rerun() {
+  Status status = retain_rerun_artifacts();
+  std::string snapshot;
+  if (rerun_.has_value()) {
+    const std::optional<FreezePoint>& freeze = rerun_->results[phase_index(PhaseKind::Main)].freeze;
+    snapshot = freeze.has_value() ? freeze->snapshot_location : std::string();
+  }
+  if (status.ok() && !snapshot.empty()) {
+    status = engine_->snapshots().hold(snapshot);
+    if (status.ok()) {
+      held_snapshots_.push_back(snapshot);
+    }
+  }
+  if (!status.ok()) {
+    // Nothing stays taken: a failed hold took no snapshot.
+    for (const std::uint64_t id : retained_) {
+      engine_->catalog()->release(id);
+    }
+    retained_.clear();
+  }
+  return status;
+}
+
 void RunCore::finish() {
   discard_deployed();
+  engine_->domain_phases().move(held_phase_, std::nullopt);
+  held_phase_.reset();
   for (const std::uint64_t id : retained_) {
     engine_->catalog()->release(id);
   }
   retained_.clear();
+  // A pending Engine::release_snapshot() removes its records with the last hold.
+  Status snapshot_release;
+  for (const std::string& location : held_snapshots_) {
+    const Status released = engine_->snapshots().unhold(location);
+    if (!released.ok() && snapshot_release.ok()) {
+      snapshot_release = released;
+    }
+  }
+  held_snapshots_.clear();
   bool succeeded = false;
   {
     const std::scoped_lock lock(mutex_);
@@ -1466,6 +1623,10 @@ void RunCore::finish() {
     result_.failed_phase = failed_phase_;
     result_.cleanup_status = results_[phase_index(PhaseKind::Cleanup)].status;
     result_.prepared = prepared_;
+    if (rerun_.has_value()) {
+      result_.rerun_of = rerun_->source;
+      result_.rerun_phase = rerun_->phase;
+    }
 #ifdef FE_HAVE_DEBUG
     result_.debug_tainted = debug_tainted_ || (debug_ != nullptr && debug_->tainted());
 #endif
@@ -1478,6 +1639,9 @@ void RunCore::finish() {
     current_services_.reset();
     event.trigger = "plan";
     event.detail = "outcome " + std::string(run_outcome_name(result_.outcome));
+    if (!snapshot_release.ok()) {
+      event.detail += "; releasing the State Snapshot failed: " + snapshot_release.message();
+    }
     event.error = root_cause_;
   }
   emit(std::move(event));
@@ -1620,6 +1784,115 @@ Result<std::unique_ptr<Run>> Engine::start_run(const RunPlan& plan, RunRequest r
   FE_RETURN_IF_ERROR(core_->register_run(core));
   core->start();
   return std::unique_ptr<Run>(new Run(std::move(core)));
+}
+
+namespace {
+
+// What a rerun of `phase` of the finished Run that ended as `ended` starts from.
+detail::RerunSeed make_rerun_seed(const PlanRunResult& ended, PhaseKind phase) {
+  detail::RerunSeed seed;
+  seed.source = ended.run_id;
+  seed.phase = phase;
+  seed.prepared = ended.prepared;
+  seed.root_cause = ended.status;
+  seed.failed_phase = ended.failed_phase;
+  seed.canceled = !ended.failed_phase.has_value() && ended.outcome == RunOutcome::Canceled;
+  for (const PhaseResult& result : ended.phases) {
+    seed.results[detail::phase_index(result.phase)] = result;
+  }
+  return seed;
+}
+
+// Finalize consumes what Main left: Main, else (a plan without Main) Prepare, must have
+// succeeded, or have been skipped by a condition in a Run that succeeded.
+Status check_rerun_gate(const std::string& subject, const RunPlan& source_plan,
+                        const detail::RerunSeed& seed, RunOutcome outcome) {
+  if (seed.phase != PhaseKind::Finalize) {
+    return {};
+  }
+  std::optional<PhaseKind> gate;
+  for (const PhaseKind kind : {PhaseKind::Prepare, PhaseKind::Main}) {
+    gate = source_plan.phase(kind) != nullptr ? std::optional<PhaseKind>(kind) : gate;
+  }
+  if (!gate.has_value()) {
+    return {};
+  }
+  const PhaseState state = seed.results[detail::phase_index(*gate)].state;
+  const bool skipped_by_condition =
+      state == PhaseState::Skipped && outcome == RunOutcome::Succeeded;
+  if (state == PhaseState::Succeeded || skipped_by_condition) {
+    return {};
+  }
+  return failed_precondition_error(subject + ": phase " + std::string(phase_kind_name(*gate)) +
+                                   " did not succeed (" + std::string(phase_state_name(state)) +
+                                   ")");
+}
+
+std::string graph_label(const PhasePlan* phase) {
+  return phase != nullptr ? "revision " + std::to_string(phase->graph.revision()) : "none";
+}
+
+// The phases before `phase` are reused, so `now` must run the graphs `was` ran.
+Status check_rerun_graphs(const std::string& subject, const RunPlan& was, const RunPlan& now,
+                          PhaseKind phase) {
+  for (const PhaseKind kind : {PhaseKind::Prepare, PhaseKind::Main, PhaseKind::Finalize}) {
+    if (detail::phase_index(kind) >= detail::phase_index(phase)) {
+      break;
+    }
+    const PhasePlan* before = was.phase(kind);
+    const PhasePlan* after = now.phase(kind);
+    const bool same = before == nullptr
+                          ? after == nullptr
+                          : after != nullptr && before->graph.revision() == after->graph.revision();
+    if (!same) {
+      return failed_precondition_error(
+          subject + ": the graph of phase " + std::string(phase_kind_name(kind)) +
+          " no longer matches (" + graph_label(before) + " then, " + graph_label(after) + " now)");
+    }
+  }
+  return {};
+}
+
+}  // namespace
+
+Result<std::unique_ptr<Run>> Engine::rerun_phase(const Run& source, PhaseKind phase,
+                                                 RerunOptions options) {
+  if (phase != PhaseKind::Finalize && phase != PhaseKind::Cleanup) {
+    return invalid_argument_error("phase " + std::string(phase_kind_name(phase)) +
+                                  " cannot be rerun alone: only Finalize and Cleanup can");
+  }
+  if (source.core_->engine() != core_) {
+    return invalid_argument_error("rerun: run " + std::to_string(source.id()) +
+                                  " belongs to another engine");
+  }
+  const RunPlan plan = options.plan.has_value() ? *options.plan : source.plan();
+  if (plan.phase(phase) == nullptr) {
+    return not_found_error("rerun: plan '" + plan.name() + "' has no phase " +
+                           std::string(phase_kind_name(phase)));
+  }
+  const std::string subject = "rerun of phase " + std::string(phase_kind_name(phase)) + " of run " +
+                              std::to_string(source.id());
+  if (!source.done()) {
+    return failed_precondition_error(subject + ": the run has not finished");
+  }
+  FE_ASSIGN_OR_RETURN(const PlanRunResult ended, source.core_->wait(0));
+  detail::RerunSeed seed = make_rerun_seed(ended, phase);
+  FE_RETURN_IF_ERROR(check_rerun_gate(subject, source.plan(), seed, ended.outcome));
+  FE_RETURN_IF_ERROR(check_rerun_graphs(subject, source.plan(), plan, phase));
+  RunRequest request = source.core_->request();
+  request.on_event = std::move(options.on_event);
+  auto core = std::make_shared<detail::RunCore>(core_, plan, std::move(request), std::move(seed));
+  FE_RETURN_IF_ERROR(core_->register_run(core));
+  const Status bound = core->bind_rerun();
+  if (!bound.ok()) {
+    return Status(bound.code(), subject + ": " + bound.message());
+  }
+  core->start();
+  return std::unique_ptr<Run>(new Run(std::move(core)));
+}
+
+Status Engine::release_snapshot(std::string_view location) {
+  return core_->snapshots().release(location);
 }
 
 Result<PlanRunResult> Engine::run_plan(const RunPlan& plan, RunRequest request) {

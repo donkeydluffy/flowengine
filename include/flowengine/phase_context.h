@@ -101,6 +101,11 @@ class PhaseContext {
   const MetadataValue* input_value(std::string_view name) const noexcept;
   // Artifact bound under `name`; invalid when absent.
   Artifact input_artifact(std::string_view name) const;
+  // Finalize and Cleanup: the point and State Snapshot (FreezePoint::snapshot_location, in the
+  // engine's state store) of Main's committed freeze, also in a rerun of the phase
+  // (flowengine/run_plan.h "Rerunning a phase"); nullptr when Main did not freeze. The Run
+  // holds the snapshot until it ends: Engine::release_snapshot() waits for it.
+  const FreezePoint* input_snapshot() const noexcept;
   // The PreparedRunContext of the Run's Prepare phase; nullptr when the plan has no
   // Prepare phase, it was skipped, or this is the Prepare phase itself. A phase deployed by
   // Prepare's commit check sees it from Node::prepare() on (Node::configure() gets only

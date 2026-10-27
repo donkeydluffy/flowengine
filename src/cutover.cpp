@@ -459,6 +459,16 @@ Status check_domain_update(const EngineEnvironment& environment,
                                   "': low_latency cannot change (it decides which nodes the "
                                   "domain admits); publish a new graph revision instead");
   }
+  std::vector<PhaseKind> phases_before = current.active_phases;
+  std::vector<PhaseKind> phases_after = options.active_phases;
+  std::sort(phases_before.begin(), phases_before.end());
+  std::sort(phases_after.begin(), phases_after.end());
+  if (phases_before != phases_after || current.use_released_cpus != options.use_released_cpus) {
+    return invalid_argument_error("execution domain '" + options.name +
+                                  "': active_phases and use_released_cpus cannot change (they "
+                                  "decide which phases may place nodes on the domain); create a "
+                                  "new engine instead");
+  }
   NumaPlacement before = current.memory;
   NumaPlacement after = options.memory;
   FE_RETURN_IF_ERROR(normalize_numa_placement(before, options.name));
@@ -648,6 +658,8 @@ Result<DomainUpdateReport> Engine::update_domain(const ExecutionDomainOptions& o
       }
     }
     report.held_ns = detail::monotonic_ns() - held;
+    // The resolved set changed: the released CPUs of every domain follow (FR-EXEC-004).
+    core_->domain_phases().refresh();
   }
   report.after = domain.metrics();
   detail::publish_domain_update(environment, options.name, status, report);

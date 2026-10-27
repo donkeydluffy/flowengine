@@ -1007,3 +1007,57 @@ TEST_CASE("the resource budget of a deployment against plugin hosts and remote p
     expect(report, "budget.resource-unbounded", "$.resourceBudget.bandwidthBytesPerS");
   }
 }
+
+TEST_CASE("phase activation: a node on a domain inactive in its phase is reported") {
+  Fixture f;
+  fe::text::DeploymentDocument deployment;
+  fe::ExecutionDomainOptions post = fe_test::domain("post", 1);
+  post.active_phases = {fe::PhaseKind::Finalize, fe::PhaseKind::Cleanup};
+  deployment.domains = {post};
+  f.options.deployment = &deployment;
+  const auto graph = [](const std::string& name) {
+    return R"({"schemaVersion": 1, "kind": "flowengine.graph", "name": ")" + name +
+           R"(", "nodes": [{"id": "a", "type": "t.source", "domain": "post"}, {"id": "s", "type": "t.sink"}],
+           "edges": [{"from": "a.out", "to": "s.in"}]})";
+  };
+  const auto plan = [&graph](const std::string& phases) {
+    return R"({"schemaVersion": 1, "kind": "flowengine.runplan", "name": "p", "graphs": [)" +
+           graph("m") + "," + graph("f") + R"(], "phases": [)" + phases + "]}";
+  };
+
+  // Main runs graph "m": its node may not run on "post".
+  fe::text::ValidationReport report =
+      f.validate(plan(R"({"kind": "Main", "graph": "m"}, {"kind": "Finalize", "graph": "f"})"));
+  expect(report, "domain.inactive-phase", "$.graphs[0].nodes[0].domain");
+  CHECK(find(report, "domain.inactive-phase")->message ==
+        "node 'a' must run in phase Main: execution domain 'post' is active only in Run phase(s) "
+        "Finalize, Cleanup, not in phase Main");
+  CHECK(std::count_if(report.diagnostics.begin(), report.diagnostics.end(),
+                      [](const Diagnostic& d) { return d.code == "domain.inactive-phase"; }) ==
+        1);  // graph "f" runs in Finalize only
+
+  // Finalize and Cleanup only: valid, and the compile report lists the phase restriction.
+  const std::string valid =
+      plan(R"({"kind": "Finalize", "graph": "f"}, {"kind": "Cleanup", "graph": "m"})");
+  report = f.validate(valid);
+  INFO(dump(report));
+  CHECK(report.ok());
+  const fe::text::CompileReport compiled = fe::text::compile_report(valid, f.options);
+  REQUIRE(compiled.graphs.size() == 2);
+  const std::vector<std::string>& conflicts = compiled.graphs[0].domain_conflicts;
+  CHECK(std::any_of(conflicts.begin(), conflicts.end(), [](const std::string& c) {
+    return c ==
+           "node 'a' runs on domain 'post', active only in phase(s) Finalize, Cleanup (parked, "
+           "with its CPUs released, in the other phases and outside Runs)";
+  }));
+
+  // A graph document runs outside a Run unless a plan uses it: a warning.
+  report = f.validate(graph("g"));
+  expect(report, "domain.inactive-phase", "$.nodes[0].domain", Severity::Warning);
+  CHECK(report.ok());
+
+  // The deployment's own declaration is checked as validate_execution_domain() checks it.
+  deployment.domains[0].active_phases = {fe::PhaseKind::Main, fe::PhaseKind::Main};
+  report = f.validate(graph("g"));
+  expect(report, "domain.invalid", "$.executionDomains[0]", Severity::Error, "deployment");
+}
