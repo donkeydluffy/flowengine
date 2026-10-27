@@ -405,7 +405,7 @@ TEST_CASE("rerun: an input artifact that was removed or expired refuses the reru
     CHECK(refused.status().code() == fe::StatusCode::FailedPrecondition);
     CHECK(refused.status().message().find("poses#" + std::to_string(poses)) != std::string::npos);
     // The refusal took nothing: no reference stays, and the snapshot goes at once.
-    for (const std::string& id : {"keyframes", "map"}) {
+    for (const char* id : {"keyframes", "map"}) {
       CHECK(f.references(f.artifact_id(source->id(), id)) == 0);
     }
     CHECK(f.engine->release_snapshot(snapshot).ok());
