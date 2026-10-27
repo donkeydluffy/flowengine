@@ -88,6 +88,8 @@ std::string_view run_event_kind_name(RunEventKind kind) noexcept {
       return "FreezeCommitted";
     case RunEventKind::FreezeAborted:
       return "FreezeAborted";
+    case RunEventKind::PhaseReused:
+      return "PhaseReused";
   }
   return "Unknown";
 }

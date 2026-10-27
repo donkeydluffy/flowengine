@@ -340,6 +340,23 @@ Result<std::shared_ptr<PlanRunEntry>> ControlCore::find_run(std::uint64_t id) co
   return it->second;
 }
 
+void ControlCore::add_run(std::shared_ptr<PlanRunEntry> entry) {
+  std::vector<std::shared_ptr<PlanRunEntry>> evicted;
+  {
+    const std::scoped_lock lock(mutex_);
+    runs_[entry->id] = std::move(entry);
+    // Forget the oldest finished Runs beyond the history bound.
+    for (auto it = runs_.begin(); it != runs_.end() && runs_.size() > options_.run_history;) {
+      if (it->second->run->done()) {
+        evicted.push_back(std::move(it->second));
+        it = runs_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+}
+
 DeploymentInfo ControlCore::describe(Deployment& deployment) {
   DeploymentInfo info;
   info.id = deployment.id;
@@ -378,6 +395,8 @@ PlanRunInfo ControlCore::describe(const PlanRunEntry& entry) {
   info.plan_revision = entry.plan_revision;
   info.outcome = entry.run->outcome();
   info.current_phase = entry.run->current_phase();
+  info.rerun_of = entry.rerun_of;
+  info.rerun_phase = entry.rerun_phase;
   info.done = entry.run->done();
   if (info.done) {
     Result<PlanRunResult> result = entry.run->wait(0);
@@ -1064,25 +1083,41 @@ Result<std::uint64_t> ControlPlane::start_run(const Principal& caller,
   entry->plan_name = request.plan;
   entry->plan_revision = revision;
   entry->run = std::move(run).value();
-  std::vector<std::shared_ptr<PlanRunEntry>> evicted;
-  {
-    const std::scoped_lock lock(core_->mutex_);
-    core_->runs_[entry->id] = entry;
-    // Forget the oldest finished Runs beyond the history bound.
-    for (auto it = core_->runs_.begin();
-         it != core_->runs_.end() && core_->runs_.size() > core_->options_.run_history;) {
-      if (it->second->run->done()) {
-        evicted.push_back(std::move(it->second));
-        it = core_->runs_.erase(it);
-      } else {
-        ++it;
-      }
-    }
+  const std::uint64_t id = entry->id;
+  core_->add_run(std::move(entry));
+  (void)core_->audit(caller, AuditClass::RunStart, kAction, detail::run_target(id), {}, detail);
+  return id;
+}
+
+Result<std::uint64_t> ControlPlane::rerun_phase(const Principal& caller, std::uint64_t id,
+                                                PhaseKind phase) {
+  constexpr std::string_view kAction = "runs.rerun";
+  FE_RETURN_IF_ERROR(authorize(caller, Permission::Operate, kAction));
+  const std::string detail =
+      "rerun of run " + std::to_string(id) + " phase " + std::string(phase_kind_name(phase));
+  const auto fail = [&](const Status& status) {
+    return core_->audit(caller, AuditClass::RunStart, kAction, detail::run_target(id), status,
+                        detail);
+  };
+  Result<std::shared_ptr<PlanRunEntry>> source = core_->find_run(id);
+  if (!source.ok()) {
+    return fail(source.status());
   }
-  evicted.clear();
-  (void)core_->audit(caller, AuditClass::RunStart, kAction, detail::run_target(entry->id), {},
-                     detail);
-  return entry->id;
+  Result<std::unique_ptr<Run>> run = core_->engine_->rerun_phase(*(*source)->run, phase, {});
+  if (!run.ok()) {
+    return fail(run.status());
+  }
+  auto entry = std::make_shared<PlanRunEntry>((*source)->plan);
+  entry->id = (*run)->id();
+  entry->plan_name = (*source)->plan_name;
+  entry->plan_revision = (*source)->plan_revision;
+  entry->rerun_of = id;
+  entry->rerun_phase = phase;
+  entry->run = std::move(run).value();
+  const std::uint64_t new_id = entry->id;
+  core_->add_run(std::move(entry));
+  (void)core_->audit(caller, AuditClass::RunStart, kAction, detail::run_target(new_id), {}, detail);
+  return new_id;
 }
 
 Status ControlPlane::cancel_run(const Principal& caller, std::uint64_t id) {

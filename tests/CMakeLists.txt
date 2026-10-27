@@ -72,6 +72,7 @@ fe_add_test(cutover_test)
 fe_add_test(membership_test)
 fe_add_test(finalize_test)
 fe_add_test(finalize_stress_test)
+fe_add_test(rerun_test)
 fe_add_internal_test(cpu_topology_test)
 fe_add_internal_test(numa_metadata_test)
 fe_add_internal_test(numa_allocation_test)
@@ -268,6 +269,7 @@ endif()
 # fe_control tests (Control API: permissions, audit, diagnostics, repository, run control).
 if(TARGET fe_control)
   fe_add_test(control_test fe_control)
+  fe_add_test(rerun_control_test fe_control)
   # Revision cutover and Domain updates through the Control API (shadow runs and recordings
   # need fe_recording).
   if(TARGET fe_recording)

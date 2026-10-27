@@ -102,6 +102,7 @@ EngineCore::EngineCore(EngineEnvironment environment, std::string artifact_direc
             report(hooks.log_sink_or_default(), events.get(), record, {});
           },
           std::move(engine_id))),
+      snapshots_(environment_.state_store),
       domain_phases_([this] {
         std::vector<std::shared_ptr<Domain>> domains;
         domains.reserve(environment_.domains.size());

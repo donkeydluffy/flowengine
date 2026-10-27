@@ -433,3 +433,62 @@ TEST_CASE("phase activation: released CPUs are reassigned to a Restrict domain t
     CHECK(domain_metrics(*engine, "work").cpu.affinity_failures == 0);
   }
 }
+
+TEST_CASE("phase activation: a rerun of Finalize holds Finalize's domains and only those") {
+  fe::EngineOptions options;
+  options.domains = {phased("main", {PhaseKind::Main}), phased("post", {PhaseKind::Finalize})};
+  const auto engine = fe_test::make_engine(std::move(options));
+  fe::NodeRegistry registry;
+  std::mutex mutex;
+  std::vector<Sighting> finalize_sightings;
+  fe_test::add_step_type(registry, "t.main", [](fe::ProcessContext&) { return fe::Status(); });
+  fe_test::add_step_type(registry, "t.post", [&](fe::ProcessContext&) {
+    Sighting s;
+    const fe::DomainMetrics main = domain_metrics(*engine, "main");
+    const fe::DomainMetrics post = domain_metrics(*engine, "post");
+    s.main_active = main.active;
+    s.post_active = post.active;
+    s.main_activations = main.activations;
+    s.post_activations = post.activations;
+    const std::scoped_lock lock(mutex);
+    finalize_sightings.push_back(s);
+    return fe::Status();
+  });
+  fe::RunPlanBuilder builder("rerun");
+  builder
+      .set_phase(PhaseKind::Main,
+                 fe_test::step_graph(registry, "m", "t.main", fe_test::on_domain("main")))
+      .set_phase(PhaseKind::Finalize,
+                 fe_test::step_graph(registry, "f", "t.post", fe_test::on_domain("post")));
+  auto source = engine->start_run(fe_test::build_plan(builder), {});
+  REQUIRE(source.ok());
+  const auto ended = (*source)->wait();
+  REQUIRE(ended.ok());
+  REQUIRE(ended->outcome == fe::RunOutcome::Succeeded);
+  const fe::DomainMetrics main_after = domain_metrics(*engine, "main");
+  const fe::DomainMetrics post_after = domain_metrics(*engine, "post");
+  CHECK_FALSE(post_after.active);
+  CHECK(post_after.deactivations == 1);
+
+  auto rerun = engine->rerun_phase(**source, PhaseKind::Finalize, {});
+  INFO(rerun.status().to_string());
+  REQUIRE(rerun.ok());
+  const auto result = (*rerun)->wait();
+  REQUIRE(result.ok());
+  INFO(result->status.to_string());
+  REQUIRE(result->outcome == fe::RunOutcome::Succeeded);
+  CHECK(result->rerun_of == ended->run_id);
+  REQUIRE(finalize_sightings.size() == 2);
+  // The rerun's Finalize ran on "post", activated for it; Main was reused, not executed, so
+  // "main" stayed parked and got no activation.
+  const Sighting& again = finalize_sightings[1];
+  CHECK(again.post_active);
+  CHECK(again.post_activations > post_after.activations);
+  CHECK_FALSE(again.main_active);
+  CHECK(again.main_activations == main_after.activations);
+  // Parked again once the rerun ended.
+  const fe::DomainMetrics post_end = domain_metrics(*engine, "post");
+  CHECK_FALSE(post_end.active);
+  CHECK(post_end.deactivations == 2);
+  CHECK(domain_metrics(*engine, "main").deactivations == main_after.deactivations);
+}

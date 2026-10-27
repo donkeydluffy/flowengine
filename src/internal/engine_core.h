@@ -13,6 +13,7 @@
 #include "internal/domain_phases.h"
 #include "internal/instance.h"
 #include "internal/phase_services.h"
+#include "internal/snapshot_ledger.h"
 
 namespace fe::detail {
 
@@ -31,6 +32,8 @@ class EngineCore {
   const EngineEnvironment& environment() const noexcept { return environment_; }
   const std::shared_ptr<CatalogCore>& catalog() const noexcept { return catalog_; }
   const std::string& artifact_directory() const noexcept { return artifact_directory_; }
+  // The State Snapshots Runs hold and release (FR-RUN-008).
+  SnapshotLedger& snapshots() noexcept { return snapshots_; }
 
   // Starts the workers of every domain; a domain's placement failure (Domain::start()). Then
   // applies phase activation (domains with phases start parked).
@@ -57,6 +60,7 @@ class EngineCore {
   EngineEnvironment environment_;
   std::string artifact_directory_;
   std::shared_ptr<CatalogCore> catalog_;
+  SnapshotLedger snapshots_;
   mutable std::mutex mutex_;
   std::vector<std::weak_ptr<InstanceCore>> instances_;
   std::vector<std::weak_ptr<RunCore>> runs_;

@@ -38,6 +38,8 @@ struct PhaseSetup {
   ContextValues input_values;
   std::map<std::string, Artifact, std::less<>> input_artifacts;
   std::shared_ptr<const PreparedRunContext> prepared;
+  // Finalize and Cleanup: Main's committed freeze (null = none).
+  std::shared_ptr<const FreezePoint> snapshot;
   // Cleanup: the root cause of the run's failure.
   Status failure;
   std::string artifact_directory;
@@ -85,6 +87,7 @@ class PhaseServices {
   const MetadataValue* input_value(std::string_view name) const noexcept;
   Artifact input_artifact(std::string_view name) const;
   const PreparedRunContext* prepared() const noexcept { return setup_.prepared.get(); }
+  const FreezePoint* snapshot() const noexcept { return setup_.snapshot.get(); }
 
   Status set_value(std::string_view key, MetadataValue value);
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node, then artifact name.

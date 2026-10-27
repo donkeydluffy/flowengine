@@ -759,6 +759,7 @@ struct EngineAccess;
 class RunPlan;
 class Run;
 struct RunRequest;
+struct RerunOptions;
 struct PlanRunResult;
 // Event stream (flowengine/event.h).
 class EventSubscription;
@@ -1129,6 +1130,24 @@ class Engine {
   Result<std::unique_ptr<Run>> start_run(const RunPlan& plan, RunRequest request);
   // start_run() + Run::wait().
   Result<PlanRunResult> run_plan(const RunPlan& plan, RunRequest request);
+  // Starts a Run that executes only phase `phase` (Finalize or Cleanup) of the finished Run
+  // `source`, without re-executing Main (FR-RUN-008; flowengine/run_plan.h "Rerunning a
+  // phase"). The new Run binds the artifacts and the State Snapshot of `source`, and records
+  // it (PlanRunResult::rerun_of). Refused, with nothing started or held: InvalidArgument for a
+  // phase other than Finalize or Cleanup or a Run of another engine; NotFound when the plan
+  // omits the phase; FailedPrecondition when `source` has not finished, Main (else Prepare) did
+  // not succeed (Finalize), a replacement plan changes the graph of a reused phase or the
+  // contract of a bound artifact, an input artifact was removed or is not Ok, or the State
+  // Snapshot of Main's freeze was released or removed; FailedPrecondition also once the engine
+  // is shutting down.
+  Result<std::unique_ptr<Run>> rerun_phase(const Run& source, PhaseKind phase,
+                                           RerunOptions options);
+  // Releases the State Snapshot at `location` (FreezePoint::snapshot_location of a Main
+  // phase's freeze): its records are removed from the engine's state store, or, while a Run
+  // holds it (the Run whose Main froze it, until it ends, and every rerun binding it), when
+  // the last such Run ends; reruns started later are refused. NotFound when the store has no
+  // snapshot there.
+  Status release_snapshot(std::string_view location);
   // The engine's Artifact Catalog (FR-ART-004).
   ArtifactCatalog artifacts() const;
 

@@ -178,9 +178,10 @@ prints this list from the binary.
 | `runs.start` | operate | `plan`, `revision`, `profile`, `runConfig` (a name or a run config document) | `{id}` |
 | `runs.cancel` | operate | `id` | `{}` |
 | `runs.stopPhase` | operate | `id`, `timeoutNs` | `{}` |
+| `runs.rerun` | operate | `run` (a finished Run), `phase` (`Finalize` or `Cleanup`) | `{id}`: the new Run (see [Rerunning a phase](#rerunning-a-phase)) |
 | `runs.list` | read | — | runs |
-| `runs.get` | read | `id` | `{id, plan, planRevision, outcome, currentPhase, done, status, debugTainted}` |
-| `runs.wait` | read | `id`, `timeoutNs` (≤ 30 s) | `{runId, outcome, status, debugTainted, phases}` (`504` while it runs) |
+| `runs.get` | read | `id` | `{id, plan, planRevision, outcome, currentPhase, done, status, debugTainted, rerunOf, rerunPhase}` (`rerunOf`, `rerunPhase`: the Run and phase a rerun reran, else `null`) |
+| `runs.wait` | read | `id`, `timeoutNs` (≤ 30 s) | `{runId, outcome, status, debugTainted, rerunOf, rerunPhase, phases}`; each phase has `phase`, `state`, `status`, `attempts`, `detail` (why it was skipped, or `reused from run <id>`) and `outputs` (`504` while it runs) |
 | `artifacts.list` | read | `name`, `type`, `runId`, `storage` (`Memory`, `File`), `state` (`Ok`, `Missing`, `Damaged`), `pinned` (bool), `after` (an id), `limit` (1..1000, default 100) | `{artifacts, next}` (`next`: the `after` of the next page, 0 = last page; see [Artifacts](#artifacts)) |
 | `artifacts.get` | read | `id` | one artifact |
 | `artifacts.pin` / `unpin` | operate | `id` | `{}` (unpin: `FailedPrecondition` when not pinned) |
@@ -451,6 +452,40 @@ in 10 minutes needs a larger `peer_fetch_timeout_ns`. Cached copies never count 
 versions for this engine's `keepLast`. There is no replication or consistency protocol:
 the artifact stays the peer's; the copy is a verified cache. Two Runs that miss the cache at
 the same time each fetch a copy.
+
+## Rerunning a phase
+
+`runs.rerun {"run": 7, "phase": "Finalize"}` (FR-RUN-008) starts a new Run that executes only
+`Finalize` or `Cleanup` of finished Run 7, without executing Main again, and returns its `{id}`
+at once; `runs.wait` and `runs.get` follow it like any Run. It needs `operate`.
+
+- The new Run has the plan, deployment and run config of its source. The phases before the
+  rerun phase are reused as the source ended them (`runs.wait` lists them with their source
+  state and `detail` `reused from run 7`; the Run's events have one `PhaseReused` record each):
+  their values, packets and artifacts feed the phase's bindings, and `PhaseContext::input_snapshot()`
+  gives it the point and State Snapshot of Main's freeze. A Finalize rerun does not start
+  Cleanup, and no failure of the rerun runs another phase; a Cleanup rerun ends with the
+  source's outcome and status (the failure it compensates), with its own result in the Cleanup
+  phase's `state` and `status`. A rerun can itself be rerun.
+- Its artifacts are its own (`runId` of the new Run); the source's stay. `runs.get` of the new
+  Run shows `rerunOf` and `rerunPhase`.
+- The new Run holds, until it ends, a reference on every artifact the phase's bindings consume
+  from the reused phases (as a cross-Run binding does), and on the State Snapshot of Main's
+  freeze. A State Snapshot is released with `Engine::release_snapshot()` (embedding API);
+  releasing one that a Run holds takes effect when the last such Run ends, and the Run that
+  froze it holds it until it ends.
+
+Refusals leave nothing started or held. The status says why:
+
+| Code | When |
+|---|---|
+| `400 InvalidArgument` | `phase` is not `Finalize` or `Cleanup` (Prepare and Main cannot run alone), an unknown member |
+| `404 NotFound` | no Run with that ID (also a Run the history bound forgot), or the plan has no such phase |
+| `409 FailedPrecondition` | the Run has not finished; Main (a plan without Main: Prepare) did not succeed, for `Finalize` (`Cleanup` may follow a failed Main); an input artifact was removed (`artifacts.delete`, a retention sweep, `keepForNs` or `keepLast`), is `Missing` or `Damaged`, or no longer has the binding's type, schema version and storage; the State Snapshot of Main's freeze was released or removed from the state store |
+
+The embedding API's `RerunOptions::plan` can run the phase with another plan; it is refused
+(`FailedPrecondition`) when the graph of a reused phase is not the one that ran. The Control API
+always uses the source's plan.
 
 ## Engine manager
 
@@ -1109,7 +1144,7 @@ skipped):
 |---|---|
 | `Publish` | `documents.put`, `documents.publish`, `deployments.create`, `deployments.cutover`, `deployments.membership`, `deployments.delete` |
 | `Rollback` | `documents.rollback` |
-| `RunStart` | `deployments.start`, `deployments.resume`, `runs.start` |
+| `RunStart` | `deployments.start`, `deployments.resume`, `runs.start`, `runs.rerun` (the target is the new Run; a refusal names the source Run, the detail `rerun of run <id> phase <phase>`) |
 | `RunStop` | `deployments.pause`, `deployments.drain`, `deployments.stop`, `runs.cancel`, `runs.stopPhase` |
 | `Config` | `deployments.config`, `domains.update` |
 | `Operation` | `deployments.operation` |
