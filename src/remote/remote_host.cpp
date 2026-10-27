@@ -465,6 +465,14 @@ void Server::handle(platform::TcpStream stream) {
     refusal = target->resume(channel, hello);
     if (refusal.ok()) {
       pp::say("session from " + peer + " is resuming");
+    } else if (refusal.code() == StatusCode::FailedPrecondition) {
+      // The session ended after dispatch() found it, or it keeps no resume window and its
+      // thread has not seen the lost connections yet. The engine left it: it ends now, and
+      // the engine gets a new session as if it had ended already.
+      target->end();
+      target = nullptr;
+      const std::scoped_lock lock(mutex_);
+      refusal = dispatch(channel, hello, peer, target, resume);
     }
   }
   if (!refusal.ok() && channel != nullptr) {

@@ -1034,7 +1034,9 @@ void Host::watchdog() {
       drop_connections(kExitHeartbeat);
       continue;
     }
-    if (remote_ && !enforce_limits(now)) {
+    // A session still waiting for its data connection is in its handshake, not idle: the
+    // attach timeout above bounds that wait.
+    if (remote_ && attached && !enforce_limits(now)) {
       return;
     }
   }
@@ -2082,6 +2084,8 @@ Status Host::attach(std::unique_ptr<Channel>& data, const Hello& hello) {
   }
   data_ = std::move(data);
   data_heard_ns_.store(detail::monotonic_ns());
+  // The session's idle time counts from here: the engine could not call before.
+  last_call_ns_.store(detail::monotonic_ns());
   // A previous reader was joined by await_resume() before the session could attach again (it
   // must not be joined here: it takes link_mutex_ when it exits).
   data_reader_ = std::thread([this, link = data_] {
