@@ -1258,24 +1258,31 @@ void InstanceCore::finalize_locked(ActivationState& state, const Status& status)
 
 // ---- Activation callbacks ----
 
+bool InstanceCore::begin_locked(ActivationState& state, std::int64_t started_ns) {
+  if (cancelled()) {
+    drop_unrun_locked(state);  // dequeued after cancellation: never runs
+    return false;
+  }
+  if (state.due_ns != kNever && !start_deadline_locked(state, started_ns)) {
+    return false;
+  }
+  const NodeRuntime& runtime = *nodes_[state.node];
+  const std::int64_t timeout = activation_timeout(runtime.options, state.kind);
+  if (timeout > 0) {
+    state.deadline = saturating_add(monotonic_ns(), timeout);
+    timed_.insert({state.deadline, &state});
+    if (state.deadline < wake_at_) {
+      notify_controller_locked();
+    }
+  }
+  return true;
+}
+
 void InstanceCore::execute(const std::shared_ptr<ActivationState>& state, std::int64_t started_ns) {
   {
     const std::scoped_lock lock(mutex_);
-    if (cancelled()) {
-      drop_unrun_locked(*state);  // dequeued after cancellation: never runs
+    if (!begin_locked(*state, started_ns)) {
       return;
-    }
-    if (state->due_ns != kNever && !start_deadline_locked(*state, started_ns)) {
-      return;
-    }
-    const NodeRuntime& runtime = *nodes_[state->node];
-    const std::int64_t timeout = activation_timeout(runtime.options, state->kind);
-    if (timeout > 0) {
-      state->deadline = saturating_add(monotonic_ns(), timeout);
-      timed_.insert({state->deadline, state.get()});
-      if (state->deadline < wake_at_) {
-        notify_controller_locked();
-      }
     }
   }
   Node& node = *nodes_[state->node]->node;

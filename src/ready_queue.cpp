@@ -37,7 +37,7 @@ std::vector<ReadyItem> ReadyQueue::purge(const void* owner) {
 }
 
 ReadyQueue::Iterator ReadyQueue::earliest_due(Iterator turn, std::int32_t priority) {
-  Iterator best = turn;
+  auto best = turn;
   for (auto it = queues_.begin(); it != queues_.end(); ++it) {
     if (it->priority == priority && it->items.front().due_ns < best->items.front().due_ns) {
       best = it;

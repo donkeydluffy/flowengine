@@ -12,8 +12,9 @@
 // execution domain, whose persistent workers run them. Each domain has its own ready queue,
 // worker count and per-node concurrency limit (FR-EXEC-001..003); it serves nodes
 // round-robin within the highest pending priority so one busy source or long queue cannot
-// monopolize it (FR-SCHED-004). Cancelling or failing a run purges its queued activations,
-// releases its queued packets and notifies its nodes (FR-SCHED-005).
+// monopolize it (FR-SCHED-004), earlier deadlines first within that priority (Deadline Hint,
+// FR-QOS-003: DeadlineMissPolicy in flowengine/node.h). Cancelling or failing a run purges its
+// queued activations, releases its queued packets and notifies its nodes (FR-SCHED-005).
 //
 // Runs (FR-MAIN-001). A graph instance executes one run at a time, in one of three modes
 // that drive nodes through exactly the same calls (the node SDK is mode-agnostic):

@@ -879,6 +879,9 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   void release_slot_locked(const ActivationState& state);
   // An activation that never ran (purged or dequeued after cancellation).
   void drop_unrun_locked(ActivationState& state);
+  // Before a worker runs `state`, which it started at `started_ns`: drops it once the run was
+  // cancelled, applies its deadline and arms its timeout; false when it does not run.
+  bool begin_locked(ActivationState& state, std::int64_t started_ns);
   // Deadline Hint (FR-QOS-003): the deadline of an activation dispatched at `now`
   // (kNever = none).
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
