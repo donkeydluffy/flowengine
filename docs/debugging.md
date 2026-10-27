@@ -8,7 +8,8 @@ The Web Studio debugger is the graph editor's 调试 mode ([web-studio.md](web-s
 
 ## Sessions and switches
 
-There is no build switch. A `DebugSession` is opened at run time:
+A `DebugSession` is opened at run time (the debugger itself is a build option, see
+[Build-time removal](#build-time-removal-fe_with_debug)):
 
 - `GraphInstance::open_debug_session()`: breakpoints apply to every run of the instance
   until the session is closed (destroyed or `close()`).
@@ -32,10 +33,30 @@ the Control API every debug command needs the `debug` permission (`debug.status`
 refusal for lack of permission is audited as `Access`, every other `debug.*` call except
 `debug.status` and `debug.wait` (safe-mode refusals included) as `Debug`.
 
-Cost without a session: the scheduler tests one pointer under the instance's scheduling lock
+Cost without a session (`FE_WITH_DEBUG=ON`): the scheduler tests one pointer under the instance's scheduling lock
 per activation dispatch, per finished activation and per pushed edge, and one integer of the
 node record (next to fields it reads anyway) per scheduling pass. No lock, allocation or
 atomic is added.
+
+## Build-time removal (`FE_WITH_DEBUG`)
+
+`FE_WITH_DEBUG` (CMake option, default ON; NFR-LIGHT-002) builds the debugger into `fe_core`.
+With `-DFE_WITH_DEBUG=OFF`:
+
+- Breakpoint matching, stop holds, the step state of nodes, packet capture and the edge
+  interventions are compiled out of `fe_core` (`src/debug.cpp` keeps only the name tables and
+  the stubs below, `src/instance_debug.cpp` is empty). The scheduler hot path (dispatch, finished
+  activations, pushed edges, the node record) carries no debug test or field at all.
+- `GraphInstance::open_debug_session()` and `Run::open_debug_session()` return `Unimplemented`
+  (`this build has no debug support (FE_WITH_DEBUG=OFF)`), so no session exists. Through the
+  Control API `debug.open` answers `501 Unimplemented` with the same message; the other `debug.*`
+  commands fail with `FailedPrecondition` (no session is open) as without `debug.open`, and
+  `debug.status` reports `open: false`. `check_debug_condition()` returns `Unimplemented` and
+  `inspect_packet()` returns the header without a metadata or payload preview.
+- `EngineCapabilities::debugger` (`engine.info` `capabilities.debugger`, `flowengine
+  capabilities`) is false; the Web Studio then disables every debugger action with the reason.
+- The public headers and the ABI are the same in both modes; `FE_HAVE_DEBUG` is a compile
+  definition of `fe_core` only, never read by a public header.
 
 ## Breakpoints
 

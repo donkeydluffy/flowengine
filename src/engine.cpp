@@ -496,6 +496,9 @@ EngineCapabilities engine_capabilities() noexcept {
   capabilities.dynamic_plugins = detail::dynamic_plugins_supported();
   capabilities.process_plugins = detail::process_plugins_supported();
   capabilities.remote_nodes = detail::remote_nodes_supported();
+#ifdef FE_HAVE_DEBUG
+  capabilities.debugger = true;
+#endif
   return capabilities;
 }
 

@@ -263,11 +263,13 @@ TEST_CASE("Device buffers keep handle semantics and are never read on the host")
   // Previews do not read device memory.
   fe::Packet packet;
   REQUIRE(packet.add_payload(fe::BufferView(buffer)).ok());
+#ifdef FE_HAVE_DEBUG  // the preview is part of the debugger
   const fe::PacketView view = fe::inspect_packet(packet, {}, {});
   REQUIRE(view.payloads.size() == 1);
   CHECK(view.payloads[0].domain == fe::MemoryDomain::GpuDevice);
   CHECK_FALSE(view.payloads[0].readable);
   CHECK(view.payloads[0].bytes.empty());
+#endif
 }
 
 TEST_CASE("Imported device memory is a buffer released through its deleter") {

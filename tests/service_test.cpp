@@ -560,6 +560,7 @@ TEST_CASE("Web Studio is served from the embedded files only, with security head
   CHECK(status_of(get(without.port(), "/studio.js")) == 404);
 }
 
+#ifdef FE_HAVE_DEBUG
 TEST_CASE("Debug commands work over HTTP and their stops stream as Debug events") {
   Fixture fixture;
   const std::uint16_t port = fixture.port();
@@ -620,6 +621,20 @@ TEST_CASE("Debug commands work over HTTP and their stops stream as Debug events"
   REQUIRE(status_of(post(port, "deployments.stop", fixture.admin,
                          R"({"id": 1, "mode": "Immediate"})")) == 200);
 }
+#else
+
+TEST_CASE("FE_WITH_DEBUG=OFF: debug.open over HTTP is refused as not implemented") {
+  Fixture fixture;
+  const std::uint16_t port = fixture.port();
+  const std::string debugger =
+      *fixture.plane->create_token(fe_test::kAdmin, "debugger", fe::control::Role::Debug);
+  REQUIRE(status_of(post(port, "deployments.create", fixture.admin, R"({"graph": "scan"})")) ==
+          200);
+  const std::string opened = post(port, "debug.open", debugger, R"({"deployment": 1})");
+  CHECK(status_of(opened) == 501);
+  CHECK(body_of(opened).find("FE_WITH_DEBUG=OFF") != std::string::npos);
+}
+#endif
 
 namespace {
 

@@ -379,6 +379,7 @@ Status EdgeQueue::unstage(std::int64_t now_ns) {
   return {};
 }
 
+#ifdef FE_HAVE_DEBUG
 std::size_t EdgeQueue::debug_find(const Packet* packet) const noexcept {
   for (std::size_t position = 0; position < queue_.size(); ++position) {
     if (queue_[position].packet.get() == packet) {
@@ -446,6 +447,7 @@ Status EdgeQueue::debug_remove(std::size_t position, std::int64_t now_ns) {
   drop_data_at(position);
   return refill(now_ns);
 }
+#endif
 
 std::size_t EdgeQueue::clear(std::int64_t now_ns) noexcept {
   sample_counter_ = 0;  // Sample counts overflows per run

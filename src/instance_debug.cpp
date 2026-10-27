@@ -27,6 +27,8 @@
 #include "internal/input_group.h"
 #include "internal/instance.h"
 
+#ifdef FE_HAVE_DEBUG  // FE_WITH_DEBUG=OFF compiles this file to nothing
+
 namespace fe::detail {
 namespace {
 
@@ -613,3 +615,5 @@ void InstanceCore::debug_taint_locked() {
 }
 
 }  // namespace fe::detail
+
+#endif  // FE_HAVE_DEBUG

@@ -2257,6 +2257,7 @@ TEST_CASE("Document names that differ only in case are refused") {
         fe::StatusCode::AlreadyExists);
 }
 
+#ifdef FE_HAVE_DEBUG
 namespace {
 
 // "c.leak": forwards its input with the device secret in metadata "note" and in the bytes of
@@ -2562,6 +2563,29 @@ TEST_CASE("Safe mode refuses intrusive debug calls with a clear status; refusals
   CHECK(interventions == 4);
 }
 
+#else  // FE_WITH_DEBUG=OFF
+
+TEST_CASE("FE_WITH_DEBUG=OFF: debug commands report Unimplemented, engine.info the capability") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  auto plane = fe_test::make_control(fe_test::control_options(registry));
+  fe_test::publish_control_documents(*plane);
+  const std::uint64_t id =
+      id_of(call(*plane, kAdmin, "deployments.create", R"({"graph": "scan"})"));
+  const std::string target = R"({"deployment": )" + std::to_string(id) + "}";
+  const fe::Result<JsonValue> opened =
+      fe::control::dispatch(*plane, kAdmin, "debug.open", parse(target));
+  REQUIRE_FALSE(opened.ok());
+  CHECK(opened.status().code() == fe::StatusCode::Unimplemented);
+  CHECK(opened.status().message().find("FE_WITH_DEBUG=OFF") != std::string::npos);
+  const JsonValue info = call(*plane, kAdmin, "engine.info");
+  const JsonValue* debugger = info.find("capabilities")->find("debugger");
+  REQUIRE(debugger != nullptr);
+  CHECK_FALSE(debugger->as_bool());
+}
+
+#endif  // FE_HAVE_DEBUG
+
 TEST_CASE("Calls that act on a deployment find it gone once a concurrent delete removed it") {
   fe::NodeRegistry registry;
   fe_test::register_control_types(registry);
@@ -2571,7 +2595,9 @@ TEST_CASE("Calls that act on a deployment find it gone once a concurrent delete 
       id_of(call(*plane, kAdmin, "deployments.create", R"({"graph": "scan"})"));
   const std::uint64_t debugged =
       id_of(call(*plane, kAdmin, "deployments.create", R"({"graph": "scan"})"));
+#ifdef FE_HAVE_DEBUG
   call(*plane, kAdmin, "debug.open", R"({"deployment": )" + std::to_string(debugged) + "}");
+#endif
   // The calls below found both deployments before a delete marked them removed (the delete
   // has not erased them from the table yet).
   for (const std::uint64_t id : {fresh, debugged}) {
@@ -2594,11 +2620,13 @@ TEST_CASE("Calls that act on a deployment find it gone once a concurrent delete 
   operation.operation = "reset";
   gone(plane->invoke_operation(kAdmin, fresh, operation).status());
   gone(plane->debug_open(kAdmin, {fresh, 0}).status());
+#ifdef FE_HAVE_DEBUG
   fe::BreakpointSpec breakpoint;
   breakpoint.kind = fe::BreakpointKind::BeforeActivation;
   breakpoint.node = "sink";
   gone(plane->debug_add_breakpoint(kAdmin, {debugged, 0}, breakpoint).status());
   gone(plane->debug_resume(kAdmin, {debugged, 0}, 0));
+#endif
 
   // Nothing ran, and no session was opened on the removed deployment.
   const fe::Result<fe::control::DeploymentInfo> info = plane->deployment(kAdmin, fresh);

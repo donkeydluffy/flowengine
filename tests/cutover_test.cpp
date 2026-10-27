@@ -491,6 +491,7 @@ TEST_CASE("cutover refusals leave the old run untouched") {
   CHECK(engine->cutover(old_run, b, options).status.code() == fe::StatusCode::FailedPrecondition);
   REQUIRE(old_run.resume().ok());
 
+#ifdef FE_HAVE_DEBUG
   {
     auto session = old_run.open_debug_session();
     REQUIRE(session.ok());
@@ -498,6 +499,7 @@ TEST_CASE("cutover refusals leave the old run untouched") {
     CHECK(result.status.code() == fe::StatusCode::FailedPrecondition);
     CHECK(result.status.message().find("debug session") != std::string::npos);
   }
+#endif
   CHECK(old_run.state() == fe::RunState::Running);
   const std::size_t before = sink.count('A');
   REQUIRE(sink.wait_for('A', before + 5));

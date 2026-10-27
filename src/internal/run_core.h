@@ -81,9 +81,11 @@ class RunCore {
   void wait_finished() noexcept;
   // Joins the driver thread (Run destruction).
   void join() noexcept;
+#ifdef FE_HAVE_DEBUG
   // Opens a debug session on the Run (Run::open_debug_session): attached to the current
   // phase's instance and to every later one.
   Result<std::shared_ptr<DebugCore>> open_debug();
+#endif
 
  private:
   // Outcome of one attempt.
@@ -241,8 +243,10 @@ class RunCore {
   bool done_ = false;
   PlanRunResult result_;
   // The Run's debug session (flowengine/debug.h), and whether one tainted the Run.
+#ifdef FE_HAVE_DEBUG
   std::shared_ptr<DebugCore> debug_;
   bool debug_tainted_ = false;
+#endif
 
   // Driver-only state.
   std::optional<Deployed> deployed_;

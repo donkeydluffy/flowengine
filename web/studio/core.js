@@ -621,11 +621,13 @@
   }
   // Why each debugger action is unavailable ('' = available), from what the server said: the
   // caller's permissions, the session (intrusive is false in safe mode) and the stop's point.
-  // `run`: the target is a Run Plan run (Phase breakpoints and steps).
+  // `run`: the target is a Run Plan run (Phase breakpoints and steps). `unbuilt`: engine.info
+  // capabilities.debugger is false (the engine was built with FE_WITH_DEBUG=OFF).
   function debugGate(o) {
     const s = o.session;
     let base = '';
-    if (!o.canDebug) base = '需要「调试」权限';
+    if (o.unbuilt) base = '此引擎构建不含调试器（FE_WITH_DEBUG=OFF）';
+    else if (!o.canDebug) base = '需要「调试」权限';
     else if (!s || !s.open) base = '先打开调试会话';
     else if (!s.intrusive) base = '服务处于生产安全模式（--safe-mode）：断点、单步与 Packet 修改被禁用，只能只读检查节点';
     const st = o.stop;

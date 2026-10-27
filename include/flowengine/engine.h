@@ -244,6 +244,9 @@ struct EngineCapabilities {
   // Node types of remote hosts can be used: the remote node loader (fe_remote,
   // FE_WITH_REMOTE) is linked into this program (flowengine/remote_node.h).
   bool remote_nodes = false;
+  // The debugger is built (FE_WITH_DEBUG): breakpoints, stepping, inspection and packet
+  // intervention (flowengine/debug.h). Off, every debug entry point reports Unimplemented.
+  bool debugger = false;
 };
 
 // What engines support on this platform (Engine::capabilities() of every engine), for

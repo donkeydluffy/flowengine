@@ -280,12 +280,16 @@ TEST_CASE("Control API cutover: refused while a debug session is open; incompati
   request.deployment = f.deployment;
   request.revision = f.first;
 
+#ifdef FE_HAVE_DEBUG
   const fe::control::DebugTarget target{f.deployment, 0};
   REQUIRE(f.plane->debug_open(kAdmin, target).ok());
   fe::Result<fe::CutoverReport> refused = f.plane->cutover(kAdmin, request);
   CHECK(refused.status().code() == fe::StatusCode::FailedPrecondition);
   CHECK(refused.status().message().find("debug session") != std::string::npos);
   REQUIRE(f.plane->debug_close(kAdmin, target).ok());
+#else
+  fe::Result<fe::CutoverReport> refused = fe::CutoverReport{};
+#endif
 
   request.revision = incompatible;
   refused = f.plane->cutover(kAdmin, request);
@@ -307,12 +311,19 @@ TEST_CASE("Control API cutover: refused while a debug session is open; incompati
   REQUIRE(info.ok());
   CHECK(info->graph_revision == incompatible);
   const auto audits = f.audit("deployments.cutover");
+#ifdef FE_HAVE_DEBUG
+  constexpr std::size_t kSkipped = 0;
   REQUIRE(audits.size() == 3);
-  CHECK(audits[0].outcome == fe::StatusCode::FailedPrecondition);
-  CHECK(audits[1].outcome == fe::StatusCode::FailedPrecondition);
-  CHECK(audits[2].outcome == fe::StatusCode::Ok);
-  CHECK(audits[2].detail.find("StopStart") != std::string::npos);
-  CHECK(audits[2].detail.find("stop/start allowed") == std::string::npos);  // the summary
+  CHECK(audits[0].outcome == fe::StatusCode::FailedPrecondition);  // the debug session
+#else
+  constexpr std::size_t kSkipped = 1;  // no debug session to be refused by
+  REQUIRE(audits.size() == 2);
+#endif
+  CHECK(audits[1 - kSkipped].outcome == fe::StatusCode::FailedPrecondition);
+  CHECK(audits[2 - kSkipped].outcome == fe::StatusCode::Ok);
+  CHECK(audits[2 - kSkipped].detail.find("StopStart") != std::string::npos);
+  CHECK(audits[2 - kSkipped].detail.find("stop/start allowed") ==
+        std::string::npos);  // the summary
   request.timeout_ns = 0;
   CHECK(f.plane->cutover(kAdmin, request).status().code() == fe::StatusCode::InvalidArgument);
   REQUIRE(f.plane->stop(kAdmin, f.deployment, fe::StopRequest::immediate()).ok());

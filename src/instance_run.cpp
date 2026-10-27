@@ -728,7 +728,11 @@ InstanceCore::LoopStep InstanceCore::step_running(std::unique_lock<std::mutex>& 
     return LoopStep::Again;
   }
   wake = std::min({wake, timers, stop_deadline_, on_progress_ ? next_progress_ns_ : kNever});
-  if (paused_ || debug_holds_ != 0 || in_flight_ != 0 || timers != kNever) {
+  if (paused_ ||
+#ifdef FE_HAVE_DEBUG
+      debug_holds_ != 0 ||
+#endif
+      in_flight_ != 0 || timers != kNever) {
     pool_stall_since_ = kNever;
   }
   if (paused_) {
@@ -737,9 +741,11 @@ InstanceCore::LoopStep InstanceCore::step_running(std::unique_lock<std::mutex>& 
     }
     return LoopStep::Wait;
   }
+#ifdef FE_HAVE_DEBUG
   if (debug_holds_ != 0) {
     return LoopStep::Wait;  // a debug stop holds a node: not quiescent, not stalled
   }
+#endif
   // Pool waits are re-evaluated on every pass, not only at quiescence: a holder outside the
   // graph may release a buffer while an activation runs or an Input Group timer is pending,
   // and the waiting packet must not miss its match meanwhile.
@@ -855,7 +861,9 @@ Status InstanceCore::begin_run_locked(RunMode mode,
   next_barrier_ = 0;
   barriers_.clear();
   exempt_edges_.clear();
+#ifdef FE_HAVE_DEBUG
   debug_tainted_ = false;
+#endif
   result_ready_ = false;
   result_ = RunResult{};
   pending_inputs_ = std::move(inputs);
@@ -876,8 +884,10 @@ Status InstanceCore::begin_run_locked(RunMode mode,
     node->emitted = 0;
     node->has_position = false;
     node->position = SourcePosition{};
+#ifdef FE_HAVE_DEBUG
     node->debug_step = 0;
     node->debug_pass = false;
+#endif
   }
   for (EdgeControl& control : edge_control_) {
     control = EdgeControl{};
@@ -960,9 +970,11 @@ RunResult InstanceCore::run_body() {
 
 RunResult InstanceCore::end_run(std::unique_lock<std::mutex>& lock, std::int64_t started_ns) {
   // Wind down: no admissions after this point, and nothing is in flight.
+#ifdef FE_HAVE_DEBUG
   if (debug_ != nullptr) {
     debug_release_all_locked();
   }
+#endif
   dispatching_ = false;
   run_active_ = false;
   const std::int64_t now = monotonic_ns();
@@ -1030,7 +1042,9 @@ RunResult InstanceCore::end_run(std::unique_lock<std::mutex>& lock, std::int64_t
   result.stats.unconsumed_packets = unconsumed_;
   result.stats.activation_timeouts = activation_timeouts_;
   result.stats.duration_ns = monotonic_ns() - started_ns;
+#ifdef FE_HAVE_DEBUG
   result.stats.debug_tainted = debug_tainted_;
+#endif
   set_state_locked(final_state, status);
   result.state = final_state;
   result.progress = progress_locked(monotonic_ns());
@@ -1238,7 +1252,9 @@ Status InstanceCore::stop(const StopRequest& request) {
     const std::int64_t now = monotonic_ns();
     if (!stopping_) {
       stopping_ = true;
-      debug_stop_hook_locked();             // the graceful stop must be able to drain
+#ifdef FE_HAVE_DEBUG
+      debug_stop_hook_locked();  // the graceful stop must be able to drain
+#endif
       paused_ = paused_ && reconfiguring_;  // a Warm update unpauses once nodes applied
       draining_ = false;
       escalate_to_ = request.escalate_to;
@@ -1369,8 +1385,10 @@ RunProgress InstanceCore::progress_locked(std::int64_t now) const {
   progress.nodes = nodes_.size();
   progress.config_epoch = config_epoch_;
   progress.membership_epoch = membership_epoch_;
+#ifdef FE_HAVE_DEBUG
   progress.debug_tainted = debug_tainted_;
   progress.debug_stops = debug_holds_;
+#endif
   double done = 0.0;
   double total = 0.0;
   for (const std::size_t n : sources_) {

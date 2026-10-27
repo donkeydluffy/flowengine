@@ -224,6 +224,7 @@ JsonValue capabilities_json(const EngineCapabilities& capabilities) {
   out.set("threadQos", JsonValue::boolean(capabilities.thread_qos));
   out.set("dynamicPlugins", JsonValue::boolean(capabilities.dynamic_plugins));
   out.set("processPlugins", JsonValue::boolean(capabilities.process_plugins));
+  out.set("debugger", JsonValue::boolean(capabilities.debugger));
   return out;
 }
 

@@ -366,9 +366,11 @@ Status InstanceCore::cutover_refusal_locked() const {
   if (paused_) {
     return failed_precondition_error(what + "the run is paused (resume it first)");
   }
+#ifdef FE_HAVE_DEBUG
   if (debug_ != nullptr) {
     return failed_precondition_error(what + "a debug session is open (close it first)");
   }
+#endif
   return {};
 }
 

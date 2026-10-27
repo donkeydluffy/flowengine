@@ -29,7 +29,9 @@
 #include "internal/artifact_catalog.h"
 #include "internal/clock.h"
 #include "internal/config_resolve.h"
+#ifdef FE_HAVE_DEBUG
 #include "internal/debug.h"
+#endif
 #include "internal/engine_core.h"
 #include "internal/event_bus.h"
 #include "internal/instance.h"
@@ -201,6 +203,7 @@ void RunCore::start() {
   driver_ = std::thread([this] { drive(); });
 }
 
+#ifdef FE_HAVE_DEBUG
 Result<std::shared_ptr<DebugCore>> RunCore::open_debug() {
   const EngineEnvironment& environment = engine_->environment();
   if (!environment.debug.enabled) {
@@ -241,6 +244,7 @@ Result<std::shared_ptr<DebugCore>> RunCore::open_debug() {
   }
   return core;
 }
+#endif
 
 void RunCore::join() noexcept {
   if (driver_.joinable()) {
@@ -274,9 +278,11 @@ void RunCore::cancel(CancelReason reason) noexcept {
       current_instance_->cancel();
     }
   }
+#ifdef FE_HAVE_DEBUG
   if (debug_ != nullptr) {
     debug_->interrupt();  // a phase stop must not hold a canceled Run
   }
+#endif
   cv_.notify_all();
 }
 
@@ -306,9 +312,11 @@ Status RunCore::stop_phase(std::int64_t timeout_ns) {
     }
     stop_requested_ = true;
     stop_timeout_ns_ = timeout_ns;
+#ifdef FE_HAVE_DEBUG
     if (debug_ != nullptr) {
       debug_->release_phase_stops();  // the phase must be able to start and stop
     }
+#endif
     cv_.notify_all();
     if (graph_running_ && current_instance_ != nullptr) {
       // FailedPrecondition when the graph run is already ending: nothing left to stop.
@@ -832,8 +840,10 @@ RunCore::Attempt RunCore::run_attempt(PhaseKind kind, std::uint32_t attempt) {
                     false, GraphRun{});
   }
   set_state(kind, PhaseState::Ready, "plan");
+#ifdef FE_HAVE_DEBUG
   std::shared_ptr<DebugCore> debug;
   bool stopping = false;
+#endif
   {
     const std::scoped_lock lock(mutex_);
     current_instance_ = instance.get();
@@ -841,9 +851,12 @@ RunCore::Attempt RunCore::run_attempt(PhaseKind kind, std::uint32_t attempt) {
       instance->cancel();
     }
     // Read with current_instance_ set: a session opened after this attaches by itself.
+#ifdef FE_HAVE_DEBUG
     debug = debug_ != nullptr && !debug_->closed() ? debug_ : nullptr;
     stopping = stop_requested_;
+#endif
   }
+#ifdef FE_HAVE_DEBUG
   if (debug != nullptr) {
     (void)instance->attach_debug(debug);  // a Run's instances are never debugged otherwise
   }
@@ -858,6 +871,7 @@ RunCore::Attempt RunCore::run_attempt(PhaseKind kind, std::uint32_t attempt) {
       return stop_requested_;
     });
   }
+#endif
   set_state(kind, PhaseState::Running, "plan");
   GraphRun graph = run_graph(kind, *instance, *services, std::move(entry.packets));
   bool stop_requested = false;
@@ -1452,7 +1466,9 @@ void RunCore::finish() {
     result_.failed_phase = failed_phase_;
     result_.cleanup_status = results_[phase_index(PhaseKind::Cleanup)].status;
     result_.prepared = prepared_;
+#ifdef FE_HAVE_DEBUG
     result_.debug_tainted = debug_tainted_ || (debug_ != nullptr && debug_->tainted());
+#endif
     for (const PhaseKind kind : plan_.phases()) {
       result_.phases.push_back(results_[phase_index(kind)]);
       result_.debug_tainted =
@@ -1495,9 +1511,13 @@ void Run::cancel() noexcept {
 }
 
 Result<std::unique_ptr<DebugSession>> Run::open_debug_session() {
+#ifdef FE_HAVE_DEBUG
   FE_ASSIGN_OR_RETURN(std::shared_ptr<detail::DebugCore> core, core_->open_debug());
   core->publish_opened();
   return std::unique_ptr<DebugSession>(new DebugSession(std::move(core)));
+#else
+  return Status(StatusCode::Unimplemented, "this build has no debug support (FE_WITH_DEBUG=OFF)");
+#endif
 }
 
 Status Run::stop_phase(std::int64_t timeout_ns) {

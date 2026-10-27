@@ -136,6 +136,8 @@ std::string_view debug_action_name(DebugAction action) noexcept {
   return "Unknown";
 }
 
+#ifdef FE_HAVE_DEBUG
+
 namespace detail {
 
 // ---- Conditions ----
@@ -1526,5 +1528,127 @@ Result<std::unique_ptr<DebugSession>> GraphInstance::open_debug_session() {
   core->publish_opened();
   return std::unique_ptr<DebugSession>(new DebugSession(std::move(core)));
 }
+
+#else  // !FE_HAVE_DEBUG
+
+// FE_WITH_DEBUG=OFF: the debugger is not built. The public entry points stay (the headers are
+// the same in both modes) and report Unimplemented; no session can be created, so the
+// DebugSession members are never reached.
+
+namespace {
+
+Status not_built() {
+  return {StatusCode::Unimplemented, "this build has no debug support (FE_WITH_DEBUG=OFF)"};
+}
+
+}  // namespace
+
+PacketView inspect_packet(const Packet& packet, const PreviewOptions& options,
+                          const DebugPolicy& policy) {
+  (void)options, (void)policy;
+  PacketView view;
+  view.header = packet.header();
+  view.control = control_kind(packet);
+  return view;  // no metadata or payload preview without the debugger
+}
+
+Status check_debug_condition(std::string_view condition) {
+  (void)condition;
+  return not_built();
+}
+
+// NOLINTBEGIN(readability-convert-member-functions-to-static): the same members, without a session.
+DebugSession::DebugSession(std::shared_ptr<detail::DebugCore> core) noexcept
+    : core_(std::move(core)) {}
+
+DebugSession::~DebugSession() = default;
+
+bool DebugSession::intrusive_allowed() const noexcept {
+  return false;
+}
+
+const DebugPolicy& DebugSession::policy() const noexcept {
+  static const DebugPolicy kNone{false, true, false, {}};
+  return kNone;
+}
+
+Result<std::uint64_t> DebugSession::add_breakpoint(const BreakpointSpec& spec) {
+  (void)spec;
+  return not_built();
+}
+
+Status DebugSession::remove_breakpoint(std::uint64_t id) {
+  (void)id;
+  return not_built();
+}
+
+std::vector<BreakpointInfo> DebugSession::breakpoints() const {
+  return {};
+}
+
+std::vector<DebugStop> DebugSession::stops() const {
+  return {};
+}
+
+Result<DebugStop> DebugSession::wait_stop(std::int64_t timeout_ns) {
+  (void)timeout_ns;
+  return not_built();
+}
+
+Status DebugSession::resume(std::uint64_t stop) {
+  (void)stop;
+  return not_built();
+}
+
+Status DebugSession::step(StepKind kind, std::uint64_t stop) {
+  (void)kind, (void)stop;
+  return not_built();
+}
+
+Result<Inspection> DebugSession::inspect(std::uint64_t stop, const PreviewOptions& options) {
+  (void)stop, (void)options;
+  return not_built();
+}
+
+Result<Inspection> DebugSession::inspect_node(std::string_view node,
+                                              const PreviewOptions& options) {
+  (void)node, (void)options;
+  return not_built();
+}
+
+// NOLINTNEXTLINE(performance-unnecessary-value-param): the signature of the public API.
+Status DebugSession::inject(std::uint64_t stop, std::string_view edge, Packet packet) {
+  (void)stop, (void)edge, (void)packet;
+  return not_built();
+}
+
+// NOLINTNEXTLINE(performance-unnecessary-value-param): the signature of the public API.
+Status DebugSession::replace(std::uint64_t stop, Packet packet) {
+  (void)stop, (void)packet;
+  return not_built();
+}
+
+Status DebugSession::drop(std::uint64_t stop) {
+  (void)stop;
+  return not_built();
+}
+
+Status DebugSession::duplicate(std::uint64_t stop) {
+  (void)stop;
+  return not_built();
+}
+
+bool DebugSession::tainted() const {
+  return false;
+}
+
+void DebugSession::close() {}
+
+Result<std::unique_ptr<DebugSession>> GraphInstance::open_debug_session() {
+  return not_built();
+}
+// NOLINTEND(readability-convert-member-functions-to-static)
+
+#endif  // FE_HAVE_DEBUG
 
 }  // namespace fe

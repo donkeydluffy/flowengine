@@ -99,6 +99,7 @@ class EdgeQueue {
   // The restore pool's name (for errors).
   const std::string& restore_pool_name() const noexcept { return spill_env_.restore_pool.name(); }
 
+#ifdef FE_HAVE_DEBUG
   // Debug interventions (flowengine/debug.h DebugSession::inject, replace, drop, duplicate):
   // they bypass the queue-full policy and act on data packets only.
   // Queue position of `packet` (by identity), or size() when it is not queued.
@@ -114,6 +115,7 @@ class EdgeQueue {
   // does. An error (spill restore) must fail the run.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): position then time, as in take().
   Status debug_remove(std::size_t position, std::int64_t now_ns);
+#endif
 
   std::size_t staged() const noexcept { return staged_.size(); }
   // Discards everything (queue, staged, spilled); returns the number of data packets
