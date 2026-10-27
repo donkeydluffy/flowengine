@@ -88,7 +88,7 @@
 namespace fe {
 
 // Protocol version of the engine/host channel and the oldest one this build speaks.
-inline constexpr std::uint32_t kProcessPluginProtocolVersion = 7;
+inline constexpr std::uint32_t kProcessPluginProtocolVersion = 8;
 inline constexpr std::uint32_t kOldestProcessPluginProtocolVersion = 1;
 
 enum class PluginFailurePolicy : std::uint8_t {
@@ -165,7 +165,8 @@ struct ProcessPluginOptions {
   // From starting the host to the end of the handshake.
   std::int64_t start_timeout_ns = 10'000'000'000;
   // Largest message (head and payload bytes each); the host must accept it. 4 KiB to
-  // 256 MiB.
+  // 256 MiB. With codecs (protocol 8) the payload bytes that travel are the encoded ones, and
+  // the decoded bytes of a frame stay within it too.
   std::size_t max_message_bytes = std::size_t{64} << 20U;
   // Payload bytes per write (>= 4 KiB).
   std::size_t chunk_bytes = std::size_t{256} << 10U;
@@ -234,6 +235,10 @@ struct ProcessPluginInfo {
   // "freeze", "shared-memory" when payloads may travel without a copy (FE_WITH_SHM_IPC), and
   // "artifact-read" when the plugin can read the engine's artifacts by handle (D8).
   std::vector<std::string> capabilities;
+  // Codecs the engine and the host share (protocol 8, FR-DATA-032), "name/version"
+  // ("fe.lz/1"): the payloads of data types bound to one of them (NodeRegistry::codecs() of
+  // the loader's registry when the plugin was loaded) cross encoded. Empty with an older host.
+  std::vector<std::string> codecs;
   // Resource limits in effect in the host, and requested ones the OS cannot enforce there.
   std::vector<std::string> limits_applied;
   std::vector<std::string> limits_unsupported;

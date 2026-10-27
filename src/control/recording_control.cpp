@@ -320,6 +320,23 @@ void parse_trigger(Reader& root, Status& status, recording::TriggerOptions& trig
   in.finish();
 }
 
+// limits.maxTotalBytes: a number of bytes (>= 1) or "unbounded" (FR-REC-005: required).
+void parse_capacity(Reader& in, std::uint64_t& capacity) {
+  const JsonValue* found = in.member("maxTotalBytes");
+  if (found != nullptr && found->is_string()) {
+    if (found->as_string() != "unbounded") {
+      in.fail_member("maxTotalBytes", "must be a number of bytes or \"unbounded\"");
+      return;
+    }
+    capacity = recording::kUnboundedCapacity;
+    return;
+  }
+  in.unsigned_value("maxTotalBytes", capacity);
+  if (found != nullptr && capacity == 0) {
+    in.fail_member("maxTotalBytes", "must be at least 1 (or \"unbounded\")");
+  }
+}
+
 void parse_limits(Reader& root, Status& status, recording::RecordingLimits& limits) {
   Reader in(root.member("limits"), "limits.", status);
   in.unsigned_value("queueRecords", limits.queue_records);
@@ -328,7 +345,7 @@ void parse_limits(Reader& root, Status& status, recording::RecordingLimits& limi
   in.unsigned_value("chunkBytes", limits.chunk_bytes);
   in.integer("chunkIntervalNs", limits.chunk_interval_ns);
   in.unsigned_value("segmentBytes", limits.segment_bytes);
-  in.unsigned_value("maxTotalBytes", limits.max_total_bytes);
+  parse_capacity(in, limits.max_total_bytes);
   in.enumeration("diskFull", kDiskFullCount, recording::disk_full_policy_name, limits.disk_full);
   in.unsigned_value("maxSegments", limits.max_segments);
   in.integer("retentionNs", limits.retention_ns);
@@ -336,47 +353,74 @@ void parse_limits(Reader& root, Status& status, recording::RecordingLimits& limi
   in.finish();
 }
 
-// Unimplemented for any codec but "none" (FR-REC-005: no codec ships with this release).
-Status parse_codecs(Reader& root, const Status& status) {
-  for (const std::string_view codec : {"compression", "encryption"}) {
-    std::string name;
-    root.string(codec, name);
-    if (status.ok() && !name.empty() && name != "none") {
-      return {StatusCode::Unimplemented, "recording policy: no " + std::string(codec) +
-                                             " codec ships with this release (FR-REC-005); \"" +
-                                             name + "\" is not available"};
-    }
+// compression: "none" or a codec shipped with the SDK ("fe.lz"); encryption: Unimplemented for
+// anything but "none" (FR-REC-005: no encryption codec ships with this release).
+Status parse_codecs(Reader& root, Status& status, recording::RecordingPolicy& policy) {
+  std::string compression;
+  root.string("compression", compression);
+  if (compression == kLzCodecName) {
+    policy.compression = recording::lz_chunk_codec();
+  } else if (!compression.empty() && compression != "none") {
+    root.fail_member("compression", "'" + compression + "' is not a codec of this SDK (none, " +
+                                        std::string(kLzCodecName) + ")");
+  }
+  std::string encryption;
+  root.string("encryption", encryption);
+  if (status.ok() && !encryption.empty() && encryption != "none") {
+    return {StatusCode::Unimplemented,
+            "recording policy: no encryption codec ships with this release (FR-REC-005); \"" +
+                encryption + "\" is not available"};
   }
   return {};
 }
 
-// The policy of a RecordingRequest (directory left empty). `policy` null: every packet of
-// every graph at `level`, the timeline and artifact manifests.
+// The default points: every packet of every graph at `level`, the timeline and artifact
+// manifests.
+std::vector<recording::RecordingPoint> default_points(RecordLevel level) {
+  std::vector<recording::RecordingPoint> points;
+  for (const RecordLevel point_level :
+       {level, RecordLevel::Timeline, RecordLevel::ArtifactManifest}) {
+    recording::RecordingPoint point;
+    point.kind = PointKind::Run;
+    point.level = point_level;
+    points.push_back(point);
+  }
+  return points;
+}
+
+// The policy of a RecordingRequest (directory left empty). Without `points`: every packet of
+// every graph at `level`, the timeline and artifact manifests. The capacity is required
+// (FR-REC-005), so a request needs a policy.
 Result<recording::RecordingPolicy> parse_policy(const JsonValue& policy, const std::string& level) {
   FE_ASSIGN_OR_RETURN(const RecordLevel default_level, packet_level(level));
   recording::RecordingPolicy out;
   if (policy.is_null()) {
-    for (const RecordLevel point_level :
-         {default_level, RecordLevel::Timeline, RecordLevel::ArtifactManifest}) {
-      recording::RecordingPoint point;
-      point.kind = PointKind::Run;
-      point.level = point_level;
-      out.points.push_back(point);
-    }
-    return out;
+    return invalid_argument_error(
+        "recording policy: required for its capacity: give at least {\"limits\": "
+        "{\"maxTotalBytes\": <bytes> or \"unbounded\"}} (FR-REC-005)");
   }
   Status status;
   Reader root(&policy, "", status);
+  const bool has_points =
+      policy.is_object() && policy.find("points") != nullptr && !policy.find("points")->is_null();
   parse_points(root, status, default_level, out.points);
+  if (!has_points) {
+    out.points = default_points(default_level);
+  }
   FE_RETURN_IF_ERROR(parse_filter(root, status, out.filter));
   root.boolean("recordControl", out.record_control);
   root.enumeration("mode", kModeCount, mode_name, out.mode);
   parse_trigger(root, status, out.trigger);
   parse_limits(root, status, out.limits);
   root.strings("redactMetadataKeys", out.redact_metadata_keys);
-  FE_RETURN_IF_ERROR(parse_codecs(root, status));
+  FE_RETURN_IF_ERROR(parse_codecs(root, status, out));
   root.finish();
   FE_RETURN_IF_ERROR(status);
+  if (out.limits.max_total_bytes == 0) {
+    return invalid_argument_error(
+        "recording policy: limits.maxTotalBytes is required: a capacity in bytes, or "
+        "\"unbounded\" (FR-REC-005)");
+  }
   return out;
 }
 
@@ -455,7 +499,9 @@ JsonValue policy_json(const recording::RecordingPolicy& policy) {
   limits_json.set("chunkBytes", JsonValue::unsigned_integer(limits.chunk_bytes));
   limits_json.set("chunkIntervalNs", JsonValue::integer(limits.chunk_interval_ns));
   limits_json.set("segmentBytes", JsonValue::unsigned_integer(limits.segment_bytes));
-  limits_json.set("maxTotalBytes", JsonValue::unsigned_integer(limits.max_total_bytes));
+  limits_json.set("maxTotalBytes", limits.max_total_bytes == recording::kUnboundedCapacity
+                                       ? JsonValue::string("unbounded")
+                                       : JsonValue::unsigned_integer(limits.max_total_bytes));
   limits_json.set("diskFull",
                   detail::string_json(recording::disk_full_policy_name(limits.disk_full)));
   limits_json.set("maxSegments", JsonValue::unsigned_integer(limits.max_segments));
@@ -464,7 +510,9 @@ JsonValue policy_json(const recording::RecordingPolicy& policy) {
                   JsonValue::unsigned_integer(limits.write_bytes_per_second));
   out.set("limits", std::move(limits_json));
   out.set("redactMetadataKeys", strings_json(policy.redact_metadata_keys));
-  out.set("compression", JsonValue::string("none"));
+  out.set("compression",
+          JsonValue::string(policy.compression != nullptr ? std::string(policy.compression->name())
+                                                          : "none"));
   out.set("encryption", JsonValue::string("none"));
   return out;
 }
@@ -484,7 +532,7 @@ std::string point_where(const recording::RecordingPoint& point) {
 }
 
 // Audit detail: "points Run:HeaderMetadata, Edge a.out->b.in:FullPayload; Continuous;
-// capacity 0; disk full StopRecording".
+// capacity 1048576; disk full StopRecording; compression fe.lz".
 std::string policy_summary(const recording::RecordingPolicy& policy) {
   std::string out = "points ";
   for (std::size_t i = 0; i < policy.points.size(); ++i) {
@@ -505,8 +553,14 @@ std::string policy_summary(const recording::RecordingPolicy& policy) {
     out += " pre " + std::to_string(policy.trigger.pre_window_ns) + " ns post " +
            std::to_string(policy.trigger.post_window_ns) + " ns";
   }
-  out += "; capacity " + std::to_string(policy.limits.max_total_bytes) + "; disk full " +
-         std::string(recording::disk_full_policy_name(policy.limits.disk_full));
+  const std::uint64_t capacity = policy.limits.max_total_bytes;
+  out += "; capacity " +
+         (capacity == recording::kUnboundedCapacity ? std::string("unbounded")
+                                                    : std::to_string(capacity)) +
+         "; disk full " + std::string(recording::disk_full_policy_name(policy.limits.disk_full));
+  if (policy.compression != nullptr) {
+    out += "; compression " + std::string(policy.compression->name());
+  }
   return out;
 }
 
@@ -839,6 +893,16 @@ JsonValue header_json(const ControlPlane& plane, const std::string& name,
     sources.push_back(std::move(item));
   }
   out.set("sources", std::move(sources));
+  JsonValue codecs = JsonValue::array();
+  for (const recording::RecordedCodec& codec : info.codecs) {
+    JsonValue item = JsonValue::object();
+    item.set("id", JsonValue::unsigned_integer(codec.id));
+    item.set("role", JsonValue::string(codec.encryption ? "encryption" : "compression"));
+    item.set("name", JsonValue::string(codec.name));
+    item.set("version", JsonValue::unsigned_integer(codec.version));
+    codecs.push_back(std::move(item));
+  }
+  out.set("codecs", std::move(codecs));
   JsonValue channels = JsonValue::array();
   for (const recording::RecordedChannel& channel : info.channels) {
     channels.push_back(channel_json(channel));

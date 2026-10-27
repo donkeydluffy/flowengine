@@ -426,26 +426,8 @@ class ProxyNode final : public Node, public TransportReporter {
     if (!connection.ok()) {
       return host_lost(ctx, connection.status(), false);
     }
-    Outgoing request = make(flush ? CallKind::Flush : CallKind::Process);
-    put_config(request.head, ctx.config());
-    request.head.put(ctx.run_id());
-    put_bool(request.head, ctx.cancelled());
-    put_match(request.head, ctx.match());
-    const std::size_t ports = type_->descriptor.inputs.size();
-    request.head.put(static_cast<std::uint32_t>(ports));
-    for (std::size_t port = 0; port < ports; ++port) {
-      const std::size_t count = ctx.input_count(port);
-      request.head.put(static_cast<std::uint32_t>(count));
-      for (std::size_t i = 0; i < count; ++i) {
-        const ScopedTransportTimer timer(&plugin_->counters(plugin_->remote().remote),
-                                         ScopedTransportTimer::Kind::Serialize);
-        put_packet(request, *ctx.input(port, i));
-      }
-    }
-    std::uint64_t bytes = 0;
-    for (const BufferView& view : request.payloads) {
-      bytes += view.length();
-    }
+    Outgoing request = activation_request(ctx, flush, **connection);
+    std::uint64_t bytes = payload_bytes(request);
     FE_RETURN_IF_ERROR((*connection)->check_size(request));
     // An activation lost with a remote session may be resent once the session is back
     // (FR-REMOTE-004); `resent` counts the resends.
@@ -461,12 +443,46 @@ class ProxyNode final : public Node, public TransportReporter {
       if (!connection.ok()) {
         return lost_in_flight(ctx, connection.status());
       }
+      request = activation_request(ctx, flush, **connection);
+      bytes = payload_bytes(request);
+      FE_RETURN_IF_ERROR((*connection)->check_size(request));
       plugin_->count_resent();
       ctx.log(LogLevel::Warn, "resending the activation of node '" + config_.instance_id +
                                   "' after its " + plugin_->noun() +
                                   " reconnected (TransactionalIdempotent; at-least-once: "
                                   "packets it emitted before the loss may be delivered again)");
     }
+  }
+
+  // The Process or Flush request with its payloads coded as `link` settled on (E10). A resend
+  // on another session builds it again: that session may have settled on other codecs.
+  Outgoing activation_request(ProcessContext& ctx, bool flush, const Connection& link) const {
+    Outgoing request = make(flush ? CallKind::Flush : CallKind::Process);
+    put_config(request.head, ctx.config());
+    request.head.put(ctx.run_id());
+    put_bool(request.head, ctx.cancelled());
+    put_match(request.head, ctx.match());
+    const std::size_t ports = type_->descriptor.inputs.size();
+    request.head.put(static_cast<std::uint32_t>(ports));
+    for (std::size_t port = 0; port < ports; ++port) {
+      const std::size_t count = ctx.input_count(port);
+      request.head.put(static_cast<std::uint32_t>(count));
+      for (std::size_t i = 0; i < count; ++i) {
+        const ScopedTransportTimer timer(&plugin_->counters(plugin_->remote().remote),
+                                         ScopedTransportTimer::Kind::Serialize);
+        put_packet(request, *ctx.input(port, i), &link.coding());
+      }
+    }
+    return request;
+  }
+
+  // Payload bytes of a request as they travel (encoded where a codec applies).
+  static std::uint64_t payload_bytes(const Outgoing& request) noexcept {
+    std::uint64_t bytes = 0;
+    for (const BufferView& view : request.payloads) {
+      bytes += view.length();
+    }
+    return bytes;
   }
 
   // Sends one activation and serves it until its Reply or its loss.
@@ -603,7 +619,7 @@ class ProxyNode final : public Node, public TransportReporter {
     {
       const ScopedTransportTimer timer(&connection.activation_counters(),
                                        ScopedTransportTimer::Kind::Deserialize);
-      if (!get_packet(in, message, packet)) {
+      if (!get_packet(in, message, packet, &connection.coding(), &connection.pool())) {
         return false;
       }
     }

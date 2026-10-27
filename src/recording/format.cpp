@@ -450,6 +450,25 @@ bool decode_source(ByteReader& in, RecordedGraphSource& source) {
          in.get(source.source_revision) && in.get(source.membership_epoch);
 }
 
+std::vector<std::uint8_t> encode_codec(const RecordedCodec& codec) {
+  ByteWriter out;
+  out.put(codec.id);
+  out.put(static_cast<std::uint8_t>(codec.encryption ? 1 : 0));
+  out.put_text(codec.name);
+  out.put(codec.version);
+  return finish(out);
+}
+
+bool decode_codec(ByteReader& in, RecordedCodec& codec, bool& known) {
+  std::uint8_t role = 0;
+  if (!in.get(codec.id) || !in.get(role) || !in.get_text(codec.name) || !in.get(codec.version)) {
+    return false;
+  }
+  known = role <= 1;
+  codec.encryption = role == 1;
+  return true;
+}
+
 std::vector<std::uint8_t> encode_clock(const ClockSync& clock) {
   ByteWriter out;
   out.put(clock.steady_ns);

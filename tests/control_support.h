@@ -16,6 +16,7 @@
 #include "flowengine/operation.h"
 #include "flowengine/packet.h"
 #include "flowengine/status.h"
+#include "flowengine/text/json.h"
 
 #include "doctest/doctest.h"
 #include "engine_support.h"
@@ -116,6 +117,12 @@ inline fe::control::ControlOptions control_options(const fe::NodeRegistry& regis
     return fe::not_found_error("unknown secret");
   };
   return options;
+}
+
+// The smallest recording policy recording.start takes: the default points, an explicit
+// unbounded capacity (FR-REC-005).
+inline fe::text::JsonValue unbounded_recording_policy() {
+  return std::move(fe::text::parse_json(R"({"limits": {"maxTotalBytes": "unbounded"}})")).value();
 }
 
 inline fe::control::Principal as(fe::control::Role role) {

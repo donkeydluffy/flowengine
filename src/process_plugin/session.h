@@ -33,6 +33,7 @@
 
 #include "flowengine/artifact.h"
 #include "flowengine/buffer.h"
+#include "flowengine/codec.h"
 #include "flowengine/copy_stats.h"
 #include "flowengine/log.h"
 #include "flowengine/node.h"
@@ -113,6 +114,8 @@ class Connection {
   bool artifact_reads() const noexcept { return artifact_reads_; }
   // The pool received payloads are copied into; also holds the chunks of artifact reads.
   const BufferPool& pool() const noexcept { return pool_; }
+  // The codecs the handshake settled on (E10; set by serve()).
+  const PacketCoding& coding() const noexcept { return coding_; }
   // The transport counters of the control channel, or of the data channel when `data`.
   TransportCounters& counters(bool data) const noexcept;
   // The counters of the channel that carries the activations: the data channel of a remote
@@ -192,6 +195,7 @@ class Connection {
   std::atomic<std::uint32_t> generation_;
   std::int64_t pid_ = 0;
   BufferPool pool_;
+  PacketCoding coding_;
   FrameLimits limits_;
   std::uint64_t emit_window_ = 0;
   bool artifact_reads_ = false;
@@ -282,6 +286,17 @@ class Plugin {
   Plugin& operator=(Plugin&&) = delete;
   ~Plugin();
 
+  // The codecs and bindings every handshake offers (E10, the loader's registry when the plugin
+  // was loaded or the peer connected). Before start().
+  void set_codecs(const CodecRegistry& registry);
+  // Adds them to a Control connection's Hello.
+  void offer_codecs(Hello& hello) const;
+  // The coding of a connection whose handshake ended with `reply`: InvalidArgument for a
+  // reply that names a codec not offered.
+  Result<PacketCoding> coding(const HelloReply& reply, const std::string& pool_name) const;
+  // DataLoss naming `who` when the reply names a codec not offered (a broken handshake).
+  Status check_codecs(const HelloReply& reply, const std::string& who) const;
+
   // Starts the first host (load(), connect()).
   Status start();
   // The live connection. A dead host is restarted when `restart` and the restart budget
@@ -361,6 +376,9 @@ class Plugin {
   const Labels labels_;
   const RemoteSettings remote_;
   const std::optional<ArtifactCatalog> artifacts_;
+  // Offered codecs and bindings (set_codecs()), at most kMaxCodecs.
+  std::vector<std::shared_ptr<const Codec>> codecs_;
+  std::vector<CodecBinding> bindings_;
   HelloReply first_;
   std::atomic<std::int64_t> instances_{0};
 

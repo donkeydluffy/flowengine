@@ -71,7 +71,11 @@ detail::StringPairs subset_metadata(const RecordingInfo& info,
   metadata.emplace_back("fe.format",
                         std::to_string(kFormatMajor) + "." + std::to_string(kFormatMinor));
   for (const auto& entry : info.metadata) {
-    if (entry.first != "fe.format" && entry.first != "fe.segment.index") {
+    if (entry.first == "fe.policy.compression") {
+      metadata.emplace_back(entry.first, "none");  // a subset is written uncompressed
+    } else if (entry.first == "fe.policy.max_total_bytes") {
+      metadata.emplace_back(entry.first, "unbounded");  // as much as its entries take
+    } else if (entry.first != "fe.format" && entry.first != "fe.segment.index") {
       metadata.push_back(entry);
     }
   }
@@ -136,6 +140,8 @@ Status write_recording_subset(const RecordingReader& source,
   config.storage = local_storage();
   config.directory = directory;
   config.metadata = subset_metadata(info, metadata);
+  // A subset holds what it is given: as much as its entries take.
+  config.limits.max_total_bytes = kUnboundedCapacity;
   config.clock = [] { return fe::detail::monotonic_ns(); };
   SegmentWriter writer(std::move(config));
   FE_RETURN_IF_ERROR(writer.open());

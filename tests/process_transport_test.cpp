@@ -2,6 +2,7 @@
 // carries frames and chunked payloads like the local transports, shutdown() wakes a blocked
 // reader and writer, and the Hello handshake stays compatible with protocol version 1 peers
 // in both directions (old host with this engine, this host with an old engine).
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -16,11 +17,13 @@
 
 #include "flowengine/buffer.h"
 #include "flowengine/buffer_view.h"
+#include "flowengine/codec.h"
 #include "flowengine/copy_stats.h"
 #include "flowengine/engine.h"
 #include "flowengine/graph.h"
 #include "flowengine/hooks.h"
 #include "flowengine/node_registry.h"
+#include "flowengine/packet.h"
 #include "flowengine/process_plugin.h"
 #include "flowengine/status.h"
 
@@ -592,3 +595,313 @@ TEST_CASE("IpcStream::write_all() waits on a full non-blocking stream") {
   CHECK(stream.write_all(sent.data(), sent.size()).code() == fe::StatusCode::Unavailable);
 }
 #endif
+
+TEST_CASE("Codecs travel in Hello and HelloReply from protocol version 8 only") {
+  pp::Hello hello = engine_hello(pp::kCodecFieldsVersion);
+  hello.codecs = {{"fe.lz", 1}};
+  hello.codec_bindings = {{7, "fe.lz"}};
+  const std::vector<std::uint8_t> v8 = hello_bytes(hello);
+  pp::Hello decoded;
+  fe::detail::ByteReader in(v8.data(), v8.size());
+  REQUIRE(pp::get_hello(in, decoded));
+  CHECK(in.at_end());
+  REQUIRE(decoded.codecs.size() == 1);
+  CHECK(decoded.codecs[0].name == "fe.lz");
+  CHECK(decoded.codecs[0].version == 1);
+  REQUIRE(decoded.codec_bindings.size() == 1);
+  CHECK(decoded.codec_bindings[0].schema_id == 7);
+  CHECK(decoded.codec_bindings[0].codec == "fe.lz");
+  // Version 7: no codec fields (2 counts, 1 offer, 1 binding fewer); an engine of version 7
+  // offers none.
+  hello.max_version = pp::kCodecFieldsVersion - 1;
+  const std::vector<std::uint8_t> v7 = hello_bytes(hello);
+  CHECK(v7.size() + (4 + 13 + 4) + (4 + 4 + 13) == v8.size());
+  pp::Hello old;
+  fe::detail::ByteReader old_in(v7.data(), v7.size());
+  REQUIRE(pp::get_hello(old_in, old));
+  CHECK(old_in.at_end());
+  CHECK(old.codecs.empty());
+  CHECK(old.codec_bindings.empty());
+
+  pp::HelloReply reply;
+  reply.name = "fe.test";
+  reply.version = pp::kCodecFieldsVersion;
+  reply.codecs = {{"fe.lz", 1}};
+  const std::vector<std::uint8_t> reply8 = reply_bytes(reply);
+  pp::HelloReply got;
+  fe::detail::ByteReader reply_in(reply8.data(), reply8.size());
+  REQUIRE(pp::get_hello_reply(reply_in, got));
+  CHECK(reply_in.at_end());
+  REQUIRE(got.codecs.size() == 1);
+  CHECK(got.codecs[0].name == "fe.lz");
+  reply.version = pp::kCodecFieldsVersion - 1;
+  const std::vector<std::uint8_t> reply7 = reply_bytes(reply);
+  CHECK(reply7.size() + 4 + 13 + 4 == reply8.size());
+  pp::HelloReply got7;
+  fe::detail::ByteReader reply7_in(reply7.data(), reply7.size());
+  REQUIRE(pp::get_hello_reply(reply7_in, got7));
+  CHECK(got7.codecs.empty());
+
+  // More offers than kMaxCodecs are a malformed handshake.
+  fe::detail::ByteWriter many;
+  many.put(static_cast<std::uint32_t>(pp::kMaxCodecs + 1));
+  std::vector<pp::CodecOffer> offers;
+  fe::detail::ByteReader many_in(many.bytes());
+  CHECK_FALSE(pp::get_codec_offers(many_in, offers));
+}
+
+TEST_CASE("A connection's coding shares only offered codecs and binds data types to them") {
+  const std::vector<std::shared_ptr<const fe::Codec>> offered = {fe::lz_codec()};
+  const std::vector<fe::CodecBinding> bindings = {{7, "fe.lz"}, {9, "acme.other"}, {0, "fe.lz"}};
+  auto coding = pp::negotiate_coding(pp::kCodecFieldsVersion, offered, {{"fe.lz", 1}}, bindings,
+                                     true, 1U << 20U, "coding_test");
+  REQUIRE(coding.ok());
+  CHECK(coding->fields);
+  CHECK(coding->encode);
+  CHECK(coding->names() == std::vector<std::string>{"fe.lz/1"});
+  REQUIRE(coding->bindings.size() == 1);  // schema 0 and the unshared codec are not bound
+  CHECK(coding->bindings.at(7) == 1);
+  // A peer that names a codec, or a version, that was not offered, or one twice, broke the
+  // handshake.
+  CHECK(pp::negotiate_coding(pp::kCodecFieldsVersion, offered, {{"fe.lz", 2}}, {}, true, 1, "x")
+            .status()
+            .code() == fe::StatusCode::InvalidArgument);
+  CHECK(pp::negotiate_coding(pp::kCodecFieldsVersion, offered, {{"zstd", 1}}, {}, true, 1, "x")
+            .status()
+            .code() == fe::StatusCode::InvalidArgument);
+  CHECK(pp::negotiate_coding(pp::kCodecFieldsVersion, offered, {{"fe.lz", 1}, {"fe.lz", 1}}, {},
+                             true, 1, "x")
+            .status()
+            .code() == fe::StatusCode::InvalidArgument);
+  // Before version 8: no codec byte, nothing shared, whatever the reply says.
+  auto old = pp::negotiate_coding(pp::kCodecFieldsVersion - 1, offered, {{"fe.lz", 1}}, bindings,
+                                  true, 1U << 20U, "x");
+  REQUIRE(old.ok());
+  CHECK_FALSE(old->fields);
+  CHECK(old->codecs.empty());
+  // Shared memory: nothing is encoded (the codec byte stays).
+  auto shared = pp::negotiate_coding(pp::kCodecFieldsVersion, offered, {{"fe.lz", 1}}, bindings,
+                                     false, 1U << 20U, "x");
+  REQUIRE(shared.ok());
+  CHECK(shared->fields);
+  CHECK_FALSE(shared->encode);
+}
+
+TEST_CASE("Payloads of bound data types cross a Channel encoded and arrive intact") {
+  TcpPair pair = tcp_pair(4096, nullptr);
+  const fe::BufferPool pool = make_pool("codec_transport_test");
+  auto sender = pp::negotiate_coding(pp::kCodecFieldsVersion, {fe::lz_codec()}, {{"fe.lz", 1}},
+                                     {{7, "fe.lz"}}, true, 64U << 20U, "codec_sender");
+  REQUIRE(sender.ok());
+  // The receiver encodes nothing of its own here (no binding) but decodes.
+  auto receiver = pp::negotiate_coding(pp::kCodecFieldsVersion, {fe::lz_codec()}, {{"fe.lz", 1}},
+                                       {}, true, 64U << 20U, "codec_receiver");
+  REQUIRE(receiver.ok());
+  const std::size_t size = std::size_t{256} << 10U;
+  const auto packet = [&](std::uint32_t schema, const fe::BufferView& payload) {
+    fe::Packet p;
+    p.header().schema_id = schema;
+    p.header().sequence = schema;
+    REQUIRE(p.add_payload(payload).ok());
+    return p;
+  };
+  auto noise = pool.acquire(4096);
+  REQUIRE(noise.ok());
+  std::uint32_t state = 12345;
+  for (std::size_t i = 0; i < 4096; ++i) {
+    state = (state * 1103515245U) + 12345U;
+    noise->data()[i] = static_cast<std::byte>(state >> 24U);
+  }
+  const fe::BufferView random(std::move(noise).value().publish());
+  // Bound and compressible; not bound; bound but incompressible; bound and empty.
+  const std::vector<fe::Packet> packets = {packet(7, pattern(pool, size, 1)),
+                                           packet(9, pattern(pool, size, 2)), packet(7, random),
+                                           packet(7, pattern(pool, 0, 3))};
+  pp::Outgoing message;
+  message.type = pp::MessageType::Emit;
+  for (const fe::Packet& p : packets) {
+    pp::put_packet(message, p, &*sender);
+  }
+  REQUIRE(message.payloads.size() == 4);
+  CHECK(message.payloads[0].length() < size / 10);  // encoded
+  CHECK(message.payloads[1].length() == size);      // not bound
+  CHECK(message.payloads[2].length() == 4096);      // larger encoded: sent as it is
+  CHECK(message.payloads[3].length() == 0);
+  // Each payload carries one codec byte more than before version 8.
+  pp::Outgoing old;
+  for (const fe::Packet& p : packets) {
+    pp::put_packet(old, p);
+  }
+  CHECK(old.head.bytes().size() + 4 == message.head.bytes().size());
+  REQUIRE(pair.client->send(message).ok());
+  auto received = pair.server->receive(big_limits(), pool);
+  REQUIRE(received.ok());
+  // The link carried the encoded bytes.
+  CHECK(received->payload_bytes < size + 4096 + (size / 10));
+  fe::detail::ByteReader in = received->reader();
+  for (const fe::Packet& expected : packets) {
+    fe::PacketRef got;
+    REQUIRE(pp::get_packet(in, *received, got, &*receiver, &pool));
+    CHECK(got->header().schema_id == expected.header().schema_id);
+    REQUIRE(got->payload_count() == 1);
+    const fe::BufferView& view = got->payload(0);
+    const fe::BufferView& want = expected.payload(0);
+    REQUIRE(view.length() == want.length());
+    CHECK(std::memcmp(view.data(), want.data(), want.length()) == 0);
+  }
+  CHECK(in.at_end());
+
+  // A receiver that knows no such codec, has a lower bound, or gets bytes that do not decode
+  // refuses the packet (a protocol violation).
+  const auto refused = [&](const pp::PacketCoding& coding, const pp::Outgoing& frame) {
+    REQUIRE(pair.client->send(frame).ok());
+    auto incoming = pair.server->receive(big_limits(), pool);
+    REQUIRE(incoming.ok());
+    fe::detail::ByteReader fields = incoming->reader();
+    fe::PacketRef got;
+    return !pp::get_packet(fields, *incoming, got, &coding, &pool);
+  };
+  pp::Outgoing coded;
+  coded.type = pp::MessageType::Emit;
+  pp::put_packet(coded, packets[0], &*sender);
+  pp::PacketCoding unknown = *receiver;
+  unknown.codecs.clear();
+  CHECK(refused(unknown, coded));
+  pp::PacketCoding low = *receiver;
+  low.max_decoded = size - 1;
+  CHECK(refused(low, coded));
+  pp::Outgoing garbage = coded;
+  garbage.payloads[0] = pattern(pool, coded.payloads[0].length(), 77);
+  CHECK(refused(*receiver, garbage));
+  CHECK_FALSE(refused(*receiver, coded));
+
+  // The message limit bounds a frame's decoded bytes: the sender encodes no more than it per
+  // frame (the rest travels as it is) and the receiver refuses a frame that decodes to more.
+  pp::PacketCoding tight = *sender;
+  tight.max_payload = size + (size / 2);
+  pp::Outgoing two;
+  two.type = pp::MessageType::Emit;
+  pp::put_packet(two, packets[0], &tight);
+  pp::put_packet(two, packets[0], &tight);
+  CHECK(two.payloads[0].length() < size / 10);
+  CHECK(two.payloads[1].length() == size);
+  pp::Outgoing over;
+  over.type = pp::MessageType::Emit;
+  pp::put_packet(over, packets[0], &*sender);
+  pp::put_packet(over, packets[0], &*sender);
+  REQUIRE(over.payloads[1].length() < size / 10);
+  pp::PacketCoding small = *receiver;
+  small.max_decoded = size + (size / 2);
+  REQUIRE(pair.client->send(over).ok());
+  auto frame = pair.server->receive(big_limits(), pool);
+  REQUIRE(frame.ok());
+  fe::detail::ByteReader frame_in = frame->reader();
+  fe::PacketRef first;
+  fe::PacketRef second;
+  CHECK(pp::get_packet(frame_in, *frame, first, &small, &pool));
+  CHECK_FALSE(pp::get_packet(frame_in, *frame, second, &small, &pool));
+}
+
+TEST_CASE("The plugin host refuses a Hello whose message limit passes 256 MiB") {
+  auto listener = platform::IpcListener::create();
+  REQUIRE(listener.ok());
+  platform::SpawnOptions spawn;
+  spawn.executable = FE_PLUGIN_HOST_PATH;
+  spawn.args = {"--connect", listener->name()};
+  auto child = platform::ChildProcess::spawn(spawn);
+  REQUIRE(child.ok());
+  auto stream = listener->accept(fe_test::kHostStartTimeoutNs, child->pid());
+  REQUIRE(stream.ok());
+  pp::Channel channel(std::make_unique<platform::IpcStream>(std::move(stream).value()),
+                      std::size_t{1} << 16U, nullptr);
+  const fe::BufferPool pool = make_pool("huge_limit_test");
+  pp::Hello hello = engine_hello(pp::kProtocolVersion);
+  hello.max_message_bytes = pp::kMaxMessageBytes + 1;
+  pp::Outgoing message;
+  message.type = pp::MessageType::Hello;
+  pp::put_hello(message.head, hello);
+  REQUIRE(channel.send(message).ok());
+  auto answer = channel.receive(big_limits(), pool);
+  REQUIRE(answer.ok());
+  pp::HelloReply reply;
+  fe::detail::ByteReader in = answer->reader();
+  REQUIRE(pp::get_hello_reply(in, reply));
+  CHECK(reply.status.code() == fe::StatusCode::InvalidArgument);
+}
+
+TEST_CASE("A process plugin shares fe.lz from version 8 and bound payloads arrive intact") {
+  fe::NodeRegistry registry;
+  REQUIRE(registry.codecs().bind(7, fe::kLzCodecName).ok());
+  fe::ProcessPluginLoader loader(registry);
+  auto loaded = loader.load(FE_TEST_PLUGIN_PATH, fe_test::process_options());
+  INFO(loaded.status().to_string());
+  REQUIRE(loaded.ok());
+  CHECK(loaded->protocol_version == pp::kProtocolVersion);
+  CHECK(loaded->codecs == std::vector<std::string>{"fe.lz/1"});
+  const bool shared = std::find(loaded->capabilities.begin(), loaded->capabilities.end(),
+                                "shared-memory") != loaded->capabilities.end();
+
+  fe::GraphBuilder builder("coded", registry);
+  builder.add_node("forward", "fe.test.forward")
+      .add_input("in", {"forward", "in"})
+      .add_output("out", {"forward", "out"});
+  auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(fe_test::build(builder));
+  REQUIRE(instance.ok());
+  const fe::BufferPool pool = make_pool("plugin_codec_inputs");
+  const std::size_t big = std::size_t{2} << 20U;
+  fe::SingleShotRequest request;
+  fe::Packet packet;
+  packet.header().schema_id = 7;
+  REQUIRE(packet.add_payload(pattern(pool, big, 7)).ok());
+  request.inputs["in"].push_back(std::move(packet));
+  auto result = (*instance)->run_single_shot(std::move(request));
+  INFO(result.status().to_string());
+  REQUIRE(result.ok());
+  const auto& out = result->outputs.at("out");
+  REQUIRE(out.size() == 1);
+  REQUIRE(out[0]->payload_count() == 1);
+  const fe::BufferView& view = out[0]->payload(0);
+  REQUIRE(view.length() == big);
+  for (std::size_t i = 0; i < big; i += 4093) {
+    REQUIRE(view.data()[i] == static_cast<std::byte>((i * 7U + 7U) & 0xFFU));
+  }
+  // Copied through the channel: compressed. Through shared memory (C13): never encoded, and
+  // the bytes do not travel through the channel at all.
+  const fe::ProcessPluginInfo info = *loader.info(loaded->plugin.name);
+  if (!shared) {
+    CHECK(info.transport.control.bytes_sent < big / 10);
+    CHECK(info.transport.control.bytes_received < big / 10);
+  }
+}
+
+TEST_CASE("A plugin host of protocol version 1 shares no codec") {
+  bad_host_mode("old");
+  fe::ProcessPluginOptions options = fe_test::process_options();
+  options.host_executable = FE_BAD_HOST_PATH;
+  options.sandbox.on_unsupported = fe::SandboxFailurePolicy::Degrade;
+  fe::NodeRegistry registry;
+  REQUIRE(registry.codecs().bind(7, fe::kLzCodecName).ok());
+  fe::ProcessPluginLoader loader(registry);
+  auto loaded = loader.load(FE_TEST_PLUGIN_PATH, options);
+  INFO(loaded.status().to_string());
+  REQUIRE(loaded.ok());
+  CHECK(loaded->protocol_version == 1);
+  CHECK(loaded->codecs.empty());
+  // A packet of the bound type is accepted by the old host (this host takes no payload bytes:
+  // the remote host test at version 7 carries real payloads).
+  fe::GraphBuilder builder("old_coded", registry);
+  builder.add_node("forward", "fe.bad.forward")
+      .add_input("in", {"forward", "in"})
+      .add_output("out", {"forward", "out"});
+  auto engine = fe_test::make_engine();
+  auto instance = engine->instantiate(fe_test::build(builder));
+  REQUIRE(instance.ok());
+  fe::SingleShotRequest request;
+  fe::Packet packet = fe_test::seq_packet(1);
+  packet.header().schema_id = 7;
+  request.inputs["in"].push_back(std::move(packet));
+  const auto result = (*instance)->run_single_shot(std::move(request));
+  INFO(result.status().to_string());
+  CHECK(result.ok());
+}

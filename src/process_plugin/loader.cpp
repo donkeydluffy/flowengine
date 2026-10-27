@@ -202,6 +202,7 @@ Result<ProcessPluginInfo> ProcessPluginLoader::load(const std::string& path,
       process_plugin::Plugin::Labels{"plugin host", "plugin host for '" + absolute.u8string() + "'",
                                      "plugin-host"},
       settings, impl_->artifacts);
+  plugin->set_codecs(impl_->registry.codecs());
   FE_RETURN_IF_ERROR(plugin->start());
   const std::scoped_lock lock(impl_->mutex);
   if (impl_->find(plugin->name()) != nullptr) {

@@ -508,7 +508,10 @@ TEST_CASE("A recording spanning a cutover holds both instances and the switch") 
   Fixture f({}, /*deploy_now=*/false);
   const std::uint64_t second = publish(*f.plane, graph_document("c.count", "tap"));
   // Instances are tapped when they are created: the recording starts before the deployment.
-  REQUIRE(f.plane->start_recording(kAdmin, {dir.file("rec"), "metadata", {}}).ok());
+  REQUIRE(f.plane
+              ->start_recording(
+                  kAdmin, {dir.file("rec"), "metadata", fe_test::unbounded_recording_policy()})
+              .ok());
   f.deploy();
   f.start_and_wait(5);
   fe::control::CutoverRequest request;

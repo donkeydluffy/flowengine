@@ -31,6 +31,7 @@
 #include <variant>
 #include <vector>
 
+#include "flowengine/codec.h"
 #include "flowengine/control/commands.h"
 #include "flowengine/control/control.h"
 #include "flowengine/control/repro.h"
@@ -124,11 +125,15 @@ run resolves SecretRef <name> from the environment variable FLOWENGINE_SECRET_<N
 #ifdef FE_CLI_RECORDING
 constexpr std::string_view kRecordingUsageText = R"(
 recording (fe_recording):
-  run <runplan.json> --record <dir>   also records the Run into <dir>: the packets of every
+  run <runplan.json> --record <dir> --record-capacity <bytes>|unbounded
+                                      also records the Run into <dir>: the packets of every
                                       output port, the event/log timeline and the artifact
-                                      manifests (docs/recording-format.md)
+                                      manifests (docs/recording-format.md); the capacity is
+                                      required (FR-REC-005)
   --record-level header|metadata|payload   packet level of --record (default metadata)
-  recording info <path>               prints a recording's metadata, channels and index
+  --record-compression none|fe.lz     chunk compression of --record (default none)
+  recording info <path>               prints a recording's metadata, codecs, channels and
+                                      index
   replay <recording> <graph-or-runplan.json>
                                       replays a recording into a graph (a run plan's Main
                                       phase graph), from the recorded sources by default,
@@ -216,15 +221,37 @@ std::optional<Args> parse_args(int argc, char** argv, std::string& error) {
       args.positional.push_back(word);
       continue;
     }
-    static const std::vector<std::string> kValued = {
-        "--profile",      "--run-config", "--format",  "--secrets",
-        "--queue-budget", "--plugin",     "--record",  "--record-level",
-        "--speed",        "--from",       "--to",      "--inject",
-        "--compare",      "--time-mode",  "--loop",    "--process-plugin",
-        "--plugin-host",  "--args",       "--script",  "--repo",
-        "--comparator",   "--pairing",    "--out",     "--packet",
-        "--frame",        "--node",       "--history", "--lookahead",
-        "--subgraph"};
+    static const std::vector<std::string> kValued = {"--profile",
+                                                     "--run-config",
+                                                     "--format",
+                                                     "--secrets",
+                                                     "--queue-budget",
+                                                     "--plugin",
+                                                     "--record",
+                                                     "--record-level",
+                                                     "--record-capacity",
+                                                     "--record-compression",
+                                                     "--speed",
+                                                     "--from",
+                                                     "--to",
+                                                     "--inject",
+                                                     "--compare",
+                                                     "--time-mode",
+                                                     "--loop",
+                                                     "--process-plugin",
+                                                     "--plugin-host",
+                                                     "--args",
+                                                     "--script",
+                                                     "--repo",
+                                                     "--comparator",
+                                                     "--pairing",
+                                                     "--out",
+                                                     "--packet",
+                                                     "--frame",
+                                                     "--node",
+                                                     "--history",
+                                                     "--lookahead",
+                                                     "--subgraph"};
     static const std::vector<std::string> kFlags = {"--fast", "--allow-side-effects",
                                                     "--allow-partial-packets"};
     if (std::find(kFlags.begin(), kFlags.end(), word) != kFlags.end()) {
@@ -850,18 +877,47 @@ class RunRecording {
   int check(const Args& args) {
     const bool record = args.options.count("--record") != 0;
     const bool level = args.options.count("--record-level") != 0;
+    const bool capacity = args.options.count("--record-capacity") != 0;
+    const bool compression = args.options.count("--record-compression") != 0;
 #ifdef FE_CLI_RECORDING
     if (!record) {
-      return level ? usage_error("--record-level needs --record") : kOk;
+      return level || capacity || compression
+                 ? usage_error(
+                       "--record-level, --record-capacity and --record-compression need "
+                       "--record")
+                 : kOk;
     }
     const std::string name = args.option("--record-level");
     if (!name.empty() && name != "header" && name != "metadata" && name != "payload") {
       return usage_error("--record-level must be header, metadata or payload");
     }
-    request_ = fe::control::RecordingRequest{
-        args.option("--record"), name.empty() ? "metadata" : name, {}};
+    // FR-REC-005: a recording's capacity is explicit.
+    const std::string bytes = args.option("--record-capacity");
+    text::JsonValue limits = text::JsonValue::object();
+    if (bytes == "unbounded") {
+      limits.set("maxTotalBytes", text::JsonValue::string("unbounded"));
+    } else {
+      std::uint64_t value = 0;
+      const char* end = bytes.data() + bytes.size();
+      const auto parsed = std::from_chars(bytes.data(), end, value);
+      if (bytes.empty() || parsed.ec != std::errc() || parsed.ptr != end || value == 0) {
+        return usage_error(
+            "--record needs --record-capacity <bytes> (at least 1) or --record-capacity "
+            "unbounded");
+      }
+      limits.set("maxTotalBytes", text::JsonValue::unsigned_integer(value));
+    }
+    const std::string codec = args.option("--record-compression");
+    if (!codec.empty() && codec != "none" && codec != fe::kLzCodecName) {
+      return usage_error("--record-compression must be none or " + std::string(fe::kLzCodecName));
+    }
+    text::JsonValue policy = text::JsonValue::object();
+    policy.set("limits", std::move(limits));
+    policy.set("compression", text::JsonValue::string(codec.empty() ? "none" : codec));
+    request_ = fe::control::RecordingRequest{args.option("--record"),
+                                             name.empty() ? "metadata" : name, std::move(policy)};
 #else
-    if (record || level) {
+    if (record || level || capacity || compression) {
       return usage_error("this flowengine was built without recording (FE_WITH_RECORDING=OFF)");
     }
 #endif
@@ -1164,6 +1220,15 @@ std::string channel_text(const rec::RecordedChannel& channel) {
   return text + " edge " + channel.edge;
 }
 
+// Bytes of every chunk: as stored (after the codecs), or raw.
+std::uint64_t chunk_bytes(const rec::RecordingInfo& info, bool stored) {
+  std::uint64_t total = 0;
+  for (const rec::ChunkInfo& chunk : info.chunks) {
+    total += stored ? chunk.stored_bytes : chunk.raw_bytes;
+  }
+  return total;
+}
+
 text::JsonValue recording_info_json(const std::string& path, const rec::RecordingInfo& info) {
   text::JsonValue out = text::JsonValue::object();
   out.set("path", text::JsonValue::string(path));
@@ -1239,6 +1304,16 @@ text::JsonValue recording_info_json(const std::string& path, const rec::Recordin
     sources.push_back(std::move(item));
   }
   out.set("sources", std::move(sources));
+  text::JsonValue codecs = text::JsonValue::array();
+  for (const rec::RecordedCodec& codec : info.codecs) {
+    text::JsonValue item = text::JsonValue::object();
+    item.set("id", text::JsonValue::unsigned_integer(codec.id));
+    item.set("role", text::JsonValue::string(codec.encryption ? "encryption" : "compression"));
+    item.set("name", text::JsonValue::string(codec.name));
+    item.set("version", text::JsonValue::unsigned_integer(codec.version));
+    codecs.push_back(std::move(item));
+  }
+  out.set("codecs", std::move(codecs));
   text::JsonValue channels = text::JsonValue::array();
   for (const rec::RecordedChannel& channel : info.channels) {
     text::JsonValue item = text::JsonValue::object();
@@ -1259,6 +1334,8 @@ text::JsonValue recording_info_json(const std::string& path, const rec::Recordin
   index.set("chunks", text::JsonValue::unsigned_integer(info.chunks.size()));
   index.set("entries", text::JsonValue::unsigned_integer(info.entries));
   index.set("packets", text::JsonValue::unsigned_integer(info.packets));
+  index.set("rawBytes", text::JsonValue::unsigned_integer(chunk_bytes(info, false)));
+  index.set("storedBytes", text::JsonValue::unsigned_integer(chunk_bytes(info, true)));
   index.set("firstSequence", text::JsonValue::unsigned_integer(info.first_sequence));
   index.set("lastSequence", text::JsonValue::unsigned_integer(info.last_sequence));
   index.set("minTimeNs", text::JsonValue::integer(info.min_time_ns));
@@ -1317,6 +1394,11 @@ void print_recording_info(const std::string& path, const rec::RecordingInfo& inf
               << " from revision " << source.source_revision << " epoch " << source.membership_epoch
               << "\n";
   }
+  for (const rec::RecordedCodec& codec : info.codecs) {
+    std::cout << "codec: " << (codec.encryption ? "encryption " : "compression ")
+              << text::printable(codec.name) << " version " << codec.version << " (id " << codec.id
+              << ")\n";
+  }
   std::cout << "channels:\n";
   for (const rec::RecordedChannel& channel : info.channels) {
     std::cout << "  " << text::printable(channel_text(channel)) << "\n";
@@ -1324,7 +1406,8 @@ void print_recording_info(const std::string& path, const rec::RecordingInfo& inf
   std::cout << "index: " << info.chunks.size() << " chunks, " << info.entries << " entries, "
             << info.packets << " packets, sequence " << info.first_sequence << ".."
             << info.last_sequence << ", time " << time_range(info.min_time_ns, info.max_time_ns)
-            << "\n";
+            << ", " << chunk_bytes(info, true) << " of " << chunk_bytes(info, false)
+            << " raw bytes stored\n";
   if (!info.statistics.empty()) {
     std::cout << "statistics:\n";
     for (const auto& [key, value] : info.statistics) {

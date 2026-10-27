@@ -182,6 +182,7 @@ struct Recorded {
   explicit Recorded(rec::RecordLevel level = rec::RecordLevel::FullPayload)
       : pool(fe_test::make_pool(64, 64)), graph(chain_graph(registry, pool)) {
     rec::RecordingPolicy policy;
+    policy.limits.max_total_bytes = rec::kUnboundedCapacity;
     policy.directory = recording();
     policy.points = {fe_test::point(rec::PointKind::Run, level),
                      fe_test::point(rec::PointKind::Run, rec::RecordLevel::Timeline)};
@@ -479,8 +480,9 @@ TEST_CASE("debug.repro writes a redacted bundle under the recording root, audite
     REQUIRE(parsed.ok());
     return fe::control::dispatch(*plane, caller, command, *parsed);
   };
-  REQUIRE(
-      call(fe_test::kAdmin, "recording.start", R"({"directory": "run", "level": "payload"})").ok());
+  REQUIRE(call(fe_test::kAdmin, "recording.start", R"({"directory": "run", "level": "payload",
+                    "policy": {"limits": {"maxTotalBytes": "unbounded"}}})")
+              .ok());
   fe::Result<JsonValue> created =
       call(fe_test::kAdmin, "deployments.create", R"({"graph": "chain"})");
   REQUIRE(created.ok());
@@ -570,7 +572,9 @@ TEST_CASE("debug.repro carries the Deployment and Run Config layers the caller n
     REQUIRE(parsed.ok());
     return fe::control::dispatch(*plane, fe_test::kAdmin, command, *parsed);
   };
-  REQUIRE(call("recording.start", R"({"directory": "run", "level": "payload"})").ok());
+  REQUIRE(call("recording.start", R"({"directory": "run", "level": "payload",
+                    "policy": {"limits": {"maxTotalBytes": "unbounded"}}})")
+              .ok());
   const fe::Result<JsonValue> created =
       call("deployments.create", R"({"graph": "chain", "profile": "lab", "runConfig": "two"})");
   REQUIRE(created.ok());
@@ -632,7 +636,9 @@ TEST_CASE("debug.repro takes the graph revision the recording was made with by d
     return graph.find("nodes")->items()[0].find("config")->find("threshold")->as_int();
   };
   REQUIRE(publish(*plane, kGraph) == 1);
-  REQUIRE(call(*plane, "recording.start", R"({"directory": "run", "level": "payload"})").ok());
+  REQUIRE(call(*plane, "recording.start", R"({"directory": "run", "level": "payload",
+                    "policy": {"limits": {"maxTotalBytes": "unbounded"}}})")
+              .ok());
   const fe::Result<JsonValue> created = call(*plane, "deployments.create", R"({"graph": "chain"})");
   REQUIRE(created.ok());
   const std::uint64_t id = created->find("id")->as_uint();

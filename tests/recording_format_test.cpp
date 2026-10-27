@@ -1,5 +1,6 @@
 // Recording container format (src/recording/format.h): forward compatibility (NFR-COMP-003)
 // - readers skip records and entries of later minor versions - and the CRC.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "flowengine/artifact.h"
+#include "flowengine/codec.h"
 #include "flowengine/recording/reader.h"
 #include "flowengine/recording/recording.h"
 #include "flowengine/status.h"
@@ -364,7 +366,7 @@ TEST_CASE(
   const std::string current = dir.path() + "/current.ferec";
   fe_test::write_file(current, as_string(file_of(5, static_cast<std::uint8_t>(fmt::Op::Source))));
   const auto reader = fe_test::open_recording(current);
-  CHECK(reader->info().format_minor == rec::kFormatMinor);
+  CHECK(reader->info().format_minor == 5);
   REQUIRE(reader->info().sources.size() == 1);
   const rec::RecordedGraphSource& got = reader->info().sources[0];
   CHECK(got.graph == "rig");
@@ -395,4 +397,118 @@ TEST_CASE(
   CHECK(reader_of_old->info().sources.empty());
   check_rest(*reader_of_old);
   CHECK(fe_test::read_entries(*reader_of_old).size() == 1);
+}
+
+TEST_CASE("A format 1.5 recording written before 1.6 reads unchanged") {
+  // tests/fixtures/recording-1.5: `flowengine run examples/basic_graph/basic_plan.json
+  // --record ... --record-level payload` of the SDK before format 1.6 (no Codec record, no
+  // explicit capacity: "fe.policy.max_total_bytes" = 0 meant unbounded).
+  const auto reader = fe_test::open_recording(std::string(FE_TEST_FIXTURES) + "/recording-1.5");
+  const rec::RecordingInfo& info = reader->info();
+  CHECK(info.format_major == 1);
+  CHECK(info.format_minor == 5);
+  CHECK(!info.truncated);
+  CHECK(info.codecs.empty());
+  CHECK(info.metadata_value("fe.policy.compression") == "none");
+  CHECK(info.metadata_value("fe.policy.max_total_bytes") == "0");
+  CHECK(info.packets == 30);
+  CHECK(info.entries == 48);
+  CHECK(info.channels.size() == 5);
+  REQUIRE(info.graphs.size() == 1);
+  CHECK(info.graphs[0].name == "basic_graph");
+  CHECK(info.memberships.size() == 1);
+  CHECK(info.statistic("packets_recorded") == 30);
+  for (const rec::ChunkInfo& chunk : info.chunks) {
+    CHECK(chunk.compression == 0);
+  }
+  const auto entries = fe_test::read_entries(*reader);
+  CHECK(entries.size() == 48);
+  CHECK(std::count_if(entries.begin(), entries.end(), [](const rec::RecordingEntry& entry) {
+          return entry.kind == rec::EntryKind::Packet && entry.packet.packet != nullptr;
+        }) == 30);
+}
+
+TEST_CASE(
+    "Codec records (format 1.6) round-trip; a 1.5 reader skips them; compressed chunks are "
+    "checked against their raw length") {
+  // A chunk of one Trigger entry, stored through `codec` (null = plain), with `raw_bytes` in
+  // its header.
+  fmt::ByteWriter entries;
+  fmt::encode_trigger(entries, 1, 100, {"after", 0, 1});
+  const std::vector<std::uint8_t>& raw = entries.bytes();
+  const auto file_of = [&](std::uint8_t codec_op, bool compress, std::uint64_t raw_bytes,
+                           bool damage) {
+    std::vector<std::uint8_t> file = fmt::file_header();
+    fmt::append_record(file, fmt::Op::Metadata, fmt::encode_metadata({{"fe.platform", "test"}}));
+    fmt::append_record(file, static_cast<fmt::Op>(codec_op),
+                       fmt::encode_codec({rec::kLzChunkCodecId, false, "fe.lz", 1}));
+    std::vector<std::uint8_t> stored = raw;
+    if (compress) {
+      REQUIRE(fe::lz_codec()->encode(raw.data(), raw.size(), stored).ok());
+    }
+    if (damage) {
+      stored[0] = 7;  // no such fe.lz mode
+    }
+    rec::ChunkInfo chunk;
+    chunk.first_sequence = 1;
+    chunk.last_sequence = 1;
+    chunk.min_time_ns = 100;
+    chunk.max_time_ns = 100;
+    chunk.entries = 1;
+    chunk.compression = compress ? rec::kLzChunkCodecId : 0;
+    chunk.raw_bytes = raw_bytes;
+    fmt::ByteWriter body;
+    fmt::encode_chunk_header(body, chunk);
+    body.put_raw(stored.data(), stored.size());
+    fmt::append_record(file, fmt::Op::Chunk, body.bytes());
+    return file;
+  };
+  const auto codec_op = static_cast<std::uint8_t>(fmt::Op::Codec);
+  fe_test::ScratchDir dir;
+  const auto open = [&](const std::string& name, const std::vector<std::uint8_t>& file) {
+    const std::string path = dir.path() + "/" + name + ".ferec";
+    fe_test::write_file(path, as_string(file));
+    return fe_test::open_recording(path);
+  };
+
+  const auto reader = open("current", file_of(codec_op, true, raw.size(), false));
+  REQUIRE(reader->info().codecs.size() == 1);
+  CHECK(reader->info().codecs[0].name == "fe.lz");
+  CHECK(reader->info().codecs[0].version == 1);
+  auto read = fe_test::read_entries(*reader);
+  REQUIRE(read.size() == 1);
+  CHECK(read[0].trigger.reason == "after");
+
+  // A 1.5 reader does not know op 12; under an op this reader does not know either, the record
+  // is skipped and an uncompressed chunk reads as before.
+  const auto skipped = open("unknown", file_of(250, false, raw.size(), false));
+  CHECK(skipped->info().codecs.empty());
+  REQUIRE(fe_test::read_entries(*skipped).size() == 1);
+
+  // A compressed chunk that does not decode, or decodes to another length than its header
+  // says, is DataLoss; the decoder's bound is that length.
+  CHECK(open("damaged", file_of(codec_op, true, raw.size(), true))->read_all().status().code() ==
+        fe::StatusCode::DataLoss);
+  CHECK(open("short", file_of(codec_op, true, raw.size() - 1, false))->read_all().status().code() ==
+        fe::StatusCode::DataLoss);
+  CHECK(open("long", file_of(codec_op, true, raw.size() + 1, false))->read_all().status().code() ==
+        fe::StatusCode::DataLoss);
+  // A header that claims more than the writer ever compresses (1 GiB) is refused before
+  // anything is allocated: a file of N bytes cannot make the reader allocate 255 N.
+  const fe::Status huge =
+      open("huge", file_of(codec_op, true, std::uint64_t{1} << 31U, false))->read_all().status();
+  CHECK(huge.code() == fe::StatusCode::DataLoss);
+  CHECK(huge.message().find("raw bytes, more than") != std::string::npos);
+
+  // A Codec record of a role a later minor version adds is skipped, not corrupt.
+  std::vector<std::uint8_t> later = file_of(250, false, raw.size(), false);
+  fmt::ByteWriter role;
+  role.put(std::uint32_t{1500});
+  role.put(std::uint8_t{9});
+  role.put_text("acme.sign");
+  role.put(std::uint32_t{1});
+  fmt::append_record(later, fmt::Op::Codec, role.bytes());
+  const auto skipping = open("later_role", later);
+  CHECK(skipping->info().codecs.empty());
+  CHECK(fe_test::read_entries(*skipping).size() == 1);
 }

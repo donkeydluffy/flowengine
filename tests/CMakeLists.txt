@@ -66,6 +66,8 @@ fe_add_test(operation_test)
 fe_add_internal_test(state_test)
 # CRC32C of the process plugin protocol's chunks (E3).
 fe_add_internal_test(crc32c_test)
+# Payload codecs and the built-in fe.lz compression (E10).
+fe_add_test(codec_test)
 fe_add_test(cutover_test)
 fe_add_test(membership_test)
 fe_add_test(finalize_test)
@@ -233,6 +235,9 @@ if(TARGET fe_recording)
   fe_add_test(compare_test fe_recording)
   fe_add_test(shadow_test fe_recording)
   target_include_directories(recording_format_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  # Recordings written by earlier SDK versions (NFR-COMP-003).
+  target_compile_definitions(recording_format_test
+                             PRIVATE FE_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
   target_include_directories(compare_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
 
@@ -550,15 +555,16 @@ if(TARGET fe_cli)
     set(fe_cli_recording ${CMAKE_CURRENT_BINARY_DIR}/cli_recording)
     # A recorder never overwrites a recording (nor repro create a bundle): each run, repeats
     # included (ctest --repeat), starts from an empty directory.
+    # Compressed (fe.lz, format 1.6): everything below reads it without being told the codec.
     fe_add_cli_test(run_record 0
-                    "run|${fe_examples}/basic_plan.json|${basic_inputs}|--record|${fe_cli_recording}|--record-level|payload"
+                    "run|${fe_examples}/basic_plan.json|${basic_inputs}|--record|${fe_cli_recording}|--record-level|payload|--record-capacity|67108864|--record-compression|fe.lz"
                     EXPECT "outcome: Succeeded|recording: .*\\(30 packets, [0-9]+ timeline entries, 0 dropped"
                     CLEAN "${fe_cli_recording}")
     set_tests_properties(cli_run_record PROPERTIES FIXTURES_SETUP cli_recording)
     fe_add_cli_test(recording_info 0 "recording|info|${fe_cli_recording}"
-                    EXPECT "format: 1\\.5|membership: basic_graph@[0-9]+ Main epoch 1|segments: 1 \\(1 complete\\)|fe\\.engine\\.version = |basic_graph@[0-9]+: 5 nodes|fe\\.ref\\.counter_source 1\\.0\\.0|plan: basic_plan@|Run FullPayload basic_graph@[0-9]+ Main edge source\\.out->fanout\\.in|index: [0-9]+ chunks|packets_recorded = 30")
+                    EXPECT "format: 1\\.6|codec: compression fe\\.lz version 1 \\(id 1\\)|fe\\.policy\\.max_total_bytes = 67108864|membership: basic_graph@[0-9]+ Main epoch 1|segments: 1 \\(1 complete\\)|fe\\.engine\\.version = |basic_graph@[0-9]+: 5 nodes|fe\\.ref\\.counter_source 1\\.0\\.0|plan: basic_plan@|Run FullPayload basic_graph@[0-9]+ Main edge source\\.out->fanout\\.in|index: [0-9]+ chunks|packets_recorded = 30")
     fe_add_cli_test(recording_info_json 0 "recording|info|${fe_cli_recording}|--format|json"
-                    EXPECT "\"truncated\": false|\"packets\": 30|\"kind\": \"Run\"")
+                    EXPECT "\"truncated\": false|\"packets\": 30|\"kind\": \"Run\"|\"name\": \"fe\\.lz\"")
     set_tests_properties(cli_recording_info cli_recording_info_json
                          PROPERTIES FIXTURES_REQUIRED cli_recording)
     # Replay of the recorded run (FullPayload): from the recorded source, compared with the
@@ -630,6 +636,18 @@ if(TARGET fe_cli)
     fe_add_cli_test(recording_info_missing 2 "recording|info|no_such_recording"
                     EXPECT "does not exist")
     fe_add_cli_test(usage_recording 2 "recording|list" EXPECT "recording info <path>")
+    # FR-REC-005: no recording without an explicit capacity.
+    fe_add_cli_test(usage_record_capacity 2
+                    "run|${fe_examples}/basic_plan.json|--record|${fe_cli_recording}-x"
+                    EXPECT "--record-capacity <bytes>")
+    fe_add_cli_test(usage_record_compression 2
+                    "run|${fe_examples}/basic_plan.json|--record|${fe_cli_recording}-x|--record-capacity|unbounded|--record-compression|zstd"
+                    EXPECT "--record-compression must be none or fe\\.lz")
+    # A recording of format 1.5 (before codecs and the mandatory capacity) reads unchanged.
+    fe_add_cli_test(recording_info_1_5 0
+                    "recording|info|${CMAKE_CURRENT_SOURCE_DIR}/fixtures/recording-1.5"
+                    EXPECT "format: 1\\.5|fe\\.policy\\.max_total_bytes = 0|index: 2 chunks, 48 entries, 30 packets"
+                    REJECT "codec:")
     fe_add_cli_test(usage_record_level 2
                     "run|${fe_examples}/basic_plan.json|--record|${fe_cli_recording}-x|--record-level|full"
                     EXPECT "--record-level must be")

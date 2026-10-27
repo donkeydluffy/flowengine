@@ -342,7 +342,9 @@
           ['开始', hd.clockSync ? new Date(C.tlWallMs(hd.clockSync, hd.minTimeNs)).toLocaleString('zh-CN', { hour12: false }) : '—'],
           ['Graph', hd.graphs.map(g => `${g.name} r${g.revision}`).join(', ') || '—'], ['通道', String(hd.channels.length)],
           ['引擎', hd.metadata['fe.engine.version'] || '—'], ['平台', `${hd.metadata['fe.platform'] || ''} ${hd.metadata['fe.arch'] || ''}`],
-          ['模式', hd.metadata['fe.policy.mode'] || '—'], ['加密', hd.metadata['fe.policy.encryption'] || '—'],
+          ['模式', hd.metadata['fe.policy.mode'] || '—'],
+          ['压缩', (hd.codecs || []).filter(c => c.role === 'compression').map(c => `${c.name} v${c.version}`).join(', ') || hd.metadata['fe.policy.compression'] || '—'],
+          ['加密', hd.metadata['fe.policy.encryption'] || '—'],
         ]) : h('p', { class: 'muted' }, '点击泳道或列表中的条目查看 Header 与 Metadata。'));
         return;
       }

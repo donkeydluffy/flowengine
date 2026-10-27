@@ -47,6 +47,15 @@ SegmentWriter::~SegmentWriter() {
 
 Status SegmentWriter::open() {
   FE_RETURN_IF_ERROR(config_.storage->create_directory(config_.directory));
+  // Format 1.6: the codecs, with their versions, head every segment and summary.
+  for (const auto& [codec, encryption] :
+       {std::pair{config_.compression, false}, std::pair{config_.encryption, true}}) {
+    if (codec != nullptr) {
+      FE_RETURN_IF_ERROR(add_header(
+          Op::Codec, encode_codec(RecordedCodec{codec->id(), encryption, std::string(codec->name()),
+                                                codec->version()})));
+    }
+  }
   return open_segment();
 }
 
@@ -257,14 +266,18 @@ Status SegmentWriter::encode_chunk(std::vector<std::uint8_t>& record) {
   std::vector<std::uint8_t> stored = chunk_.take();
   open_.raw_bytes = stored.size();
   open_.channels.assign(open_channels_.begin(), open_channels_.end());
-  for (const std::shared_ptr<RecordingCodec>& codec : {config_.compression, config_.encryption}) {
-    if (codec != nullptr) {
+  // A chunk larger than readers decode compressed is stored as it is (format.h).
+  const bool compress =
+      config_.compression != nullptr && open_.raw_bytes <= kMaxCompressedChunkBytes;
+  for (const auto& [codec, apply] :
+       {std::pair{config_.compression, compress}, std::pair{config_.encryption, true}}) {
+    if (codec != nullptr && apply) {
       std::vector<std::uint8_t> encoded;
       FE_RETURN_IF_ERROR(codec->encode(stored, encoded));
       stored = std::move(encoded);
     }
   }
-  open_.compression = config_.compression != nullptr ? config_.compression->id() : 0;
+  open_.compression = compress ? config_.compression->id() : 0;
   open_.encryption = config_.encryption != nullptr ? config_.encryption->id() : 0;
   open_.stored_bytes = stored.size();
   ByteWriter body;
@@ -279,7 +292,7 @@ Status SegmentWriter::check_capacity(std::size_t record_bytes) const {
   const std::uint64_t summary = kStatisticsBytes + kFooterBytes + header_records().size() +
                                 ((index_.size() + 1) * kIndexEntryBytes) +
                                 (4 * open_.channels.size());
-  if (limit > 0 && total_bytes() + record_bytes + summary > limit) {
+  if (limit != kUnboundedCapacity && total_bytes() + record_bytes + summary > limit) {
     return resource_exhausted_error("recording capacity (" + std::to_string(limit) +
                                     " bytes) reached");
   }
