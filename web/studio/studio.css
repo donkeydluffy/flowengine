@@ -419,7 +419,8 @@ table.t { width: 100%; border-collapse: collapse; }
 /* run */
 .runbar { display: flex; gap: 6px; flex-wrap: wrap; }
 .phstrip { display: grid; grid-template-columns: 1fr 3.2fr 1.6fr 0.9fr; gap: 2px; background: var(--line); border-radius: var(--r3); overflow: hidden; }
-.phs { background: var(--s1); padding: 10px 12px; display: grid; gap: 6px; }
+.phs { background: var(--s1); padding: 10px 12px; display: grid; gap: 6px; min-width: 0; }
+.phs .phg { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .phs .h { display: flex; align-items: center; gap: 8px; }
 .phs .h b { font-weight: 600; }
 .phs .bar { height: 4px; background: var(--bg); border-radius: 2px; overflow: hidden; }

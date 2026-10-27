@@ -541,7 +541,16 @@ TEST_CASE("Deployment grants: deployments by graph, Runs by plan; lists filtered
         StatusCode::PermissionDenied);
   CHECK(run(p, reader, "runs.get", R"({"id": )" + w.id(w.run) + "}").status().code() ==
         StatusCode::NotFound);
-  CHECK(run(p, operator_, "runs.get", R"({"id": )" + w.id(w.run) + "}").ok());
+  // A Run names the graphs of its phases to whoever may read the Run (its events name them
+  // too), without read on the graph document.
+  const fe::Result<JsonValue> scoped_run =
+      run(p, operator_, "runs.get", R"({"id": )" + w.id(w.run) + "}");
+  REQUIRE(scoped_run.ok());
+  const JsonValue& run_phases = *scoped_run->find("phases");
+  REQUIRE(run_phases.size() == 1);
+  CHECK(run_phases.items()[0].find("phase")->as_string() == "Main");
+  CHECK(run_phases.items()[0].find("graph")->as_string() == "counting");
+  CHECK(call(p, operator_, "runs.list").items()[0].find("phases")->size() == 1);
   // Starting a Run or deploying names the resource: outside the grants, PermissionDenied.
   CHECK(run(p, reader, "runs.start", R"({"plan": "batch"})").status().code() ==
         StatusCode::PermissionDenied);

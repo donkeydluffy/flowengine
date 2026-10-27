@@ -942,14 +942,17 @@
   // each one reports them; a phase without an event is Running when it is the current one.
   // `unseen`: no event, though the phase must have begun (the Run is over or past it): the
   // browser has only the events since the page loaded, so its state is not known.
+  // `graph`: the graph the phase runs (runs.get `phases`; each phase runs its own graph
+  // instance, not a deployment), or null when the plan omits the phase.
   const PHASE_ORDER = ['Prepare', 'Main', 'Finalize', 'Cleanup'];
   function runPhases(events, run) {
     const latest = new Map();
     for (const e of events) if (e.kind === 'RunPlan' && e.planRunId === run.id && e.runEvent && e.runEvent.phase) latest.set(e.runEvent.phase, e.runEvent);
+    const graphs = new Map((run.phases || []).map(p => [p.phase, p.graph]));
     const at = PHASE_ORDER.indexOf(run.currentPhase);
     return PHASE_ORDER.map((kind, i) => {
       const ev = latest.get(kind) || null;
-      return { kind, ev, state: ev ? ev.state : (run.currentPhase === kind ? 'Running' : '—'), unseen: !ev && (run.done ? kind !== 'Cleanup' : i < at) };
+      return { kind, ev, graph: graphs.get(kind) || null, state: ev ? ev.state : (run.currentPhase === kind ? 'Running' : '—'), unseen: !ev && (run.done ? kind !== 'Cleanup' : i < at) };
     });
   }
   // Why phase `kind` of Run `run` cannot be rerun alone now (runs.rerun, FR-RUN-008), or null

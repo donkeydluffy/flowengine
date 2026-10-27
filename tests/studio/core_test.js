@@ -701,6 +701,10 @@ test('run phases: the latest report of each phase; the current phase without one
   assert.deepStrictEqual(plain(C.runPhases([], { id: 3, currentPhase: null, done: true }).map(p => p.unseen)), [true, true, true, false]);
   assert.deepStrictEqual(plain(C.runPhases([], { id: 3, currentPhase: 'Prepare' }).map(p => p.unseen)), [false, false, false, false]);
   assert.deepStrictEqual(plain(ph.map(p => p.unseen)), [false, false, false, false]);
+  // The graph of each planned phase (runs.get `phases`); none for a phase the plan omits.
+  assert.deepStrictEqual(plain(ph.map(p => p.graph)), [null, null, null, null]);
+  const planned = C.runPhases([], { id: 3, currentPhase: 'Main', phases: [{ phase: 'Main', graph: 'scan', graphRevision: 4 }, { phase: 'Finalize', graph: 'counting', graphRevision: 5 }] });
+  assert.deepStrictEqual(plain(planned.map(p => p.graph)), [null, 'scan', 'counting', null]);
 });
 
 test('the overview opens on the newest running Run and the first running deployment', () => {

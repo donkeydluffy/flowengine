@@ -70,6 +70,16 @@ constexpr const char* kFinalizeInputs =
     R"({"schemaVersion": 1, "kind": "flowengine.runconfig",
         "inputs": {"Finalize": {"frames": [{"header": {"sequence": 2}}]}}})";
 
+// runs.get `phases` as "<phase>:<graph>" items.
+std::vector<std::string> phase_graphs(const JsonValue& info) {
+  std::vector<std::string> out;
+  for (const JsonValue& phase : info.find("phases")->items()) {
+    CHECK(phase.find("graphRevision")->as_uint() > 0);
+    out.push_back(phase.find("phase")->as_string() + ":" + phase.find("graph")->as_string());
+  }
+  return out;
+}
+
 std::string with_id(const char* key, std::uint64_t id) {
   return std::string("{\"") + key + "\": " + std::to_string(id);
 }
@@ -129,6 +139,10 @@ TEST_CASE("runs.rerun: Finalize of a finished Run runs as a new Run that names i
   CHECK(original.find("rerunOf")->is_null());
   CHECK(original.find("rerunPhase")->is_null());
   CHECK(call(*f.plane, kAdmin, "runs.list").size() == 2);
+  // Both name the graphs of the plan's phases; a rerun keeps its source's.
+  const std::vector<std::string> graphs{"Main:counting", "Finalize:counting"};
+  CHECK(phase_graphs(original) == graphs);
+  CHECK(phase_graphs(info) == graphs);
 
   // A plan without Cleanup has nothing to rerun there; a rerun can be rerun.
   CHECK(code_of(*f.plane, kAdmin, "runs.rerun",
@@ -163,6 +177,14 @@ TEST_CASE("runs.rerun: refusals carry their status code") {
 
   // A Run that is still running, then one whose Main did not succeed.
   const std::uint64_t streaming = f.start("streaming");
+  // A running Run names a graph per phase (here two different ones), in runs.get and snapshot.
+  const std::vector<std::string> graphs{"Main:scan", "Finalize:counting"};
+  CHECK(phase_graphs(call(*f.plane, kAdmin, "runs.get", with_id("id", streaming) + "}")) == graphs);
+  for (const JsonValue& run : call(*f.plane, kAdmin, "snapshot").find("runs")->items()) {
+    if (run.find("id")->as_uint() == streaming) {
+      CHECK(phase_graphs(run) == graphs);
+    }
+  }
   const std::string again = with_id("run", streaming) + R"(, "phase": "Finalize"})";
   CHECK(code_of(*f.plane, kAdmin, "runs.rerun", again) == fe::StatusCode::FailedPrecondition);
   call(*f.plane, kAdmin, "runs.cancel", with_id("id", streaming) + "}");

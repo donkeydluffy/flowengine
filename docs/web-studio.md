@@ -131,11 +131,12 @@ Plan phases, the nodes, the edges and the alerts on one page, refreshed from the
 
 - **Run Plan 阶段.** The phase strip (Prepare, Main, Finalize, Cleanup) of the chosen Run (by
   default the newest one still running): each phase's latest `RunPlan` event (state, attempt),
-  the current phase from `runs.get`. The browser keeps the events since the page loaded; a phase
-  that began before has no event and says so instead of showing 未开始.
-- **部署.** The chosen deployment (by default the first running one). The Control API does not
-  tie a Run to the deployments of its phases, so the Run and the deployment are chosen
-  separately, and a Run Plan run has no node or edge metrics of its own.
+  the current phase and each phase's graph from `runs.get`. The browser keeps the events since
+  the page loaded; a phase that began before has no event and says so instead of showing 未开始.
+- **部署.** The chosen deployment (by default the first running one). A Run's phases do not run
+  deployments: each runs its own graph instance inside the Run (`runs.get` `phases` names its
+  graph), so the Run and the deployment are chosen separately, and a Run Plan run has no node
+  or edge metrics of its own.
   - Tiles: nodes by state, edges by health, the summed Edge push rate with drops, and the
     Thread Service threads of all nodes.
   - A strip with one cell per node (the worst 1200 when there are more), coloured by state; a

@@ -385,7 +385,7 @@ prints this list from the binary.
 | `runs.stopPhase` | operate | `id`, `timeoutNs` | `{}` |
 | `runs.rerun` | operate | `run` (a finished Run), `phase` (`Finalize` or `Cleanup`) | `{id}`: the new Run (see [Rerunning a phase](#rerunning-a-phase)) |
 | `runs.list` | read | — | runs |
-| `runs.get` | read | `id` | `{id, plan, planRevision, outcome, currentPhase, done, status, debugTainted, rerunOf, rerunPhase}` (`rerunOf`, `rerunPhase`: the Run and phase a rerun reran, else `null`) |
+| `runs.get` | read | `id` | `{id, plan, planRevision, outcome, currentPhase, done, status, debugTainted, rerunOf, rerunPhase, phases}` (`rerunOf`, `rerunPhase`: the Run and phase a rerun reran, else `null`; `phases`: the planned phases in execution order, each `{phase, graph, graphRevision}`, see [Phase graphs](#phase-graphs)) |
 | `runs.wait` | read | `id`, `timeoutNs` (≤ 30 s) | `{runId, outcome, status, debugTainted, rerunOf, rerunPhase, phases}`; each phase has `phase`, `state`, `status`, `attempts`, `detail` (why it was skipped, or `reused from run <id>`) and `outputs` (`504` while it runs) |
 | `artifacts.list` | read | `name`, `type`, `runId`, `storage` (`Memory`, `File`), `state` (`Ok`, `Missing`, `Damaged`), `pinned` (bool), `after` (an id), `limit` (1..1000, default 100) | `{artifacts, next}` (`next`: the `after` of the next page, 0 = last page; see [Artifacts](#artifacts)) |
 | `artifacts.get` | read | `id` | one artifact |
@@ -657,6 +657,24 @@ in 10 minutes needs a larger `peer_fetch_timeout_ns`. Cached copies never count 
 versions for this engine's `keepLast`. There is no replication or consistency protocol:
 the artifact stays the peer's; the copy is a verified cache. Two Runs that miss the cache at
 the same time each fetch a copy.
+
+## Phase graphs
+
+A Run does not execute deployments: each phase instantiates its own graph instance inside the
+Run (FR-MAIN-002), so a phase is identified by its graph. `runs.get`, `runs.list` and
+`snapshot` list the plan's phases in execution order as `phases: [{phase, graph,
+graphRevision}]`:
+
+- `graph` is the graph's name as the plan defines it (a graph the plan references by file is
+  the published graph of that name). A Main phase with a device list runs it expanded.
+- `graphRevision` is the process-unique revision the engine gave that graph when it loaded the
+  plan; it is not a repository revision.
+- A rerun lists the phases of its source's plan.
+- The list is shown to whoever may read the Run (read on its plan's Deployment resource), as the
+  Run's events are, which already name these graphs; it needs no read on the graph documents.
+
+There is no per-Run node or edge metrics command: `deployments.metrics` covers deployments
+only.
 
 ## Rerunning a phase
 
