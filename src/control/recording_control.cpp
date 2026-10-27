@@ -970,6 +970,59 @@ struct Target {
   std::string active_directory;
 };
 
+// What a recording the caller may not read answers: the same as one that does not exist, so
+// nothing tells it does (`requested` empty = the last recording).
+Status no_recording(const std::string& requested, const std::string& name) {
+  return requested.empty() ? not_found_error("no recording has been made")
+                           : not_found_error("no recording '" + name + "'");
+}
+
+Result<Target> resolve_recording(detail::ControlCore& core, const std::string& requested);
+
+// A revision replay.compare replays: published, of a graph the caller may read.
+Status published_and_readable(detail::ControlCore& core, const Principal& caller,
+                              const RevisionRef& ref) {
+  if (ref.revision == kDraft) {
+    return invalid_argument_error("graph '" + ref.graph + "': compare published revisions");
+  }
+  return core.check_document(caller, Permission::Read, "replay.compare", text::DocumentKind::Graph,
+                             ref.graph);
+}
+
+// The text of revision `revision` of the graph of a repro bundle, when the caller may read it
+// and the profile and run config it names.
+Result<std::string> repro_graph(detail::ControlCore& core, const Principal& caller,
+                                const ReproBundleRequest& request, const std::string& graph,
+                                std::uint64_t revision) {
+  FE_RETURN_IF_ERROR(core.check_readable(caller, "debug.repro",
+                                         {{text::DocumentKind::Graph, &graph},
+                                          {text::DocumentKind::Deployment, &request.profile},
+                                          {text::DocumentKind::RunConfig, &request.run_config}}));
+  return core.repository_.get(text::DocumentKind::Graph, graph, revision);
+}
+
+// resolve_recording() when `caller` holds `permission` on the recording (ControlCore::
+// check_resource(); one it may not read answers as if it did not exist).
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): action, audit target, requested name.
+Result<Target> resolve_for(detail::ControlCore& core, const Principal& caller,
+                           Permission permission, std::string_view action,
+                           const std::string& target, const std::string& requested) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  FE_ASSIGN_OR_RETURN(Target where, resolve_recording(core, requested));
+  const Status missing = no_recording(requested, where.name);
+  FE_RETURN_IF_ERROR(core.check_resource(caller, permission, action, target,
+                                         ResourceKind::Recording, where.name, missing));
+  if (!principal_allows(caller, Permission::Read)) {
+    // A recording holds the timeline, events and logs of every deployment and Run that was
+    // running while it was active, not only of those it lists: reading its contents needs read
+    // on every resource.
+    (void)core.audit(caller, AuditClass::Access, action, target, missing,
+                     "reading a recording's contents needs read on every resource");
+    return missing;
+  }
+  return where;
+}
+
 // The recording a timeline query reads: a name under the root (never a path from a remote
 // caller), or the active or last recording.
 Result<Target> resolve_recording(detail::ControlCore& core, const std::string& requested) {
@@ -1352,7 +1405,12 @@ RecordingInfo ControlCore::recording_info() const {
 
 Status ControlPlane::start_recording(const Principal& caller, const RecordingRequest& request) {
   constexpr std::string_view kAction = "recording.start";
-  FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
+  FE_RETURN_IF_ERROR(authorize(caller, Permission::Record, kAction));
+  FE_RETURN_IF_ERROR(core_->check_new_resource(caller, Permission::Record, kAction,
+                                               ResourceKind::Recording, request.directory));
+  // A recording captures every deployment and Run created while it is active: starting one
+  // needs read on every resource.
+  FE_RETURN_IF_ERROR(core_->authorize_engine(caller, Permission::Read, kAction));
   const std::string target = "recording " + request.directory;
 #ifdef FE_CONTROL_RECORDING
   Result<recording::RecordingPolicy> policy = parse_policy(request.policy, request.level);
@@ -1360,7 +1418,10 @@ Status ControlPlane::start_recording(const Principal& caller, const RecordingReq
       policy.ok() ? policy_summary(*policy) : "level " + request.level + "; invalid policy";
   const std::scoped_lock lock(core_->recording_mutex_);
   if (core_->recording_active_) {
-    if (core_->recorder_->stats().state == recording::RecorderState::Recording) {
+    // A held recording that stopped by itself is finished only by a caller that may record it.
+    const bool own =
+        core_->allows(caller, Permission::Record, ResourceKind::Recording, core_->recording_name_);
+    if (!own || core_->recorder_->stats().state == recording::RecorderState::Recording) {
       return core_->audit(
           caller, AuditClass::Debug, kAction, target,
           failed_precondition_error("a recording is active (" + core_->recording_name_ + ")"),
@@ -1429,12 +1490,22 @@ Status ControlPlane::start_recording(const Principal& caller, const RecordingReq
 
 Result<RecordingInfo> ControlPlane::stop_recording(const Principal& caller) {
   constexpr std::string_view kAction = "recording.stop";
-  FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
+  FE_RETURN_IF_ERROR(authorize(caller, Permission::Record, kAction));
 #ifdef FE_CONTROL_RECORDING
   RecordingInfo info;
+  std::string refused;  // the recording `caller` may not stop
   {
     const std::scoped_lock lock(core_->recording_mutex_);
+    std::string held;
     if (core_->recording_active_) {
+      held = core_->recording_name_;
+    } else if (core_->recording_released_) {
+      held = core_->last_recording_.name;
+    }
+    if (!held.empty() &&
+        !core_->allows(caller, Permission::Record, ResourceKind::Recording, held)) {
+      refused = held;
+    } else if (core_->recording_active_) {
       info = finish_recording(*core_);
     } else if (core_->recording_released_) {
       // It stopped by itself and was released: its final state, as if it were held.
@@ -1444,6 +1515,12 @@ Result<RecordingInfo> ControlPlane::stop_recording(const Principal& caller) {
       return core_->audit(caller, AuditClass::Debug, kAction, "recording",
                           failed_precondition_error("no recording is active"));
     }
+  }
+  if (!refused.empty()) {
+    // Audited (Access) outside the recording lock; one it may not read is "none active".
+    return core_->check_resource(caller, Permission::Record, kAction, "recording " + refused,
+                                 ResourceKind::Recording, refused,
+                                 failed_precondition_error("no recording is active"));
   }
   (void)core_->audit(caller, AuditClass::Debug, kAction, "recording " + info.name, {},
                      std::to_string(info.packets_recorded) + " packets");
@@ -1456,7 +1533,12 @@ Result<RecordingInfo> ControlPlane::stop_recording(const Principal& caller) {
 
 Result<RecordingInfo> ControlPlane::recording(const Principal& caller) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "recording.status"));
-  return core_->recording_info();
+  RecordingInfo info = core_->recording_info();
+  if (!info.name.empty() &&
+      !core_->allows(caller, Permission::Read, ResourceKind::Recording, info.name)) {
+    return RecordingInfo();  // as if there were none
+  }
+  return info;
 }
 
 Result<JsonValue> ControlPlane::validate_recording_policy(const Principal& caller,
@@ -1489,6 +1571,9 @@ Result<std::vector<RecordingListing>> ControlPlane::recordings(const Principal& 
   for (fs::directory_iterator it(root, error), end; !error && it != end; it.increment(error)) {
     const std::string name = it->path().filename().string();
     if (!it->is_directory(error) || !detail::valid_name(name)) {
+      continue;
+    }
+    if (!core_->allows(caller, Permission::Read, ResourceKind::Recording, name)) {
       continue;
     }
     RecordingListing listing;
@@ -1525,7 +1610,11 @@ Result<JsonValue> ControlPlane::recording_timeline(const Principal& caller,
     return invalid_argument_error("fromTimeNs is after toTimeNs");
   }
   FE_ASSIGN_OR_RETURN(const std::uint32_t mask, kind_mask(query.kinds));
-  FE_ASSIGN_OR_RETURN(const Target target, resolve_recording(*core_, query.recording));
+  FE_ASSIGN_OR_RETURN(const Target target,
+                      resolve_for(*core_, caller, Permission::Read, "recording.timeline",
+                                  "recording " + (query.recording.empty() ? std::string("(last)")
+                                                                          : query.recording),
+                                  query.recording));
   // The reader's errors name the recording, never its path under the data directory.
   const auto named = [&target](const Status& status) {
     return detail::name_path(status, target.path, target.name);
@@ -1561,7 +1650,7 @@ Result<JsonValue> ControlPlane::recording_timeline(const Principal& caller,
 Result<JsonValue> ControlPlane::compare_revisions(const Principal& caller,
                                                   const CompareRequest& request) {
   constexpr std::string_view kAction = "replay.compare";
-  FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
+  FE_RETURN_IF_ERROR(authorize(caller, Permission::Record, kAction));
   const std::string target =
       "recording " + (request.recording.empty() ? std::string("(last)") : request.recording);
   std::string detail = compare_summary(request);
@@ -1594,10 +1683,8 @@ Result<JsonValue> ControlPlane::compare_revisions(const Principal& caller,
   }
   // Published revisions, loaded as deployments load them.
   std::vector<std::uint64_t> revisions;
-  const auto load = [this, &revisions](const RevisionRef& ref) -> Result<GraphRevision> {
-    if (ref.revision == kDraft) {
-      return invalid_argument_error("graph '" + ref.graph + "': compare published revisions");
-    }
+  const auto load = [this, &caller, &revisions](const RevisionRef& ref) -> Result<GraphRevision> {
+    FE_RETURN_IF_ERROR(published_and_readable(*core_, caller, ref));
     std::uint64_t resolved = 0;
     FE_ASSIGN_OR_RETURN(
         const std::string json,
@@ -1617,7 +1704,8 @@ Result<JsonValue> ControlPlane::compare_revisions(const Principal& caller,
     }
     candidates.push_back(std::move(candidate).value());
   }
-  Result<Target> where = resolve_recording(*core_, request.recording);
+  Result<Target> where =
+      resolve_for(*core_, caller, Permission::Record, kAction, target, request.recording);
   if (!where.ok()) {
     return fail(where.status());
   }
@@ -1669,10 +1757,25 @@ Result<std::string> repro_graph_name(const std::string& path, const std::string&
 }  // namespace
 #endif
 
+namespace detail {
+namespace {
+
+// debug.repro needs Record, and Record on its bundle directory: written under the recording
+// root, it is a recording name of its own.
+Status authorize_repro(ControlCore& core, const Principal& caller, const std::string& directory) {
+  constexpr std::string_view kAction = "debug.repro";
+  FE_RETURN_IF_ERROR(core.authorize(caller, Permission::Record, kAction));
+  return core.check_new_resource(caller, Permission::Record, kAction, ResourceKind::Recording,
+                                 directory);
+}
+
+}  // namespace
+}  // namespace detail
+
 Result<ReproBundleInfo> ControlPlane::debug_repro(const Principal& caller,
                                                   const ReproBundleRequest& request) {
   constexpr std::string_view kAction = "debug.repro";
-  FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
+  FE_RETURN_IF_ERROR(detail::authorize_repro(*core_, caller, request.directory));
   const std::string target =
       "recording " + (request.recording.empty() ? std::string("(last)") : request.recording);
   std::string summary = "packet " + std::to_string(request.repro.packet_id) +
@@ -1687,7 +1790,8 @@ Result<ReproBundleInfo> ControlPlane::debug_repro(const Principal& caller,
     return fail(invalid_argument_error(
         "repro bundle directory must be a name under the recording root, not a path"));
   }
-  Result<Target> where = resolve_recording(*core_, request.recording);
+  Result<Target> where =
+      resolve_for(*core_, caller, Permission::Record, kAction, target, request.recording);
   if (!where.ok()) {
     return fail(where.status());
   }
@@ -1718,8 +1822,8 @@ Result<ReproBundleInfo> ControlPlane::debug_repro(const Principal& caller,
     return fail(revision.status());
   }
   summary += "; graph " + *graph_name + "@" + std::to_string(*revision);
-  Result<std::string> json =
-      core_->repository_.get(text::DocumentKind::Graph, *graph_name, *revision);
+  // The documents it reads: the graph, and the profile and run config when named.
+  Result<std::string> json = repro_graph(*core_, caller, request, *graph_name, *revision);
   Result<GraphRevision> graph = json.ok() ? text::load_graph(*json, core_->load_options())
                                           : Result<GraphRevision>(json.status());
   if (!graph.ok()) {

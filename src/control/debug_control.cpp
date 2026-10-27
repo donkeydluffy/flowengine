@@ -46,17 +46,22 @@ struct Slot {
   std::shared_ptr<DebugSession>* session = nullptr;
 };
 
-Result<Slot> find_slot(const detail::ControlCore& core, const DebugTarget& target) {
+// The slot of `target` when `caller` holds `permission` on it (the deployment's graph or the
+// Run's plan, ControlCore::deployment_for() / run_for()).
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): action, then the target.
+Result<Slot> find_slot(detail::ControlCore& core, const Principal& caller, Permission permission,
+                       std::string_view action, const DebugTarget& target) {
   if ((target.deployment == 0) == (target.run == 0)) {
     return invalid_argument_error("a debug call names exactly one deployment or run");
   }
   Slot slot;
   if (target.deployment != 0) {
-    FE_ASSIGN_OR_RETURN(slot.deployment, core.find_deployment(target.deployment));
+    FE_ASSIGN_OR_RETURN(slot.deployment,
+                        core.deployment_for(caller, permission, action, target.deployment));
     slot.mutex = &slot.deployment->mutex;
     slot.session = &slot.deployment->debug;
   } else {
-    FE_ASSIGN_OR_RETURN(slot.run, core.find_run(target.run));
+    FE_ASSIGN_OR_RETURN(slot.run, core.run_for(caller, permission, action, target.run));
     slot.mutex = &slot.run->debug_mutex;
     slot.session = &slot.run->debug;
   }
@@ -64,9 +69,11 @@ Result<Slot> find_slot(const detail::ControlCore& core, const DebugTarget& targe
 }
 
 // The open session of `target` (FailedPrecondition when none is open).
-Result<std::shared_ptr<DebugSession>> session_of(const detail::ControlCore& core,
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): action, then the target.
+Result<std::shared_ptr<DebugSession>> session_of(detail::ControlCore& core, const Principal& caller,
+                                                 std::string_view action,
                                                  const DebugTarget& target) {
-  FE_ASSIGN_OR_RETURN(const Slot slot, find_slot(core, target));
+  FE_ASSIGN_OR_RETURN(const Slot slot, find_slot(core, caller, Permission::Debug, action, target));
   std::shared_ptr<DebugSession> session;
   {
     const std::scoped_lock lock(*slot.mutex);
@@ -186,7 +193,7 @@ Result<DebugSessionInfo> ControlPlane::debug_open(const Principal& caller,
                                                   const DebugTarget& target) {
   constexpr std::string_view kAction = "debug.open";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
-  Result<Slot> slot = find_slot(*core_, target);
+  Result<Slot> slot = find_slot(*core_, caller, Permission::Debug, kAction, target);
   Status status = slot.status();
   std::shared_ptr<DebugSession> session;
   if (slot.ok()) {
@@ -221,7 +228,7 @@ Result<DebugSessionInfo> ControlPlane::debug_open(const Principal& caller,
 Status ControlPlane::debug_close(const Principal& caller, const DebugTarget& target) {
   constexpr std::string_view kAction = "debug.close";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
-  Result<Slot> slot = find_slot(*core_, target);
+  Result<Slot> slot = find_slot(*core_, caller, Permission::Debug, kAction, target);
   Status status = slot.status();
   std::shared_ptr<DebugSession> closed;
   if (slot.ok()) {
@@ -241,7 +248,8 @@ Status ControlPlane::debug_close(const Principal& caller, const DebugTarget& tar
 Result<DebugSessionInfo> ControlPlane::debug_status(const Principal& caller,
                                                     const DebugTarget& target) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "debug.status"));
-  FE_ASSIGN_OR_RETURN(const Slot slot, find_slot(*core_, target));
+  FE_ASSIGN_OR_RETURN(const Slot slot,
+                      find_slot(*core_, caller, Permission::Read, "debug.status", target));
   std::shared_ptr<DebugSession> session;
   {
     const std::scoped_lock lock(*slot.mutex);
@@ -255,7 +263,7 @@ Result<std::uint64_t> ControlPlane::debug_add_breakpoint(const Principal& caller
                                                          const BreakpointSpec& spec) {
   constexpr std::string_view kAction = "debug.break";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
-  Result<std::shared_ptr<DebugSession>> session = session_of(*core_, target);
+  Result<std::shared_ptr<DebugSession>> session = session_of(*core_, caller, kAction, target);
   Result<std::uint64_t> id =
       session.ok() ? (*session)->add_breakpoint(spec) : Result<std::uint64_t>(session.status());
   (void)core_->audit(caller, AuditClass::Debug, kAction, target_name(target), id.status(),
@@ -267,7 +275,7 @@ Status ControlPlane::debug_remove_breakpoint(const Principal& caller, const Debu
                                              std::uint64_t id) {
   constexpr std::string_view kAction = "debug.unbreak";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
-  Result<std::shared_ptr<DebugSession>> session = session_of(*core_, target);
+  Result<std::shared_ptr<DebugSession>> session = session_of(*core_, caller, kAction, target);
   const Status status = session.ok() ? (*session)->remove_breakpoint(id) : session.status();
   return core_->audit(caller, AuditClass::Debug, kAction, target_name(target), status,
                       "breakpoint " + std::to_string(id));
@@ -277,7 +285,7 @@ Status ControlPlane::debug_resume(const Principal& caller, const DebugTarget& ta
                                   std::uint64_t stop) {
   constexpr std::string_view kAction = "debug.resume";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
-  Result<std::shared_ptr<DebugSession>> session = session_of(*core_, target);
+  Result<std::shared_ptr<DebugSession>> session = session_of(*core_, caller, kAction, target);
   const Status status = session.ok() ? (*session)->resume(stop) : session.status();
   return core_->audit(caller, AuditClass::Debug, kAction, target_name(target), status,
                       stop == 0 ? "every stop" : "stop " + std::to_string(stop));
@@ -288,7 +296,7 @@ Status ControlPlane::debug_step(const Principal& caller, const DebugTarget& targ
                                 std::uint64_t stop) {
   constexpr std::string_view kAction = "debug.step";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
-  Result<std::shared_ptr<DebugSession>> session = session_of(*core_, target);
+  Result<std::shared_ptr<DebugSession>> session = session_of(*core_, caller, kAction, target);
   const Status status = session.ok() ? (*session)->step(kind, stop) : session.status();
   return core_->audit(
       caller, AuditClass::Debug, kAction, target_name(target), status,
@@ -300,7 +308,7 @@ Result<Inspection> ControlPlane::debug_inspect(const Principal& caller, const De
                                                const PreviewOptions& options) {
   constexpr std::string_view kAction = "debug.inspect";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
-  Result<std::shared_ptr<DebugSession>> session = session_of(*core_, target);
+  Result<std::shared_ptr<DebugSession>> session = session_of(*core_, caller, kAction, target);
   Result<Inspection> inspection = session.status();
   if (session.ok()) {
     inspection = !node.empty() ? (*session)->inspect_node(node, options)
@@ -321,7 +329,7 @@ Status ControlPlane::debug_intervene(const Principal& caller, const DebugTarget&
                                      const InterventionRequest& request) {
   const std::string action = "debug." + text_lower(intervention_kind_name(request.kind));
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, action));
-  Result<std::shared_ptr<DebugSession>> session = session_of(*core_, target);
+  Result<std::shared_ptr<DebugSession>> session = session_of(*core_, caller, action, target);
   const Status status = session.ok() ? intervene(**session, request) : session.status();
   return core_->audit(caller, AuditClass::Debug, action, target_name(target), status,
                       describe(request));
@@ -335,7 +343,8 @@ Result<std::optional<DebugStop>> ControlPlane::debug_wait(const Principal& calle
     return invalid_argument_error("debug.wait: the timeout must be in [0, " +
                                   std::to_string(kMaxDebugWaitNs) + "] nanoseconds");
   }
-  FE_ASSIGN_OR_RETURN(const std::shared_ptr<DebugSession> session, session_of(*core_, target));
+  FE_ASSIGN_OR_RETURN(const std::shared_ptr<DebugSession> session,
+                      session_of(*core_, caller, "debug.wait", target));
   Result<DebugStop> stop = session->wait_stop(timeout_ns);
   if (!stop.ok()) {
     if (stop.status().code() == StatusCode::DeadlineExceeded) {

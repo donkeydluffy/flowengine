@@ -790,8 +790,8 @@
   }
   const ROLE_PERMS = {
     'read-only': ['read'], operate: ['read', 'operate'], configure: ['read', 'operate', 'configure'],
-    publish: ['read', 'operate', 'configure', 'publish'], debug: ['read', 'debug'],
-    admin: ['read', 'operate', 'configure', 'publish', 'debug', 'admin'],
+    publish: ['read', 'operate', 'configure', 'publish'], debug: ['read', 'debug', 'record'],
+    admin: ['read', 'operate', 'configure', 'publish', 'debug', 'admin', 'record'],
   };
   // What the caller may do on a peer: what the manager allows the caller and the peer allows
   // the manager's token (`role`, from engines.list; unknown = the caller's own permissions,

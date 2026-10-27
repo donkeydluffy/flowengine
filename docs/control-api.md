@@ -33,7 +33,7 @@ flowengine-service --data-dir ./flowengine-data --port 8410 [--profile deploymen
                    [--plugin <library>]... [--plugin-sha256 <digest>]... \
                    [--plugin-requirement <text>] \
                    [--allow-remote-peer <host>[:<port>]]... [--safe-mode] [--no-debug] \
-                   [--manage engines.json]
+                   [--manage engines.json] [--gateway gateway.json]
 ```
 
 The data directory holds `tokens` (owner read/write only), `audit.jsonl`,
@@ -56,7 +56,9 @@ stepping are refused, read-only inspection stays ([Debugging](#debugging)); it a
 `--plugin` libraries without a valid code signature unless `--plugin-sha256` pins them
 ([plugin-sdk.md](plugin-sdk.md#signatures)); `--no-debug`
 refuses debug sessions altogether. `--manage` makes the service an engine manager for the peer
-services of a manifest ([Engine manager](#engine-manager)).
+services of a manifest ([Engine manager](#engine-manager)). `--gateway` trusts the user and
+groups that the listed gateways assert, mapped to grants
+([Gateway identity](#gateway-identity)).
 
 ### Remote access and TLS
 
@@ -66,12 +68,29 @@ it). For remote access, keep the service on loopback and put a reverse proxy tha
 TLS (nginx, Caddy, a cloud load balancer) on the same host in front of it. The proxy must
 pass the `Authorization` header through, must not buffer `text/event-stream` responses
 (nginx: `proxy_buffering off;`) and should allow idle reads longer than the 15-second
-keepalive interval.
+keepalive interval. When the proxy also authenticates users (enterprise identity), list its
+address with `--gateway` and let it set the user and groups headers
+([Gateway identity](#gateway-identity)); it must then remove any such headers the client sent,
+since on its connections the service believes them.
 
 ## Authentication and permissions
 
-Every request except `GET /v1/health` needs `Authorization: Bearer <token>`, checked as soon
-as the headers arrive (before `100 Continue` or any body is read). Browsers'
+A request is authenticated in one of three ways (FR-SEC-001):
+
+| Mode | Who | How |
+|---|---|---|
+| Token | any HTTP client | `Authorization: Bearer <token>` (below) |
+| Gateway identity | clients behind a trusted gateway (`--gateway`) | the gateway asserts the user and groups in headers ([Gateway identity](#gateway-identity)) |
+| Local trust | the CLI and C++ callers in the same process | the caller passes its `Principal` directly; nothing is authenticated |
+
+**Precedence.** On a connection whose peer address is a configured gateway, the gateway's
+headers decide and the `Authorization` header is not consulted: a gateway request without a
+user header is answered `401`, even with a valid token. On any other connection a token
+decides, as before; a request that carries an identity header there is refused (`403`, even
+with a valid token, and audited). Local trust is in-process and never sees HTTP.
+
+Every request except `GET /v1/health` needs a credential, checked as soon as the headers
+arrive (before `100 Continue` or any body is read). Browsers'
 `EventSource` cannot set headers, so `GET /v1/events` also accepts `?token=<token>` (prefer a
 `fetch()` stream with the header; query strings can end up in proxy logs). A missing or
 unknown token is answered `401` with `WWW-Authenticate: Bearer` and recorded in the audit
@@ -80,32 +99,218 @@ log. Tokens are compared in constant time.
 Each token belongs to a principal with one role. A role grants a fixed set of permissions;
 each command needs exactly one:
 
-| Role | read | operate | configure | publish | debug | admin |
-|---|---|---|---|---|---|---|
-| `read-only` | ✓ | | | | | |
-| `operate` | ✓ | ✓ | | | | |
-| `configure` | ✓ | ✓ | ✓ | | | |
-| `publish` | ✓ | ✓ | ✓ | ✓ | | |
-| `debug` | ✓ | | | | ✓ | |
-| `admin` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Role | read | operate | configure | publish | debug | record | admin |
+|---|---|---|---|---|---|---|---|
+| `read-only` | ✓ | | | | | | |
+| `operate` | ✓ | ✓ | | | | | |
+| `configure` | ✓ | ✓ | ✓ | | | | |
+| `publish` | ✓ | ✓ | ✓ | ✓ | | | |
+| `debug` | ✓ | | | | ✓ | ✓ | |
+| `admin` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
-A call the role does not allow fails with `PermissionDenied` (`403`) before its arguments
-are read, and is audited (class `Access`). Operations receive the caller's permission names
-as their permission tags: an Operation whose descriptor requires `configure` needs a role
-holding `configure` (admin holds every tag). The CLI runs in local trust mode as `admin`.
+`debug` covers debug sessions (breakpoints, stepping, inspection, packet intervention), shadow
+runs, diagnostic bundles and artifact downloads; `record` covers recordings (start, stop),
+version comparison and repro bundles, which read recordings. Reading a recording's status,
+listing and timeline (headers and metadata, no payloads) stays `read`. There is no command
+that deletes a recording.
+
+A call the caller's permissions do not allow fails with `PermissionDenied` (`403`) before its
+arguments are read, and is audited (class `Access`). Operations receive the caller's permission
+names on the deployment as their permission tags: an Operation whose descriptor requires
+`configure` needs a caller holding `configure` there (admin holds every tag). The CLI runs in
+local trust mode as `admin`.
 
 On an engine manager, a command forwarded to a peer engine needs the command's own permission
 on the manager, and the peer then checks the role of the manager's token there: the caller
-gets at most what both allow ([Engine manager](#engine-manager)). `engines.list` and
-`engines.health` need `read`.
+gets at most what both allow ([Engine manager](#engine-manager)). A caller whose grants are
+limited to resources is refused forwarding (`403`, audited `Proxy`): the peer would only see
+the manager's token. `engines.list` and `engines.health` need `read`.
+
+**Upgrade note (E14).** The `debug` permission was split: recording commands
+(`recording.start`, `recording.stop`, `replay.compare`, `debug.repro`) now need the new `record`
+permission. The `debug` and `admin` roles hold both, so token files, roles, Operation
+descriptors that require `debug`, and the CLI's `as` roles authorize exactly as before; nothing
+needs to change. A client that gates its controls on the `debug` permission for recording
+(as Web Studio did) should use `record`; `session` lists both for the `debug` role. Identity
+headers (`X-Forwarded-User`, `X-Forwarded-Groups`, or the names `--gateway` sets) are now
+refused from every peer that is not a configured gateway, also when no gateway is configured:
+a reverse proxy that sets them in front of a token-authenticated service must stop sending
+them or be configured with `--gateway`.
+
+### Gateway identity
+
+`flowengine-service --gateway gateway.json` trusts the identity a gateway (a reverse proxy that
+terminates TLS and authenticates users, as in [Remote access and TLS](#remote-access-and-tls))
+asserts in request headers. The service does no cryptography: it trusts the headers only on
+connections whose peer address is listed.
+
+> **The trust is the peer address, nothing else.** Every client that can open a connection from
+> a listed address can assert any user, without a token. Listing `127.0.0.1` (a gateway on the
+> same host, the recommended layout) trusts every local process and OS user, and anything a
+> local web application can be made to request (SSRF); listing a CIDR block or a shared load
+> balancer trusts everything behind it. List only addresses that nothing but the gateway can
+> send from (a dedicated host, network namespace or interface), and make the gateway remove
+> and set **both** headers on every request: a gateway that passes a client's
+> `X-Forwarded-Groups` through lets the client choose its groups.
+
+```json
+{
+  "addresses": ["127.0.0.1", "10.20.0.0/16", "fd00::/8"],
+  "userHeader": "X-Forwarded-User",
+  "groupsHeader": "X-Forwarded-Groups",
+  "grants": [
+    {"user": "alice", "role": "admin"},
+    {"group": "line3-ops", "permissions": ["read", "operate"],
+     "resources": [{"kind": "Deployment", "name": "line3-*"},
+                   {"kind": "Artifact", "name": "line3-*"}]},
+    {"group": "viewers", "role": "read-only"},
+    {"user": "*", "permissions": ["read"], "resources": [{"kind": "Graph", "name": "public-*"}]}
+  ]
+}
+```
+
+| Member | Meaning |
+|---|---|
+| `addresses` | required: the gateways' addresses, IPv4 or IPv6, exact (`10.0.0.5`, `::1`) or CIDR blocks (`10.20.0.0/16`, `fd00::/8`); no host names, zones or bits beyond the prefix. Loopback is trusted only when listed (`127.0.0.1`, `::1`): a gateway on the same host must be listed explicitly. An IPv4 entry also matches the peer `::ffff:a.b.c.d` of a dual-stack socket |
+| `userHeader`, `groupsHeader` | header names, any case (defaults `X-Forwarded-User`, `X-Forwarded-Groups`); they must differ and must not be one the service reads itself (`Authorization`, `Host`, ...) |
+| `grants` | each entry names a `user` (`"*"` = every user) or a `group`, and a `role` or `permissions`, and optionally `resources` ([Per-resource grants](#per-resource-grants)). A user gets the union of every entry that names it, `*`, or one of its groups |
+
+What the service accepts from a gateway peer:
+
+- The user header: exactly one, 1..256 characters from letters, digits and `. _ - @ + : /`.
+  None, or an empty value, is `401` (code `Unauthenticated`).
+- The groups header: at most one, optional; a comma-separated list, blanks around each item
+  trimmed, duplicates dropped, at most 64 groups of the same characters and length. An empty
+  item (`a,,b`, `a,`) is refused: a gateway must send short group names, not distinguished
+  names that contain commas.
+- A second user or groups header, an oversized or malformed value, or a user that maps to no
+  grant is `403` (`PermissionDenied`) and audited.
+- From any other peer, a request with either header is `403` and audited (class `Access`,
+  action `authenticate`, the asserted user and groups as far as they are valid, the peer in
+  `gateway`), on every path including `/v1/health` and Web Studio's files: an identity
+  assertion is never ignored. A gateway's own assertion on those two (which need no
+  authentication) is not evaluated, so a user without grants still loads Web Studio and sees
+  why it is refused.
+
+A gateway identity's event stream has no token to be revoked and stays open until the client
+or the service goes away; the configuration is read at start. Gateway users and tokens are
+different principals even with the same name (a download token issued to one is not redeemed
+by the other); audit records tell them apart by `gateway`. An engine manager reaches its peers
+with tokens: do not list a manager's address as a gateway on a peer.
+
+### Per-resource grants
+
+A grant's permissions apply to the resources it lists; without `resources` they apply to
+every resource. A resource is one of four kinds, named by a name, a prefix ending in `*`
+(`line3-*`) or `*` (every resource of the kind); names compare exactly, with case:
+
+| Kind | Resources | Named by |
+|---|---|---|
+| `Graph` | repository documents of every kind (graphs, subgraphs, Run Plans, deployment profiles, run configs) | the document name |
+| `Deployment` | deployments, and Run Plan Runs | a deployment's graph name; a Run's plan name |
+| `Recording` | recordings and repro bundles under the recording root | the directory name (without a recording root, a caller whose grants decide must use a plain name: a prefix grant cannot bound a path) |
+| `Artifact` | artifacts of the catalog | the artifact name |
+
+There are no projects. Tokens and the six roles are not scoped: a token's role applies to every
+resource. A grant scoped to resources is checked as follows:
+
+- Before the arguments are read the caller needs the command's permission on at least one
+  resource (the role check above); then the command checks the resource it acts on.
+- A resource the caller may not even **read** answers exactly as a missing one
+  (`404 NotFound` "no deployment 3", "no graph 'x'", "artifact #4 is not in the catalog";
+  "no recording is active" for `recording.stop`, "has no active shadow run" for
+  `shadow.stop`), so nothing tells it exists. A resource it may read but lacks the
+  permission for is `403 PermissionDenied`. A name the call would create or replace
+  (`documents.put`, `deployments.create`, `runs.start`, `recording.start`, the `directory` of
+  `debug.repro`) is `403` outside the grants, whether it exists or not. Every refusal is
+  audited as `Access` with the real reason in `detail`.
+- Lists leave out what the caller may not read: `documents.list`, `deployments.list`,
+  `runs.list`, `artifacts.list` (pages fill from the next visible artifacts), `recordings.list`,
+  `snapshot` (deployments, runs, and the recording, shown as none), `recording.status`, and the
+  events of `events.list` and `GET /v1/events` (a deployment's events by its graph, a Run's
+  by its plan; the engine's own events, such as recordings and domains, and `DiskPressure`
+  events need `read` on every resource; `Gap` markers reach everyone, so the event
+  count shows through). In-process consumers of `ControlPlane::subscribe()` filter with
+  `event_visible()` themselves.
+- A recording holds the packets of the deployments and Runs created while it was active, and
+  the timeline, events and logs of every one that ran meanwhile. Starting one
+  (`recording.start`) and reading its contents (`recording.timeline`, `replay.compare`,
+  `debug.repro`) need `read` on every resource besides the permission on the recording; without
+  it the recording reads as missing. A `Recording` grant alone serves `recordings.list`,
+  `recording.status` and `recording.stop`.
+- Calls that act on no single resource need the permission on every resource:
+  `domains.update`, `diagnostics.export`, `tokens.*`, `audit.list`, and forwarding to a peer
+  engine. `engine.info`, `session` and `recording.validate` need `read` on some resource.
+- A command that reads other documents needs `read` on each: the profile and run config of
+  `deployments.create`, `runs.start`, `debug.repro` and `documents.validate` / `report`; the
+  graphs of `replay.compare` and `shadow.start`. A draft cannot inline what its author may not
+  read: graph references and subgraph versions it may not read do not resolve when it is
+  published, validated, reported or diffed. A published revision keeps what was inlined when
+  it was published.
+
+`session` returns the caller's `name`, `role` (`"grants"` for a gateway identity),
+`permissions` (held on at least one resource), `grants` (`[{permissions, resources}]`),
+`groups` and `gateway` (`null` for tokens). Web Studio shows the asserted user and groups and
+hides or disables controls by permission; the server still checks every resource.
+
+### Permission matrix
+
+Every command, the permission it needs and the resource it checks (FR-SEC-002):
+
+| Command | Permission | Resource |
+|---|---|---|
+| `engine.info`, `session` | read | — (any grant) |
+| `snapshot`, `events.list`, `GET /v1/events` | read | filtered: Deployment |
+| `documents.list` | read | filtered: Graph |
+| `documents.get`, `documents.validate`, `documents.report`, `documents.diff` | read | Graph (the document; the profile) |
+| `documents.put` | publish | Graph (named) |
+| `documents.publish`, `documents.rollback` | publish | Graph |
+| `deployments.list` | read | filtered: Deployment |
+| `deployments.get`, `deployments.metrics`, `deployments.provenance`, `deployments.watchOperation` | read | Deployment |
+| `deployments.create` | publish | Deployment (named by the graph); read on Graph: graph, profile, run config |
+| `deployments.delete` | publish | Deployment |
+| `deployments.cutover` | publish | Deployment; read on Graph (the graph) |
+| `deployments.membership` | publish | Deployment, and read and publish on Graph (the graph) |
+| `deployments.start`, `pause`, `resume`, `drain`, `stop`, `deployments.operation` | operate | Deployment |
+| `deployments.config` | configure | Deployment |
+| `domains.update` | configure | every resource |
+| `runs.start` | operate | Deployment (named by the plan); read on Graph: plan, profile, run config |
+| `runs.cancel`, `runs.stopPhase`, `runs.rerun` | operate | Deployment (the Run's plan) |
+| `runs.list` | read | filtered: Deployment |
+| `runs.get`, `runs.wait` | read | Deployment (the Run's plan) |
+| `artifacts.list` | read | filtered: Artifact |
+| `artifacts.get` | read | Artifact |
+| `artifacts.pin`, `artifacts.unpin`, `artifacts.delete` | operate | Artifact |
+| `artifacts.download`, `artifacts.export` | debug | Artifact |
+| `GET /v1/artifacts/download/<token>` | debug | the principal the token was issued to |
+| `recording.start` | record | Recording (named), and read on every resource |
+| `recording.stop` | record | Recording (the active one) |
+| `recording.status` | read | filtered: Recording |
+| `recording.validate` | read | — (any grant) |
+| `recordings.list` | read | filtered: Recording |
+| `recording.timeline` | read | Recording, and read on every resource |
+| `replay.compare` | record | Recording, and read on every resource; read on Graph: base and candidates |
+| `debug.repro` | record | Recording (the recording, and read on every resource; the bundle directory, named); read on Graph: graph, profile, run config |
+| `shadow.start` | debug | Deployment; read on Graph (the shadow graph) |
+| `shadow.stop` | debug | Deployment |
+| `shadow.status` | read | Deployment |
+| `diagnostics.export` | debug | every resource |
+| `debug.open`, `close`, `break`, `unbreak`, `resume`, `step`, `inspect`, `wait`, `inject`, `replace`, `drop`, `duplicate` | debug | Deployment (the deployment's graph or the Run's plan) |
+| `debug.status` | read | Deployment |
+| `tokens.list`, `tokens.create`, `tokens.revoke`, `audit.list` | admin | every resource |
+| `engines.list`, `engines.health` (manager) | read | — (any grant) |
+| a command forwarded to a peer engine | the command's | every resource |
+
+A build without the debugger (`FE_WITH_DEBUG=OFF`) still checks `debug.open`'s permission and
+resource, then answers `501 Unimplemented`; `debug` stays a valid permission in grants.
 
 ## HTTP endpoints
 
 | Method and path | Auth | Body | Response |
 |---|---|---|---|
 | `GET /v1/health` | none | — | `200 {"status":"ok"}` |
-| `POST /v1/<command>` | Bearer | JSON object of arguments (empty = none) | `200` and the command's JSON result |
-| `GET /v1/events` | Bearer or `?token=` | — | `200 text/event-stream` (see Events) |
+| `POST /v1/<command>` | Bearer, or gateway identity | JSON object of arguments (empty = none) | `200` and the command's JSON result |
+| `GET /v1/events` | Bearer or `?token=`, or gateway identity | — | `200 text/event-stream` (see Events) |
 | `GET /v1/artifacts/download/<token>` | Bearer (the principal `artifacts.download` issued the token to) and the download token | — | `200 application/octet-stream` with `Content-Length`: the artifact's content (see [Downloads](#downloads)) |
 | `GET /` and `GET /<file>` | none | — | Web Studio ([web-studio.md](web-studio.md)): the files embedded in the binary, with a Content-Security-Policy; anything else `404` |
 
@@ -114,8 +319,8 @@ Errors have the body `{"error": {"code": "<StatusCode>", "message": "..."}}`:
 | Status | When |
 |---|---|
 | 400 | malformed HTTP or JSON, bad arguments (`InvalidArgument`, `OutOfRange`) |
-| 401 | missing or unknown token (code `Unauthenticated`) |
-| 403 | `PermissionDenied` |
+| 401 | missing or unknown token; a trusted gateway sent no user (code `Unauthenticated`) |
+| 403 | `PermissionDenied`; identity headers from a peer that is not a trusted gateway, or a malformed or unmapped assertion |
 | 404 | unknown path or command, `NotFound` |
 | 405 | wrong method (`Allow` names the right one) |
 | 408 | the request was not received within the request timeout (10 s) |
@@ -149,7 +354,7 @@ prints this list from the binary.
 | Command | Permission | Arguments | Result |
 |---|---|---|---|
 | `engine.info` | read | — | `apiVersion`, `engineId` (the engine's ID in artifact handles), `capabilities`, `domains` (with their [phase activation](#phase-activation)), `topology` (`source`, `cpus`, `notes`), `nodeTypes` (ports, parameters, Input Groups, `threadModel` and `placementGuarantee`: see [Thread model](#thread-model-and-placement-guarantee); `determinism` (`Deterministic`, `OrderOnly`, `Numeric` or `Arbitrary`) and `tolerance` (`{abs, rel}`, zero unless `Numeric`): what replay comparison applies to the node's outputs, see [Version comparison](#version-comparison); `deadline` (`{budgetNs, onMiss}`: the type's default Deadline Hint, see [Deadline Hint](#deadline-hint))) |
-| `session` | read | — | the caller's `name`, `role` and `permissions` |
+| `session` | read | — | the caller's `name`, `role` (`grants` for a gateway identity), `permissions`, `grants`, `groups` and `gateway` (see [Per-resource grants](#per-resource-grants)) |
 | `snapshot` | read | — | `eventSequence`, `deployments`, `runs`, `recording` |
 | `events.list` | read | `after`, `limit` (≤ 1000), `timeoutNs` (≤ 30 s), `kinds` | `events`, `lastSequence` |
 | `documents.list` | read | — | `[{kind, name, hasDraft, current, revisions}]` |
@@ -188,13 +393,13 @@ prints this list from the binary.
 | `artifacts.delete` | operate | `id` | `{}` (`FailedPrecondition` while pinned, bound by a running Run or leased to an export); revokes the artifact's download tokens |
 | `artifacts.download` | debug | `id`, `ttlNs` (1 ns..600 s, default 60 s) | `{token, path, expiresInNs, artifact}`: a single-use download (see [Downloads](#downloads)) |
 | `artifacts.export` | debug | `id`, `ttlNs` (1 ns..600 s, default 60 s) | as `artifacts.download`, for another engine: `remoteReadable` and `shareableAcrossRuns` artifacts only (`403` otherwise), leased until the token expires (see [Cross-engine artifacts](#cross-engine-artifacts)) |
-| `recording.start` | debug | `directory` (service: a name under `<data-dir>/recordings`), `level` (`header`, `metadata`, `payload`), `policy` (required for its capacity `limits.maxTotalBytes`, see [Recording policy](#recording-policy)) | `{}` |
-| `recording.stop` | debug | — | the recording's final state |
+| `recording.start` | record | `directory` (service: a name under `<data-dir>/recordings`), `level` (`header`, `metadata`, `payload`), `policy` (required for its capacity `limits.maxTotalBytes`, see [Recording policy](#recording-policy)) | `{}` |
+| `recording.stop` | record | — | the recording's final state |
 | `recording.status` | read | — | `{active, name, directory, policy, packetsRecorded, ..., stopReason}` (the policy in its canonical form; `directory` is the recording's directory under the recording root, the `directory` argument of `recording.start`); `active` is false once the recording stopped by itself, `stopReason` says why |
 | `recording.validate` | read | `policy`, `level` | the policy's canonical form, or the error `recording.start` would return; creates nothing |
 | `recordings.list` | read | — | `[{name, active, segments, bytes}]`: the recordings under the recording root |
 | `recording.timeline` | read | `recording` (a name; absent = the active or last one), `kinds`, `after`, `limit` (1..1000, default 200), `fromTimeNs`, `toTimeNs`, `buckets` (≤ 2000) | `{recording, entries, next, complete, scanned, overview}` (see [Recording timeline](#recording-timeline)) |
-| `replay.compare` | debug | `recording` (a name; absent = the active or last one), `base` and `candidates` (1..8 of `{graph, revision}`, published revisions), `comparators` (≤ 64), `pairing`, `timeMode`, `allowPartialPackets`, `timeoutNs` (≤ 30 s; 0 = 30 s), `maxComparedPackets` (≤ 100 000; 0 = 100 000), `maxComparedBytes` (≤ 256 MiB; 0 = 256 MiB) | `{recording, timeMode, pairing, pass, base, candidates}` (see [Version comparison](#version-comparison)) |
+| `replay.compare` | record | `recording` (a name; absent = the active or last one), `base` and `candidates` (1..8 of `{graph, revision}`, published revisions), `comparators` (≤ 64), `pairing`, `timeMode`, `allowPartialPackets`, `timeoutNs` (≤ 30 s; 0 = 30 s), `maxComparedPackets` (≤ 100 000; 0 = 100 000), `maxComparedBytes` (≤ 256 MiB; 0 = 256 MiB) | `{recording, timeMode, pairing, pass, base, candidates}` (see [Version comparison](#version-comparison)) |
 | `shadow.start` | debug | `deployment`, `graph` (`{graph, revision}`, a published revision), `injections` (≤ 64 of `{fromNode, fromPort, node, port}`), `comparators` (≤ 64, as for `replay.compare`), `pairing` (`frame` default, `order`), `queuePackets`, `maxPending` (1..4096), `maxHeldBytes` (≤ 1 GiB), `workers` (1..16) | the shadow's report (see [Shadow runs](#shadow-runs)) |
 | `shadow.stop` | debug | `deployment` | the final report |
 | `shadow.status` | read | `deployment` | the report of the active or last shadow run |
@@ -212,7 +417,7 @@ prints this list from the binary.
 | `debug.replace` | debug | `deployment` or `run`, `stop`, `packet` | `{}` |
 | `debug.drop` | debug | `deployment` or `run`, `stop` | `{}` |
 | `debug.duplicate` | debug | `deployment` or `run`, `stop` | `{}` |
-| `debug.repro` | debug | `directory`, `packetId` and/or `sequence`; `recording`, `graph`, `revision`, `profile`, `runConfig`, `node`, `history`, `lookahead`, `allowPartialPackets`, `expectCode`, `expectMessage` | `{directory, node, type, packet, port, entrySequence, inputs, expected}` |
+| `debug.repro` | record | `directory`, `packetId` and/or `sequence`; `recording`, `graph`, `revision`, `profile`, `runConfig`, `node`, `history`, `lookahead`, `allowPartialPackets`, `expectCode`, `expectMessage` | `{directory, node, type, packet, port, entrySequence, inputs, expected}` |
 | `tokens.list` | admin | — | `[{name, role}]` |
 | `tokens.create` | admin | `name`, `role` | `{name, role, token}` (the token is shown once) |
 | `tokens.revoke` | admin | `name` | `{}` |
@@ -366,7 +571,7 @@ the catalog in memory. An artifact directory belongs to one engine at a time.
 
 The content of an artifact goes through the data endpoint, not the JSON API (FR-DATA-024):
 
-1. `artifacts.download {"id": 12}` (permission `debug`: data export, like the diagnostic and
+1. `artifacts.download {"id": 12}` (permission `debug` on the artifact: data export, like the diagnostic and
    repro bundles) returns a token, `path` = `/v1/artifacts/download/<token>`, and the artifact.
    The token is 24 random bytes in hex, kept by the service in memory only. It expires after
    `ttlNs` (default 60 s), and at most 1024 are outstanding (`429` beyond).
@@ -1102,7 +1307,7 @@ POST /v1/debug.duplicate {"deployment": 3, "stop": 7}
 
 ### Minimal repro bundles
 
-`debug.repro` (permission `debug`, audited `Export`: data leaves the engine) writes a repro
+`debug.repro` (permission `record`, audited `Export`: data leaves the engine) writes a repro
 bundle of a recorded problem packet ([recording-format.md](recording-format.md#repro-bundles))
 into `directory`, a name under `ControlOptions::recording_root` (a path when no root is set),
 with every string redacted as in diagnostic bundles:
@@ -1155,8 +1360,15 @@ skipped):
 ```json
 {"sequence":17,"wallTimeNs":1791775091694506000,"class":"Config","action":"deployments.config",
  "principal":"alice","role":"configure","target":"deployment 3","outcome":"Ok",
- "detail":"set source.gain=2.5; boundary NextPacket; expected epoch 1; committed epoch 2"}
+ "detail":"set source.gain=2.5; boundary NextPacket; expected epoch 1; committed epoch 2",
+ "grants":"","groups":[],"gateway":""}
 ```
+
+Every record carries the caller's gateway identity: `groups` (asserted groups) and `gateway`
+(the gateway's address, `host:port`), empty for token and CLI callers; for a gateway identity
+`role` is `"grants"` and `grants` summarizes them (`"read,operate on Deployment line3-*;
+read"`). A refused identity assertion is recorded with the asserted user and groups, as far as
+they are valid, and the peer that sent it in `gateway`.
 
 | Class | Recorded for |
 |---|---|
@@ -1170,8 +1382,8 @@ skipped):
 | `Export` | `diagnostics.export`, `debug.repro`, `artifacts.download`, `artifacts.export`, `artifacts.fetch` (the download itself) |
 | `Permission` | `tokens.create`, `tokens.revoke` |
 | `Artifact` | `artifacts.pin`, `artifacts.unpin`, `artifacts.delete` (the detail names the deleted artifact) |
-| `Access` | calls refused for lack of permission, failed authentications, remote peers refused by the allow-list |
-| `Proxy` | commands an engine manager forwarded to a peer engine that need more than `read`, and forwarded calls answered `502` (target `engine <id>`) |
+| `Access` | calls refused for lack of permission (on a resource too, also when the caller is answered `NotFound`), failed authentications, refused gateway assertions, remote peers refused by the allow-list |
+| `Proxy` | commands an engine manager forwarded to a peer engine that need more than `read`, forwarded calls answered `502`, and forwarding refused to a caller whose grants are limited to resources (target `engine <id>`) |
 
 Successful and failed attempts are both recorded (`outcome` is the status code). Details
 show parameter values the way `param_value_to_string` does (SecretRefs by name) and are
@@ -1225,8 +1437,12 @@ same Control API.
 ## Limitations
 
 - One request per connection (no keep-alive), no CORS, no TLS (gateway), no WebSocket.
-- Tokens are stored in the token file in plain text, readable by the owner only; there is
-  no enterprise identity integration yet (FR-SEC-001, milestone C/D).
+- Tokens are stored in the token file in plain text, readable by the owner only. Enterprise
+  identity comes from a trusted gateway's headers (`--gateway`); there is no OIDC and no
+  signature on the assertion: the trust is the peer address, so the network between the gateway
+  and the service must be one no one else can send from. Tokens and the six roles are not
+  scoped to resources; per-resource grants are for gateway identities. The gateway
+  configuration is read at start.
 - Recordings store the engine's event timeline as published; nodes must not log secrets
   (the control plane redacts what it forwards, not what a recorder writes).
 - Windows sockets (`src/platform/socket_windows.cpp`) are built by the Windows CI job only.

@@ -51,6 +51,12 @@ otherwise (the prototype's Google Fonts link is not allowed by the policy).
   event stream (a `fetch()` stream, not `EventSource`, so the token never appears in a URL).
   It lives in memory; the user may keep it in `sessionStorage` for the tab ("在此标签页保留"),
   never in `localStorage`. A `401` anywhere signs out with a message.
+- **Gateway identity.** Behind a trusted gateway (`flowengine-service --gateway`,
+  [control-api.md](control-api.md#gateway-identity)) the Studio first calls `session` without a
+  token: when the gateway's headers authenticate, it signs in as the asserted user, sends no
+  `Authorization` header, and shows the user, its groups and the gateway in the top bar and its
+  grants under 权限与审计. A refused assertion (`403`) is shown on the sign-in page; without a
+  gateway the service answers `401` and the token form appears as before.
 - **Rendering.** Every element is built with `createElement` and text nodes; server data
   (names, messages, documents) never goes through `innerHTML`.
 - **Permissions.** `session` returns the caller's permissions; controls the role lacks are
@@ -268,7 +274,7 @@ a warning, as the engine would. Expression filters and encryption are shown disa
 engine has no expression filter, and recording encryption is out of milestone C scope
 (`docs/plan-milestone-c.md`). The timeline's recording details name the compression codec
 and its version (format 1.6). 校验策略 calls `recording.validate`; 开始录制 calls
-`recording.start` with the policy (`debug` permission; the button is disabled and names the
+`recording.start` with the policy (`record` permission; the button is disabled and names the
 permission otherwise). The panel shows the active recording's counters (polled once a second
 while it runs), stops it, and loads its policy back into the form.
 
@@ -343,7 +349,8 @@ while the page lives); every intervention asks again, naming the edge and what c
 tainted run carries a persistent 调试污染 mark in the debug panel and top bar, the run view
 (header banner and list), and the workspace's deployment and run tables
 (`progress.debugTainted`, `runs.get` `debugTainted`). What is allowed comes from the server:
-without the `debug` permission every control is disabled and names it; a service started with
+without the `debug` permission every control is disabled and names it (repro bundles need
+`record`); a service started with
 `--safe-mode` opens read-only sessions (`intrusive: false`), and the panel disables breakpoints,
 steps and interventions saying so (node inspection stays); with `--no-debug` the
 `debug.open` error is shown.
@@ -352,7 +359,7 @@ steps and interventions saying so (node inspection stays); with `--no-debug` the
 with a base revision and up to 8 candidates (graph and revision; empty = current), comparator
 rows (`exact`, `float` with absolute / relative tolerance and element type, `pointcloud` with
 Chamfer / Hausdorff bounds), pairing, time mode, partial packets and a timeout (≤ 30 s), and
-calls `replay.compare` (permission `debug`). The result shows the verdict, per revision the
+calls `replay.compare` (permission `record`). The result shows the verdict, per revision the
 packets, run state and cost (latency sums, payload copies, copied bytes, allocator and queue
 peaks) with the candidates' deltas, and per candidate and output the comparator, verdict, both
 digests, pairs, unpaired packets, the comparator's metrics and why it failed. The shadow

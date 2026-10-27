@@ -58,10 +58,10 @@ int error_of(std::string_view raw, HttpLimits limits = {}) {
 
 // ---- Loopback client ----
 
-// Sends `raw` and reads the whole response (the service closes every connection).
-std::string round_trip(std::uint16_t port, const std::string& raw) {
+// Sends `raw` to `host` and reads the whole response (the service closes every connection).
+std::string round_trip_on(const std::string& host, std::uint16_t port, const std::string& raw) {
   fe::Result<fe::platform::TcpStream> stream =
-      fe::platform::TcpStream::connect("127.0.0.1", port, 5 * kSecond);
+      fe::platform::TcpStream::connect(host, port, 5 * kSecond);
   REQUIRE(stream.ok());
   REQUIRE(stream->write_all(raw.data(), raw.size(), 5 * kSecond).ok());
   std::string response;
@@ -75,6 +75,10 @@ std::string round_trip(std::uint16_t port, const std::string& raw) {
     response.append(buffer.data(), *got);
   }
   return response;
+}
+
+std::string round_trip(std::uint16_t port, const std::string& raw) {
+  return round_trip_on("127.0.0.1", port, raw);
 }
 
 int status_of(const std::string& response) {
@@ -107,10 +111,12 @@ struct Fixture {
   std::string viewer;
 
   explicit Fixture(fe::service::ServiceOptions options = {},
-                   std::vector<std::string> known_secrets = {}) {
+                   std::vector<std::string> known_secrets = {},
+                   fe::control::GatewayOptions gateway = {}) {
     fe_test::register_control_types(registry);
     fe::control::ControlOptions control = fe_test::control_options(registry);
     control.known_secrets = std::move(known_secrets);
+    control.gateway = std::move(gateway);
     plane = fe_test::make_control(std::move(control));
     fe_test::publish_control_documents(*plane);
     admin = *plane->create_token(fe_test::kAdmin, "root", fe::control::Role::Admin);
@@ -318,6 +324,207 @@ TEST_CASE("The service authenticates, authorizes and dispatches commands") {
   CHECK(failures == 2);
   for (const auto& record : *audit) {
     CHECK(record.detail.find(fixture.admin) == std::string::npos);
+  }
+}
+
+namespace {
+
+// A request with extra header lines ("Name: value\r\n"...).
+std::string request_with(const std::string& method, const std::string& target,
+                         const std::string& headers, const std::string& body = "") {
+  std::string raw = method + " " + target + " HTTP/1.1\r\nHost: localhost\r\n" + headers;
+  if (method == "POST") {
+    raw +=
+        "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+  }
+  return raw + "\r\n" + body;
+}
+
+fe::control::GatewayOptions gateway_of(const std::string& json) {
+  fe::Result<fe::control::GatewayOptions> options = fe::control::parse_gateway_options(json);
+  INFO(options.status().to_string());
+  REQUIRE(options.ok());
+  return std::move(options).value();
+}
+
+}  // namespace
+
+TEST_CASE("Identity headers from a peer that is not a trusted gateway are refused and audited") {
+  // The gateway is elsewhere: loopback, where the test connects from, is not trusted.
+  Fixture fixture({}, {}, gateway_of(R"({"addresses": ["10.0.0.0/8"],
+                                 "grants": [{"user": "*", "role": "admin"}]})"));
+  const std::uint16_t port = fixture.port();
+  const std::string token = "Authorization: Bearer " + fixture.admin + "\r\n";
+  // Even with a valid token: the assertion is never ignored.
+  const std::string spoofed = round_trip(
+      port, request_with("POST", "/v1/session", token + "X-Forwarded-User: mallory\r\n", "{}"));
+  CHECK(status_of(spoofed) == 403);
+  CHECK(body_of(spoofed).find("not a trusted gateway") != std::string::npos);
+  CHECK(status_of(round_trip(port, request_with("POST", "/v1/snapshot",
+                                                token + "x-forwarded-groups: admins\r\n", "{}"))) ==
+        403);
+  CHECK(status_of(round_trip(port, request_with("GET", "/v1/events",
+                                                token + "X-Forwarded-User: mallory\r\n"))) == 403);
+  // Paths that need no authentication refuse the assertion too.
+  CHECK(status_of(round_trip(
+            port, request_with("GET", "/v1/health", "X-Forwarded-User: mallory\r\n"))) == 403);
+  CHECK(status_of(round_trip(port, request_with("GET", "/", "X-Forwarded-User: mallory\r\n"))) ==
+        403);
+  // Without identity headers the token decides, as before.
+  CHECK(status_of(post(port, "session", fixture.admin)) == 200);
+  CHECK(status_of(round_trip(port, "GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n")) == 200);
+
+  const fe::Result<std::vector<fe::control::AuditRecord>> audit =
+      fixture.plane->audit(fe_test::kAdmin, 0, 1000);
+  REQUIRE(audit.ok());
+  std::size_t refusals = 0;
+  for (const fe::control::AuditRecord& record : *audit) {
+    if (record.action != "authenticate") {
+      continue;
+    }
+    ++refusals;
+    CHECK(record.audit_class == fe::control::AuditClass::Access);
+    CHECK(record.outcome == fe::StatusCode::PermissionDenied);
+    CHECK(record.gateway.rfind("127.0.0.1:", 0) == 0);
+    CHECK(record.detail.find("not a trusted gateway") != std::string::npos);
+    CHECK((record.principal == "mallory" || record.principal == "(unauthenticated)"));
+  }
+  CHECK(refusals == 5);
+  const auto mallory = std::find_if(audit->begin(), audit->end(), [](const auto& record) {
+    return record.principal == "mallory";
+  });
+  REQUIRE(mallory != audit->end());
+  const fe::text::JsonValue line = fe::control::audit_record_to_json(*mallory);
+  CHECK(line.find("gateway")->as_string() == mallory->gateway);
+  REQUIRE(line.find("groups") != nullptr);
+}
+
+TEST_CASE("A trusted gateway's assertion is mapped to grants; malformed assertions are refused") {
+  Fixture fixture({}, {}, gateway_of(R"({
+      "addresses": ["127.0.0.1"],
+      "grants": [
+        {"user": "alice", "role": "read-only"},
+        {"group": "ops", "permissions": ["operate"],
+         "resources": [{"kind": "Deployment", "name": "scan"}]}]})"));
+  const std::uint16_t port = fixture.port();
+  const std::string alice = "X-Forwarded-User: alice\r\nX-Forwarded-Groups: ops, viewers ,ops\r\n";
+  const std::string session = round_trip(port, request_with("POST", "/v1/session", alice, "{}"));
+  REQUIRE(status_of(session) == 200);
+  const fe::text::JsonValue who = *fe::text::parse_json(body_of(session));
+  CHECK(who.find("name")->as_string() == "alice");
+  CHECK(who.find("role")->as_string() == "grants");
+  CHECK(who.find("gateway")->as_string().rfind("127.0.0.1:", 0) == 0);
+  REQUIRE(who.find("groups")->items().size() == 2);
+  CHECK(who.find("groups")->items()[0].as_string() == "ops");
+  CHECK(who.find("groups")->items()[1].as_string() == "viewers");
+  CHECK(who.find("grants")->items().size() == 2);
+  std::set<std::string> permissions;
+  for (const fe::text::JsonValue& permission : who.find("permissions")->items()) {
+    permissions.insert(permission.as_string());
+  }
+  CHECK(permissions == std::set<std::string>{"read", "operate"});
+
+  // On a gateway connection the token is not consulted: no user header is unauthenticated.
+  CHECK(status_of(post(port, "session", fixture.admin)) == 401);
+  CHECK(status_of(round_trip(port, request_with("POST", "/v1/session",
+                                                "X-Forwarded-Groups: ops\r\n", "{}"))) == 401);
+  CHECK(status_of(round_trip(
+            port, request_with("POST", "/v1/session", "X-Forwarded-User:\r\n", "{}"))) == 401);
+  // Health checks and Web Studio need no assertion from the gateway.
+  CHECK(status_of(round_trip(port, "GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n")) == 200);
+  // Duplicate, oversized and malformed headers; a user that maps to no grant.
+  for (const std::string& bad :
+       {std::string("X-Forwarded-User: alice\r\nX-Forwarded-User: root\r\n"),
+        std::string("X-Forwarded-User: alice\r\nX-Forwarded-Groups: ops\r\n"
+                    "x-forwarded-groups: admins\r\n"),
+        "X-Forwarded-User: " + std::string(fe::control::kMaxIdentityName + 1, 'a') + "\r\n",
+        std::string("X-Forwarded-User: al ice\r\n"),
+        std::string("X-Forwarded-User: alice\r\nX-Forwarded-Groups: ops,,viewers\r\n"),
+        std::string("X-Forwarded-User: bob\r\n")}) {
+    CAPTURE(bad);
+    CHECK(status_of(round_trip(port, request_with("POST", "/v1/session", bad, "{}"))) == 403);
+  }
+  // The grants apply: read everywhere, operate on deployments of graph "scan" only.
+  CHECK(status_of(round_trip(port, request_with("POST", "/v1/documents.publish", alice,
+                                                R"({"kind": "graph", "name": "scan"})"))) == 403);
+  CHECK(status_of(round_trip(port, request_with("POST", "/v1/deployments.create", alice,
+                                                R"({"graph": "scan"})"))) == 403);
+  REQUIRE(fixture.plane->deploy(fe_test::kAdmin, {"scan", 0, {}, {}}).ok());
+  CHECK(status_of(round_trip(port, request_with("POST", "/v1/deployments.pause", alice,
+                                                R"({"id": 1})"))) == 409);  // allowed, not running
+  // Every audit record of the gateway user carries its groups and the gateway.
+  const fe::Result<std::vector<fe::control::AuditRecord>> audit =
+      fixture.plane->audit(fe_test::kAdmin, 0, 1000);
+  REQUIRE(audit.ok());
+  std::size_t alices = 0;
+  for (const fe::control::AuditRecord& record : *audit) {
+    if (record.principal != "alice" || record.action == "authenticate") {
+      continue;  // refused assertions record what was valid of them
+    }
+    ++alices;
+    CHECK(record.gateway.rfind("127.0.0.1:", 0) == 0);
+    CHECK(record.groups == std::vector<std::string>{"ops", "viewers"});
+    CHECK(record.grants.find("operate on Deployment scan") != std::string::npos);
+    CHECK(fe::control::audit_record_to_json(record).find("role")->as_string() == "grants");
+  }
+  CHECK(alices >= 2);  // the refused publish and the pause
+
+  // A gateway identity's event stream has no token to be revoked: it stays open.
+  fe::Result<fe::platform::TcpStream> stream =
+      fe::platform::TcpStream::connect("127.0.0.1", port, 5 * kSecond);
+  REQUIRE(stream.ok());
+  const std::string events = request_with("GET", "/v1/events", alice);
+  REQUIRE(stream->write_all(events.data(), events.size(), 5 * kSecond).ok());
+  std::string received;
+  std::vector<char> buffer(1024);
+  bool ended = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+  while (!ended && std::chrono::steady_clock::now() < deadline) {
+    const fe::Result<std::size_t> got = stream->read_some(buffer.data(), buffer.size(), 200 * kMs);
+    if (got.ok() && *got == 0) {
+      ended = true;
+    } else if (got.ok()) {
+      received.append(buffer.data(), *got);
+    }
+  }
+  CHECK(received.rfind("HTTP/1.1 200", 0) == 0);
+  CHECK_FALSE(ended);
+}
+
+TEST_CASE("Gateway addresses match IPv6 peers; loopback is trusted only when listed") {
+  const auto start_on = [](const std::string& addresses) {
+    fe::service::ServiceOptions options;
+    options.host = "::1";
+    return std::make_unique<Fixture>(
+        options, std::vector<std::string>{},
+        gateway_of(R"({"addresses": )" + addresses +
+                   R"(, "grants": [{"user": "*", "role": "read-only"}]})"));
+  };
+  // A host without IPv6 loopback cannot run this part.
+  {
+    fe::NodeRegistry registry;
+    auto plane = fe_test::make_control(fe_test::control_options(registry));
+    fe::service::ServiceOptions probe;
+    probe.host = "::1";
+    probe.port = 0;
+    if (!fe::service::Service::start(*plane, probe).ok()) {
+      MESSAGE("no IPv6 loopback: skipped");
+      return;
+    }
+  }
+  const std::string alice = "X-Forwarded-User: alice\r\n";
+  {
+    auto fixture = start_on(R"(["fd00::/8", "::1"])");
+    const std::string session =
+        round_trip_on("::1", fixture->port(), request_with("POST", "/v1/session", alice, "{}"));
+    REQUIRE(status_of(session) == 200);
+    CHECK(body_of(session).find("\"gateway\":\"[::1]:") != std::string::npos);
+  }
+  {
+    // 127.0.0.1 is not ::1, and loopback is not implied.
+    auto fixture = start_on(R"(["127.0.0.1", "::2/128"])");
+    CHECK(status_of(round_trip_on("::1", fixture->port(),
+                                  request_with("POST", "/v1/session", alice, "{}"))) == 403);
   }
 }
 

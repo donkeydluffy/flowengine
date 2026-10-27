@@ -34,7 +34,9 @@ namespace {
 constexpr std::array<std::string_view, kRoleCount> kRoleNames = {
     "read-only", "operate", "configure", "publish", "debug", "admin"};
 constexpr std::array<std::string_view, kPermissionCount> kPermissionNames = {
-    "read", "operate", "configure", "publish", "debug", "admin"};
+    "read", "operate", "configure", "publish", "debug", "admin", "record"};
+constexpr std::array<std::string_view, kResourceKindCount> kResourceKindNames = {
+    "Graph", "Deployment", "Recording", "Artifact"};
 constexpr std::array<std::string_view, kAuditClassCount> kAuditClassNames = {
     "Publish", "Rollback", "RunStart",   "RunStop", "Config",   "Operation",
     "Debug",   "Export",   "Permission", "Access",  "Artifact", "Proxy"};
@@ -50,7 +52,8 @@ constexpr std::array<unsigned, kRoleCount> kGrants = {
     bit(Permission::Read) | bit(Permission::Operate) | bit(Permission::Configure),
     bit(Permission::Read) | bit(Permission::Operate) | bit(Permission::Configure) |
         bit(Permission::Publish),
-    bit(Permission::Read) | bit(Permission::Debug),
+    // The debug role keeps Record, split from Debug (E14): it authorizes what it did before.
+    bit(Permission::Read) | bit(Permission::Debug) | bit(Permission::Record),
     (1U << kPermissionCount) - 1,
 };
 
@@ -79,9 +82,89 @@ std::string_view permission_name(Permission permission) noexcept {
   return index < kPermissionNames.size() ? kPermissionNames[index] : "unknown";
 }
 
+Result<Permission> parse_permission(std::string_view name) {
+  for (std::size_t i = 0; i < kPermissionNames.size(); ++i) {
+    if (kPermissionNames[i] == name) {
+      return static_cast<Permission>(i);
+    }
+  }
+  return invalid_argument_error("unknown permission '" + std::string(name) +
+                                "' (read, operate, configure, publish, debug, record, admin)");
+}
+
 bool role_allows(Role role, Permission permission) noexcept {
   const auto index = static_cast<std::size_t>(role);
   return index < kGrants.size() && (kGrants[index] & bit(permission)) != 0;
+}
+
+std::string_view resource_kind_name(ResourceKind kind) noexcept {
+  const auto index = static_cast<std::size_t>(kind);
+  return index < kResourceKindNames.size() ? kResourceKindNames[index] : "unknown";
+}
+
+Result<ResourceKind> parse_resource_kind(std::string_view name) {
+  for (std::size_t i = 0; i < kResourceKindNames.size(); ++i) {
+    if (kResourceKindNames[i] == name) {
+      return static_cast<ResourceKind>(i);
+    }
+  }
+  return invalid_argument_error("unknown resource kind '" + std::string(name) +
+                                "' (Graph, Deployment, Recording, Artifact)");
+}
+
+bool resource_matches(const ResourcePattern& pattern, ResourceKind kind,
+                      std::string_view name) noexcept {
+  if (pattern.kind != kind || pattern.name.empty()) {
+    return false;
+  }
+  const std::string& text = pattern.name;
+  if (text.back() == '*') {
+    const std::size_t prefix = text.size() - 1;
+    return name.size() >= prefix &&
+           std::equal(text.begin(), text.begin() + static_cast<std::ptrdiff_t>(prefix),
+                      name.begin());
+  }
+  return std::string_view(text) == name;
+}
+
+namespace {
+
+bool grant_has(const Grant& grant, Permission permission) noexcept {
+  return std::find(grant.permissions.begin(), grant.permissions.end(), permission) !=
+         grant.permissions.end();
+}
+
+}  // namespace
+
+bool principal_allows(const Principal& caller, Permission permission, ResourceKind kind,
+                      std::string_view name) noexcept {
+  if (caller.grants.empty()) {
+    return role_allows(caller.role, permission);
+  }
+  return std::any_of(caller.grants.begin(), caller.grants.end(), [&](const Grant& grant) {
+    return grant_has(grant, permission) &&
+           (grant.resources.empty() || std::any_of(grant.resources.begin(), grant.resources.end(),
+                                                   [&](const ResourcePattern& pattern) {
+                                                     return resource_matches(pattern, kind, name);
+                                                   }));
+  });
+}
+
+bool principal_allows(const Principal& caller, Permission permission) noexcept {
+  if (caller.grants.empty()) {
+    return role_allows(caller.role, permission);
+  }
+  return std::any_of(caller.grants.begin(), caller.grants.end(), [&](const Grant& grant) {
+    return grant_has(grant, permission) && grant.resources.empty();
+  });
+}
+
+bool principal_holds(const Principal& caller, Permission permission) noexcept {
+  if (caller.grants.empty()) {
+    return role_allows(caller.role, permission);
+  }
+  return std::any_of(caller.grants.begin(), caller.grants.end(),
+                     [&](const Grant& grant) { return grant_has(grant, permission); });
 }
 
 std::string_view audit_class_name(AuditClass audit_class) noexcept {
@@ -97,14 +180,42 @@ text::JsonValue audit_record_to_json(const AuditRecord& record) {
   out.set("class", JsonValue::string(std::string(audit_class_name(record.audit_class))));
   out.set("action", JsonValue::string(record.action));
   out.set("principal", JsonValue::string(record.principal));
-  out.set("role", JsonValue::string(std::string(role_name(record.role))));
+  // A caller whose grants decide (a gateway identity) has no single role.
+  out.set("role", JsonValue::string(record.grants.empty() ? std::string(role_name(record.role))
+                                                          : std::string("grants")));
   out.set("target", JsonValue::string(record.target));
   out.set("outcome", JsonValue::string(std::string(status_code_name(record.outcome))));
   out.set("detail", JsonValue::string(record.detail));
+  out.set("grants", JsonValue::string(record.grants));
+  JsonValue groups = JsonValue::array();
+  for (const std::string& group : record.groups) {
+    groups.push_back(JsonValue::string(group));
+  }
+  out.set("groups", std::move(groups));
+  out.set("gateway", JsonValue::string(record.gateway));
   return out;
 }
 
 namespace detail {
+
+std::string grants_summary(const std::vector<Grant>& grants) {
+  std::string out;
+  for (const Grant& grant : grants) {
+    out += out.empty() ? "" : "; ";
+    std::string permissions;
+    for (const Permission permission : grant.permissions) {
+      permissions += (permissions.empty() ? "" : ",") + std::string(permission_name(permission));
+    }
+    out += permissions.empty() ? "(none)" : permissions;
+    std::string resources;
+    for (const ResourcePattern& pattern : grant.resources) {
+      resources += (resources.empty() ? " on " : ", ") +
+                   std::string(resource_kind_name(pattern.kind)) + " " + pattern.name;
+    }
+    out += resources;
+  }
+  return out;
+}
 
 std::int64_t wall_ns() noexcept {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(

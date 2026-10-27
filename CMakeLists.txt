@@ -488,6 +488,7 @@ if(FE_WITH_TEXT AND (FE_BUILD_CLI OR FE_WITH_SERVICE))
     src/control/membership_control.cpp
     src/control/debug_control.cpp
     src/control/diagnostics.cpp
+    src/control/gateway.cpp
     src/control/json_forms.cpp
     src/control/recording_control.cpp
     src/control/repository.cpp

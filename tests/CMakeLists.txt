@@ -272,6 +272,8 @@ endif()
 # fe_control tests (Control API: permissions, audit, diagnostics, repository, run control).
 if(TARGET fe_control)
   fe_add_test(control_test fe_control)
+  fe_add_test(access_test fe_control)
+  target_include_directories(access_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
   fe_add_test(rerun_control_test fe_control)
   # Revision cutover and Domain updates through the Control API (shadow runs and recordings
   # need fe_recording).

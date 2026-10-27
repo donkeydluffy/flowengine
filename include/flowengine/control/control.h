@@ -43,17 +43,24 @@
 //                                            domain updates)
 //   publish    read, operate, configure, publish (+ drafts, publish, rollback, deploy,
 //                                            revision cutover, membership changes)
-//   debug      read, debug                   (recording, version comparison, shadow runs,
-//                                            diagnostic bundle export, debug sessions,
-//                                            packet intervention, repro bundles, artifact
-//                                            downloads)
+//   debug      read, debug, record           (debug: shadow runs, diagnostic bundle export,
+//                                            debug sessions, packet intervention, artifact
+//                                            downloads; record: recordings, version
+//                                            comparison, repro bundles)
 //   admin      every permission              (+ tokens, audit log)
 // A call the role does not allow fails with PermissionDenied before its arguments are
-// looked at. Tokens authenticate remote callers (authenticate()); in-process callers such
-// as the CLI pass their principal directly (local trust mode, FR-SEC-001). Operations
-// receive the caller's permission names as OperationRequest::permissions, so an operation
-// whose descriptor requires "configure" needs a role holding that permission (admin holds
-// every tag).
+// looked at. Tokens authenticate remote callers (authenticate()); a trusted gateway may
+// assert the caller's identity instead (authenticate_gateway(), ControlOptions::gateway),
+// whose mapped Grants limit permissions to resources (FR-SEC-002): Graph (repository
+// documents by name), Deployment (deployments by their graph's name, Run Plan Runs by their
+// plan's name), Recording (by name) and Artifact (by name). Such a caller's calls check the
+// resource they act on: one it may not read answers as if it did not exist (NotFound), one
+// it may read but not change PermissionDenied; lists leave out what it may not read; calls
+// that act on no single resource (execution domains, diagnostics, tokens, audit) need the
+// permission on every resource. In-process callers such as the CLI pass their principal
+// directly (local trust mode, FR-SEC-001). Operations receive the caller's permission names
+// on the deployment as OperationRequest::permissions, so an operation whose descriptor
+// requires "configure" needs a role holding that permission (admin holds every tag).
 //
 // Audit (FR-SEC-007). Publish, rollback, deployments (created, cut over, membership changed,
 // removed), run start and stop, config transactions and execution domain updates, Operations,
@@ -61,9 +68,10 @@
 // (recording, version comparison, shadow run start and stop, every debug session call except
 // debug.status), data export (diagnostic and repro bundles, artifact downloads), permission
 // changes (tokens) and the commands an engine manager forwards to peer engines (audit_proxy())
-// are recorded with the caller, its role, the target, the outcome and a
-// detail, whether they succeed or fail; calls refused for lack of permission and failed
-// authentications are recorded as Access.
+// are recorded with the caller, its role (or grants), its gateway identity (asserted groups,
+// gateway address), the target, the outcome and a detail, whether they succeed or fail; calls
+// refused for lack of permission (on a resource too) and failed authentications are recorded
+// as Access.
 // Records are appended to ControlOptions::audit_log (JSON lines, flushed per record) and the last
 // ones kept in memory.
 //
@@ -84,6 +92,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "flowengine/config.h"
@@ -125,22 +134,87 @@ enum class Permission : std::uint8_t {
   Operate = 1,
   Configure = 2,
   Publish = 3,
+  // Debug sessions, shadow runs, diagnostic bundles, artifact downloads.
   Debug = 4,
   Admin = 5,
+  // Recordings started and stopped, version comparison and repro bundles from recordings
+  // (split from Debug; the debug role holds both).
+  Record = 6,
 };
 
-inline constexpr std::size_t kPermissionCount = 6;
+inline constexpr std::size_t kPermissionCount = 7;
 
-// "read", "operate", "configure", "publish", "debug", "admin".
+// "read", "operate", "configure", "publish", "debug", "admin", "record".
 std::string_view permission_name(Permission permission) noexcept;
+// InvalidArgument for another name.
+Result<Permission> parse_permission(std::string_view name);
 // Whether `role` grants `permission` (see the header comment).
 bool role_allows(Role role, Permission permission) noexcept;
 
+// Resource kinds a grant can be limited to (FR-SEC-002).
+enum class ResourceKind : std::uint8_t {
+  // Repository documents (every kind) by name.
+  Graph = 0,
+  // Deployments by the name of their graph, Run Plan Runs by the name of their plan.
+  Deployment = 1,
+  // Recordings (and repro bundles) by their name under the recording root.
+  Recording = 2,
+  // Artifacts of the catalog by name.
+  Artifact = 3,
+};
+
+inline constexpr std::size_t kResourceKindCount = 4;
+
+// "Graph", "Deployment", "Recording", "Artifact".
+std::string_view resource_kind_name(ResourceKind kind) noexcept;
+// InvalidArgument for another name.
+Result<ResourceKind> parse_resource_kind(std::string_view name);
+
+// Resources of one kind: `name` is a name, a prefix ending in '*' ("line3-*") or "*" (every
+// resource of the kind). Names compare exactly, with case.
+struct ResourcePattern {
+  ResourceKind kind = ResourceKind::Graph;
+  std::string name;
+};
+
+// Whether `pattern` covers resource `name` of kind `kind`.
+bool resource_matches(const ResourcePattern& pattern, ResourceKind kind,
+                      std::string_view name) noexcept;
+
+// Permissions on resources.
+struct Grant {
+  std::vector<Permission> permissions;
+  // The resources they apply to; empty = every resource, and the calls that act on no single
+  // resource.
+  std::vector<ResourcePattern> resources;
+};
+
 // The caller of a Control API method.
 struct Principal {
+  Principal() = default;
+  // Principal{name, role}, as before the gateway members were added.
+  Principal(std::string principal_name, Role principal_role)
+      : name(std::move(principal_name)), role(principal_role) {}
+
   std::string name;
   Role role = Role::ReadOnly;
+  // When not empty, these decide the caller's permissions instead of `role` (a gateway
+  // identity's mapped grants; their union applies).
+  std::vector<Grant> grants;
+  // A gateway identity (authenticate_gateway()): the groups the gateway asserted and the
+  // gateway's address ("<host>:<port>"). Empty for token and in-process callers.
+  std::vector<std::string> groups;
+  std::string gateway;
 };
+
+// Whether `caller` holds `permission` on resource `name` of `kind`.
+bool principal_allows(const Principal& caller, Permission permission, ResourceKind kind,
+                      std::string_view name) noexcept;
+// Whether `caller` holds `permission` on every resource (what a call that acts on no single
+// resource needs).
+bool principal_allows(const Principal& caller, Permission permission) noexcept;
+// Whether `caller` holds `permission` on at least one resource.
+bool principal_holds(const Principal& caller, Permission permission) noexcept;
 
 // Audit event classes (FR-SEC-007).
 enum class AuditClass : std::uint8_t {
@@ -189,6 +263,13 @@ struct AuditRecord {
   StatusCode outcome = StatusCode::Ok;
   // Arguments summary or the error message, redacted.
   std::string detail;
+  // The caller's grants when they decide instead of `role` ("read,operate on Deployment
+  // line3-*; read"), else empty.
+  std::string grants;
+  // The caller's gateway identity: asserted groups and the gateway's address (for a refused
+  // assertion, the peer that sent it); empty for token and in-process callers.
+  std::vector<std::string> groups;
+  std::string gateway;
 };
 
 // JSON form of an audit record (one line of the audit log).
@@ -683,6 +764,71 @@ struct TokenInfo {
   Role role = Role::ReadOnly;
 };
 
+// ---- Gateway identity (FR-SEC-001; docs/control-api.md "Gateway identity") ----
+//
+// A trusted gateway (a reverse proxy that terminates TLS and authenticates users) asserts the
+// caller's user name and groups in request headers. The service trusts those headers only on
+// connections whose peer address is one of `addresses`; there is no cryptography.
+
+// Maps gateway users or groups to a grant: exactly one of `user` ("*" = every user) and
+// `group` is set.
+struct GatewayGrant {
+  std::string user;
+  std::string group;
+  Grant grant;
+};
+
+struct GatewayOptions {
+  // Trusted gateway addresses: IPv4 or IPv6 addresses or CIDR blocks ("10.0.0.5",
+  // "10.0.0.0/8", "::1", "fd00::/8"); no host names. Loopback is trusted only when listed.
+  // Empty = no gateway: identity headers are refused from every peer.
+  std::vector<std::string> addresses;
+  // Header names (any case): the user, and the groups as a comma-separated list.
+  std::string user_header = "X-Forwarded-User";
+  std::string groups_header = "X-Forwarded-Groups";
+  // Applied in union to a user that matches by name or by one of its groups.
+  std::vector<GatewayGrant> grants;
+};
+
+// Bounds on asserted identities: a user name or group of 1..kMaxIdentityName characters
+// (letters, digits and . _ - @ + : /), at most kMaxIdentityGroups groups.
+inline constexpr std::size_t kMaxIdentityName = 256;
+inline constexpr std::size_t kMaxIdentityGroups = 64;
+
+// Parses a gateway configuration (flowengine-service --gateway):
+//   {"addresses": ["127.0.0.1", "fd00::/8"],
+//    "userHeader": "X-Forwarded-User", "groupsHeader": "X-Forwarded-Groups",
+//    "grants": [{"user": "alice", "role": "admin"},
+//               {"group": "line3", "permissions": ["read", "operate"],
+//                "resources": [{"kind": "Deployment", "name": "line3-*"}]}]}
+// A grant names a role (its permissions) or permissions, and optionally resources. Only
+// "addresses" is required. InvalidArgument names the first problem (unknown members too).
+Result<GatewayOptions> parse_gateway_options(std::string_view json);
+// Ok when `options` are valid (what ControlPlane::create() would accept), InvalidArgument
+// naming the first problem otherwise.
+Status check_gateway_options(const GatewayOptions& options);
+
+// The outcome of ControlPlane::authenticate_gateway().
+enum class GatewayVerdict : std::uint8_t {
+  // The peer is not a trusted gateway and sent no identity header: authenticate with a token.
+  NotGateway = 0,
+  // A trusted gateway asserted a valid identity that maps to at least one grant.
+  Accepted = 1,
+  // A trusted gateway sent no user header (401).
+  Unauthenticated = 2,
+  // Identity headers from a peer that is not a trusted gateway, a duplicate, malformed or
+  // oversized header, or a user that maps to no grant (403).
+  Refused = 3,
+};
+
+struct GatewayAuthentication {
+  GatewayVerdict verdict = GatewayVerdict::NotGateway;
+  // Accepted: the caller (name, groups, gateway and grants).
+  Principal principal;
+  // Unauthenticated, Refused: why.
+  std::string reason;
+};
+
 struct ControlOptions {
   // Node types of documents; nullptr = NodeRegistry::global(). Must outlive the plane.
   const NodeRegistry* registry = nullptr;
@@ -735,6 +881,9 @@ struct ControlOptions {
   std::size_t log_history = 1000;
   std::size_t audit_history = 1000;
   std::size_t run_history = 64;
+  // Trusted gateways and the grants of their asserted identities (authenticate_gateway());
+  // create() refuses invalid options (check_gateway_options()).
+  GatewayOptions gateway;
 };
 
 // Ok when `pattern` is a valid ControlOptions::allowed_remote_peers entry, InvalidArgument
@@ -1017,6 +1166,8 @@ class ControlPlane {
 
   // ---- Events and state (read) ----
 
+  // Delivers every event: a consumer serving a caller whose read is limited to resources
+  // must skip the events event_visible() refuses (the JSON commands and fe_service do).
   Result<std::unique_ptr<EventSubscription>> subscribe(const Principal& caller,
                                                        SubscribeOptions options);
   Result<Snapshot> snapshot(const Principal& caller);
@@ -1035,6 +1186,20 @@ class ControlPlane {
 
   // The principal a token belongs to (constant-time comparison); nullopt otherwise.
   std::optional<Principal> authenticate(std::string_view token) const;
+  // The caller a request from `peer` ("<host>:<port>", "[<IPv6>]:<port>") asserts through
+  // ControlOptions::gateway, from its `headers` (lowercase names, in order, every occurrence).
+  // Unauthenticated and Refused verdicts are audited (Access) with the asserted user and
+  // groups, as far as they are valid, and the peer.
+  GatewayAuthentication authenticate_gateway(
+      std::string_view peer, const std::vector<std::pair<std::string, std::string>>& headers);
+  // ControlOptions::gateway as given to create().
+  const GatewayOptions& gateway_options() const noexcept;
+  // Whether `peer` ("<host>:<port>", "[<IPv6>]:<port>") is one of ControlOptions::gateway's
+  // addresses.
+  bool trusted_gateway(std::string_view peer) const;
+  // Whether `caller` may see `event`: every event with read on every resource; otherwise the
+  // events of the deployments and Run Plan Runs it may read, and Gap markers.
+  bool event_visible(const Principal& caller, const Event& event) const;
   // Records a failed authentication (Access) from `source` (e.g. a peer address).
   void audit_authentication_failure(std::string_view source, std::string_view reason);
   // Records `command` that an engine manager forwarded for `caller` to peer engine `engine`

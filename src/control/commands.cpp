@@ -2,6 +2,7 @@
 #include "flowengine/control/commands.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -306,20 +307,54 @@ Result<JsonValue> engine_info(ControlPlane& plane, const Principal& caller, Args
   return out;
 }
 
-// The caller's principal and the permissions its role grants (clients gate their controls).
+JsonValue strings_json(const std::vector<std::string>& items) {
+  JsonValue out = JsonValue::array();
+  for (const std::string& item : items) {
+    out.push_back(JsonValue::string(item));
+  }
+  return out;
+}
+
+// The caller's principal and the permissions it holds on at least one resource (clients gate
+// their controls; the server still checks each resource), with a gateway identity's groups,
+// gateway and grants.
 Result<JsonValue> session(ControlPlane& /*plane*/, const Principal& caller, Args& args) {
   FE_RETURN_IF_ERROR(args.finish());
   JsonValue permissions = JsonValue::array();
   for (std::size_t i = 0; i < kPermissionCount; ++i) {
     const auto permission = static_cast<Permission>(i);
-    if (role_allows(caller.role, permission)) {
+    if (principal_holds(caller, permission)) {
       permissions.push_back(JsonValue::string(std::string(permission_name(permission))));
     }
   }
+  JsonValue grants = JsonValue::array();
+  for (const Grant& grant : caller.grants) {
+    JsonValue names = JsonValue::array();
+    for (const Permission permission : grant.permissions) {
+      names.push_back(JsonValue::string(std::string(permission_name(permission))));
+    }
+    JsonValue resources = JsonValue::array();
+    for (const ResourcePattern& pattern : grant.resources) {
+      JsonValue resource = JsonValue::object();
+      resource.set("kind", JsonValue::string(std::string(resource_kind_name(pattern.kind))));
+      resource.set("name", JsonValue::string(pattern.name));
+      resources.push_back(std::move(resource));
+    }
+    JsonValue item = JsonValue::object();
+    item.set("permissions", std::move(names));
+    item.set("resources", std::move(resources));
+    grants.push_back(std::move(item));
+  }
   JsonValue out = JsonValue::object();
   out.set("name", JsonValue::string(caller.name));
-  out.set("role", JsonValue::string(std::string(role_name(caller.role))));
+  // A gateway identity's grants decide: it has no single role.
+  out.set("role", JsonValue::string(caller.grants.empty() ? std::string(role_name(caller.role))
+                                                          : std::string("grants")));
   out.set("permissions", std::move(permissions));
+  out.set("grants", std::move(grants));
+  out.set("groups", strings_json(caller.groups));
+  out.set("gateway",
+          caller.gateway.empty() ? JsonValue::null() : JsonValue::string(caller.gateway));
   return out;
 }
 
@@ -376,13 +411,24 @@ Result<JsonValue> events_list(ControlPlane& plane, const Principal& caller, Args
                       plane.subscribe(caller, std::move(options)));
   JsonValue events = JsonValue::array();
   std::uint64_t last = after;
-  for (std::int64_t wait = timeout_ns; events.size() < limit; wait = 0) {
+  // Events the caller may not see are skipped without ending the wait for the first one it
+  // may see; `lastSequence` still moves past them.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns);
+  while (events.size() < limit) {
+    const std::int64_t wait =
+        events.size() > 0
+            ? 0
+            : std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            deadline - std::chrono::steady_clock::now())
+                                            .count());
     Result<Event> event = subscription->poll(wait);
     if (!event.ok()) {
       break;
     }
     last = std::max(last, event->sequence);
-    events.push_back(event_to_json(plane, *event));
+    if (plane.event_visible(caller, *event)) {
+      events.push_back(event_to_json(plane, *event));
+    }
   }
   JsonValue out = JsonValue::object();
   out.set("events", std::move(events));
@@ -1377,15 +1423,15 @@ const std::vector<Command>& command_table() {
         "as artifacts.download, for another engine: remoteReadable and shareable artifacts "
         "only, leased until the token expires"},
        artifacts_export},
-      {{"recording.start", P::Debug, "starts recording new instances and Runs"}, recording_start},
-      {{"recording.stop", P::Debug, "stops the recording"}, recording_stop},
+      {{"recording.start", P::Record, "starts recording new instances and Runs"}, recording_start},
+      {{"recording.stop", P::Record, "stops the recording"}, recording_stop},
       {{"recording.status", P::Read, "the active or last recording"}, recording_status},
       {{"recording.validate", P::Read, "checks a recording policy, returns its canonical form"},
        recording_validate},
       {{"recordings.list", P::Read, "the recordings under the recording root"}, recordings_list},
       {{"recording.timeline", P::Read, "a page of a recording's timeline, with an overview"},
        recording_timeline},
-      {{"replay.compare", P::Debug,
+      {{"replay.compare", P::Record,
         "replays a recording into graph revisions and compares their outputs"},
        replay_compare},
       {{"shadow.start", P::Debug,
@@ -1411,7 +1457,7 @@ const std::vector<Command>& command_table() {
        debug_replace},
       {{"debug.drop", P::Debug, "drops a held packet from its edge"}, debug_drop},
       {{"debug.duplicate", P::Debug, "queues a copy of a held packet behind it"}, debug_duplicate},
-      {{"debug.repro", P::Debug, "writes a minimal repro bundle of a recorded packet"},
+      {{"debug.repro", P::Record, "writes a minimal repro bundle of a recorded packet"},
        debug_repro},
       {{"tokens.list", P::Admin, "token names and roles"}, tokens_list},
       {{"tokens.create", P::Admin, "creates a token"}, tokens_create},

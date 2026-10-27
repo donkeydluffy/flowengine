@@ -8,11 +8,13 @@
 // with no control plane lock held.
 #pragma once
 
+#include <array>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -66,6 +68,33 @@ Result<text::DocumentKind> parse_kind(std::string_view name);
 
 // Letters, digits, '_', '-' and '.', 1..128 characters, not starting with '.'.
 bool valid_name(std::string_view name) noexcept;
+
+// The grants of a caller as an audit record shows them: "read,operate on Deployment line3-*;
+// read" (access.cpp).
+std::string grants_summary(const std::vector<Grant>& grants);
+
+// Gateway identity (gateway.cpp). Addresses are kept as IPv6 (IPv4 as ::ffff:a.b.c.d, so a
+// dotted IPv4 entry matches a peer seen through a dual-stack socket); `v4` tells a dotted
+// address. A network is an address and a prefix length (128 = one address).
+using IpAddress = std::array<std::uint8_t, 16>;
+struct IpNetwork {
+  IpAddress address{};
+  unsigned prefix = 128;
+};
+bool parse_ip_address(std::string_view text, IpAddress& out, bool& v4);
+// "<address>" or "<address>/<prefix>"; InvalidArgument for host names, zones, bad prefixes and
+// address bits set beyond the prefix.
+Result<IpNetwork> parse_ip_network(const std::string& text);
+bool network_contains(const IpNetwork& network, const IpAddress& address) noexcept;
+// ControlOptions::gateway's addresses (check_gateway_options() first).
+Result<std::vector<IpNetwork>> gateway_networks(const GatewayOptions& options);
+// Whether `peer` ("<host>:<port>", "[<IPv6>]:<port>") is an address of `networks`.
+bool peer_in(std::string_view peer, const std::vector<IpNetwork>& networks);
+// An asserted user or group name: 1..kMaxIdentityName letters, digits and . _ - @ + : /.
+bool valid_identity_name(std::string_view name) noexcept;
+// The groups of a groups header: comma-separated, blanks around each trimmed, duplicates
+// dropped; InvalidArgument for an empty item, a bad name or more than kMaxIdentityGroups.
+Status split_identity_groups(std::string_view value, std::vector<std::string>& groups);
 
 // The remote peer allow-list (ControlOptions::allowed_remote_peers). check_peer_pattern():
 // InvalidArgument unless `pattern` is "<host>", "<host>:<port>", "[<IPv6>]" or
@@ -410,7 +439,46 @@ class ControlCore {
   // Records an audited action with `status` as its outcome; returns `status`.
   Status audit(const Principal& caller, AuditClass audit_class, std::string_view action,
                std::string target, const Status& status, std::string detail = {});
+  // Whether `name` is usable as a resource name of `kind` by `caller` (a caller whose grants
+  // decide needs a plain recording name when there is no recording root).
+  bool plain_name(const Principal& caller, ResourceKind kind, const std::string& name) const;
+  // principal_allows() for a name that is also plain_name().
+  bool allows(const Principal& caller, Permission permission, ResourceKind kind,
+              const std::string& name) const {
+    return principal_allows(caller, permission, kind, name) && plain_name(caller, kind, name);
+  }
+  // PermissionDenied (audited as Access) unless `caller` holds `permission` on some resource:
+  // the check before a command's arguments are read.
   Status authorize(const Principal& caller, Permission permission, std::string_view action);
+  // As authorize(), for a call that acts on no single resource: `permission` on every resource.
+  Status authorize_engine(const Principal& caller, Permission permission, std::string_view action);
+  // Access to the existing resource `name` of `kind`, which `target` names in the audit: Ok
+  // when `caller` holds `permission` on it; otherwise `missing` (the status of a resource that
+  // does not exist, so nothing tells it does) when the caller may not read it, PermissionDenied
+  // when it may. Refusals are audited as Access.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): action, target, name.
+  Status check_resource(const Principal& caller, Permission permission, std::string_view action,
+                        const std::string& target, ResourceKind kind, const std::string& name,
+                        const Status& missing);
+  // A resource named to be created (or replaced): PermissionDenied (audited) unless `caller`
+  // holds `permission` on it, whether it exists or not.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): action, kind, name.
+  Status check_new_resource(const Principal& caller, Permission permission, std::string_view action,
+                            ResourceKind kind, const std::string& name);
+  // A repository document by name (ResourceKind::Graph); `missing` is "no <kind> '<name>'".
+  Status check_document(const Principal& caller, Permission permission, std::string_view action,
+                        text::DocumentKind kind, const std::string& name);
+  // check_document() for read on each named document (empty names are skipped): what a call
+  // that reads other documents (a profile, a run config) needs.
+  Status check_readable(
+      const Principal& caller, std::string_view action,
+      std::initializer_list<std::pair<text::DocumentKind, const std::string*>> documents);
+  // find_deployment() / find_run() and check_resource() on the deployment's graph / the Run's
+  // plan.
+  Result<std::shared_ptr<Deployment>> deployment_for(const Principal& caller, Permission permission,
+                                                     std::string_view action, std::uint64_t id);
+  Result<std::shared_ptr<PlanRunEntry>> run_for(const Principal& caller, Permission permission,
+                                                std::string_view action, std::uint64_t id);
 
   Result<std::shared_ptr<Deployment>> find_deployment(std::uint64_t id) const;
   Result<std::shared_ptr<PlanRunEntry>> find_run(std::uint64_t id) const;
@@ -423,13 +491,19 @@ class ControlCore {
   // The current revision of a profile / run config document (empty name = none).
   Result<text::DeploymentDocument> load_profile(const std::string& name) const;
   Result<text::RunConfigDocument> load_run_config(const std::string& name) const;
-  text::LoadOptions load_options() const;
+  // With `reader`, a graph reference or subgraph version the reader may not read resolves as
+  // if it did not exist (a draft must not inline documents its author cannot read). `reader`
+  // must outlive the options.
+  text::LoadOptions load_options(const Principal* reader = nullptr) const;
   // Validation options of the repository's documents (registry, graph references).
-  text::ValidationOptions validation_options() const;
+  text::ValidationOptions validation_options(const Principal* reader = nullptr) const;
   // Loads `json` of `kind` and returns its canonical text (publish).
-  Result<std::string> canonical(text::DocumentKind kind, const std::string& json) const;
+  Result<std::string> canonical(text::DocumentKind kind, const std::string& json,
+                                const Principal* reader = nullptr) const;
 
   ControlOptions options_;
+  // ControlOptions::gateway's addresses, parsed by init().
+  std::vector<IpNetwork> gateway_networks_;
   Secrets secrets_;
   AuditLog audit_;
   TokenStore tokens_;
