@@ -275,6 +275,46 @@ vanish for payloads. The reading side is symmetric (the same atomics and clock r
 header checks and the CRC32C check). The heartbeat thread adds one mutex-protected sample per
 channel about every 100 ms; no data path takes that mutex.
 
+## Payload compression (fe.lz, E10)
+
+`flowengine-codec-bench` (built with the tools, `fe_codec_bench`) measures the SDK's `fe.lz`
+codec ([recording-format.md](recording-format.md#codec-felz-version-1)) on generated payloads:
+a lidar-like point cloud (1 Mi points of float32 x, y, z, intensity), 1920 × 1080 grey and
+RGB camera frames with 1-2 levels of sensor noise, a 1280 × 720 16-bit depth image, JSON log
+lines, zeros and random bytes. It encodes and decodes each `--rounds` (5) times, reports the
+best round in MB/s of raw bytes and checks every round trip (exit code 1 when one differs).
+`--scale` shrinks or grows the payloads.
+
+```bash
+cmake -S . -B build-rel -G Ninja -DCMAKE_BUILD_TYPE=Release -DFE_BUILD_TOOLS=ON
+cmake --build build-rel --target fe_codec_bench
+./build-rel/tools/perf/flowengine-codec-bench
+```
+
+Developer measurement (Apple M-series laptop, macOS, arm64, Release, one core, busy machine;
+not reference hardware):
+
+| Payload | Raw | Encoded | Ratio | Encode MB/s | Decode MB/s |
+|---|---|---|---|---|---|
+| point cloud (float32 xyzi) | 16 777 216 | 15 546 803 | 1.08× | 398 | 1375 |
+| camera grey 8-bit | 2 073 600 | 1 398 533 | 1.48× | 313 | 521 |
+| camera RGB 8-bit | 6 220 800 | 4 211 401 | 1.48× | 275 | 477 |
+| depth 16-bit | 1 843 200 | 1 127 106 | 1.64× | 380 | 482 |
+| JSON log text | 4 194 304 | 898 997 | 4.67× | 663 | 1388 |
+| zeros | 4 194 304 | 16 462 | 254.8× | 16 497 | 24 636 |
+| random | 4 194 304 | 4 194 313 | 1.00× | 18 193 | 43 710 |
+
+What it says. A byte-oriented LZ77 finds little to repeat in dense floats or in the noisy low
+bits of camera pixels; it does well on text, metadata, flat image regions and zero runs, and
+it gives up quickly on random data (stored with a 9-byte header, at memory speed). A recording's
+chunks are mostly headers, metadata and timeline entries: the CLI test recording of
+`examples/basic_graph` (`run --record --record-level payload --record-compression fe.lz`)
+stores 3 478 of its 95 481 raw chunk bytes (27×). Across a link, at about 300-400 MB/s encode
+per core, compressing pays off where the link is slower than that and the data repeats; on a
+local process plugin, or for point clouds, leave the data type unbound. A transform that
+separates float bytes (byte shuffle) or a stronger entropy coder would compress point clouds
+further; neither is in this release.
+
 ## CI
 
 | Where | What |

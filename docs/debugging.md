@@ -224,7 +224,7 @@ directory that the Node Test Harness runs: the node that failed alone, with its 
 and the input packets it needed. Format: [recording-format.md](recording-format.md#repro-bundles).
 
 ```
-flowengine run plan.json --record rec --record-level payload        # the failing run
+flowengine run plan.json --record rec --record-level payload --record-capacity unbounded  # the failing run
 flowengine repro create rec graph.json --packet 4211 --out repro-4211
 flowengine repro run repro-4211                                      # exit 0: reproduced
 ```

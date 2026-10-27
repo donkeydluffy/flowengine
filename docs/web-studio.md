@@ -256,9 +256,12 @@ integers up to 2^53, the browser's exact range; the Control API takes the full 6
 range — and 1-in-N sampling),
 continuous or triggered mode with the pre/post window, ring bounds and the error codes that
 trigger, and capacity, write bandwidth, retention, segment count, disk-full and queue-full
-policies. Expression filters, compression and encryption are shown disabled: the engine has
-no expression filter and ships no codec, and recording encryption is out of milestone C
-scope (`docs/plan-milestone-c.md`). 校验策略 calls `recording.validate`; 开始录制 calls
+policies, and the compression (无, or `fe.lz`). The capacity is required (FR-REC-005): a size
+in MiB, or 不限容量 ticked to send `"unbounded"`; 校验策略 and 开始录制 refuse an empty one with
+a warning, as the engine would. Expression filters and encryption are shown disabled: the
+engine has no expression filter, and recording encryption is out of milestone C scope
+(`docs/plan-milestone-c.md`). The timeline's recording details name the compression codec
+and its version (format 1.6). 校验策略 calls `recording.validate`; 开始录制 calls
 `recording.start` with the policy (`debug` permission; the button is disabled and names the
 permission otherwise). The panel shows the active recording's counters (polled once a second
 while it runs), stops it, and loads its policy back into the form.

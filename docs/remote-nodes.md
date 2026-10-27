@@ -31,7 +31,7 @@ flowengine-remote-host --listen 127.0.0.1:7000 --plugin ./libacme_vision.so
 | `--require-signed-plugin` | the library needs a valid code signature (macOS, Windows; Linux has none), see [plugin-sdk.md](plugin-sdk.md#signatures) |
 | `--plugin-requirement <text>` | what the signature must meet (implies `--require-signed-plugin`): macOS a code requirement, Windows the signer certificate's SHA-256 |
 | `--trusted-network` | allows a non-loopback address (see [Security](#security)) |
-| `--max-protocol-version <n>` | the newest protocol version the host speaks (3 or later; default the newest, 7): `5` serves engines without the chunk checksums of version 6, `6` without the determinism declarations of version 7, see [Session and protocol](#session-and-protocol) |
+| `--max-protocol-version <n>` | the newest protocol version the host speaks (3 or later; default the newest, 8): `5` serves engines without the chunk checksums of version 6, `6` without the determinism declarations of version 7, `7` without the codecs of version 8, see [Session and protocol](#session-and-protocol) |
 | `--max-sessions <n>` | exits with code 0 after `n` sessions (tests, supervised restarts) |
 | `--max-concurrent-sessions <n>` | engine sessions served at once (default 1); see [Limits](#limits) |
 | `--resume-window-ms <ms>` | how long a session whose connections were lost waits to be resumed (default 30000; 0 = never) |
@@ -85,7 +85,7 @@ the field is unknown to it.
 ## Session and protocol
 
 A session uses two TCP connections (FR-REMOTE-001). Both use the frame format of process
-plugins (protocol version 7, `fe::kRemoteProtocolVersion`; a remote host speaks version 3,
+plugins (protocol version 8, `fe::kRemoteProtocolVersion`; a remote host speaks version 3,
 which added the session fields, and later), so there is one protocol and one
 set of credit and cancellation semantics:
 
@@ -136,6 +136,18 @@ connection. What each figure means and costs is in [plugin-sdk.md](plugin-sdk.md
 with each node type's `NodeDescriptor::determinism` and default tolerance
 ([plugin-sdk.md](plugin-sdk.md#declared-non-determinism)). With a session of version 6 or
 older they are not sent and the types read as deterministic.
+
+**Codecs** (E10, FR-DATA-032, protocol version 8). The control connection's `Hello` offers the
+codecs of the `RemoteNodeLoader`'s registry and the data types bound to them
+(`NodeRegistry::codecs()`, `include/flowengine/codec.h`), as they are when the peer connects;
+the host answers with those it has too (the SDK's `fe.lz`), listed in `RemotePeerInfo::codecs`
+(`"fe.lz/1"`). The data connection then carries the payloads of bound data types encoded with
+the shared codec, both ways, and `transport.data.bytes_sent` / `bytes_received` count the
+encoded bytes. A reconnection settles the codecs again, and an activation resent after it is
+encoded for the new session. With a host or engine of version 7 or older nothing is shared and
+payloads cross as before. The details (the codec byte, the bounds, what is never encoded) are
+in [plugin-sdk.md](plugin-sdk.md#codecs). Bind a codec for a slow link and data that repeats:
+on dense float data `fe.lz` gains little ([benchmarking.md](benchmarking.md#payload-compression-felz-e10)).
 
 **Artifact reads** (D8, FR-ART-005). During an activation the plugin can read a committed
 artifact of the engine by its handle, `artifact://<engine>/<id>`, through the artifacts host

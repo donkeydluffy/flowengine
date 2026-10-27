@@ -187,7 +187,7 @@ prints this list from the binary.
 | `artifacts.delete` | operate | `id` | `{}` (`FailedPrecondition` while pinned, bound by a running Run or leased to an export); revokes the artifact's download tokens |
 | `artifacts.download` | debug | `id`, `ttlNs` (1 ns..600 s, default 60 s) | `{token, path, expiresInNs, artifact}`: a single-use download (see [Downloads](#downloads)) |
 | `artifacts.export` | debug | `id`, `ttlNs` (1 ns..600 s, default 60 s) | as `artifacts.download`, for another engine: `remoteReadable` and `shareableAcrossRuns` artifacts only (`403` otherwise), leased until the token expires (see [Cross-engine artifacts](#cross-engine-artifacts)) |
-| `recording.start` | debug | `directory` (service: a name under `<data-dir>/recordings`), `level` (`header`, `metadata`, `payload`), `policy` (optional, see [Recording policy](#recording-policy)) | `{}` |
+| `recording.start` | debug | `directory` (service: a name under `<data-dir>/recordings`), `level` (`header`, `metadata`, `payload`), `policy` (required for its capacity `limits.maxTotalBytes`, see [Recording policy](#recording-policy)) | `{}` |
 | `recording.stop` | debug | — | the recording's final state |
 | `recording.status` | read | — | `{active, name, directory, policy, packetsRecorded, ..., stopReason}` (the policy in its canonical form; `directory` is the recording's directory under the recording root, the `directory` argument of `recording.start`); `active` is false once the recording stopped by itself, `stopReason` says why |
 | `recording.validate` | read | `policy`, `level` | the policy's canonical form, or the error `recording.start` would return; creates nothing |
@@ -529,9 +529,12 @@ Runs of the manager bind peers' artifacts through [Cross-engine artifacts](#cros
 
 `recording.start` and `recording.validate` take the policy of `fe::recording::RecordingPolicy`
 (`include/flowengine/recording/recording.h`, FR-REC-001..005) as JSON. Every member is
-optional except `points`; enumerations are the C++ enumerator names. Without `policy` the
-recording keeps every packet of every graph at `level`, plus the timeline and artifact
-manifests.
+optional except the capacity `limits.maxTotalBytes` (FR-REC-005); enumerations are the C++
+enumerator names. Without `points` the recording keeps every packet of every graph at `level`,
+plus the timeline and artifact manifests, so the smallest policy is
+`{"limits": {"maxTotalBytes": 1073741824}}` (or `"unbounded"`). A request without `policy`, or
+with a policy without a capacity, is refused (`400 InvalidArgument` naming
+`limits.maxTotalBytes`); upgrade note: [recording-format.md](recording-format.md#capacity-and-compression-fr-rec-005).
 
 ```json
 {
@@ -550,10 +553,10 @@ manifests.
               "ringBytes": 67108864, "onErrorEvents": true, "errorCodes": ["DataLoss"]},
   "limits": {"queueRecords": 4096, "queueBytes": 67108864, "overflow": "DegradeLevel",
              "chunkBytes": 1048576, "chunkIntervalNs": 100000000, "segmentBytes": 268435456,
-             "maxTotalBytes": 0, "diskFull": "StopRecording", "maxSegments": 0,
+             "maxTotalBytes": 1073741824, "diskFull": "StopRecording", "maxSegments": 0,
              "retentionNs": 0, "writeBytesPerSecond": 0},
   "redactMetadataKeys": [],
-  "compression": "none",
+  "compression": "fe.lz",
   "encryption": "none"
 }
 ```
@@ -564,13 +567,14 @@ manifests.
 | `points[].level` | `HeaderOnly`, `HeaderMetadata`, `FullPayload`; `ArtifactManifest` and `Timeline` for `Phase` and `Run` points only |
 | `filter` | stream keys, devices (string metadata `deviceKey`), frame IDs and event times (inclusive; `null` = unbounded), `sampleEvery` (≥ 1). `expression` must be empty: expression filters are not implemented (`501 Unimplemented`) |
 | `mode`, `trigger` | `Continuous`, or `Triggered`: the pre/post window around an anomaly (an error event, or one of `errorCodes`), ring bounds |
-| `limits` | writer queue and `overflow` (`DropNewest`, `DegradeLevel`, `StopRecording`), chunk and segment size, capacity `maxTotalBytes` (0 = unbounded) and `diskFull` (`StopRecording`, `DropOldestSegment`, `DegradeLevel`), retention (`maxSegments`, `retentionNs`), `writeBytesPerSecond` |
-| `compression`, `encryption` | `"none"` only: no codec ships with this release (FR-REC-005; encryption is out of scope, see `docs/plan-milestone-c.md`); anything else is `501 Unimplemented` |
+| `limits` | writer queue and `overflow` (`DropNewest`, `DegradeLevel`, `StopRecording`), chunk and segment size, capacity `maxTotalBytes` (required: bytes ≥ 1 as stored, after compression, or `"unbounded"`, which the canonical form keeps) and `diskFull` (`StopRecording`, `DropOldestSegment`, `DegradeLevel`), retention (`maxSegments`, `retentionNs`), `writeBytesPerSecond` |
+| `compression` | `"none"` (default) or `"fe.lz"`, the SDK's chunk compression ([recording-format.md](recording-format.md#codec-felz-version-1)); another name is `400 InvalidArgument` |
+| `encryption` | `"none"` only (FR-REC-005; encryption is out of scope, see `docs/plan-milestone-c.md`); anything else is `501 Unimplemented` |
 
 `recording.status` and `recording.stop` return the policy in effect in its canonical form
 (every member present), which `recording.validate` also returns; the canonical form of a
 canonical policy is itself. The audit record of `recording.start` summarizes the points, the
-mode and the capacity.
+mode, the capacity and the compression.
 
 ## Recording timeline
 
@@ -584,7 +588,9 @@ written. With a recording root (the service) `recording` is a name, never a path
   to map record times to wall time), `metadata` (`fe.*` consistency metadata), `statistics`,
   `graphs`, `plans`, `memberships`, `sources` (the Source records of format 1.5, as recorded:
   `{graph, revision, sourceRevision, membershipEpoch}`, the repository revision a graph
-  revision was loaded from; empty for older recordings), `channels`.
+  revision was loaded from; empty for older recordings), `codecs` (the Codec records of format
+  1.6: `{id, role, name, version}`, `role` `compression` or `encryption`; empty for older or
+  uncompressed recordings), `channels`.
 - `entries`: up to `limit` entries with a recording sequence above `after`, in recording
   order, each `{sequence, timeNs, kind, error, entry}` and one of `packet` (channel, level,
   control kind, packet ID, run, stream key, `frame`, event time, Config Epoch, payload count

@@ -55,6 +55,12 @@ target_link_libraries(fe_bench PRIVATE fe_perf)
 target_include_directories(fe_bench PRIVATE ${PROJECT_SOURCE_DIR}/src)
 fe_set_warnings(fe_bench)
 
+# flowengine-codec-bench: ratio and speed of the built-in fe.lz codec (E10).
+add_executable(fe_codec_bench codec_bench.cpp)
+set_target_properties(fe_codec_bench PROPERTIES OUTPUT_NAME flowengine-codec-bench)
+target_link_libraries(fe_codec_bench PRIVATE fe_perf)
+fe_set_warnings(fe_codec_bench)
+
 # flowengine-ipc-bench: large frames to process plugin nodes, copied (B8) and through shared
 # memory (C13, FE_WITH_SHM_IPC), for the PRD §24.3 admission (docs/shm-ipc-admission.md).
 # Needs process plugins; the example plugin and the plugin host built here are its defaults.

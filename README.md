@@ -94,7 +94,7 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 | `FE_WITH_PROCESS_PLUGINS` | as `FE_WITH_PLUGINS` (needs it) | optional `fe_process_plugins` module and `flowengine-plugin-host` (process plugins); `fe_core` never depends on it |
 | `FE_WITH_REMOTE` | ON | optional `fe_remote` module (remote nodes, every platform) and, with `FE_WITH_PROCESS_PLUGINS`, `flowengine-remote-host` ([docs/remote-nodes.md](docs/remote-nodes.md)); `fe_core` never depends on it |
 | `FE_WITH_DEBUG` | ON | the debugger (breakpoints, stepping, inspection, packet intervention, [docs/debugging.md](docs/debugging.md)) in `fe_core`; OFF compiles its hooks out of the scheduler and every debug entry point reports `Unimplemented` (public headers and ABI unchanged) |
-| `FE_WITH_RECORDING` | ON | optional `fe_recording` module (recorder, reader, replay) and the CLI's `run --record`, `recording`, `replay` and `repro`; `fe_core` never depends on it |
+| `FE_WITH_RECORDING` | ON | optional `fe_recording` module (recorder, reader, replay) and the CLI's `run --record` (with `--record-capacity`), `recording`, `replay` and `repro`; `fe_core` never depends on it |
 | `FE_WITH_SERVICE` | ON on Windows, macOS, Linux (needs `FE_WITH_TEXT`); OFF on Android, iOS | optional `fe_service` module and `flowengine-service` ([docs/control-api.md](docs/control-api.md)); `fe_control` is built with it or the CLI; `fe_core` depends on neither |
 | `FE_BUILD_TOOLS` | ON when top level on Windows, macOS, Linux; OFF on Android, iOS | `flowengine-soak` and `flowengine-bench` (long-run stability and reference throughput, [docs/benchmarking.md](docs/benchmarking.md)); need only `fe_core` |
 | `FE_SANITIZE` | empty | `address`, `undefined` or `thread` for all targets |

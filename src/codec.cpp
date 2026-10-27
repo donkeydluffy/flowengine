@@ -72,6 +72,7 @@ void put_u64(std::vector<std::uint8_t>& out, std::uint64_t value) {
   }
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the mode, then the raw length.
 void put_header(std::vector<std::uint8_t>& out, std::uint8_t mode, std::uint64_t raw) {
   out.push_back(mode);
   put_u64(out, raw);
@@ -86,7 +87,8 @@ void put_extension(std::vector<std::uint8_t>& out, std::size_t extra) {
   out.push_back(static_cast<std::uint8_t>(extra));
 }
 
-// Bytes at `a` and `b` (a < b) that are equal, from `from`, up to `limit` - b.
+// Bytes at `a` and `b` (a < b) that are equal, from `from`, up to `available`.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): where to start, then the bound.
 std::size_t match_length(const std::uint8_t* a, const std::uint8_t* b, std::size_t from,
                          std::size_t available) noexcept {
   std::size_t n = from;
@@ -119,38 +121,39 @@ std::uint32_t hash_of(std::uint32_t value, unsigned bits) noexcept {
 
 class Sequences {
  public:
-  explicit Sequences(std::vector<std::uint8_t>& out) noexcept : out_(out) {}
+  explicit Sequences(std::vector<std::uint8_t>& out) noexcept : out_(&out) {}
 
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): count, offset, match as in the format.
   void emit(const std::uint8_t* literals, std::size_t count, std::size_t offset,
             std::size_t match) {
-    const std::size_t token = out_.size();
-    out_.push_back(0);
+    const std::size_t token = out_->size();
+    out_->push_back(0);
     std::uint8_t nibbles = 0;
     if (count >= kNibbleMax) {
       nibbles = static_cast<std::uint8_t>(kNibbleMax << 4U);
-      put_extension(out_, count - kNibbleMax);
+      put_extension(*out_, count - kNibbleMax);
     } else {
       nibbles = static_cast<std::uint8_t>(count << 4U);
     }
-    out_.insert(out_.end(), literals, literals + count);
+    out_->insert(out_->end(), literals, literals + count);
     if (match != 0) {
-      out_.push_back(static_cast<std::uint8_t>(offset & 0xFFU));
-      out_.push_back(static_cast<std::uint8_t>(offset >> 8U));
+      out_->push_back(static_cast<std::uint8_t>(offset & 0xFFU));
+      out_->push_back(static_cast<std::uint8_t>(offset >> 8U));
       const std::size_t extra = match - kMinMatch;
       if (extra >= kNibbleMax) {
         nibbles = static_cast<std::uint8_t>(nibbles | kNibbleMax);
-        put_extension(out_, extra - kNibbleMax);
+        put_extension(*out_, extra - kNibbleMax);
       } else {
         nibbles = static_cast<std::uint8_t>(nibbles | extra);
       }
     }
-    out_[token] = nibbles;
+    (*out_)[token] = nibbles;
   }
 
-  std::size_t size() const noexcept { return out_.size(); }
+  std::size_t size() const noexcept { return out_->size(); }
 
  private:
-  std::vector<std::uint8_t>& out_;
+  std::vector<std::uint8_t>* out_;
 };
 
 void store(const std::uint8_t* data, std::size_t size, std::vector<std::uint8_t>& output) {
@@ -235,20 +238,57 @@ class LzCodec final : public Codec {
   }
 
  private:
-  static Status corrupt(const std::string& what) {
-    return {StatusCode::DataLoss, "fe.lz: " + what};
+  static Status decode_into(const std::uint8_t* data, std::size_t size, std::size_t max_output,
+                            std::vector<std::uint8_t>& output);
+};
+
+Status corrupt(const std::string& what) {
+  return {StatusCode::DataLoss, "fe.lz: " + what};
+}
+
+// Decodes the sequences of a body into an output of its raw length (already allocated): the
+// input `in[0, size)` is read at `at_`, the output `out[0, length)` written at `written_`.
+class SequenceDecoder {
+ public:
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the input, then the output.
+  SequenceDecoder(const std::uint8_t* in, std::size_t size, std::uint8_t* out,
+                  std::size_t length) noexcept
+      : in_(in), size_(size), out_(out), length_(length) {}
+
+  Status run() {
+    while (written_ < length_) {
+      if (at_ == size_) {
+        return corrupt("input ends after " + std::to_string(written_) + " of " +
+                       std::to_string(length_) + " bytes");
+      }
+      const std::uint8_t token = in_[at_++];
+      FE_RETURN_IF_ERROR(literals(token));
+      if (written_ == length_) {
+        // The last sequence: literals only.
+        if ((token & 0x0FU) != 0) {
+          return corrupt("match after the end of the output");
+        }
+        break;
+      }
+      FE_RETURN_IF_ERROR(match(token));
+    }
+    if (at_ != size_) {
+      return corrupt(std::to_string(size_ - at_) + " bytes after the end of the output");
+    }
+    return {};
   }
 
-  // Adds a length extension to `length`: false when the input ends first or the length
-  // passes `cap` (the bytes the output still lacks).
-  static bool extension(const std::uint8_t* data, std::size_t size, std::size_t& at,
-                        std::size_t& length, std::size_t cap) noexcept {
+ private:
+  // Adds a length extension to `length`: false when the input ends first or the length passes
+  // the bytes the output still lacks.
+  bool extension(std::size_t& length) noexcept {
+    const std::size_t cap = length_ - written_;
     std::uint8_t byte = kExtensionMore;
     while (byte == kExtensionMore) {
-      if (at == size) {
+      if (at_ == size_) {
         return false;
       }
-      byte = data[at++];
+      byte = in_[at_++];
       length += byte;
       if (length > cap) {
         return false;
@@ -257,97 +297,97 @@ class LzCodec final : public Codec {
     return true;
   }
 
-  static Status decode_into(const std::uint8_t* data, std::size_t size, std::size_t max_output,
-                            std::vector<std::uint8_t>& output) {
-    if (data == nullptr || size < kHeaderBytes) {
-      return corrupt("input of " + std::to_string(size) + " bytes has no header");
+  Status literals(std::uint8_t token) {
+    std::size_t count = token >> 4U;
+    if (count == kNibbleMax && !extension(count)) {
+      return corrupt("bad literal length at input byte " + std::to_string(at_));
     }
-    const std::uint8_t mode = data[0];
-    const std::uint64_t raw = load_u64(data + 1);
-    const std::size_t body = size - kHeaderBytes;
-    if (raw > max_output) {
-      return corrupt("decodes to " + std::to_string(raw) + " bytes, more than the " +
-                     std::to_string(max_output) + " expected");
+    if (count > length_ - written_ || count > size_ - at_) {
+      return corrupt("literals overrun at input byte " + std::to_string(at_));
     }
-    const auto length = static_cast<std::size_t>(raw);
-    const std::uint8_t* in = data + kHeaderBytes;
-    if (mode == kModeStored) {
-      if (body != length) {
-        return corrupt("stored block of " + std::to_string(body) + " bytes, the header says " +
-                       std::to_string(length));
-      }
-      output.assign(in, in + body);
-      return {};
+    if (count != 0) {
+      std::memcpy(out_ + written_, in_ + at_, count);
     }
-    if (mode != kModeSequences) {
-      return corrupt("unknown mode " + std::to_string(mode));
-    }
-    if (raw > kMaxExpansion * body) {
-      return corrupt(std::to_string(body) + " bytes cannot decode to " + std::to_string(raw));
-    }
-    output.resize(length);
-    std::uint8_t* out = output.data();
-    std::size_t at = 0;
-    std::size_t written = 0;
-    while (written < length) {
-      if (at == body) {
-        return corrupt("input ends after " + std::to_string(written) + " of " +
-                       std::to_string(length) + " bytes");
-      }
-      const std::uint8_t token = in[at++];
-      std::size_t literals = token >> 4U;
-      if (literals == kNibbleMax && !extension(in, body, at, literals, length - written)) {
-        return corrupt("bad literal length at input byte " + std::to_string(at));
-      }
-      if (literals > length - written || literals > body - at) {
-        return corrupt("literals overrun at input byte " + std::to_string(at));
-      }
-      if (literals != 0) {
-        std::memcpy(out + written, in + at, literals);
-      }
-      at += literals;
-      written += literals;
-      if (written == length) {
-        // The last sequence: literals only.
-        if ((token & 0x0FU) != 0) {
-          return corrupt("match after the end of the output");
-        }
-        break;
-      }
-      if (body - at < 2) {
-        return corrupt("input ends inside an offset");
-      }
-      const std::size_t offset =
-          static_cast<std::size_t>(in[at]) | (static_cast<std::size_t>(in[at + 1]) << 8U);
-      at += 2;
-      if (offset == 0 || offset > written) {
-        return corrupt("offset " + std::to_string(offset) + " outside the " +
-                       std::to_string(written) + " bytes written");
-      }
-      std::size_t match = kMinMatch + (token & 0x0FU);
-      if ((token & 0x0FU) == kNibbleMax && !extension(in, body, at, match, length - written)) {
-        return corrupt("bad match length at input byte " + std::to_string(at));
-      }
-      if (match > length - written) {
-        return corrupt("match overruns the output at input byte " + std::to_string(at));
-      }
-      std::uint8_t* to = out + written;
-      const std::uint8_t* from = to - offset;
-      if (offset >= match) {
-        std::memcpy(to, from, match);
-      } else {
-        for (std::size_t i = 0; i < match; ++i) {
-          to[i] = from[i];  // overlapping: a repeat of the last `offset` bytes
-        }
-      }
-      written += match;
-    }
-    if (at != body) {
-      return corrupt(std::to_string(body - at) + " bytes after the end of the output");
-    }
+    at_ += count;
+    written_ += count;
     return {};
   }
+
+  Status match(std::uint8_t token) {
+    if (size_ - at_ < 2) {
+      return corrupt("input ends inside an offset");
+    }
+    const std::size_t offset =
+        static_cast<std::size_t>(in_[at_]) | (static_cast<std::size_t>(in_[at_ + 1]) << 8U);
+    at_ += 2;
+    if (offset == 0 || offset > written_) {
+      return corrupt("offset " + std::to_string(offset) + " outside the " +
+                     std::to_string(written_) + " bytes written");
+    }
+    std::size_t length = kMinMatch + (token & 0x0FU);
+    if ((token & 0x0FU) == kNibbleMax && !extension(length)) {
+      return corrupt("bad match length at input byte " + std::to_string(at_));
+    }
+    if (length > length_ - written_) {
+      return corrupt("match overruns the output at input byte " + std::to_string(at_));
+    }
+    std::uint8_t* to = out_ + written_;
+    const std::uint8_t* from = to - offset;
+    if (offset >= length) {
+      std::memcpy(to, from, length);
+    } else {
+      // Overlapping: a repeat of the last `offset` bytes. What is written repeats them too, so
+      // each copy can take twice as much from `from` as the last (never past `to`).
+      for (std::size_t done = 0; done < length;) {
+        const std::size_t n = std::min(offset + done, length - done);
+        std::memcpy(to + done, from, n);
+        done += n;
+      }
+    }
+    written_ += length;
+    return {};
+  }
+
+  const std::uint8_t* in_;
+  std::size_t size_;
+  std::uint8_t* out_;
+  std::size_t length_;
+  std::size_t at_ = 0;
+  std::size_t written_ = 0;
 };
+
+Status LzCodec::decode_into(const std::uint8_t* data, std::size_t size, std::size_t max_output,
+                            std::vector<std::uint8_t>& output) {
+  if (data == nullptr || size < kHeaderBytes) {
+    return corrupt("input of " + std::to_string(size) + " bytes has no header");
+  }
+  const std::uint8_t mode = data[0];
+  const std::uint64_t raw = load_u64(data + 1);
+  const std::size_t body = size - kHeaderBytes;
+  if (raw > max_output) {
+    return corrupt("decodes to " + std::to_string(raw) + " bytes, more than the " +
+                   std::to_string(max_output) + " expected");
+  }
+  const auto length = static_cast<std::size_t>(raw);
+  const std::uint8_t* in = data + kHeaderBytes;
+  if (mode == kModeStored) {
+    if (body != length) {
+      return corrupt("stored block of " + std::to_string(body) + " bytes, the header says " +
+                     std::to_string(length));
+    }
+    output.assign(in, in + body);
+    return {};
+  }
+  if (mode != kModeSequences) {
+    return corrupt("unknown mode " + std::to_string(mode));
+  }
+  // Checked before anything is allocated: no body produces more than 255 bytes per byte.
+  if (raw / kMaxExpansion > body) {
+    return corrupt(std::to_string(body) + " bytes cannot decode to " + std::to_string(raw));
+  }
+  output.resize(length);
+  return SequenceDecoder(in, body, output.data(), length).run();
+}
 
 bool valid_codec_name(std::string_view name) noexcept {
   constexpr std::size_t kMaxName = 64;
@@ -363,8 +403,8 @@ bool valid_codec_name(std::string_view name) noexcept {
 }  // namespace
 
 std::shared_ptr<const Codec> lz_codec() {
-  static const std::shared_ptr<const Codec> codec = std::make_shared<LzCodec>();
-  return codec;
+  static const std::shared_ptr<const Codec> kCodec = std::make_shared<LzCodec>();
+  return kCodec;
 }
 
 CodecRegistry::CodecRegistry() {

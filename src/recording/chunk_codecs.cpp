@@ -66,8 +66,8 @@ std::shared_ptr<RecordingCodec> chunk_codec(std::shared_ptr<const Codec> codec, 
 }
 
 std::shared_ptr<RecordingCodec> lz_chunk_codec() {
-  static const std::shared_ptr<RecordingCodec> codec = chunk_codec(lz_codec(), kLzChunkCodecId);
-  return codec;
+  static const std::shared_ptr<RecordingCodec> kCodec = chunk_codec(lz_codec(), kLzChunkCodecId);
+  return kCodec;
 }
 
 }  // namespace fe::recording

@@ -1,4 +1,4 @@
-# Recording container format 1.5
+# Recording container format 1.6
 
 Recordings written by `fe::recording::Recorder` (`include/flowengine/recording/`) and read by
 `fe::recording::RecordingReader`. The layout borrows MCAP's ideas (chunks of entries, a
@@ -21,14 +21,14 @@ All integers are little-endian. Strings are `u64 length` + bytes (UTF-8, not ter
 File header (16 bytes)   magic 89 46 45 52 45 43 0D 0A ("\x89FEREC\r\n"), u16 major, u16 minor,
                          u32 flags (bit 0 = little-endian, always set)
 Metadata record          first record of every segment
-Graph / Plan / Channel / Membership / Source   header records known when the segment was
-                                              opened
+Codec / Graph / Plan / Channel / Membership / Source   header records known when the segment
+                                                      was opened (Codec records first)
 ClockSync record
 { Chunk | Graph | Plan | Channel | Membership | Source }*   in write order; header records
                                                    appear before the first chunk that refers
                                                    to them
 --- summary (closed segments only) ---
-Graph* Plan* Channel* Membership* Source*   every header record of the recording so far
+Codec* Graph* Plan* Channel* Membership* Source*   every header record of the recording so far
 ClockSync, Statistics, Index
 Footer                   u64 summary offset, magic
 ```
@@ -58,6 +58,7 @@ Every top-level record is
 | 9 | Footer | u64 summary offset, magic (8 bytes); always the last 32 bytes of a closed segment |
 | 10 | Membership (1.3) | graph, u64 graph revision, u64 plan run id, u8 phase (0xFF none), u64 Membership Epoch, i64 record time when the recorder first saw the instance |
 | 11 | Source (1.5) | graph, u64 graph revision, u64 source revision, u64 Membership Epoch of the instance that ran it |
+| 12 | Codec (1.6) | u32 chunk codec id, u8 role (0 compression, 1 encryption), name, u32 version: one per codec of the recording's policy |
 
 Readers skip records with an unknown op.
 
@@ -67,7 +68,12 @@ Chunk header: `u64 first sequence, u64 last sequence, i64 min time, i64 max time
 u32 packets, u32 compression codec id, u32 encryption codec id, u64 raw length, u32 n, n x u32
 channel` (the channels with packets in the chunk, increasing). The stored bytes are the raw
 entries transformed by the compression codec, then the encryption codec (id 0 = none; ids
-1..1023 are reserved for codecs shipped with the SDK; this release ships none).
+1..1023 are reserved for codecs shipped with the SDK: 1 is `fe.lz`, below; others are the
+application's, `fe::recording::chunk_codec()`). A reader decodes the compression with the raw
+length as the bound and refuses a chunk that decodes to any other length (`DataLoss`); it
+knows the SDK's codecs by their ids, needs `ReaderOptions::codecs` for the others
+(`FailedPrecondition` otherwise), and refuses a codec whose version is not the one the
+recording's Codec record names (`FailedPrecondition`).
 
 Entries inside a chunk: `u8 type, u64 sequence, i64 time, u64 length, body`. The sequence is
 the recording sequence: it increases by one per entry in file order (a chunk's entries have
@@ -108,8 +114,10 @@ them as Packet entries too.
 
 `fe.format`, `fe.engine.version`, `fe.platform`, `fe.arch`, `fe.compiler`, `fe.byte_order`,
 `fe.recording.id`, `fe.recording.created_system_ns`, `fe.clock`, `fe.policy.*` (mode, points,
-windows, overflow and disk-full policies, capacity, bandwidth, codecs) and
-`fe.segment.index`. Graph records carry the graph revisions with node type IDs, semantic and
+windows, overflow and disk-full policies, capacity, bandwidth, codec names) and
+`fe.segment.index`. `fe.policy.max_total_bytes` is the capacity in bytes or `unbounded` (1.6;
+`0` in older recordings meant unbounded). The codecs and their versions are the Codec records
+(1.6). Graph records carry the graph revisions with node type IDs, semantic and
 implementation versions and port schemas; Plan records the Run Plan revisions; ClockSync
 records map record times to wall time (one per segment open, close and at most once a second
 between chunks); the Config Epoch timeline is the `ConfigCommitted` timeline entries, which
@@ -166,6 +174,87 @@ trailing fields, which older readers skip.
 | 1.3 | Membership records (op 10); Membership Epoch after an Artifact entry's freeze point |
 | 1.4 | Timeline entries of event kinds 13 `Cutover` and 14 `DomainUpdated` (revision cutovers and execution domain updates; the layout is unchanged, readers of 1.3 and older decode them as an unknown kind) |
 | 1.5 | Source records (op 11): the source revision and Membership Epoch of a graph revision; readers of 1.4 and older skip them |
+| 1.6 | Codec records (op 12) naming each chunk codec and its version, and the SDK's compression codec `fe.lz` (chunk codec id 1). Readers of 1.5 and older skip the records and read the uncompressed chunks of a 1.6 recording; a chunk compressed with `fe.lz` needs a reader of 1.6 (an older one fails it with `FailedPrecondition`, codec 1 unknown) |
+
+Older recordings read unchanged: `tests/fixtures/recording-1.5` is a recording of the SDK
+before 1.6, which `recording_format_test` and the CLI test `recording_info_1_5` read.
+Reverting format 1.6 would leave recordings compressed with `fe.lz` unreadable; uncompressed
+1.6 recordings would still read.
+
+## Capacity and compression (FR-REC-005)
+
+A recording's capacity is explicit: `RecordingLimits::max_total_bytes` is a number of bytes
+(the stored bytes of every segment, after compression, summary included) or
+`fe::recording::kUnboundedCapacity`, and `validate_policy()` refuses a policy that sets neither
+(the default, 0). When the capacity is reached, `DiskFullPolicy` applies (stop, drop the oldest
+segment, degrade to HeaderOnly). Compression is per chunk: `RecordingPolicy::compression =
+fe::recording::lz_chunk_codec()` (Control API `"compression": "fe.lz"`, CLI
+`--record-compression fe.lz`). The writer compresses each chunk before it checks the capacity,
+so the capacity counts what is stored. `flowengine recording info` lists the codecs and the
+stored and raw bytes of the chunks.
+
+**Upgrade note (E10).** Before E10 the capacity could be left at 0, which meant unbounded.
+Now that is refused with `InvalidArgument`:
+
+| Where | What now fails | Fix |
+|---|---|---|
+| C++ `Recorder::create()`, `validate_policy()` | a `RecordingPolicy` whose `limits.max_total_bytes` is 0 | set a capacity in bytes, or `kUnboundedCapacity` to keep the old behaviour explicitly |
+| Control API `recording.start`, `recording.validate` | a request without `policy`, or a policy without `limits.maxTotalBytes` (or with 0) | send at least `{"policy": {"limits": {"maxTotalBytes": <bytes>}}}`, or `"unbounded"`; without `points` the policy keeps the default points (every packet at `level`, the timeline and artifact manifests), as the request without a policy did ([control-api.md](control-api.md#recording-policy)) |
+| CLI `flowengine run ... --record <dir>` | `--record` without `--record-capacity` (usage error, exit 2) | add `--record-capacity <bytes>` or `--record-capacity unbounded` |
+| Web Studio recording form | starting or validating with an empty capacity | fill in the capacity, or tick 不限容量 (unbounded) |
+
+Reading is not affected: recordings of any earlier version read as before.
+
+## Codec fe.lz version 1
+
+`fe.lz` (`fe::lz_codec()`, `include/flowengine/codec.h`; implementation `src/codec.cpp`) is a
+self-written LZ77 block codec in the manner of LZ4's block format, without third-party code.
+It compresses recording chunks (chunk codec id 1) and payloads across process plugin and
+remote node connections ([plugin-sdk.md](plugin-sdk.md#codecs)). All integers are
+little-endian.
+
+```
+encoding = header body
+header   = mode u8 | raw length u64            9 bytes
+mode 0   stored: body = the raw bytes (body length = raw length)
+mode 1   sequences: body = sequence* ; decodes to exactly raw length bytes
+sequence = token u8
+           [literal length extension]          when the token's high nibble is 15
+           literals                            literal length bytes, copied as they are
+           -- only when the output is not complete after the literals: --
+           offset u16                          1..65535: the match starts `offset` bytes back
+           [match length extension]            when the token's low nibble is 15
+extension = { 255 }* final u8 (< 255)          adds every byte to the nibble's 15
+literal length = high nibble (+ extension)
+match length   = 4 + low nibble (+ extension)
+```
+
+A match copies `match length` bytes starting `offset` bytes before the end of the output;
+it may overlap what it writes (offset 1 repeats the last byte). The last sequence ends after
+its literals with a low nibble of 0; a sequence that completes the output with its match ends
+the body too. Input after the end of the output, or an output that ends before the raw length,
+is invalid. Example: 20 bytes `a` encode to `01 14 00 00 00 00 00 00 00 | 1F 61 01 00 00`
+(mode 1, raw length 20; token: 1 literal, match nibble 15; `a`; offset 1; extension 0: a match
+of 4 + 15 + 0 = 19).
+
+The encoder stores inputs shorter than 16 bytes, longer than 4 GiB - 1, or those whose
+sequences would not be smaller than the input (so an encoding is at most 9 bytes larger than
+its input). It hashes 4-byte prefixes (up to 16 Ki entries), takes the latest earlier position
+with the same prefix within 64 KiB, extends matches forwards and backwards, and skips faster
+through input that does not match. The format leaves the encoder free: any valid sequence
+decodes.
+
+Decoding bounds (every input is untrusted): the raw length must not exceed the caller's bound
+(the chunk's raw length; across a connection the payload's decoded length, itself within the
+message limit) and must be producible by the body (at most 255 output bytes per body byte),
+both checked before the output is allocated; a length extension stops once it passes the
+output still missing; literals must fit both the input left and the output left; an offset
+must be 1..bytes written; a match must fit the output left. Every iteration consumes at least
+one input byte, so decoding ends. Any violation is `DataLoss` with nothing decoded.
+`tests/codec_test.cpp` round-trips every kind of data at every boundary size and decodes
+random, truncated and corrupted encodings (`FE_CODEC_FUZZ_ITERATIONS` iterations; run under
+`-DFE_SANITIZE=address` and `undefined`). Ratios and speeds:
+[benchmarking.md](benchmarking.md#payload-compression-felz-e10).
 
 ## Repro bundles
 
