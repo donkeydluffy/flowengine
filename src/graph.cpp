@@ -70,6 +70,9 @@ Status validate_edge_options(const EdgeOptions& options, TrafficClass from_class
   if (options.max_staged_packets == 0) {
     return invalid_argument_error("max_staged_packets must be >= 1");
   }
+  if (options.latency_budget_ns < 0) {
+    return invalid_argument_error("latency_budget_ns must not be negative");
+  }
   if (options.policy == QueueFullPolicy::Sample && options.sample_every == 0) {
     return invalid_argument_error("sample_every must be >= 1");
   }
@@ -144,6 +147,25 @@ Status device_binding_error(const PortDescriptor& port) {
   return invalid_argument_error("port '" + port.id +
                                 "' is in memory domain GpuDevice; graph inputs and outputs carry "
                                 "host payloads (bind a port on the host side of a transfer)");
+}
+
+// A Deadline Hint set per graph (NodeOptions::deadline); the type's own was validated when
+// it was registered.
+Status validate_deadline_override(const NodeOptions& options, const NodeDescriptor& descriptor) {
+  if (!options.deadline.has_value()) {
+    return {};
+  }
+  const DeadlineHint& hint = *options.deadline;
+  if (hint.on_miss > DeadlineMissPolicy::Fail) {
+    return invalid_argument_error("unknown deadline miss policy");
+  }
+  if (hint.budget_ns < 0) {
+    return invalid_argument_error("the deadline budget must not be negative");
+  }
+  if (hint.on_miss == DeadlineMissPolicy::Drop && descriptor.inputs.empty()) {
+    return invalid_argument_error("deadline miss policy Drop needs input ports");
+  }
+  return {};
 }
 
 Status prefixed(const Status& status, const std::string& prefix) {
@@ -222,6 +244,10 @@ class Validator {
         timeouts.freeze_ns < 0) {
       return reject_node(node.id, index, GraphCheck::NodeOptions,
                          invalid_argument_error(where + "timeouts must not be negative"));
+    }
+    const Status deadline = validate_deadline_override(node.options, node.descriptor);
+    if (!deadline.ok()) {
+      return reject_node(node.id, index, GraphCheck::NodeOptions, prefixed(deadline, where));
     }
     const Status device = device_port_error(node.descriptor);
     if (!device.ok()) {
@@ -381,11 +407,36 @@ class Validator {
   // incoming edge or binding, whose upstream counts are incomplete).
   bool check_inputs() {
     for (std::size_t n = 0; n < data_->nodes.size(); ++n) {
-      if (incomplete_.count(data_->nodes[n].id) == 0 && (!check_ports(n) || !check_groups(n))) {
+      if (incomplete_.count(data_->nodes[n].id) == 0 &&
+          (!check_ports(n) || !check_groups(n) || !check_deadline(n))) {
         return false;
       }
     }
     return true;
+  }
+
+  // A Deadline Hint policy needs a budget: the node's or one of its input edges'.
+  bool check_deadline(std::size_t n) {
+    const GraphNode& node = data_->nodes[n];
+    const DeadlineHint hint = node.options.deadline.value_or(node.descriptor.deadline);
+    if (hint.on_miss == DeadlineMissPolicy::Continue || hint.budget_ns > 0) {
+      return true;
+    }
+    const bool edge_budget =
+        std::any_of(data_->edges.begin(), data_->edges.end(),
+                    [&node](const GraphEdge& edge) {
+                      return edge.to.node == node.id && edge.options.latency_budget_ns > 0;
+                    }) ||
+        std::any_of(data_->inputs.begin(), data_->inputs.end(),
+                    [&node](const GraphPortBinding& input) {
+                      return input.node == node.id && input.options.latency_budget_ns > 0;
+                    });
+    return edge_budget ||
+           record(GraphElement::Node, node_calls_[n], GraphCheck::NodeOptions,
+                  invalid_argument_error(
+                      prefix_ + "node '" + node.id + "': deadline miss policy " +
+                      std::string(deadline_miss_policy_name(hint.on_miss)) +
+                      " needs a deadline budget on the node or one of its input edges"));
   }
 
   bool check_ports(std::size_t n) {

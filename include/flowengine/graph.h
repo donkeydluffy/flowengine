@@ -94,6 +94,12 @@ struct EdgeOptions {
   CoalesceFunction coalesce;
   // SpillToDisk: bounds of the spill store.
   SpillOptions spill;
+  // Deadline Hint (FR-QOS-003, flowengine/node.h): the latency budget of a packet on this
+  // edge, from its entry into the queue to the start of the consumer activation that receives
+  // it; 0 = the consumer node's budget (DeadlineHint::budget_ns), >= 0. The consumer's miss
+  // policy applies. On an edge split by an inserted fe.transfer node (GraphTransfer) it is
+  // the budget of the transfer node's activation.
+  std::int64_t latency_budget_ns = 0;
 
   // Default options with `policy` and a capacity of `max_packets`.
   static EdgeOptions with_policy(QueueFullPolicy policy, std::size_t max_packets);
@@ -181,6 +187,9 @@ struct NodeOptions {
   ActivationTimeoutPolicy activation_timeout_policy = ActivationTimeoutPolicy::FailRun;
   // Lifecycle call timeouts (FR-NODE-018).
   LifecycleTimeouts lifecycle;
+  // Deadline Hint (FR-QOS-003, flowengine/node.h): replaces the type's
+  // NodeDescriptor::deadline as a whole when set (a zero budget removes the type's).
+  std::optional<DeadlineHint> deadline;
 };
 
 struct OutputPortRef {
@@ -271,7 +280,7 @@ enum class GraphCheck : std::uint8_t {
   NodeType = 2,
   // A NodeOptions::config value the type does not declare or its schema rejects.
   Params = 3,
-  // Invalid per-node options (negative timeouts).
+  // Invalid per-node options (negative timeouts, an invalid Deadline Hint).
   NodeOptions = 4,
   // Invalid Input Group selection or configuration (unknown group, unsupported matcher,
   // value outside the declared limits, inconsistent roles/fields/policies).

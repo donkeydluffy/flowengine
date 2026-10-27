@@ -37,6 +37,7 @@ constexpr std::uint32_t kMaxStateKind = 5;
 constexpr std::uint32_t kMaxRecovery = 3;
 constexpr std::uint32_t kMaxSourceRecovery = 2;
 constexpr std::uint32_t kMaxDeterminism = 3;
+constexpr std::uint32_t kMaxDeadlineMissPolicy = 3;
 // RemoteBlob: plugin ports cannot declare GpuDevice; the ABI hands payloads out as host bytes.
 constexpr std::uint32_t kMaxMemoryDomain = 5;
 constexpr std::uint32_t kMaxTrafficClass = 3;
@@ -264,6 +265,15 @@ std::uint32_t desc_set_info(fe_descriptor_builder* builder, const fe_node_info* 
     }
     d.determinism = static_cast<Determinism>(info->determinism);
     d.tolerance = {info->abs_tolerance, info->rel_tolerance};
+  }
+  // One built before the Deadline Hint ends before its members: it declares no deadline.
+  if (info->struct_size >= kNodeInfoDeadlineSize) {
+    if (!in_range(info->deadline_miss_policy, kMaxDeadlineMissPolicy, "deadline_miss_policy",
+                  problem)) {
+      return fail(error, "desc_set_info: " + problem);
+    }
+    d.deadline = {info->deadline_budget_ns,
+                  static_cast<DeadlineMissPolicy>(info->deadline_miss_policy)};
   }
   builder->has_info = true;
   return FE_STATUS_OK;

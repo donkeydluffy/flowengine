@@ -33,6 +33,7 @@
 #include "internal/memory_transfer.h"
 #include "internal/node_threads.h"
 #include "internal/phase_services.h"
+#include "internal/ready_queue.h"
 
 namespace fe::detail {
 
@@ -408,6 +409,7 @@ Status InstanceCore::add_user_node(const GraphNode& node, NodeFactory factory) {
   runtime->id = node.id;
   runtime->descriptor = node.descriptor;
   runtime->options = node.options;
+  runtime->deadline_hint = node.options.deadline.value_or(node.descriptor.deadline);
   runtime->factory = std::move(factory);
   const Concurrency& concurrency = node.descriptor.concurrency;
   const std::string where = "graph '" + graph_.name() + "': node '" + node.id + "': ";
@@ -482,6 +484,8 @@ void InstanceCore::add_edge(std::string id, std::size_t from, std::size_t from_p
   edge_producer_.push_back(from);
   edge_consumer_.push_back(to);
   edge_consumer_port_.push_back(to_port);
+  edge_budget_.push_back(options.latency_budget_ns > 0 ? options.latency_budget_ns
+                                                       : nodes_[to]->deadline_hint.budget_ns);
   nodes_[from]->output_edges[from_port].push_back(index);
   nodes_[to]->input_edges[to_port].push_back(index);
 }
@@ -638,6 +642,7 @@ std::vector<NodeMetrics> InstanceCore::node_metrics() const {
     m.outputs = node->outputs;
     m.in_flight = node->in_flight;
     m.latency = node->latency.summary();
+    m.deadline = node->deadline_metrics;
     m.timestamp_ns = now;
     m.warmup = node->warmup.info(now);
     const TransferCounts transfers = transfer_counts(node->node.get());
@@ -773,12 +778,14 @@ Result<bool> InstanceCore::ingest_one_locked(const NodeRuntime& node, InputGroup
   if (group.must_wait(local, *head.packet, bytes)) {
     return false;  // Block: the packet stays in its edge (backpressure)
   }
+  const std::int64_t budget = edge_budget_[best];
+  const std::int64_t due = budget > 0 ? saturating_add(head.enqueued_ns, budget) : kNever;
   Result<PacketRef> packet = edges_[best]->take(0, now);
   mark_dirty_locked(edge_producer_[best]);
   if (!packet.ok()) {
     return packet.status();
   }
-  FE_RETURN_IF_ERROR(group.admit(local, std::move(packet).value(), bytes, now, side_outputs_));
+  FE_RETURN_IF_ERROR(group.admit(local, std::move(packet).value(), bytes, now, side_outputs_, due));
   return true;
 }
 
@@ -1007,6 +1014,7 @@ bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int6
   state->instance = shared_from_this();
   state->node = n;
   state->run_id = run_id_;
+  state->due_ns = activation_due_locked(n, readiness, now);
   if (readiness == Readiness::Flush) {
     state->kind = ActivationKind::Flush;
     node.phase = NodePhase::Flushing;
@@ -1053,7 +1061,7 @@ bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int6
   if (state->keyed) {
     node.busy_keys.push_back(state->key);
   }
-  ReadyItem item{state, this, n, node.options.priority, now};
+  ReadyItem item{state, this, n, node.options.priority, now, state->due_ns};
   if (!node.domain->enqueue(item)) {
     state->finished = true;
     release_slot_locked(*state);
@@ -1080,6 +1088,73 @@ void InstanceCore::drop_unrun_locked(ActivationState& state) {
     state_cv_.notify_all();
   }
   release_slot_locked(state);
+}
+
+// ---- Deadline Hint (FR-QOS-003) ----
+
+static_assert(kNoDue == kNever, "ReadyItem::due_ns and ActivationState::due_ns share 'none'");
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
+std::int64_t InstanceCore::activation_due_locked(std::size_t n, Readiness readiness,
+                                                 std::int64_t now) const {
+  const NodeRuntime& node = *nodes_[n];
+  std::int64_t due = kNever;
+  if (readiness == Readiness::Inputs) {
+    due = node.parked->due_ns;  // the packets it delivers first, from their edge budgets
+  } else if (readiness != Readiness::Source) {
+    return kNever;  // flush and snapshot activations have none
+  }
+  const std::int64_t budget = node.deadline_hint.budget_ns;
+  return due == kNever && budget > 0 ? saturating_add(now, budget) : due;
+}
+
+bool InstanceCore::start_deadline_locked(ActivationState& state, std::int64_t started_ns) {
+  NodeRuntime& node = *nodes_[state.node];
+  DeadlineMetrics& metrics = node.deadline_metrics;
+  ++metrics.activations;
+  if (started_ns <= state.due_ns) {
+    return true;
+  }
+  state.lateness_ns = started_ns - state.due_ns;
+  const auto late = static_cast<std::uint64_t>(state.lateness_ns);
+  ++metrics.misses;
+  metrics.total_lateness_ns += late;
+  metrics.max_lateness_ns = std::max(metrics.max_lateness_ns, late);
+  DeadlineMissPolicy policy = node.deadline_hint.on_miss;
+#ifdef FE_HAVE_DEBUG
+  if (debug_tainted_ && policy != DeadlineMissPolicy::Degrade) {
+    policy = DeadlineMissPolicy::Continue;  // a breakpoint made it late, not the load
+  }
+#endif
+  switch (policy) {
+    case DeadlineMissPolicy::Continue:
+      return true;
+    case DeadlineMissPolicy::Degrade:
+      state.degraded = true;
+      ++metrics.degraded;
+      return true;
+    case DeadlineMissPolicy::Drop:
+      ++metrics.drops;
+      skip_late_locked(state);
+      return false;
+    case DeadlineMissPolicy::Fail:
+      break;
+  }
+  fail_locked(annotate(
+      state.node, "missed its deadline",
+      Status(StatusCode::DeadlineExceeded, "started " + std::to_string(state.lateness_ns) +
+                                               " ns after it (deadline miss policy Fail)")));
+  drop_unrun_locked(state);
+  return false;
+}
+
+void InstanceCore::skip_late_locked(ActivationState& state) {
+  state.finished = true;
+  state.inputs.clear();
+  mark_dirty_locked(state.node);
+  wake_pool_waits_locked();  // the released inputs may return pool buffers
+  release_slot_locked(state);
+  drain_locked();
 }
 
 void InstanceCore::release_slot_locked(const ActivationState& state) {
@@ -1188,6 +1263,9 @@ void InstanceCore::execute(const std::shared_ptr<ActivationState>& state, std::i
     const std::scoped_lock lock(mutex_);
     if (cancelled()) {
       drop_unrun_locked(*state);  // dequeued after cancellation: never runs
+      return;
+    }
+    if (state->due_ns != kNever && !start_deadline_locked(*state, started_ns)) {
       return;
     }
     const NodeRuntime& runtime = *nodes_[state->node];

@@ -613,8 +613,8 @@ policy is:
   change. A loader can therefore always read a plugin's ABI version.
 
 Version 1 is the first ABI, so there is no previous version yet. The host extensions
-`fe.host.artifacts.v1` (D8) and `fe.host.warmup.v1` (E2) were added to version 1 under this
-policy: a plugin that uses it
+`fe.host.artifacts.v1` (D8), `fe.host.warmup.v1` (E2) and `fe.host.deadline.v1` (E13) were
+added to version 1 under this policy: a plugin that uses it
 checks for NULL, and a plugin that lists it in `required_host_extensions` is refused by older
 hosts at load time.
 
@@ -668,3 +668,45 @@ version 6 or older does not read them (it never asked for version 7): in either 
 the types are deterministic and everything else works as before. The declaration is
 informational for the engine's run time; only replay comparison, `engine.info` and the compile
 report read it.
+
+## Deadline Hint
+
+A node type can declare an expected latency (FR-QOS-003; the scheduling and miss semantics are
+documented on `fe::DeadlineMissPolicy` in `flowengine/node.h`). In C, set the members appended
+to `fe_node_info` after the determinism declaration:
+
+| Member | Value |
+|---|---|
+| `deadline_budget_ns` | the type's default budget in nanoseconds, >= 0 (0 = none) |
+| `deadline_miss_policy` | `fe::DeadlineMissPolicy`: 0 continue (the default), 1 drop, 2 degrade, 3 fail |
+
+They follow the same [versioning policy](#versioning-nfr-comp-002): the ABI version is
+unchanged and the host reads them only when `struct_size` covers them, so a plugin built
+against an older header (or one that does not set them: `sdk::node_info()` zero-fills)
+declares no deadline. A negative budget, a policy above 3, drop on a type without input ports
+and, on such a type, a policy other than continue without a budget are refused
+(`desc_set_info`, `validate_descriptor`). A graph overrides the declaration per node
+(`NodeOptions::deadline`) and can set budgets on edges.
+
+Under the degrade policy, a late activation runs and the node is told so. The host extension
+`FE_HOST_EXT_DEADLINE` ("fe.host.deadline.v1") reports it from `process()`; the C++ helper is
+`sdk::activation_deadline(ctx)`:
+
+```c
+const fe_host_deadline_ext* ext = api->get_extension(host, FE_HOST_EXT_DEADLINE);
+uint32_t degraded = 0;
+if (ext != NULL) {
+  ext->activation(ctx, NULL, NULL, &degraded);
+}
+if (degraded) {
+  /* late: take the cheaper path */
+}
+```
+
+The deadline, its scheduling and the miss policy are applied by the engine around the
+plugin's activations, so they work for in-process plugins, process plugins and remote nodes
+alike. Neither the declaration nor the extension's answer crosses the process boundary: the
+plugin protocol is unchanged, so a process plugin or remote node type declares no default
+deadline (set `NodeOptions::deadline` in the graph instead), and a plugin in a plugin host
+process always reads no deadline and not degraded (under degrade such a node runs late as under
+continue).

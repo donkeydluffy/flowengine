@@ -647,6 +647,22 @@ std::uint32_t warmup_report_progress(fe_lifecycle_ctx* ctx, std::uint64_t done, 
   return report(ctx->base->report_warmup_progress(done, total), error);
 }
 
+// ---- Activation deadlines (FE_HOST_EXT_DEADLINE) ----
+
+void deadline_activation(const fe_process_ctx* ctx, std::uint32_t* has_deadline,
+                         std::int64_t* lateness_ns, std::uint32_t* degraded) noexcept {
+  const bool known = ctx != nullptr && ctx->sink != nullptr;
+  if (has_deadline != nullptr) {
+    *has_deadline = known && ctx->sink->has_deadline() ? 1U : 0U;
+  }
+  if (lateness_ns != nullptr) {
+    *lateness_ns = known ? ctx->sink->lateness_ns() : 0;
+  }
+  if (degraded != nullptr) {
+    *degraded = known && ctx->sink->degraded() ? 1U : 0U;
+  }
+}
+
 // ---- Activations ----
 
 const char* proc_instance_id(const fe_process_ctx* ctx) noexcept {
@@ -940,8 +956,16 @@ const void* host_extension(const char* id) noexcept {
   if (id != nullptr && std::strcmp(id, FE_HOST_EXT_ARTIFACTS) == 0) {
     return &kArtifacts;
   }
+  static const fe_host_deadline_ext kDeadline = {
+      sizeof(fe_host_deadline_ext),
+      0,
+      &deadline_activation,
+  };
   if (id != nullptr && std::strcmp(id, FE_HOST_EXT_WARMUP) == 0) {
     return &kWarmup;
+  }
+  if (id != nullptr && std::strcmp(id, FE_HOST_EXT_DEADLINE) == 0) {
+    return &kDeadline;
   }
   return nullptr;
 }

@@ -198,59 +198,15 @@ bool Domain::enqueue(ReadyItem& item) {
     if (stopping_) {
       return false;
     }
-    auto it = std::find_if(queues_.begin(), queues_.end(), [&](const NodeQueue& queue) {
-      return queue.owner == item.owner && queue.node == item.node;
-    });
-    if (it == queues_.end()) {
-      it = queues_.insert(queues_.end(), NodeQueue{item.owner, item.node, item.priority, {}});
-    }
-    it->items.push_back(std::move(item));
-    ++queued_;
+    queue_.push(std::move(item));
   }
   ready_.notify_one();
   return true;
 }
 
 std::vector<ReadyItem> Domain::purge(const void* owner) {
-  std::vector<ReadyItem> removed;
   const std::scoped_lock lock(mutex_);
-  for (auto it = queues_.begin(); it != queues_.end();) {
-    if (it->owner != owner) {
-      ++it;
-      continue;
-    }
-    for (ReadyItem& item : it->items) {
-      removed.push_back(std::move(item));
-    }
-    queued_ -= it->items.size();
-    it = queues_.erase(it);
-  }
-  return removed;
-}
-
-bool Domain::pop_locked(ReadyItem& out) {
-  if (queues_.empty()) {
-    return false;
-  }
-  std::int32_t best_priority = queues_.front().priority;
-  for (const NodeQueue& queue : queues_) {
-    best_priority = std::max(best_priority, queue.priority);
-  }
-  // Node queues form a rotating FIFO: serve the first one with the best priority, then
-  // move it behind all others (or drop it once empty), so every node instance gets a turn
-  // before any gets a second one, whatever the others enqueue meanwhile.
-  const auto it = std::find_if(
-      queues_.begin(), queues_.end(),
-      [best_priority](const NodeQueue& queue) { return queue.priority == best_priority; });
-  out = std::move(it->items.front());
-  it->items.pop_front();
-  --queued_;
-  if (it->items.empty()) {
-    queues_.erase(it);
-  } else {
-    queues_.splice(queues_.end(), queues_, it);  // relinks, never allocates or throws
-  }
-  return true;
+  return queue_.purge(owner);
 }
 
 void Domain::run_worker(std::uint32_t index) {
@@ -286,8 +242,8 @@ void Domain::run_worker(std::uint32_t index) {
     std::int32_t cpu = -1;
     {
       std::unique_lock lock(mutex_);
-      ready_.wait(lock, [this] { return stopping_ || restarting_ || queued_ > 0; });
-      if (restarting_ || !pop_locked(item)) {
+      ready_.wait(lock, [this] { return stopping_ || restarting_ || !queue_.empty(); });
+      if (restarting_ || !queue_.pop(item)) {
         return;  // rebinding, or stopping and drained
       }
       if (support_.current_cpu) {
@@ -339,7 +295,7 @@ DomainMetrics Domain::metrics() const {
   m.workers = options_.workers;
   m.low_latency = options_.low_latency;
   m.activations = activations_;
-  m.queued = queued_;
+  m.queued = queue_.size();
   m.running = running_;
   m.busy_ns = busy_ns_;
   const double capacity_ns =

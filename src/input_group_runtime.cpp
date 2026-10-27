@@ -412,11 +412,13 @@ bool InputGroupRuntime::must_wait(std::size_t local, const Packet& packet,
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): port, packet, size, time.
 Status InputGroupRuntime::admit(std::size_t local, PacketRef packet, std::size_t bytes,
-                                std::int64_t now, std::vector<SideOutput>& side) {
+                                std::int64_t now, std::vector<SideOutput>& side,
+                                std::int64_t due_ns) {
   GroupPacket entry;
   entry.packet = std::move(packet);
   entry.bytes = bytes;
   entry.ingest_ns = now;
+  entry.due_ns = due_ns;
   entry.seq = next_seq_++;
   changed_ = true;
   FE_RETURN_IF_ERROR(extract(local, entry));
@@ -691,6 +693,7 @@ void InputGroupRuntime::fill_bundle(Picks& picks, MatchReason reason, std::size_
   out.info.trigger_port =
       trigger_local == kNoIndex ? NodeDescriptor::kNoPort : ports_[trigger_local].node_port;
   out.info.time_ns = ref_time == kForever ? 0 : ref_time;
+  out.due_ns = kNever;
   const GroupPacket* reference = nullptr;
   for (std::size_t local = 0; local < picks.size(); ++local) {
     for (const std::size_t position : picks[local]) {
@@ -698,6 +701,7 @@ void InputGroupRuntime::fill_bundle(Picks& picks, MatchReason reason, std::size_
       if (!packet.used) {
         packet.used = true;
         ++delivered_;
+        out.due_ns = std::min(out.due_ns, packet.due_ns);
       }
       out.inputs[ports_[local].node_port].push_back(packet.packet);
       if (reference == nullptr) {
@@ -805,6 +809,7 @@ bool InputGroupRuntime::poll_reopened(std::int64_t now, MatchBundle& out) {
   out.info.key = window.packet.packet->header().stream_key;
   out.inputs[ports_[window.local].node_port].push_back(window.packet.packet);
   out.consumed = 1;
+  out.due_ns = window.packet.due_ns;
   ++delivered_;
   record_bundle(out, window.packet.ingest_ns, now);
   return true;

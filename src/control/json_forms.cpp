@@ -325,6 +325,10 @@ JsonValue node_type_json(const NodeDescriptor& descriptor) {
   tolerance.set("abs", JsonValue::number(descriptor.tolerance.abs));
   tolerance.set("rel", JsonValue::number(descriptor.tolerance.rel));
   out.set("tolerance", std::move(tolerance));
+  JsonValue deadline = JsonValue::object();
+  deadline.set("budgetNs", JsonValue::integer(descriptor.deadline.budget_ns));
+  deadline.set("onMiss", string_json(deadline_miss_policy_name(descriptor.deadline.on_miss)));
+  out.set("deadline", std::move(deadline));
   return out;
 }
 
@@ -337,6 +341,17 @@ JsonValue warmup_json(const WarmupInfo& warmup) {
   out.set("fraction",
           warmup.fraction() >= 0.0 ? JsonValue::number(warmup.fraction()) : JsonValue::null());
   out.set("elapsedNs", i64(warmup.elapsed_ns));
+  return out;
+}
+
+JsonValue deadline_metrics_json(const DeadlineMetrics& deadline) {
+  JsonValue out = JsonValue::object();
+  out.set("activations", u64(deadline.activations));
+  out.set("misses", u64(deadline.misses));
+  out.set("drops", u64(deadline.drops));
+  out.set("degraded", u64(deadline.degraded));
+  out.set("totalLatenessNs", u64(deadline.total_lateness_ns));
+  out.set("maxLatenessNs", u64(deadline.max_lateness_ns));
   return out;
 }
 
@@ -366,6 +381,7 @@ JsonValue node_metrics_json(const NodeMetrics& node) {
   out.set("threads", std::move(threads));
   out.set("threadsStarted", u64(node.threads_started));
   out.set("warmup", warmup_json(node.warmup));
+  out.set("deadline", deadline_metrics_json(node.deadline));
   if (node.transport.has_value()) {
     out.set("transport", transport_metrics_json(*node.transport));
   }

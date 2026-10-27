@@ -3,10 +3,13 @@
 // checkpoint and restore, operations, parameter validation, config transactions, and C++
 // exceptions inside plugin code turned into a Status.
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -373,4 +376,55 @@ TEST_CASE("A plugin node reports its warmup through the warmup host extension") 
     ++published;
   }
   CHECK(published >= 2);
+}
+
+TEST_CASE("A plugin node learns its activation's deadline through the deadline host extension") {
+  Plugins plugins;
+  // A local source on the one worker of "solo" holds it 5 ms after each emit, so the plugin
+  // node's activation, queued behind it, starts late.
+  fe_test::NodeHooks hooks;
+  auto next = std::make_shared<std::uint64_t>(0);
+  hooks.start = [next](fe::LifecycleContext& /*ctx*/) {
+    *next = 0;
+    return fe::Status();
+  };
+  hooks.process = [next](fe::ProcessContext& ctx) {
+    if (++*next == 2) {
+      ctx.source_done();
+    }
+    const fe::Status emitted = ctx.emit(0, fe_test::seq_packet(*next));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return emitted;
+  };
+  fe_test::add_type(plugins.registry, fe_test::describe("t.slow", {}, {"out"}), hooks);
+  fe::EngineOptions options;
+  options.domains.push_back(fe_test::domain("solo", 1));
+  auto engine = fe_test::make_engine(std::move(options));
+  const auto run = [&](std::optional<fe::DeadlineHint> deadline) {
+    fe::NodeOptions node = fe_test::on_domain("solo");
+    node.deadline = deadline;
+    fe::GraphBuilder builder("deadline", plugins.registry);
+    builder.add_node("src", "t.slow", fe_test::on_domain("solo"))
+        .add_node("d", "fe.test.deadline", node)
+        .connect({"src", "out"}, {"d", "in"})
+        .add_output("out", {"d", "out"});
+    auto result = engine->run_single_shot(fe_test::build(builder), {});
+    INFO(result.status().to_string());
+    REQUIRE(result.ok());
+    REQUIRE(result->outputs.at("out").size() == 2);
+    return result->outputs.at("out");
+  };
+  // The type declares 5 ms and Degrade; the graph tightens the budget to 1 ms.
+  for (const fe::PacketRef& out :
+       run(fe::DeadlineHint{1'000'000, fe::DeadlineMissPolicy::Degrade})) {
+    CHECK(metadata_int(*out, "has_deadline") == 1);
+    CHECK(metadata_int(*out, "degraded") == 1);
+    CHECK(metadata_int(*out, "lateness_ns") >= 3'000'000);
+  }
+  // Without a deadline the extension reports none.
+  for (const fe::PacketRef& out : run(fe::DeadlineHint{})) {
+    CHECK(metadata_int(*out, "has_deadline") == 0);
+    CHECK(metadata_int(*out, "degraded") == 0);
+    CHECK(metadata_int(*out, "lateness_ns") == 0);
+  }
 }

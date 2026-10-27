@@ -148,7 +148,7 @@ prints this list from the binary.
 
 | Command | Permission | Arguments | Result |
 |---|---|---|---|
-| `engine.info` | read | — | `apiVersion`, `engineId` (the engine's ID in artifact handles), `capabilities`, `domains`, `topology` (`source`, `cpus`, `notes`), `nodeTypes` (ports, parameters, Input Groups, `threadModel` and `placementGuarantee`: see [Thread model](#thread-model-and-placement-guarantee); `determinism` (`Deterministic`, `OrderOnly`, `Numeric` or `Arbitrary`) and `tolerance` (`{abs, rel}`, zero unless `Numeric`): what replay comparison applies to the node's outputs, see [Version comparison](#version-comparison)) |
+| `engine.info` | read | — | `apiVersion`, `engineId` (the engine's ID in artifact handles), `capabilities`, `domains`, `topology` (`source`, `cpus`, `notes`), `nodeTypes` (ports, parameters, Input Groups, `threadModel` and `placementGuarantee`: see [Thread model](#thread-model-and-placement-guarantee); `determinism` (`Deterministic`, `OrderOnly`, `Numeric` or `Arbitrary`) and `tolerance` (`{abs, rel}`, zero unless `Numeric`): what replay comparison applies to the node's outputs, see [Version comparison](#version-comparison); `deadline` (`{budgetNs, onMiss}`: the type's default Deadline Hint, see [Deadline Hint](#deadline-hint))) |
 | `session` | read | — | the caller's `name`, `role` and `permissions` |
 | `snapshot` | read | — | `eventSequence`, `deployments`, `runs`, `recording` |
 | `events.list` | read | `after`, `limit` (≤ 1000), `timeoutNs` (≤ 30 s), `kinds` | `events`, `lastSequence` |
@@ -164,7 +164,7 @@ prints this list from the binary.
 | `deployments.delete` | publish | `id` | `{}` |
 | `deployments.list` | read | — | deployments |
 | `deployments.get` | read | `id` | `{id, graph, graphRevision, profile, runConfig, progress, result, outputs, lastCutover}`; `progress.membershipEpoch` is the instance's Membership Epoch, `progress.firstOutputNs` / `lastOutputNs` when the run first and last handed a packet to a graph output (monotonic, 0 = none); `lastCutover` the last [cutover](#revision-cutover)'s report (null = none) |
-| `deployments.metrics` | read | `id` | `{nodes, edges}`; each node's `threads` (its Thread Service threads), `threadsStarted` and `warmup` (see [Warmup progress](#warmup-progress)); a node served by a process plugin or a remote host also has `transport` (see [Transport metrics](#transport-metrics)) |
+| `deployments.metrics` | read | `id` | `{nodes, edges}`; each node's `threads` (its Thread Service threads), `threadsStarted`, `warmup` (see [Warmup progress](#warmup-progress)) and `deadline` (see [Deadline Hint](#deadline-hint)); a node served by a process plugin or a remote host also has `transport` (see [Transport metrics](#transport-metrics)) |
 | `deployments.start` | operate | `id`, `mode` (`ContinuousStream`, `FiniteBatch`) | `{}` |
 | `deployments.pause` / `resume` / `drain` | operate | `id` | `{}` |
 | `deployments.stop` | operate | `id`, `mode` (`Graceful`, `Immediate`, `Abort`), `timeoutNs`, `escalateTo` | `{}` |
@@ -928,6 +928,24 @@ in the event stream. A `WarmupProgress` event names the `graph` and the `node` a
 - Afterwards each node of `deployments.metrics` has the same object as `warmup`. A node that
   reported nothing (also the plugin nodes of plugin host processes and remote nodes, which
   cannot report) has `state` `Unknown` with zero values.
+
+### Deadline Hint
+
+A node or an edge can declare an expected latency (FR-QOS-003; `NodeOptions::deadline`, the
+type's `NodeDescriptor::deadline`, `EdgeOptions::latency_budget_ns`; in graph documents the
+node's `deadline` `{budgetNs, onMiss}` and the edge option `latencyBudgetNs`). How a deadline is
+derived, how it orders the activations of an execution domain and what each `onMiss` policy
+(`Continue`, `Drop`, `Degrade`, `Fail`) does are documented on `DeadlineMissPolicy` in
+`flowengine/node.h`. Each node of `deployments.metrics` has `deadline`:
+`{activations, misses, drops, degraded, totalLatenessNs, maxLatenessNs}`.
+
+- `activations` counts the process activations that started with a deadline; `misses` those
+  that started after it, and `totalLatenessNs` / `maxLatenessNs` how late they started.
+- `drops` are misses skipped under `Drop` (their inputs are released, `process()` is not
+  called, and they are not in the node's `activations`); `degraded` are misses run under
+  `Degrade`. A miss under `Fail` fails the run with `DeadlineExceeded` naming the node.
+- A node without deadlines has all zeros. The Studio node inspector shows the counters once
+  the node had an activation with a deadline.
 
 ### Resynchronization after a reconnect (FR-WEB-071)
 

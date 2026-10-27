@@ -95,6 +95,23 @@ void check_descriptors(const fe::NodeRegistry& registry) {
   CHECK(old_abi->determinism == fe::Determinism::Deterministic);
   CHECK(old_abi->tolerance.abs == 0.0);
 
+  // The Deadline Hint is declared through the members appended after the determinism
+  // declaration (FR-QOS-003); a type from a plugin whose struct_size ends before them, of
+  // either older header, declares none.
+  CHECK(forward->deadline.budget_ns == 0);
+  CHECK(forward->deadline.on_miss == fe::DeadlineMissPolicy::Continue);
+  const auto deadline = registry.descriptor("fe.test.deadline");
+  REQUIRE(deadline.ok());
+  CHECK(deadline->deadline.budget_ns == 5'000'000);
+  CHECK(deadline->deadline.on_miss == fe::DeadlineMissPolicy::Degrade);
+  CHECK(old_abi->deadline.budget_ns == 0);
+  const auto e6_abi = registry.descriptor("fe.test.e6-abi");
+  REQUIRE(e6_abi.ok());
+  CHECK(e6_abi->determinism == fe::Determinism::Numeric);
+  CHECK(e6_abi->tolerance.abs == 0.5);
+  CHECK(e6_abi->deadline.budget_ns == 0);
+  CHECK(e6_abi->deadline.on_miss == fe::DeadlineMissPolicy::Continue);
+
   const auto counter = registry.descriptor("fe.test.counter");
   REQUIRE(counter.ok());
   CHECK(counter->state == fe::StateKind::Checkpointable);
@@ -136,11 +153,11 @@ TEST_CASE("A plugin loads, registers its node types like local ones and unloads"
   CHECK(std::filesystem::path(info.path).is_absolute());
   CHECK(info.sha256.empty());  // no allowlist configured
   CHECK(info.node_types ==
-        std::vector<std::string>{"fe.test.forward", "fe.test.hold", "fe.test.annotate",
-                                 "fe.test.produce", "fe.test.counter", "fe.test.throw",
-                                 "fe.test.join", "fe.test.stash", "fe.test.slow",
-                                 "fe.test.slow-idempotent", "fe.test.read-artifact",
-                                 "fe.test.numeric", "fe.test.old-abi"});
+        std::vector<std::string>{
+            "fe.test.forward", "fe.test.hold", "fe.test.annotate", "fe.test.produce",
+            "fe.test.counter", "fe.test.throw", "fe.test.join", "fe.test.stash", "fe.test.slow",
+            "fe.test.slow-idempotent", "fe.test.read-artifact", "fe.test.numeric",
+            "fe.test.old-abi", "fe.test.deadline", "fe.test.e6-abi"});
   REQUIRE(loader.plugins().size() == 1);
 
   check_descriptors(registry);

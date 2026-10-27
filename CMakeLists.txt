@@ -142,6 +142,7 @@ add_library(fe_core
   src/packet.cpp
   src/packet_codec.cpp
   src/phase_context.cpp
+  src/ready_queue.cpp
   src/run.cpp
   src/run_plan.cpp
   src/schema_registry.cpp

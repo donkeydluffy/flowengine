@@ -11,6 +11,7 @@
 #include "flowengine/packet.h"
 #include "flowengine/status.h"
 
+#include "internal/input_group.h"
 #include "internal/instance.h"
 #include "internal/log_context.h"
 #include "internal/phase_services.h"
@@ -94,6 +95,18 @@ const MatchInfo& ProcessContext::match() const noexcept {
 
 bool ProcessContext::is_flush() const noexcept {
   return state_->kind == detail::ActivationKind::Flush;
+}
+
+bool ProcessContext::has_deadline() const noexcept {
+  return state_->due_ns != detail::kNever;
+}
+
+std::int64_t ProcessContext::lateness_ns() const noexcept {
+  return state_->lateness_ns;
+}
+
+bool ProcessContext::degraded() const noexcept {
+  return state_->degraded;
 }
 
 std::size_t ProcessContext::input_count(std::size_t port) const noexcept {

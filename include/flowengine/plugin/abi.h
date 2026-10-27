@@ -374,6 +374,12 @@ typedef struct fe_node_info {
   uint32_t reserved2;
   double abs_tolerance; /* determinism 2 only: finite, >= 0 (fe::ComparisonTolerance) */
   double rel_tolerance;
+  /* Appended for the Deadline Hint (FR-QOS-003, fe::DeadlineHint); read only when struct_size
+   * covers them, so a plugin built against an older header declares no deadline. Zero-
+   * initialized fields declare none. */
+  int64_t deadline_budget_ns;    /* >= 0; 0 = none */
+  uint32_t deadline_miss_policy; /* fe::DeadlineMissPolicy: 0 continue, 1 drop, 2 degrade, 3 fail */
+  uint32_t reserved3;
 } fe_node_info;
 
 typedef struct fe_port_desc {
@@ -679,6 +685,22 @@ typedef struct fe_host_warmup_ext {
   uint32_t (*report_progress)(fe_lifecycle_ctx* ctx, uint64_t done, uint64_t total,
                               fe_error* error);
 } fe_host_warmup_ext;
+
+/* ---- Host extension: activation deadlines (FR-QOS-003) ----
+ * The Deadline Hint of the activation of `ctx`, during process(): whether it has a deadline,
+ * how late it started (nanoseconds, 0 when on time) and whether it runs degraded (it missed
+ * its deadline under the Degrade policy: take the cheaper path). In a plugin host process the
+ * activation crosses the process boundary without them: no deadline, never degraded. NULL from
+ * get_extension on a host that predates it. */
+#define FE_HOST_EXT_DEADLINE "fe.host.deadline.v1"
+
+typedef struct fe_host_deadline_ext {
+  uint32_t struct_size;
+  uint32_t reserved;
+  /* Each output pointer may be NULL. */
+  void (*activation)(const fe_process_ctx* ctx, uint32_t* has_deadline, int64_t* lateness_ns,
+                     uint32_t* degraded);
+} fe_host_deadline_ext;
 
 /* ---- Node types provided by the plugin ----
  * `instance` is the plugin's object created by create(). Every function returning a status

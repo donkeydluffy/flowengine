@@ -117,6 +117,11 @@ class ActivationState : public std::enable_shared_from_this<ActivationState> {
   Status completion_status;
   // Timeout deadline while registered with the instance (kNever otherwise).
   std::int64_t deadline = kNever;
+  // Deadline Hint (FR-QOS-003): the deadline set at dispatch (kNever = none), and once a
+  // worker started the activation, how late it started and whether it runs degraded.
+  std::int64_t due_ns = kNever;
+  std::int64_t lateness_ns = 0;
+  bool degraded = false;
   // The engine finished a deferred activation (timeout, Abort) before its handle did.
   std::atomic<bool> engine_finished{false};
   // Its timeout expired while process() was running: a deferred part is completed by the
@@ -340,6 +345,10 @@ struct NodeRuntime {
   bool pool_wait = false;
   // Earliest Input Group timeout while the node is schedulable, else kNever.
   std::int64_t deadline = kNever;
+  // Deadline Hint in effect (NodeOptions::deadline, else the type's) and its outcomes
+  // (instance lock, NodeMetrics::deadline).
+  DeadlineHint deadline_hint;
+  DeadlineMetrics deadline_metrics;
 
   // Run phase and control-packet state, guarded by the instance lock.
   NodePhase phase = NodePhase::Active;
@@ -870,6 +879,15 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   void release_slot_locked(const ActivationState& state);
   // An activation that never ran (purged or dequeued after cancellation).
   void drop_unrun_locked(ActivationState& state);
+  // Deadline Hint (FR-QOS-003): the deadline of an activation dispatched at `now`
+  // (kNever = none).
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): node index, then time.
+  std::int64_t activation_due_locked(std::size_t node, Readiness readiness, std::int64_t now) const;
+  // Counts an activation with a deadline that a worker started at `started_ns` and applies
+  // the node's policy to a miss; false when the activation does not run (Drop, Fail).
+  bool start_deadline_locked(ActivationState& state, std::int64_t started_ns);
+  // DeadlineMissPolicy::Drop: ends an activation that never ran and reschedules its node.
+  void skip_late_locked(ActivationState& state);
   Status annotate(std::size_t node, std::string_view what, const Status& status) const;
 
 #ifdef FE_HAVE_DEBUG
@@ -944,6 +962,9 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
   std::vector<std::size_t> exempt_edges_;
   // Consumer input port of each edge.
   std::vector<std::size_t> edge_consumer_port_;
+  // Deadline Hint budget of each edge (EdgeOptions::latency_budget_ns, else the consumer
+  // node's; 0 = none).
+  std::vector<std::int64_t> edge_budget_;
   // The engine's packet tap and its token per edge (kNoTap = not observed); `tap_` is null
   // when the tap wants no edge of this instance.
   PacketTap* tap_ = nullptr;
