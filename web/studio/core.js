@@ -841,7 +841,132 @@
     return [...latest.values()].filter(e => e.warmup.state === 'Running').map(e => ({ node: e.node, sequence: e.sequence, ...warmupView(e.warmup) }));
   }
 
+  /* ---------- status overview (FR-WEB-042, FR-WEB-050) ---------- */
+
+  // A node's state as the overview shows it. `deployments.metrics` has no per-node state, so it
+  // is derived from the counters and the rates between two polls, worst first: failing (errors
+  // now, or a failed warmup), faulted (errors before), warming (inside warmup()), active
+  // (Packets in flight or activations now), idle.
+  const NODE_STATUS = {
+    failing: { rank: 0, zh: '失败', cls: 'crit', problem: true },
+    faulted: { rank: 1, zh: '曾出错', cls: 'warn', problem: true },
+    warming: { rank: 2, zh: '预热中', cls: 'warn', problem: false },
+    active: { rank: 3, zh: '处理中', cls: 'good', problem: false },
+    idle: { rank: 4, zh: '空闲', cls: '', problem: false },
+  };
+  function nodeStatus(n) {
+    const w = n.warmup && n.warmup.state;
+    if (w === 'Failed' || n.errorsRate > 0) return 'failing';
+    if (n.errors > 0) return 'faulted';
+    if (w === 'Running') return 'warming';
+    if (n.inFlight > 0 || n.activationsRate > 0) return 'active';
+    return 'idle';
+  }
+  // An edge's health. `backpressureRate` is the nanoseconds blocked per second (1e9 = always); a
+  // producer that waited for under 1% of the time is not reported (every busy Block queue waits
+  // a little).
+  const EDGE_STATUS = {
+    dropping: { rank: 0, zh: '丢弃', cls: 'crit', problem: true },
+    backpressured: { rank: 1, zh: '背压', cls: 'warn', problem: true },
+    full: { rank: 2, zh: '队列将满', cls: 'warn', problem: true },
+    ok: { rank: 3, zh: '正常', cls: 'good', problem: false },
+  };
+  const FULL_QUEUE = 0.8;
+  const BACKPRESSURE_MIN = 1e7;
+  function edgeStatus(e) {
+    if (e.droppedRate > 0) return 'dropping';
+    if (e.backpressureRate >= BACKPRESSURE_MIN) return 'backpressured';
+    if (e.maxPackets > 0 && e.depth >= FULL_QUEUE * e.maxPackets) return 'full';
+    return 'ok';
+  }
+  // One pass over a monitor sample ({nodes, edges}, each an object keyed by ID): the nodes and
+  // edges with their status, worst first then by ID, and the counts the summary tiles show.
+  function statusOverview(m) {
+    const nodes = [], edges = [];
+    const nodeCounts = {}, edgeCounts = {};
+    for (const k of Object.keys(NODE_STATUS)) nodeCounts[k] = 0;
+    for (const k of Object.keys(EDGE_STATUS)) edgeCounts[k] = 0;
+    let threads = 0, pushedRate = 0, droppedRate = 0;
+    for (const n of Object.values((m && m.nodes) || {})) {
+      const status = nodeStatus(n);
+      nodes.push({ id: n.id, status, rank: NODE_STATUS[status].rank, n });
+      nodeCounts[status]++;
+      threads += (n.threads || []).length;
+    }
+    for (const e of Object.values((m && m.edges) || {})) {
+      const status = edgeStatus(e);
+      edges.push({ id: e.id, status, rank: EDGE_STATUS[status].rank, e });
+      edgeCounts[status]++;
+      pushedRate += e.pushedRate || 0;
+      droppedRate += e.droppedRate || 0;
+    }
+    const byId = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    nodes.sort((a, b) => a.rank - b.rank || byId(a, b));
+    // Within one status the heavier back-pressure and drops first.
+    edges.sort((a, b) => a.rank - b.rank || (b.e.backpressureRate + b.e.droppedRate * 1e9) - (a.e.backpressureRate + a.e.droppedRate * 1e9) || byId(a, b));
+    return { nodes, edges, nodeCounts, edgeCounts, threads, pushedRate, droppedRate };
+  }
+  const NODE_FILTERS = [['all', '全部'], ['problem', '仅异常'], ['warming', '预热中']];
+  // Graphs over this many nodes open on the problem nodes only (NFR-WEB-002): a healthy
+  // 500-node graph is a row of counts and a state strip, not 500 cards.
+  const OVERVIEW_BIG = 150;
+  const defaultNodeFilter = total => (total > OVERVIEW_BIG ? 'problem' : 'all');
+  // The entries of statusOverview().nodes that pass `filter` and whose ID contains `q`.
+  function filterNodes(list, filter, q) {
+    const needle = (q || '').trim().toLowerCase();
+    return list.filter(x => {
+      if (filter === 'problem' && !NODE_STATUS[x.status].problem) return false;
+      if (filter === 'warming' && x.status !== 'warming') return false;
+      return !needle || x.id.toLowerCase().includes(needle);
+    });
+  }
+  // The entries of statusOverview().edges worth listing: only those with something to report
+  // unless `all`.
+  const filterEdges = (list, all) => (all ? list : list.filter(x => EDGE_STATUS[x.status].problem));
+
+  // Alert events and warnings/errors of the event stream that belong to `scope` ({graph, runId,
+  // planRunId}; a member left out matches nothing), newest first, at most `limit`.
+  const isAlert = ev => ev.kind === 'Alert' || ev.severity === 'ERROR' || ev.severity === 'WARN';
+  function recentAlerts(events, scope, limit) {
+    const out = [];
+    for (let i = events.length - 1; i >= 0 && out.length < limit; i--) {
+      const e = events[i];
+      if (!isAlert(e)) continue;
+      if ((scope.graph && e.graph === scope.graph) || (scope.runId && e.runId === scope.runId) || (scope.planRunId && e.planRunId === scope.planRunId)) out.push(e);
+    }
+    return out;
+  }
+  // The phases of Run Plan run `run` ({id, currentPhase, done}) as the latest RunPlan event of
+  // each one reports them; a phase without an event is Running when it is the current one.
+  // `unseen`: no event, though the phase must have begun (the Run is over or past it): the
+  // browser has only the events since the page loaded, so its state is not known.
+  const PHASE_ORDER = ['Prepare', 'Main', 'Finalize', 'Cleanup'];
+  function runPhases(events, run) {
+    const latest = new Map();
+    for (const e of events) if (e.kind === 'RunPlan' && e.planRunId === run.id && e.runEvent && e.runEvent.phase) latest.set(e.runEvent.phase, e.runEvent);
+    const at = PHASE_ORDER.indexOf(run.currentPhase);
+    return PHASE_ORDER.map((kind, i) => {
+      const ev = latest.get(kind) || null;
+      return { kind, ev, state: ev ? ev.state : (run.currentPhase === kind ? 'Running' : '—'), unseen: !ev && (run.done ? kind !== 'Cleanup' : i < at) };
+    });
+  }
+  // The Run the overview opens on: the newest one still running, else the newest.
+  function pickRun(runs) {
+    const all = [...runs].sort((a, b) => b.id - a.id);
+    return all.find(r => !r.done) || all[0] || null;
+  }
+  // The deployment the overview opens on: the lowest ID running or starting, else the lowest.
+  function pickDeployment(deployments) {
+    const all = [...deployments].sort((a, b) => a.id - b.id);
+    return all.find(d => d.progress && (d.progress.state === 'Running' || d.progress.state === 'Starting')) || all[0] || null;
+  }
+  // Whether a sample taken at `at` (ms since the epoch) is too old at `now`: the Monitor polls
+  // once a second, so three missed polls mean the service is unreachable or slow.
+  const STALE_MS = 3000;
+  const metricsStale = (at, now) => !at || now - at > STALE_MS;
+
   root.FECore = {
+    NODE_STATUS, EDGE_STATUS, nodeStatus, edgeStatus, statusOverview, NODE_FILTERS, OVERVIEW_BIG, defaultNodeFilter, filterNodes, filterEdges, isAlert, recentAlerts, PHASE_ORDER, runPhases, pickRun, pickDeployment, STALE_MS, metricsStale,
     LOCAL_ONLY, forwardable, engineArgs, engineFromSearch, engineSearch, enginesFrom, errorScope, ROLE_PERMS, effectivePerms, ENGINE_STATUS, engineSummary,
     warmupView, runningWarmups, SseParser, EventSync, recordingEvent, recordingKey, liveRefresh, planGraph, cutoverGate, cutoverView, cutoverDowngradable, membershipTemplates, deviceTemplateChoices, membershipArgs,
     PLACEMENTS, QOS, PLACEMENT_FAILURE, domainUpdateForm, domainUpdateArgs, splitRef, edgeKey, groupOf, groups, collapse, layout, cull, Rates, page, fmtNs, fmtRate, fmtBytes, fmtCount,

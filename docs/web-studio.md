@@ -100,7 +100,7 @@ in the browser, and at most 120 samples per node or edge are kept. The browser k
 | 图编辑 | canvas with node library (`engine.info` node types), port-to-port wiring, Input Group brackets and editor, parameters, domains, edge queue options, validation drawer, revision picker; monitor mode with node state and latency and edge rate, queue, back-pressure and drops; node inspector with parameter provenance, config transactions, Operations and events, the node type's thread model and CPU placement guarantee, its declared output determinism and tolerance, and its Thread Service threads; process, network, serialization and trust boundaries from the compile report (FR-WEB-020..023, 050, 051, FR-PLUGIN-003) |
 | 部署与 CPU | engine domains, live domain updates (`domains.update`), CPU topology (package, NUMA, core, SMT, P/E, allowed), Requested / Resolved / Effective with reasons, a domain's memory/NUMA hint (Requested nodes, binding, reasons; `domains.update` sends it back unchanged), Domain inspector (its sparkline plots utilization per 2 s poll from `busyNs`; the table's `utilization` is the average since the domain was created), Deployment Profile editor (FR-WEB-030..032, 052) |
 | 发布 | Draft (semantic diff) → Validate → Publish → Deploy → Start for graphs, and Publish → Start for Run Plans; rollback (FR-WEB-040) |
-| 运行 | start, pause, resume, drain, stop, delete; revision cutover and membership changes with the last cutover's report; Run Plan stop-phase and cancel; progress, node and edge status, alerts, events (FR-WEB-041/042) |
+| 运行 | the 状态总览 (see [Status overview](#status-overview)); start, pause, resume, drain, stop, delete; revision cutover and membership changes with the last cutover's report; Run Plan stop-phase and cancel; progress, node and edge status, alerts, events (FR-WEB-041/042) |
 | 录制 | recordings under the service's recording root (`recordings.list`) and the timeline of the chosen one (FR-WEB-061) |
 | 版本对比 | `replay.compare` of a recording into a base and up to 8 candidate revisions; shadow runs of a deployment (FR-WEB-062) |
 | 权限与审计 | role matrix; for admins, tokens (create, shown once; revoke) and the audit log |
@@ -111,6 +111,45 @@ share a prefix before `-` (`cam1-undistort`, `cam1-detect`) form a group that co
 one node; graphs over 150 nodes open collapsed. Only nodes and edges that intersect the
 viewport are in the DOM, and below 50% zoom nodes are drawn without text or ports. Search
 dims non-matching nodes and Enter centers the first match.
+
+The status overview scales to 500 nodes (NFR-WEB-002): graphs over 150 nodes open on 仅异常, so a
+healthy graph is the tiles and the state strip; only one page of 48 node cards and 20 edge rows is
+in the DOM. Measured on a 500-node, 499-edge deployment: the view builds in about 2 ms and is in the
+page about 6 ms after (48 cards and 20 edge rows shown), the `deployments.metrics` answer is 314 KiB.
+
+## Status overview
+
+FR-WEB-042: the 运行 view opens on 状态总览 (the first entry of its list), which shows the Run
+Plan phases, the nodes, the edges and the alerts on one page, refreshed from the metrics poll
+(once a second) and the event stream (250 ms), so a change shows within 2 s (NFR-WEB-001).
+
+- **Run Plan 阶段.** The phase strip (Prepare, Main, Finalize, Cleanup) of the chosen Run (by
+  default the newest one still running): each phase's latest `RunPlan` event (state, attempt),
+  the current phase from `runs.get`. The browser keeps the events since the page loaded; a phase
+  that began before has no event and says so instead of showing 未开始.
+- **部署.** The chosen deployment (by default the first running one). The Control API does not
+  tie a Run to the deployments of its phases, so the Run and the deployment are chosen
+  separately, and a Run Plan run has no node or edge metrics of its own.
+  - Tiles: nodes by state, edges by health, the summed Edge push rate with drops, and the
+    Thread Service threads of all nodes.
+  - A strip with one cell per node (the worst 1200 when there are more), coloured by state; a
+    click opens the node in the graph's monitor mode.
+  - 节点状态: the nodes worst first, with 全部 / 仅异常 / 预热中 and an ID filter. A node's
+    state is derived, because `deployments.metrics` has none: 失败 (errors in the last second, or
+    a failed warmup), 曾出错 (errors counted before), 预热中 (inside `warmup()`; the card shows
+    the progress from the node's `warmup`), 处理中 (Packets in flight or activations in the
+    last second) and 空闲. A card shows the node's Thread Service thread count; its tooltip names
+    the node's type, Domain and the type's placement guarantee.
+  - Edge 速率与队列: 仅异常 (default) or 全部, worst first: 丢弃 (drops in the last second),
+    背压 (a producer blocked for at least 1% of the last second), 队列将满 (depth at 80% of `maxPackets`) or 正常.
+  - 关键告警: `Alert` events and warnings and errors of the deployment's graph and Run and of
+    the chosen Run, the latest 8.
+- **Metrics that stop arriving.** The view says how old the numbers are (more than 3 s: the
+  service is unreachable or slow) and keeps polling; it continues by itself when the service
+  answers again. The top bar's connection chip and banner are the event stream's.
+
+The deployment's own page (`#/run/<id>`) shows the same node, edge and alert panels under the
+run controls; a Run Plan run's page shows its phases, alerts and events.
 
 ## Limits
 

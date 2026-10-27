@@ -309,7 +309,9 @@
 
   /* ---------- run (FR-WEB-041/042/050) ---------- */
 
-  const runState = { nodePage: 0, edgePage: 0, evPage: 0, evKind: '', nodeQ: '' };
+  // nodeFilter null = by graph size (C.defaultNodeFilter); ovRun / ovDep: what the overview
+  // shows (undefined = the newest running Run, the first running deployment).
+  const runState = { nodePage: 0, edgePage: 0, evPage: 0, evKind: '', nodeQ: '', nodeFilter: null, edgeAll: false, ovRun: undefined, ovDep: undefined, engine: undefined };
   App.views.run = function (el) {
     const arg = S.arg;
     const planId = arg.startsWith('plan-') ? Number(arg.slice(5)) : null;
@@ -321,12 +323,36 @@
       h('div', { class: 'runv' }, listHost, mainHost)));
     let lastMetrics = null;
     const monitor = new App.Monitor(m => { lastMetrics = m; drawMain(); });
-    App.onLeave = () => monitor.stop();
+    // Metrics are polled every second; when polls stop arriving (service unreachable) the view
+    // says the numbers are old instead of showing them as current.
+    let wasStale = false;
+    const staleTimer = setInterval(() => {
+      const stale = !!lastMetrics && C.metricsStale(lastMetrics.at, Date.now());
+      if (stale || stale !== wasStale) { wasStale = stale; drawMain(); }
+    }, 1000);
+    App.onLeave = () => { monitor.stop(); clearInterval(staleTimer); };
+
+    // What the overview (no deployment or Run chosen in the list) shows: the chosen or newest
+    // running Run and the chosen or first running deployment.
+    const overviewPick = () => {
+      // IDs belong to an engine: another one was selected since the choice was made.
+      if (runState.engine !== S.engine) { runState.engine = S.engine; runState.ovRun = runState.ovDep = undefined; }
+      return {
+        run: S.runs.get(runState.ovRun) || C.pickRun(S.runs.values()),
+        dep: S.deployments.get(runState.ovDep) || C.pickDeployment(S.deployments.values()),
+      };
+    };
+    const watchedId = () => (depId != null ? (S.deployments.has(depId) ? depId : null) : planId == null && overviewPick().dep ? overviewPick().dep.id : null);
+    function syncWatch() {
+      const want = watchedId();
+      if (want !== monitor.id && (want != null || monitor.id != null)) { lastMetrics = null; monitor.watch(want); }
+    }
 
     function drawList() {
       const deps = [...S.deployments.values()];
       const runs = [...S.runs.values()].sort((a, b) => b.id - a.id);
       replace(listHost,
+        h('a', { class: `runitem${depId == null && planId == null ? ' sel' : ''}`, href: '#/run' }, h('span', null, '状态总览')),
         h('div', { class: 'lbl' }, '部署'), deps.length ? deps.map(d => h('a', { class: `runitem${d.id === depId ? ' sel' : ''}`, href: `#/run/${d.id}` },
           h('span', { class: 'mono' }, `#${d.id} ${d.graph}`), h('span', null, d.progress.debugTainted ? App.taintPill() : null, pill(d.progress.state)))) : empty('没有部署'),
         h('div', { class: 'lbl' }, 'Run Plan 运行'), runs.length ? runs.map(r => h('a', { class: `runitem${r.id === planId ? ' sel' : ''}`, href: `#/run/plan-${r.id}` },
@@ -378,16 +404,93 @@
         h('td', { class: 'mono' }, e.kind), h('td', { class: 'mono muted' }, e.node || e.phase || ''), h('td', { class: 'wrap' }, e.message))))) : empty('没有事件。'));
     }
 
+    // A Run Plan run's phases, as the RunPlan events report them (FR-WEB-042).
+    function phaseStrip(r) {
+      return h('div', { class: 'phstrip' }, C.runPhases(S.events, r).map(({ ev, kind, state, unseen }) =>
+        h('div', { class: `phs${state === 'Running' ? ' run' : ''}${state === 'Skipped' ? ' skipped' : ''}` }, h('div', { class: 'h' }, h('b', null, kind), h('span', { class: 'grow' }, ''), pill(state)),
+          h('span', { class: 'muted' }, ev ? `第 ${ev.attempt} 次 · ${ev.kind}` : unseen ? '页面加载前已进入，无事件记录' : '未开始'))));
+    }
+
+    function sampleLabel(m) {
+      if (!m) return h('span', { class: 'muted' }, '指标等待中…');
+      const stale = C.metricsStale(m.at, Date.now());
+      return h('span', { class: stale ? 'stale' : 'muted', title: stale ? '指标每秒轮询一次；连接恢复后自动继续' : null },
+        stale ? `指标已 ${Math.round((Date.now() - m.at) / 1000)} s 未更新（连接中断或服务响应慢），下面是 ${App.fmtClock(m.at)} 的数据` : `指标采样 ${App.fmtClock(m.at)}`);
+    }
+
+    function alertsPanel(scope) {
+      const alerts = C.recentAlerts(S.events, scope, 8);
+      return h('div', { class: 'panel pad alerts' }, h('h3', null, '关键告警'), alerts.length ? alerts.map(e => h('div', { class: 'a' },
+        h('span', { class: e.severity === 'ERROR' ? 'ico-crit' : 'ico-warn' }, icon(e.severity === 'ERROR' ? 'crit' : 'warn')), h('span', null, e.node ? [h('span', { class: 'mono' }, e.node), ' · '] : null, e.message),
+        h('span', { class: 't' }, String(e.sequence)))) : empty('无告警'));
+    }
+
+    const seg = (options, value, label, onPick) => h('div', { class: 'seg', role: 'group', 'aria-label': label },
+      options.map(([v, zh]) => h('button', { type: 'button', 'aria-pressed': String(v === value), onclick: () => onPick(v) }, zh)));
+
+    // The deployment's node and edge status on one screen (FR-WEB-042, FR-WEB-050): summary
+    // tiles, a strip with one cell per node, the nodes (the problem ones first; graphs over
+    // C.OVERVIEW_BIG nodes open on those only), the edges with something to report, and, when
+    // `alertScope` is given, the alerts beside the edges. Only a page of each list is in the DOM.
+    function statusSections(d, m, alertScope) {
+      if (!m) return h('div', { class: 'sect' }, empty('等待指标…'));
+      const ov = C.statusOverview(m);
+      const nf = runState.nodeFilter || C.defaultNodeFilter(ov.nodes.length);
+      const nodes = C.filterNodes(ov.nodes, nf, runState.nodeQ);
+      const edges = C.filterEdges(ov.edges, runState.edgeAll);
+      const np = C.page(nodes, runState.nodePage, 48);
+      const ep = C.page(edges, runState.edgePage, 20);
+      const parts = (table, counts) => h('div', { class: 'parts' }, Object.keys(table).map(k =>
+        h('span', { class: counts[k] ? '' : 'z' }, h('span', { class: `dot ${counts[k] ? table[k].cls : ''}` }), `${table[k].zh} ${counts[k]}`)));
+      const tiles = h('div', { class: 'tiles' },
+        h('div', { class: 'panel tile' }, h('span', { class: 'lbl' }, '节点'), h('div', { class: 'big' }, String(ov.nodes.length), h('small', null, '个')), parts(C.NODE_STATUS, ov.nodeCounts)),
+        h('div', { class: 'panel tile' }, h('span', { class: 'lbl' }, 'Edge'), h('div', { class: 'big' }, String(ov.edges.length), h('small', null, '条')), parts(C.EDGE_STATUS, ov.edgeCounts)),
+        h('div', { class: 'panel tile' }, h('span', { class: 'lbl' }, 'Edge 推送速率'), h('div', { class: 'big' }, C.fmtRate(ov.pushedRate)),
+          h('div', { class: 'parts' }, h('span', { class: ov.droppedRate > 0 ? 'ico-crit' : 'z' }, `丢弃 ${C.fmtRate(ov.droppedRate)}`))),
+        h('div', { class: 'panel tile' }, h('span', { class: 'lbl' }, 'Thread Service 线程'), h('div', { class: 'big' }, String(ov.threads), h('small', null, '个')),
+          h('div', { class: 'parts' }, h('span', { class: 'z' }, ov.threads ? '节点经 Thread Service 申请的线程' : '没有节点申请线程'))));
+      const STRIP_MAX = 1200;
+      const strip = h('div', { class: 'nstrip', role: 'img', 'aria-label': `${ov.nodes.length} 个节点的状态` }, ov.nodes.slice(0, STRIP_MAX).map(x =>
+        h('i', { class: C.NODE_STATUS[x.status].cls || 'idle', title: `${x.id} · ${C.NODE_STATUS[x.status].zh}`, 'data-id': x.id })),
+      ov.nodes.length > STRIP_MAX ? h('span', { class: 'more' }, `仅显示最差的 ${STRIP_MAX} 个`) : null);
+      strip.addEventListener('click', e => { if (e.target.dataset && e.target.dataset.id) go('graph', d.graph, { dep: String(d.id), q: e.target.dataset.id }); });
+      const nodeQ = h('input', { class: 'inp', placeholder: '筛选节点', value: runState.nodeQ, 'aria-label': '筛选节点' });
+      nodeQ.addEventListener('change', () => { runState.nodeQ = nodeQ.value.trim(); runState.nodePage = 0; drawMain(true); });
+      const typeOf = n => S.types && S.types.get(n.typeId);
+      const cards = np.items.map(x => {
+        const n = x.n, st = C.NODE_STATUS[x.status];
+        const guarantee = typeOf(n) ? (typeOf(n).placementGuarantee === 'AllThreads' ? '全部线程受 Domain 放置约束' : '仅入口线程受 Domain 放置约束') : '';
+        const detail = x.status === 'warming' ? C.warmupView(n.warmup).text : `p95 ${C.fmtNs(n.p95Ns)} · ${C.fmtRate(n.activationsRate)}${n.errors ? ` · ${n.errors} 错误` : ''}`;
+        const threads = (n.threads || []).length;
+        return h('div', { class: `c ${st.cls}`, title: `${n.typeId} · Domain ${n.domain}${threads ? ` · ${threads} 个线程${guarantee ? `（${guarantee}）` : ''}` : ''}`,
+          onclick: () => go('graph', d.graph, { dep: String(d.id), q: n.id }) },
+        h('div', { class: 'top1' }, h('span', { class: `dot ${st.cls}` }), h('span', { class: 'mono' }, n.id), h('span', { class: 'st' }, st.zh)),
+        h('span', { class: 'muted mono' }, detail, threads ? ` · 线程 ${threads}` : ''));
+      });
+      const nodeSect = h('div', { class: 'sect' }, h('header', null, h('h2', null, '节点状态'), h('span', { class: 'muted' }, `${nodes.length} / ${ov.nodes.length}`), h('span', { class: 'grow' }),
+        seg(C.NODE_FILTERS, nf, '节点范围', v => { runState.nodeFilter = v; runState.nodePage = 0; drawMain(true); }), nodeQ,
+        pager(np, null, n => { runState.nodePage = n; drawMain(); })),
+      strip,
+      cards.length ? h('div', { class: 'nodegrid' }, cards)
+        : nf === 'problem' && !runState.nodeQ.trim() ? h('p', { class: 'muted empty' }, `没有异常节点（共 ${ov.nodes.length} 个）。`, ' ', btn('显示全部节点', { cls: 'sm', on: () => { runState.nodeFilter = 'all'; runState.nodePage = 0; drawMain(true); } }))
+          : empty('没有符合条件的节点。'));
+      const edgeSect = h('div', { class: 'sect' }, h('header', null, h('h2', null, 'Edge 速率与队列'), h('span', { class: 'muted' }, `${edges.length} / ${ov.edges.length}`), h('span', { class: 'grow' }),
+        seg([[false, '仅异常'], [true, '全部']], runState.edgeAll, 'Edge 范围', v => { runState.edgeAll = v; runState.edgePage = 0; drawMain(true); }),
+        pager(ep, null, n => { runState.edgePage = n; drawMain(); })),
+      ep.items.length ? h('div', { class: 'tscroll' }, h('table', { class: 't' }, h('thead', null, h('tr', null, ['Edge', '状态', '策略', '速率', '队列', '峰值', '丢弃/s', 'Spill', '背压'].map((x, i) => h('th', { class: i > 2 ? 'r' : '' }, x)))),
+        h('tbody', null, ep.items.map(({ e, status }) => h('tr', { class: C.EDGE_STATUS[status].problem ? 'warnrow' : '' }, h('td', { class: 'mono' }, e.id),
+          h('td', { style: { whiteSpace: 'nowrap' } }, h('span', { class: `dot ${C.EDGE_STATUS[status].cls}` }), ` ${C.EDGE_STATUS[status].zh}`), h('td', null, e.policy),
+          h('td', { class: 'r mono' }, C.fmtRate(e.pushedRate)), h('td', { class: 'r mono' }, `${e.depth}/${e.maxPackets}`), h('td', { class: 'r mono' }, String(e.peakDepth)),
+          h('td', { class: 'r mono' }, C.fmtRate(e.droppedRate)), h('td', { class: 'r mono' }, String(e.spilled)), h('td', { class: 'r mono' }, `${(e.backpressureRate / 1e7).toFixed(1)}%`))))))
+        : empty(runState.edgeAll ? '没有 Edge。' : `没有背压、丢弃或将满的队列（共 ${ov.edges.length} 条 Edge）。`));
+      return h('div', null, h('div', { class: 'sect' }, tiles),
+        nodeSect,
+        alertScope ? h('div', { class: 'ovlow' }, edgeSect, h('div', { class: 'sect' }, alertsPanel(alertScope))) : edgeSect);
+    }
+
     function drawDeployment(d) {
       const p = d.progress;
       const m = lastMetrics && lastMetrics.id === d.id ? lastMetrics : null;
-      const nodes = m ? Object.values(m.nodes).filter(n => !runState.nodeQ || n.id.includes(runState.nodeQ)) : [];
-      const edges = m ? Object.values(m.edges).sort((a, b) => (b.backpressureRate + b.droppedRate * 1e9) - (a.backpressureRate + a.droppedRate * 1e9)) : [];
-      const np = C.page(nodes, runState.nodePage, 48);
-      const ep = C.page(edges, runState.edgePage, 20);
-      const alerts = S.events.filter(e => (e.kind === 'Alert' || e.severity === 'ERROR' || e.severity === 'WARN') && (e.runId === p.runId || e.graph === d.graph)).slice(-8).reverse();
-      const nodeQ = h('input', { class: 'inp', placeholder: '筛选节点', value: runState.nodeQ, 'aria-label': '筛选节点' });
-      nodeQ.addEventListener('change', () => { runState.nodeQ = nodeQ.value.trim(); runState.nodePage = 0; drawMain(true); });
       const result = d.result ? (d.result.code === 'Ok' ? '成功' : `${d.result.code}: ${d.result.message}`) : '—';
       return h('div', null,
         h('div', { class: 'phead' }, h('div', null, h('h2', null, `部署 #${d.id} · `, h('span', { class: 'mono' }, `${d.graph} r${d.graphRevision}`), ' ', pill(p.state), p.debugTainted ? [' ', App.taintPill()] : null),
@@ -403,27 +506,38 @@
             ['Source Packet', C.fmtCount(p.sourcePackets)], ['Sink Packet', C.fmtCount(p.sinkPackets)],
             ['完成节点', `${p.finishedNodes} / ${p.nodes}`], ['进度', p.fraction >= 0 ? `${(p.fraction * 100).toFixed(0)}%` : '持续流']])),
           h('div', { class: 'panel pad' }, kv([['结果', result], ...Object.entries(d.outputs || {}).map(([k, v]) => [`输出 ${k}`, C.fmtCount(v)]),
-            ['指标采样', m ? App.fmtClock(m.at) : '等待…']])),
-          h('div', { class: 'panel pad alerts' }, h('h3', null, '关键告警'), alerts.length ? alerts.map(e => h('div', { class: 'a' },
-            h('span', { class: e.severity === 'ERROR' ? 'ico-crit' : 'ico-warn' }, icon(e.severity === 'ERROR' ? 'crit' : 'warn')), h('span', null, e.message), h('span', { class: 't' }, String(e.sequence)))) : empty('无告警'))),
-        h('div', { class: 'sect' }, h('header', null, h('h2', null, '节点状态'), h('span', { class: 'muted' }, `${nodes.length} 个`), h('span', { class: 'grow' }), nodeQ,
-          pager(np, null, n => { runState.nodePage = n; drawMain(); })),
-        m ? h('div', { class: 'nodegrid' }, np.items.map(n => h('div', { class: 'c', onclick: () => go('graph', d.graph, { dep: String(d.id), q: n.id }) },
-          h('div', { class: 'top1' }, h('span', { class: `dot ${n.errors ? 'crit' : p.state === 'Running' ? 'good' : ''}` }), h('span', { class: 'mono' }, n.id)),
-          h('span', { class: 'muted mono' }, `p95 ${C.fmtNs(n.p95Ns)} · ${C.fmtRate(n.activationsRate)}${n.errors ? ` · ${n.errors} 错误` : ''}`)))) : empty('等待指标…')),
-        h('div', { class: 'sect' }, h('header', null, h('h2', null, 'Edge 速率与队列'), h('span', { class: 'muted' }, '按背压与丢弃排序'), h('span', { class: 'grow' }),
-          pager(ep, edges.length, n => { runState.edgePage = n; drawMain(); })),
-        m ? h('div', { class: 'tscroll' }, h('table', { class: 't' }, h('thead', null, h('tr', null, ['Edge', '策略', '速率', '队列', '峰值', '丢弃/s', 'Spill', '背压'].map((x, i) => h('th', { class: i > 1 ? 'r' : '' }, x)))),
-          h('tbody', null, ep.items.map(e => h('tr', { class: e.backpressureRate > 0 || e.droppedRate > 0 ? 'warnrow' : '' }, h('td', { class: 'mono' }, e.id), h('td', null, e.policy),
-            h('td', { class: 'r mono' }, C.fmtRate(e.pushedRate)), h('td', { class: 'r mono' }, `${e.depth}/${e.maxPackets}`), h('td', { class: 'r mono' }, String(e.peakDepth)),
-            h('td', { class: 'r mono' }, C.fmtRate(e.droppedRate)), h('td', { class: 'r mono' }, String(e.spilled)), h('td', { class: 'r mono' }, `${(e.backpressureRate / 1e7).toFixed(1)}%`)))))) : null),
+            ['指标', sampleLabel(m)]])),
+          alertsPanel({ graph: d.graph, runId: p.runId })),
+        statusSections(d, m, null),
         eventsPanel(e => e.runId === p.runId || e.graph === d.graph));
     }
 
+    // 状态总览 (FR-WEB-042): a Run Plan run's phases, a deployment's nodes and edges and the alerts
+    // of both on one screen. The Control API does not tie a Run to the deployments of its phases,
+    // so the two are chosen separately (the newest running Run, the first running deployment).
+    function drawOverview() {
+      const { run, dep } = overviewPick();
+      const m = dep && lastMetrics && lastMetrics.id === dep.id ? lastMetrics : null;
+      const runs = [...S.runs.values()].sort((a, b) => b.id - a.id);
+      const deps = [...S.deployments.values()].sort((a, b) => a.id - b.id);
+      const runSel = runs.length ? select(runs.map(r => [r.id, `#${r.id} ${r.plan} · ${r.done ? r.outcome : 'Running'}`]), run.id,
+        { 'aria-label': '选择 Run Plan 运行', onchange: e => { runState.ovRun = Number(e.target.value); e.target.blur(); drawMain(true); } }) : null;
+      const depSel = deps.length ? select(deps.map(d => [d.id, `#${d.id} ${d.graph} r${d.graphRevision} · ${d.progress.state}`]), dep.id,
+        { 'aria-label': '选择部署', onchange: e => { runState.ovDep = Number(e.target.value); e.target.blur(); syncWatch(); drawMain(true); } }) : null;
+      const scope = { graph: dep && dep.graph, runId: dep && dep.progress.runId, planRunId: run && run.id };
+      return h('div', null,
+        h('div', { class: 'phead' }, h('div', null, h('h2', null, '状态总览'),
+          h('div', { class: 'meta' }, h('span', null, '阶段、节点、Edge 与告警同屏；点击节点打开图上监控。'), sampleLabel(m)))),
+        h('div', { class: 'sect first' }, h('header', null, h('h2', null, 'Run Plan 阶段'), runSel, run ? [pill(run.done ? run.outcome : 'Running'), h('span', { class: 'muted' }, `当前阶段 ${run.currentPhase || '—'}`)] : null,
+          h('span', { class: 'grow' }), run ? btn('查看 Run', { cls: 'sm', on: () => go('run', `plan-${run.id}`) }) : null),
+        run ? phaseStrip(run) : empty('没有 Run Plan 运行。')),
+        h('div', { class: 'sect' }, h('header', null, h('h2', null, '部署'), depSel, dep ? pill(dep.progress.state) : null, h('span', { class: 'grow' }),
+          dep ? btn('运行控制', { cls: 'sm', on: () => go('run', String(dep.id)) }) : null)),
+        dep ? statusSections(dep, m, scope) : h('div', { class: 'ovlow' }, empty('没有部署：发布并部署一个 Graph 后，节点与 Edge 状态显示在这里。'), h('div', { class: 'sect' }, alertsPanel(scope))),
+        eventsPanel(e => (dep && (e.runId === dep.progress.runId || e.graph === dep.graph)) || (run && e.planRunId === run.id)));
+    }
+
     function drawPlanRun(r) {
-      const phases = new Map();
-      for (const e of S.events) if (e.kind === 'RunPlan' && e.planRunId === r.id && e.runEvent && e.runEvent.phase) phases.set(e.runEvent.phase, e.runEvent);
-      const order = ['Prepare', 'Main', 'Finalize', 'Cleanup'];
       return h('div', null,
         h('div', { class: 'phead' }, h('div', null, h('h2', null, `Run #${r.id} · `, h('span', { class: 'mono' }, `${r.plan} r${r.planRevision}`), ' ', pill(r.done ? r.outcome : 'Running'), r.debugTainted ? [' ', App.taintPill()] : null),
           h('div', { class: 'meta' }, h('span', null, `当前阶段 ${r.currentPhase || '—'}`), r.status && r.status.code !== 'Ok' ? h('span', { class: 'ico-crit' }, `${r.status.code}: ${r.status.message}`) : null))),
@@ -440,12 +554,8 @@
             go('graph', phase ? phase.graph : '', C.runGraphQuery(plan, r, phase ? phase.graph : ''));
           } }),
           btn('打开 Run Plan', { icon: 'plan', on: () => go('runplan', r.plan) })),
-        h('div', { class: 'sect' }, h('div', { class: 'phstrip' }, order.map(k => {
-          const ev = phases.get(k);
-          const state = ev ? ev.state : (r.currentPhase === k ? 'Running' : '—');
-          return h('div', { class: `phs${state === 'Running' ? ' run' : ''}${state === 'Skipped' ? ' skipped' : ''}` }, h('div', { class: 'h' }, h('b', null, k), h('span', { class: 'grow' }), pill(state)),
-            h('span', { class: 'muted' }, ev ? `第 ${ev.attempt} 次 · ${ev.kind}` : '未开始'));
-        }))),
+        h('div', { class: 'sect' }, phaseStrip(r)),
+        h('div', { class: 'sect' }, alertsPanel({ planRunId: r.id })),
         eventsPanel(e => e.planRunId === r.id));
     }
 
@@ -459,18 +569,19 @@
         const r = S.runs.get(planId);
         replace(mainHost, r ? drawPlanRun(r) : empty(`Run #${planId} 不存在。`));
       } else {
-        replace(mainHost, empty('从左侧选择一个部署或 Run Plan 运行。'), eventsPanel(() => true));
+        replace(mainHost, drawOverview());
       }
     }
     App.onLive = () => {
-      // The deployment came back (recreated after a restart): poll it again.
-      if (depId != null && monitor.id == null && S.deployments.has(depId)) monitor.watch(depId);
+      // The deployment came back (recreated after a restart), or the overview's first running
+      // deployment changed: poll the one shown.
+      syncWatch();
       drawList();
       drawMain();
     };
     drawList();
     drawMain();
-    if (depId != null) monitor.watch(depId);
+    syncWatch();
     if (planId != null) App.refreshDocs();
   };
 })(window);
