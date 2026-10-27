@@ -828,8 +828,10 @@ The `default` domain cannot have phases.
 
 `"useReleasedCpus": true` (Restrict domains only) also binds the domain's workers, while it is
 active, to the released CPUs: the resolved CPUs of parked Prefer or Restrict domains that no
-active domain resolved to. The workers rebind themselves before their next activation; Thread
-Service threads keep the binding they started with (`predatesUpdate`). Where workers cannot be
+active domain resolved to. The workers rebind themselves between activations, so a domain that
+becomes active again shares its CPUs with a borrower's busy workers until each finishes its
+current activation; Thread Service threads keep the binding they started with
+(`predatesUpdate`), borrowed CPUs included. Where workers cannot be
 bound (macOS and iOS, or a placement degraded by `onPlacementFailure`), nothing is reassigned:
 placement there is best effort, and `cpu.reasons` says `use_released_cpus is not applied`.
 

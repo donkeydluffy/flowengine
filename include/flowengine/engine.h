@@ -109,8 +109,9 @@ struct ExecutionDomainOptions {
   NumaPlacement memory;
   // Phase activation (FR-EXEC-004): the Run phases the domain is active in, each at most once;
   // empty = always active (also outside Runs), as before. A domain with phases is active only
-  // while some Run of the engine executes one of them (from entering the phase until its
-  // graph instance is destroyed; concurrent Runs activate the union of their phases); the
+  // while some Run of the engine executes one of them (from entering the phase, before its
+  // graph is instantiated, until the Run enters another phase or ends; concurrent Runs
+  // activate the union of their phases); the
   // rest of the time it is parked: its workers stay alive but take no activation, enqueueing
   // fails, and its CPUs count as released. Only graph instances of a Run phase it is active
   // in may place nodes on it (Engine::instantiate() outside a Run refuses them, see
@@ -120,9 +121,12 @@ struct ExecutionDomainOptions {
   // Restrict domains only: while active, also bind the workers to the released CPUs, i.e.
   // the resolved CPUs of parked domains (Prefer or Restrict) that no active domain resolved
   // to; back to the resolved set alone when they are claimed again. Workers rebind
-  // themselves before their next activation (persistent workers, FR-EXEC-002); where the
-  // workers are not bound (macOS/iOS, a degraded placement) nothing is rebound and
-  // DomainMetrics::cpu.reasons says so. Fixed for the engine's lifetime.
+  // themselves between activations (persistent workers, FR-EXEC-002), so a domain that
+  // becomes active again shares its CPUs with a borrower's busy workers until each finished
+  // its current activation; Thread Service threads keep the binding they started with
+  // (NodeThreadMetrics::predates_update). Where the workers are not bound (macOS/iOS, a
+  // degraded placement) nothing is rebound and DomainMetrics::cpu.reasons says so. Fixed for
+  // the engine's lifetime.
   bool use_released_cpus = false;
 };
 
