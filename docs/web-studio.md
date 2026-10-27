@@ -158,7 +158,13 @@ run controls; a Run Plan run's page shows its phases, alerts and events.
 - The engine's execution domains are created when the service starts (`--profile`) and
   changed one at a time with 在线调整 Domain; profile documents' `executionDomains` are
   edited, validated and published for the next start.
-- The Control API has no manual phase retry (phases retry per `maxRetries`), no plugin
+- A phase is retried per `maxRetries` inside a Run; the Control API reruns a finished Run's
+  Finalize or Cleanup as a new Run (`runs.rerun`, the 重跑 Finalize / 重跑 Cleanup buttons of
+  the Run view, see [Rerunning a phase](control-api.md#rerunning-a-phase)). The buttons are
+  off while the Run runs and, for Finalize, after a failed Prepare or Main; when the service
+  refuses (an input artifact was removed or expired, Main's State Snapshot was released, the
+  plan has no such phase) the toast shows its reason. The new Run opens in the Run view with a
+  link to its source, and its phase strip marks the reused phases. The API has no plugin
   management and no per-node log stream; the Studio shows what the API offers. The
   `artifacts.*` commands have no Studio view yet, and the Run Plan editor's binding check
   does not know cross-Run bindings (`crossRun`) and flags them.

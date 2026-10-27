@@ -710,6 +710,20 @@ test('the overview opens on the newest running Run and the first running deploym
   assert.strictEqual(C.pickDeployment([dep(5, 'Paused'), dep(3, 'Stopped')]).id, 3);
 });
 
+test('Finalize and Cleanup of a finished Run can be rerun, the rest is refused with a reason', () => {
+  const done = outcome => ({ id: 7, done: true, outcome });
+  assert.strictEqual(C.rerunGate(done('Succeeded'), 'Finalize'), null);
+  assert.strictEqual(C.rerunGate(done('MainSucceededFinalizeFailed'), 'Finalize'), null);
+  assert.strictEqual(C.rerunGate(done('Canceled'), 'Finalize'), null);
+  assert.strictEqual(C.rerunGate(done('MainFailed'), 'Cleanup'), null);
+  assert.match(C.rerunGate(done('MainFailed'), 'Finalize'), /Main 未成功/);
+  assert.match(C.rerunGate(done('PrepareFailed'), 'Finalize'), /Prepare 未成功/);
+  assert.match(C.rerunGate({ id: 7, done: false, outcome: 'Running' }, 'Cleanup'), /尚未结束/);
+  assert.match(C.rerunGate(null, 'Finalize'), /尚未结束/);
+  assert.match(C.rerunGate(done('Succeeded'), 'Main'), /不能单独重跑/);
+  assert.deepStrictEqual(Array.from(C.RERUN_PHASES), ['Finalize', 'Cleanup']);
+});
+
 test('metrics are stale after three missed polls', () => {
   assert.strictEqual(C.metricsStale(10000, 12999), false);
   assert.strictEqual(C.metricsStale(10000, 13001), true);

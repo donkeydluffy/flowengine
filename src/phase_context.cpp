@@ -518,6 +518,10 @@ Artifact PhaseContext::input_artifact(std::string_view name) const {
   return services_ != nullptr ? services_->input_artifact(name) : Artifact();
 }
 
+const FreezePoint* PhaseContext::input_snapshot() const noexcept {
+  return services_ != nullptr ? services_->snapshot() : nullptr;
+}
+
 const PreparedRunContext* PhaseContext::prepared() const noexcept {
   return services_ != nullptr ? services_->prepared() : nullptr;
 }
