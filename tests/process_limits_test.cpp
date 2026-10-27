@@ -168,11 +168,25 @@ TEST_CASE("A file size limit ends the host with SIGXFSZ, then the failure policy
 #endif
   }
 #ifndef _WIN32
+  SUBCASE("FailRun: the signal ends the host before the plugin can report the failed write") {
+    // The signal goes to the process: macOS hands it to the first thread that does not block
+    // it. Unless the host leaves it to the thread running the call, that is another thread and
+    // the plugin's "File too large" reply wins the race (almost always).
+    fe::ParamSet raised;
+    raised.set("raise_xfsz", std::int64_t{1});
+    for (std::uint64_t attempt = 1; attempt <= 20; ++attempt) {
+      fe_test::ProcessPlugins plugins(setup(fe::PluginFailurePolicy::FailRun));
+      const auto failed = run_slow(*engine, plugins.registry, raised, {attempt});
+      INFO("attempt " << attempt << ": " << failed.status().to_string());
+      REQUIRE(failed.status().code() == fe::StatusCode::Unavailable);
+      REQUIRE(failed.status().message().find("SIGXFSZ") != std::string::npos);
+    }
+  }
   SUBCASE("Restart: the activation is dropped and the run goes on on a new host") {
     fe_test::ProcessPlugins plugins(setup(fe::PluginFailurePolicy::Restart));
     const auto result = run_slow(*engine, plugins.registry, large, {1});
     INFO(result.status().to_string());
-    CHECK(result.ok());
+    REQUIRE(result.ok());
     CHECK(result->outputs.at("out").empty());
     CHECK(plugins.loader.info("fe.test")->restarts == 1);
   }

@@ -2,6 +2,7 @@
 // platform/cgroup.h.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -19,6 +20,7 @@
 #include "platform/ipc.h"
 #include "platform/process.h"
 #include <fcntl.h>
+#include <pthread.h>
 #include <spawn.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -93,19 +95,31 @@ std::string rlimit_text(std::uint64_t value) {
   return value == RLIM_INFINITY ? std::string("unlimited") : std::to_string(value);
 }
 
+// Whether apply_limits_to_self() blocked SIGXFSZ (see FileSizeSignalScope).
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): process-wide by nature.
+std::atomic<bool> g_file_size_signal_blocked{false};
+
+void change_file_size_signal_mask(int how) noexcept {
+  sigset_t set{};
+  sigemptyset(&set);
+  sigaddset(&set, SIGXFSZ);
+  pthread_sigmask(how, &set, nullptr);
+}
+
 // Sets soft and hard limit `resource` to `value` and reports it as "<what> <value><unit>
-// (<name>)".
-void set_rlimit(int resource, const char* name, std::uint64_t value, const std::string& what,
+// (<name>)". False when the limit could not be set.
+bool set_rlimit(int resource, const char* name, std::uint64_t value, const std::string& what,
                 const std::string& unit, LimitReport& report) {
   rlimit limit{};
   limit.rlim_cur = limit.rlim_max = static_cast<rlim_t>(value);
   if (setrlimit(resource, &limit) == 0 && getrlimit(resource, &limit) == 0) {
     report.applied.push_back(what + " " + rlimit_text(limit.rlim_cur) + unit + " (" + name + ")");
-  } else {
-    const int code = errno;
-    report.unsupported.push_back(
-        what + " limit: " + os_error((std::string("setrlimit(") + name + ")").c_str(), code));
+    return true;
   }
+  const int code = errno;
+  report.unsupported.push_back(
+      what + " limit: " + os_error((std::string("setrlimit(") + name + ")").c_str(), code));
+  return false;
 }
 
 }  // namespace
@@ -153,10 +167,29 @@ LimitReport apply_limits_to_self(const ProcessLimits& limits) {
   }
   if (limits.file_bytes != 0) {
     // A write past it raises SIGXFSZ, which ends the process (the default action is kept).
-    set_rlimit(RLIMIT_FSIZE, "RLIMIT_FSIZE", limits.file_bytes, "file size", " bytes", report);
+    // Blocked on this thread and the ones it creates, so that the thread running plugin code
+    // takes it (FileSizeSignalScope).
+    if (set_rlimit(RLIMIT_FSIZE, "RLIMIT_FSIZE", limits.file_bytes, "file size", " bytes",
+                   report)) {
+      change_file_size_signal_mask(SIG_BLOCK);
+      g_file_size_signal_blocked.store(true);
+    }
   }
   // Processes and CPU bandwidth: the parent's (ChildProcess::spawn).
   return report;
+}
+
+FileSizeSignalScope::FileSizeSignalScope() noexcept
+    : unblocked_(g_file_size_signal_blocked.load()) {
+  if (unblocked_) {
+    change_file_size_signal_mask(SIG_UNBLOCK);
+  }
+}
+
+FileSizeSignalScope::~FileSizeSignalScope() {
+  if (unblocked_) {
+    change_file_size_signal_mask(SIG_BLOCK);
+  }
 }
 
 ChildProcess::ChildProcess(ChildProcess&& other) noexcept

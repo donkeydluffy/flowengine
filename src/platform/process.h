@@ -48,7 +48,32 @@ struct LimitReport {
 // them there (POSIX: processes, CPU bandwidth); this skips them. On Windows the parent
 // applies every limit with a Job Object, and this reports the job's limits and the ones
 // Windows lacks.
+//
+// POSIX, with a file size limit: also blocks SIGXFSZ on the calling thread, and so on every
+// thread it creates afterwards. See FileSizeSignalScope.
 LimitReport apply_limits_to_self(const ProcessLimits& limits);
+
+// While alive, the calling thread is the one that takes SIGXFSZ, the signal of a write past the
+// file size limit. POSIX: a write past the limit returns EFBIG to the writing thread and sends
+// SIGXFSZ to the process. Linux directs it at the writing thread, which dies before it runs any
+// more code. macOS hands it to the first thread that does not block it, which is usually not the
+// writer: the writer would see EFBIG and could report it to the engine before the process ends.
+// So apply_limits_to_self() makes every thread block SIGXFSZ, and the thread that runs plugin
+// code unblocks it for the time of the call. Plugin code on a blocked thread (loading and
+// unloading the library) sees EFBIG only, with the signal left pending. Does nothing where no
+// file size limit was applied (the scope costs nothing then), and on Windows.
+class FileSizeSignalScope {
+ public:
+  FileSizeSignalScope() noexcept;
+  FileSizeSignalScope(const FileSizeSignalScope&) = delete;
+  FileSizeSignalScope& operator=(const FileSizeSignalScope&) = delete;
+  FileSizeSignalScope(FileSizeSignalScope&&) = delete;
+  FileSizeSignalScope& operator=(FileSizeSignalScope&&) = delete;
+  ~FileSizeSignalScope();
+
+ private:
+  bool unblocked_ = false;
+};
 
 // How a process ended.
 struct ExitStatus {
