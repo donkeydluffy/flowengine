@@ -136,6 +136,8 @@ Status write_recording_subset(const RecordingReader& source,
   config.storage = local_storage();
   config.directory = directory;
   config.metadata = subset_metadata(info, metadata);
+  // A subset holds what it is given: as much as its entries take.
+  config.limits.max_total_bytes = kUnboundedCapacity;
   config.clock = [] { return fe::detail::monotonic_ns(); };
   SegmentWriter writer(std::move(config));
   FE_RETURN_IF_ERROR(writer.open());

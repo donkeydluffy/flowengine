@@ -2,8 +2,8 @@
    record mode toggles recording points on the canvas (ports and edges); this panel sets the
    levels, whole-run and phase points, filters, the trigger window and the resource limits,
    and applies the policy with recording.start (docs/control-api.md "Recording policy").
-   What the engine does not implement (expression filters, compression, encryption) is shown
-   disabled, never sent. */
+   The capacity is required (FR-REC-005): a size, or "unbounded" ticked explicitly. What the
+   engine does not implement (expression filters, encryption) is shown disabled, never sent. */
 'use strict';
 
 (function (root) {
@@ -16,6 +16,7 @@
   const PHASES = ['Prepare', 'Main', 'Finalize', 'Cleanup'];
   const DISK_FULL = [['StopRecording', '停止录制'], ['DropOldestSegment', '删除最旧段'], ['DegradeLevel', '降级为 Header only']];
   const OVERFLOW = [['DegradeLevel', '逐级降级，满则丢弃'], ['DropNewest', '丢弃新记录'], ['StopRecording', '停止录制']];
+  const COMPRESSION = [['none', '无'], ['fe.lz', 'fe.lz（内置 LZ 压缩）']];
   const MiB = 1 << 20;
   const DAY_NS = 86400e9;
 
@@ -29,7 +30,8 @@
         points: new Map(), run: '', phases: new Set(), phaseLevel: 'HeaderMetadata', timeline: true, artifacts: false,
         streamKeys: '', devices: '', deviceKey: 'device', minFrame: '', maxFrame: '', minEventTimeNs: '', maxEventTimeNs: '', sampleEvery: 1,
         mode: 'Continuous', preS: 5, postS: 5, ringPackets: 4096, ringMiB: 64, onErrorEvents: true, errorCodes: '',
-        capacityMiB: 0, bandwidthMiB: 0, retentionDays: 0, maxSegments: 0, diskFull: 'StopRecording', overflow: 'DegradeLevel',
+        capacityMiB: '', unbounded: false, compression: 'none',
+        bandwidthMiB: 0, retentionDays: 0, maxSegments: 0, diskFull: 'StopRecording', overflow: 'DegradeLevel',
         name: '', profile: '', runMode: 'ContinuousStream',
       });
     }
@@ -47,7 +49,11 @@
   const list = text => String(text || '').split(/[\s,]+/).filter(Boolean);
   const intOrNull = v => (v === '' || v == null ? null : Number(v));
 
-  // The policy JSON of a graph's state.
+  // FR-REC-005: a capacity in MiB (> 0), or "unbounded" ticked.
+  const hasCapacity = st => st.unbounded || (st.capacityMiB !== '' && Number(st.capacityMiB) > 0);
+
+  // The policy JSON of a graph's state. Without a capacity, limits.maxTotalBytes is left out
+  // (the engine then names what is missing).
   function toPolicy(graph, st) {
     const points = [...st.points].map(([key, level]) => Object.assign(pointOf(key, graph), { level }));
     if (st.run) points.push({ kind: 'Run', graph, level: st.run });
@@ -68,11 +74,13 @@
         ringPackets: Number(st.ringPackets), ringBytes: Math.round(Number(st.ringMiB) * MiB),
         onErrorEvents: !!st.onErrorEvents, errorCodes: list(st.errorCodes),
       },
-      limits: {
-        maxTotalBytes: Math.round(Number(st.capacityMiB) * MiB), diskFull: st.diskFull, overflow: st.overflow,
+      limits: Object.assign(hasCapacity(st)
+        ? { maxTotalBytes: st.unbounded ? 'unbounded' : Math.max(1, Math.round(Number(st.capacityMiB) * MiB)) } : {}, {
+        diskFull: st.diskFull, overflow: st.overflow,
         writeBytesPerSecond: Math.round(Number(st.bandwidthMiB) * MiB),
         retentionNs: Math.round(Number(st.retentionDays) * DAY_NS), maxSegments: Number(st.maxSegments),
-      },
+      }),
+      compression: st.compression || 'none',
     };
   }
   // Loads a canonical policy (recording.status) into a state: points of `graph` only.
@@ -92,7 +100,9 @@
       minEventTimeNs: f.minEventTimeNs == null ? '' : f.minEventTimeNs, maxEventTimeNs: f.maxEventTimeNs == null ? '' : f.maxEventTimeNs,
       sampleEvery: f.sampleEvery, mode: policy.mode, preS: t.preWindowNs / 1e9, postS: t.postWindowNs / 1e9,
       ringPackets: t.ringPackets, ringMiB: t.ringBytes / MiB, onErrorEvents: t.onErrorEvents, errorCodes: t.errorCodes.join(', '),
-      capacityMiB: l.maxTotalBytes / MiB, bandwidthMiB: l.writeBytesPerSecond / MiB, retentionDays: l.retentionNs / DAY_NS,
+      unbounded: l.maxTotalBytes === 'unbounded', capacityMiB: l.maxTotalBytes === 'unbounded' ? '' : l.maxTotalBytes / MiB,
+      compression: policy.compression || 'none',
+      bandwidthMiB: l.writeBytesPerSecond / MiB, retentionDays: l.retentionNs / DAY_NS,
       maxSegments: l.maxSegments, diskFull: l.diskFull, overflow: l.overflow,
     });
     return st;
@@ -196,15 +206,18 @@
         : h('p', { class: 'muted' }, '每个通过过滤的 Packet 都会写入。时间线与 Artifact Manifest 在两种模式下都连续记录。')));
 
     // Resources (FR-REC-005, FR-REC-007).
+    const capacity = numIn(st, 'capacityMiB', 'MiB', { placeholder: '必填', 'aria-required': 'true', disabled: st.unbounded });
     body.append(h('div', { class: 'blk sub' }, h('h3', null, '容量与资源'),
       h('div', { class: 'fields' },
-        field('容量（0 = 不限）', numIn(st, 'capacityMiB', 'MiB')),
+        field('容量（必填，FR-REC-005）', capacity),
+        h('div', { class: 'field' }, h('span', { class: 'lbl' }, '\u00a0'),
+          chk('不限容量（直到磁盘满）', st.unbounded, on => { st.unbounded = on; ctx.changed(); })),
         field('写入带宽（0 = 不限）', numIn(st, 'bandwidthMiB', 'MiB/s')),
         field('保留期（0 = 不删）', numIn(st, 'retentionDays', '天')),
         field('最多段数（0 = 不限）', numIn(st, 'maxSegments', '', null, true)),
         field('容量满 / 磁盘满', selIn(st, 'diskFull', DISK_FULL)),
         field('写入队列满', selIn(st, 'overflow', OVERFLOW)),
-        unavailable('压缩', '无', '本版本没有内置压缩编解码器（FR-REC-005）'),
+        field('压缩', selIn(st, 'compression', COMPRESSION)),
         unavailable('加密', '不可用', '录制加密不在里程碑 C 范围（docs/plan-milestone-c.md「不做」）'))),
       h('p', { class: 'muted note' }, '录制在独立的有界队列与写线程中进行，不阻塞实时主路；写盘跟不上时按“写入队列满”策略降级或停止（FR-REC-007）。'));
 
@@ -216,12 +229,14 @@
       field('录制名称（字母、数字、_ - .）', nameIn),
       h('div', { class: 'inline' },
         btn('校验策略', { on: async () => {
+          if (!hasCapacity(st)) { toast('请填写录制容量，或勾选“不限容量”（FR-REC-005）', 'warn'); return; }
           const r = await call('recording.validate', { policy: policy() }, '校验策略');
           replace(checkOut, h('p', { class: 'warnline' }, h('span', { class: 'ico-good' }, icon('ok')), `策略有效：${r.points.length} 个录制点 · ${r.mode === 'Triggered' ? '异常触发' : '连续'}`));
         } }),
         btn('开始录制', { cls: 'primary', icon: 'rec', perm: 'debug', disabled: active, title: active ? '已有录制在进行' : null, on: async () => {
           const name = st.name || nameIn.placeholder;
           if (!/^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(name)) { toast('名称只能包含字母、数字、_ - .', 'warn'); return; }
+          if (!hasCapacity(st)) { toast('请填写录制容量，或勾选“不限容量”（FR-REC-005）', 'warn'); return; }
           await call('recording.start', { directory: name, policy: policy() }, '开始录制');
           S.recording = await call('recording.status', {}, null);
           st.name = '';

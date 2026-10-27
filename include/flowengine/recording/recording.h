@@ -42,10 +42,15 @@
 // pre_window_ns and then records live for post_window_ns. The timeline, metadata and
 // artifact manifests are recorded continuously in both modes.
 //
-// Not implemented in this release: expression filters (FR-REC-003), shipped compression
-// and encryption codecs (RecordingCodec is the extension point; encryption is left to a
-// vetted implementation plugged in there), access control and secure deletion of
-// recordings (FR-SEC-008).
+// Resource control (FR-REC-005). Every recording has an explicit capacity:
+// RecordingLimits::max_total_bytes is a number of bytes or kUnboundedCapacity, and a policy
+// that sets neither is refused. Chunks can be compressed (RecordingPolicy::compression, e.g.
+// lz_chunk_codec(): the SDK's "fe.lz"); format 1.6 names every codec with its version.
+//
+// Not implemented in this release: expression filters (FR-REC-003), a shipped encryption
+// codec (RecordingCodec is the extension point; encryption is left to a vetted
+// implementation plugged in there), access control and secure deletion of recordings
+// (FR-SEC-008).
 #pragma once
 
 #include <cstddef>
@@ -59,6 +64,7 @@
 #include <vector>
 
 #include "flowengine/artifact.h"
+#include "flowengine/codec.h"
 #include "flowengine/engine.h"
 #include "flowengine/log.h"
 #include "flowengine/packet_tap.h"
@@ -188,6 +194,10 @@ enum class DiskFullPolicy : std::uint8_t {
 std::string_view overflow_policy_name(OverflowPolicy policy) noexcept;
 std::string_view disk_full_policy_name(DiskFullPolicy policy) noexcept;
 
+// RecordingLimits::max_total_bytes of a recording that may grow without bound: it must be
+// said explicitly (FR-REC-005).
+inline constexpr std::uint64_t kUnboundedCapacity = std::numeric_limits<std::uint64_t>::max();
+
 // Resource control (FR-REC-005). Sizes are bytes; 0 = unbounded where noted.
 struct RecordingLimits {
   // Writer queue: records and the bytes they hold (payload bytes of FullPayload records,
@@ -202,7 +212,9 @@ struct RecordingLimits {
   std::int64_t chunk_interval_ns = 100'000'000;
   // A new segment file is started once the current one exceeds `segment_bytes` (>= 4096).
   std::uint64_t segment_bytes = std::uint64_t{256} << 20U;
-  // Capacity of the whole recording (0 = unbounded), and what happens when it is reached.
+  // Capacity of the whole recording in bytes, on the storage (after compression), and what
+  // happens when it is reached. Required: 0 (the default) is refused by validate_policy();
+  // kUnboundedCapacity lets the recording grow until the storage is full.
   std::uint64_t max_total_bytes = 0;
   DiskFullPolicy disk_full = DiskFullPolicy::StopRecording;
   // Retention: complete segments beyond the newest `max_segments` (0 = no limit) or closed
@@ -216,7 +228,8 @@ struct RecordingLimits {
 
 // Chunk transform (compression or encryption, FR-REC-005). Called on the writer thread
 // (encode) and by readers (decode). Codec ids 1..1023 are reserved for codecs shipped with
-// the SDK, 0 means none; this release ships none.
+// the SDK, 0 means none; this release ships kLzChunkCodecId ("fe.lz"), which readers know
+// without ReaderOptions::codecs.
 class RecordingCodec {
  public:
   RecordingCodec() = default;
@@ -233,7 +246,23 @@ class RecordingCodec {
                         std::vector<std::uint8_t>& output) = 0;
   virtual Status decode(const std::vector<std::uint8_t>& input,
                         std::vector<std::uint8_t>& output) = 0;
+  // Version of the encoded format, stored with the name in format 1.6 recordings; a reader
+  // refuses a chunk whose codec has another version (FailedPrecondition).
+  virtual std::uint32_t version() const noexcept { return 1; }
+  // decode() into at most `max_output` bytes (the chunk's raw length, when it is known):
+  // DataLoss beyond. Readers call this one; the default decodes, then checks the size.
+  virtual Status decode_bounded(const std::vector<std::uint8_t>& input, std::size_t max_output,
+                                std::vector<std::uint8_t>& output);
 };
+
+// The chunk codec id of the SDK's "fe.lz" compression (flowengine/codec.h).
+inline constexpr std::uint32_t kLzChunkCodecId = 1;
+// A RecordingCodec that applies `codec` (e.g. one of a CodecRegistry) under the chunk codec
+// id `id` (1..1023 are reserved for the SDK's codecs; others for codecs of the application,
+// which readers then need in ReaderOptions::codecs). Its version is the codec's.
+std::shared_ptr<RecordingCodec> chunk_codec(std::shared_ptr<const Codec> codec, std::uint32_t id);
+// chunk_codec(lz_codec(), kLzChunkCodecId).
+std::shared_ptr<RecordingCodec> lz_chunk_codec();
 
 // An append-only file of a RecordingStorage.
 class RecordingFile {
@@ -283,7 +312,8 @@ struct RecordingPolicy {
   RecordMode mode = RecordMode::Continuous;
   TriggerOptions trigger;
   RecordingLimits limits;
-  // Applied to each chunk in this order; null = none.
+  // Applied to each chunk in this order; null = none. The capacity counts the stored
+  // (compressed) bytes.
   std::shared_ptr<RecordingCodec> compression;
   std::shared_ptr<RecordingCodec> encryption;
   // Masking (FR-SEC-008): metadata values of these keys are recorded as "<redacted>".

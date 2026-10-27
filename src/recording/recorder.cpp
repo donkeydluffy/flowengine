@@ -484,7 +484,9 @@ StringPairs RecorderCore::base_metadata() const {
   metadata.emplace_back("fe.policy.overflow", std::string(overflow_policy_name(limits.overflow)));
   metadata.emplace_back("fe.policy.disk_full",
                         std::string(disk_full_policy_name(limits.disk_full)));
-  metadata.emplace_back("fe.policy.max_total_bytes", std::to_string(limits.max_total_bytes));
+  metadata.emplace_back("fe.policy.max_total_bytes", limits.max_total_bytes == kUnboundedCapacity
+                                                         ? std::string("unbounded")
+                                                         : std::to_string(limits.max_total_bytes));
   metadata.emplace_back("fe.policy.write_bytes_per_second",
                         std::to_string(limits.write_bytes_per_second));
   metadata.emplace_back("fe.policy.compression", policy_.compression != nullptr
@@ -1675,11 +1677,25 @@ Status validate_limits(const RecordingPolicy& policy) {
         "recording policy: queue and chunk bounds must be >= 1, segment_bytes >= 4096 and "
         "retention_ns >= 0");
   }
+  if (limits.max_total_bytes == 0) {
+    return invalid_argument_error(
+        "recording policy: limits.max_total_bytes is not set: a recording needs an explicit "
+        "capacity in bytes, or kUnboundedCapacity (FR-REC-005)");
+  }
   for (const std::shared_ptr<RecordingCodec>& codec : {policy.compression, policy.encryption}) {
     if (codec != nullptr && codec->id() == 0) {
       return invalid_argument_error("recording policy: codec '" + std::string(codec->name()) +
                                     "' has id 0 (reserved for none)");
     }
+    if (codec != nullptr && codec->version() == 0) {
+      return invalid_argument_error("recording policy: codec '" + std::string(codec->name()) +
+                                    "' has version 0");
+    }
+  }
+  if (policy.compression != nullptr && policy.encryption != nullptr &&
+      policy.compression->id() == policy.encryption->id()) {
+    return invalid_argument_error("recording policy: compression and encryption share codec id " +
+                                  std::to_string(policy.compression->id()));
   }
   return {};
 }

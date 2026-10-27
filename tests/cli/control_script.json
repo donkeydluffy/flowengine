@@ -43,7 +43,7 @@
   {"command": "recording.status"},
   {"command": "recording.start", "args": {"directory": "unused", "level": "everything"}, "expect": ["InvalidArgument", "Unimplemented"]},
   {"command": "recording.stop", "expect": "FailedPrecondition"},
-  {"command": "recording.validate", "args": {"policy": {"points": [{"kind": "Edge", "edge": "source.out->fanout.in", "level": "HeaderOnly"}], "mode": "Triggered"}}, "expect": ["Ok", "Unimplemented"]},
+  {"command": "recording.validate", "args": {"policy": {"points": [{"kind": "Edge", "edge": "source.out->fanout.in", "level": "HeaderOnly"}], "mode": "Triggered", "limits": {"maxTotalBytes": 1048576}}}, "expect": ["Ok", "Unimplemented"]},
   {"command": "recordings.list"},
   {"command": "recording.timeline", "expect": ["NotFound", "Unimplemented"]},
   {"command": "replay.compare", "as": "debug", "args": {"base": {"graph": "basic_graph"}, "candidates": [{"graph": "basic_graph"}]}, "expect": ["NotFound", "Unimplemented"]},

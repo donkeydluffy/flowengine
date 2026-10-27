@@ -47,6 +47,15 @@ SegmentWriter::~SegmentWriter() {
 
 Status SegmentWriter::open() {
   FE_RETURN_IF_ERROR(config_.storage->create_directory(config_.directory));
+  // Format 1.6: the codecs, with their versions, head every segment and summary.
+  for (const auto& [codec, encryption] :
+       {std::pair{config_.compression, false}, std::pair{config_.encryption, true}}) {
+    if (codec != nullptr) {
+      FE_RETURN_IF_ERROR(add_header(
+          Op::Codec, encode_codec(RecordedCodec{codec->id(), encryption, std::string(codec->name()),
+                                                codec->version()})));
+    }
+  }
   return open_segment();
 }
 
@@ -279,7 +288,7 @@ Status SegmentWriter::check_capacity(std::size_t record_bytes) const {
   const std::uint64_t summary = kStatisticsBytes + kFooterBytes + header_records().size() +
                                 ((index_.size() + 1) * kIndexEntryBytes) +
                                 (4 * open_.channels.size());
-  if (limit > 0 && total_bytes() + record_bytes + summary > limit) {
+  if (limit != kUnboundedCapacity && total_bytes() + record_bytes + summary > limit) {
     return resource_exhausted_error("recording capacity (" + std::to_string(limit) +
                                     " bytes) reached");
   }

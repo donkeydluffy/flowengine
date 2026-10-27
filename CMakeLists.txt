@@ -108,6 +108,7 @@ add_library(fe_core
   src/buffer.cpp
   src/buffer_pool.cpp
   src/buffer_view.cpp
+  src/codec.cpp
   src/config.cpp
   src/copy_stats.cpp
   src/cpu.cpp
@@ -448,6 +449,7 @@ endif()
 # chunked + indexed container format and reader (FR-REC-001..007, docs/recording-format.md).
 if(FE_WITH_RECORDING)
   add_library(fe_recording
+    src/recording/chunk_codecs.cpp
     src/recording/compare.cpp
     src/recording/format.cpp
     src/recording/point_distance.cpp

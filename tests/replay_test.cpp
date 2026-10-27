@@ -600,6 +600,7 @@ TEST_CASE("default injection covers every recorded edge of a source without a po
   const fe::GraphRevision graph = fe_test::build(builder);
 
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   policy.directory = dir.path() + "/rec";
   for (const char* node : {"scale", "tag"}) {
     rec::RecordingPoint input =

@@ -32,7 +32,7 @@ namespace fe::recording {
 
 // Format version this SDK writes; readers accept any minor version of this major version.
 inline constexpr std::uint16_t kFormatMajor = 1;
-inline constexpr std::uint16_t kFormatMinor = 5;
+inline constexpr std::uint16_t kFormatMinor = 6;
 
 struct RecordedPort {
   std::string id;
@@ -124,6 +124,16 @@ struct RecordedGraphSource {
   std::uint64_t membership_epoch = 0;
 };
 
+// A chunk codec the recording was written with (format 1.6): ChunkInfo::compression and
+// ::encryption name it by `id`.
+struct RecordedCodec {
+  std::uint32_t id = 0;
+  // Compression (false) or encryption (true).
+  bool encryption = false;
+  std::string name;
+  std::uint32_t version = 0;
+};
+
 // Steady clock and system clock (since the epoch) read together, nanoseconds: maps record
 // times (recorder clock, by default the steady clock) to wall time (FR-REC-006).
 struct ClockSync {
@@ -191,6 +201,9 @@ struct RecordingInfo {
   // Sources of graph revisions (format 1.5; empty in older recordings and for graphs whose
   // source no one described).
   std::vector<RecordedGraphSource> sources;
+  // Chunk codecs (format 1.6; empty in older recordings, which name their codecs only by the
+  // ids of their chunks and the "fe.policy.compression" / "fe.policy.encryption" metadata).
+  std::vector<RecordedCodec> codecs;
 
   // The metadata value of `key`, or empty.
   std::string metadata_value(std::string_view key) const;
@@ -335,7 +348,10 @@ struct ReaderOptions {
   // alive while the packets are held (a replay's graph forwards them zero-copy): a chunk
   // they do not fit fails the read with ResourceExhausted naming this option.
   BufferPool pool;
-  // Decoders of the chunk codecs the recording uses (matched by id).
+  // Decoders of the chunk codecs the recording uses (matched by id). The SDK's codecs (ids
+  // 1..1023, e.g. kLzChunkCodecId) are known without being listed; a codec listed here takes
+  // precedence over a built-in one of the same id. A chunk whose codec has another version
+  // than the recording names (format 1.6) is refused with FailedPrecondition.
   std::vector<std::shared_ptr<RecordingCodec>> codecs;
 };
 

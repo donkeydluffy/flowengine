@@ -202,6 +202,7 @@ inline std::vector<fe::PacketRef> record_line(
     rec::RecordLevel level = rec::RecordLevel::FullPayload,
     std::size_t chunk_bytes = std::size_t{1} << 20U) {
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   policy.directory = directory;
   policy.points = {point(rec::PointKind::Run, level)};
   policy.limits.chunk_bytes = chunk_bytes;

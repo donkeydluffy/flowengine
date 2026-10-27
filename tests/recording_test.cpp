@@ -10,12 +10,14 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "flowengine/artifact.h"
 #include "flowengine/buffer.h"
+#include "flowengine/codec.h"
 #include "flowengine/copy_stats.h"
 #include "flowengine/device_backend.h"
 #include "flowengine/engine.h"
@@ -103,6 +105,7 @@ TEST_CASE("each packet level and point kind records what it should, without copi
   const fe::BufferPool pool = fe_test::make_pool(4096, 16, &copies);
 
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   policy.directory = dir.path() + "/rec";
   rec::RecordingPoint out = fe_test::point(PointKind::OutputPort, RecordLevel::HeaderOnly);
   out.node = "pass";
@@ -230,6 +233,7 @@ TEST_CASE("filters: stream key, device, frame range, event time and sampling") {
     INFO(c.name);
     fe_test::ScratchDir dir;
     rec::RecordingPolicy policy;
+    policy.limits.max_total_bytes = rec::kUnboundedCapacity;
     policy.directory = dir.path();
     rec::RecordingPoint edge = fe_test::point(PointKind::Edge, RecordLevel::HeaderOnly);
     edge.edge = "input:in->pass.in";
@@ -260,6 +264,7 @@ TEST_CASE("a trigger writes the pre-window ring and records the post-window (FR-
   fe_test::ScratchDir dir;
   fe_test::FakeClock clock;
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   policy.directory = dir.path();
   rec::RecordingPoint edge = fe_test::point(PointKind::Edge, RecordLevel::FullPayload);
   edge.edge = "input:in->pass.in";
@@ -326,6 +331,7 @@ TEST_CASE("an error event of the engine triggers the recording (anomaly trigger)
   fe_test::ScratchDir dir;
   fe_test::FakeClock clock;
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   policy.directory = dir.path();
   rec::RecordingPoint edge = fe_test::point(PointKind::Edge, RecordLevel::HeaderOnly);
   edge.edge = "input:in->check.in";
@@ -388,6 +394,7 @@ TEST_CASE("timeline, config epoch timeline, artifact manifests and phase points 
   const fe::RunPlan plan = fe_test::build_plan(builder);
 
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   policy.directory = dir.path() + "/rec";
   rec::RecordingPoint phase_packets = fe_test::point(PointKind::Phase, RecordLevel::HeaderOnly);
   rec::RecordingPoint finalize_packets = phase_packets;
@@ -521,6 +528,7 @@ TEST_CASE("a recording holds the artifacts it lists while its directory exists (
   fe::ArtifactPolicy keep_one;
   keep_one.keep_last = 1;
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   policy.directory = dir.path() + "/rec";
   policy.points = {fe_test::point(PointKind::Run, RecordLevel::ArtifactManifest)};
   fe::EngineOptions engine_options = fe_test::artifact_engine(dir);
@@ -552,6 +560,7 @@ TEST_CASE("the reader seeks by time and sequence and reads one channel") {
   fe_test::ScratchDir dir;
   fe_test::FakeClock clock;
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   policy.directory = dir.path();
   rec::RecordingPoint a = fe_test::point(PointKind::Edge, RecordLevel::HeaderOnly);
   a.edge = "pass.out->a.in";
@@ -615,6 +624,7 @@ TEST_CASE("a recording cut off mid-write is readable up to the last complete chu
   const fe::BufferPool pool = fe_test::make_pool(256, 64);
   fe_test::ScratchDir dir;
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   policy.directory = dir.path() + "/rec";
   rec::RecordingPoint edge = fe_test::point(PointKind::Edge, RecordLevel::FullPayload);
   edge.edge = "input:in->pass.in";
@@ -713,6 +723,7 @@ TEST_CASE("chunk codecs are pluggable and required for reading") {
   fe_test::ScratchDir dir;
   auto codec = std::make_shared<XorCodec>();
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   policy.directory = dir.path();
   rec::RecordingPoint edge = fe_test::point(PointKind::Edge, RecordLevel::FullPayload);
   edge.edge = "input:in->pass.in";
@@ -746,6 +757,7 @@ TEST_CASE("a reader pool too small for a chunk's payloads names ReaderOptions::p
   const fe::BufferPool pool = fe_test::make_pool(64, 8);
   fe_test::ScratchDir dir;
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   policy.directory = dir.path();
   rec::RecordingPoint edge = fe_test::point(PointKind::Edge, RecordLevel::FullPayload);
   edge.edge = "input:in->pass.in";
@@ -775,6 +787,7 @@ TEST_CASE("a reader pool too small for a chunk's payloads names ReaderOptions::p
 
 TEST_CASE("policy validation") {
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   CHECK(rec::validate_policy(policy).code() == fe::StatusCode::InvalidArgument);  // directory
   policy.directory = "somewhere";
   CHECK(rec::validate_policy(policy).code() == fe::StatusCode::InvalidArgument);  // no point
@@ -800,6 +813,7 @@ TEST_CASE("policy validation") {
 TEST_CASE("starting and stopping a recording publish Recording events (Web Studio follows them)") {
   fe_test::ScratchDir dir;
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   policy.directory = dir.path() + "/rec";
   policy.points = {fe_test::point(PointKind::Run, RecordLevel::HeaderOnly)};
   auto recorder = fe_test::make_recorder(policy);
@@ -831,6 +845,7 @@ TEST_CASE("a debug-tainted run is marked in the recording by Debug entries") {
   const fe::BufferPool pool = fe_test::make_pool(64, 8);
   fe_test::ScratchDir dir;
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   policy.directory = dir.path();
   policy.points = {fe_test::point(PointKind::Run, RecordLevel::HeaderOnly)};
   auto recorder = fe_test::make_recorder(policy);
@@ -893,6 +908,7 @@ TEST_CASE("packet interventions are recorded as Intervention entries, their pack
   const fe::BufferPool pool = fe_test::make_pool(64, 8);
   fe_test::ScratchDir dir;
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   policy.directory = dir.path();
   policy.points = {fe_test::point(PointKind::Run, RecordLevel::HeaderOnly)};
   auto recorder = fe_test::make_recorder(policy);
@@ -998,6 +1014,7 @@ TEST_CASE(
 
   fe_test::ScratchDir dir;
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   policy.directory = dir.path() + "/rec";
   rec::RecordingPoint device_side = fe_test::point(PointKind::OutputPort, RecordLevel::FullPayload);
   device_side.node = "gpu";
@@ -1054,4 +1071,144 @@ TEST_CASE(
     CHECK(packet.degraded);
     CHECK(packet.payload_bytes == 256);
   }
+}
+
+TEST_CASE("fe.lz compresses chunks; format 1.6 names it and readers know it unasked") {
+  fe::NodeRegistry registry;
+  const fe::GraphRevision graph = fe_test::fan_graph(registry);
+  const fe::BufferPool pool = fe_test::make_pool(4096, 16);
+  // The same packets, recorded plain and compressed.
+  std::uint64_t written[2] = {0, 0};
+  for (const bool compress : {false, true}) {
+    CAPTURE(compress);
+    fe_test::ScratchDir dir;
+    rec::RecordingPolicy policy;
+    policy.limits.max_total_bytes = rec::kUnboundedCapacity;
+    policy.directory = dir.path();
+    rec::RecordingPoint edge = fe_test::point(PointKind::Edge, RecordLevel::FullPayload);
+    edge.edge = "input:in->pass.in";
+    policy.points = {edge};
+    if (compress) {
+      policy.compression = rec::lz_chunk_codec();
+    }
+    auto recorder = fe_test::make_recorder(policy);
+    {
+      fe::EngineOptions options;
+      options.hooks.packet_tap = recorder->tap();
+      const auto engine = fe_test::make_engine(std::move(options));
+      REQUIRE(engine->run_single_shot(graph, packets_request(pool, 0, 8, 4000)).ok());
+    }
+    REQUIRE(recorder->stop().ok());
+    written[compress ? 1 : 0] = recorder->stats().bytes_written;
+
+    const auto reader = fe_test::open_recording(dir.path());  // no ReaderOptions::codecs
+    const rec::RecordingInfo& info = reader->info();
+    CHECK(info.format_minor == 6);
+    CHECK(info.metadata_value("fe.policy.compression") == (compress ? "fe.lz" : "none"));
+    REQUIRE(!info.chunks.empty());
+    CHECK(info.chunks[0].compression == (compress ? rec::kLzChunkCodecId : 0U));
+    if (compress) {
+      REQUIRE(info.codecs.size() == 1);
+      CHECK(info.codecs[0].id == rec::kLzChunkCodecId);
+      CHECK(!info.codecs[0].encryption);
+      CHECK(info.codecs[0].name == "fe.lz");
+      CHECK(info.codecs[0].version == 1);
+      CHECK(info.chunks[0].stored_bytes < info.chunks[0].raw_bytes / 4);
+    } else {
+      CHECK(info.codecs.empty());
+      CHECK(info.chunks[0].stored_bytes == info.chunks[0].raw_bytes);
+    }
+    const std::vector<rec::RecordedPacket> packets =
+        fe_test::data_packets(fe_test::read_entries(*reader));
+    REQUIRE(packets.size() == 8);
+    const fe::Packet expected = fe_test::data_packet(pool, 0, 4000);
+    for (const rec::RecordedPacket& packet : packets) {
+      REQUIRE(packet.packet->payload_count() == 1);
+      const fe::BufferView& view = packet.packet->payload(0);
+      REQUIRE(view.length() == 4000);
+      CHECK(std::equal(view.data(), view.data() + view.length(), expected.payload(0).data()));
+    }
+  }
+  CHECK(written[1] < written[0] / 2);
+}
+
+TEST_CASE("a chunk codec of another version than the recording names is refused") {
+  class Identity final : public fe::Codec {
+   public:
+    explicit Identity(std::uint32_t version) noexcept : version_(version) {}
+    std::string_view name() const noexcept override { return "test.identity"; }
+    std::uint32_t version() const noexcept override { return version_; }
+    fe::Status encode(const std::uint8_t* data, std::size_t size,
+                      std::vector<std::uint8_t>& output) const override {
+      output.assign(data, data + size);
+      return {};
+    }
+    fe::Status decode(const std::uint8_t* data, std::size_t size, std::size_t max_output,
+                      std::vector<std::uint8_t>& output) const override {
+      if (size > max_output) {
+        return {fe::StatusCode::DataLoss, "too long"};
+      }
+      output.assign(data, data + size);
+      return {};
+    }
+
+   private:
+    std::uint32_t version_;
+  };
+  fe::NodeRegistry registry;
+  const fe::GraphRevision graph = fe_test::fan_graph(registry);
+  const fe::BufferPool pool = fe_test::make_pool(64, 4);
+  fe_test::ScratchDir dir;
+  rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
+  policy.directory = dir.path();
+  policy.points = {fe_test::point(PointKind::Run, RecordLevel::FullPayload)};
+  policy.compression = rec::chunk_codec(std::make_shared<Identity>(2), 2001);
+  auto recorder = fe_test::make_recorder(policy);
+  {
+    fe::EngineOptions options;
+    options.hooks.packet_tap = recorder->tap();
+    const auto engine = fe_test::make_engine(std::move(options));
+    REQUIRE(engine->run_single_shot(graph, packets_request(pool, 0, 2, 16)).ok());
+  }
+  REQUIRE(recorder->stop().ok());
+  rec::ReaderOptions old_codec;
+  old_codec.codecs = {rec::chunk_codec(std::make_shared<Identity>(1), 2001)};
+  const auto refused = fe_test::open_recording(dir.path(), old_codec);
+  REQUIRE(refused->info().codecs.size() == 1);
+  CHECK(refused->info().codecs[0].version == 2);
+  const auto status = refused->read_all().status();
+  CHECK(status.code() == fe::StatusCode::FailedPrecondition);
+  CHECK(status.message().find("version 2") != std::string::npos);
+  rec::ReaderOptions same;
+  same.codecs = {rec::chunk_codec(std::make_shared<Identity>(2), 2001)};
+  CHECK(fe_test::open_recording(dir.path(), same)->read_all().ok());
+}
+
+TEST_CASE("a recording needs an explicit capacity (FR-REC-005)") {
+  fe_test::ScratchDir dir;
+  rec::RecordingPolicy policy;
+  policy.directory = dir.path() + "/rec";
+  policy.points = {fe_test::point(PointKind::Run, RecordLevel::HeaderOnly)};
+  // The default is no capacity: refused, naming the option and how to say "unbounded".
+  const fe::Status refused = rec::validate_policy(policy);
+  CHECK(refused.code() == fe::StatusCode::InvalidArgument);
+  CHECK(refused.message().find("max_total_bytes") != std::string::npos);
+  CHECK(refused.message().find("kUnboundedCapacity") != std::string::npos);
+  CHECK(rec::Recorder::create(policy).status().code() == fe::StatusCode::InvalidArgument);
+  CHECK(!std::filesystem::exists(policy.directory));
+  policy.limits.max_total_bytes = std::uint64_t{1} << 20U;
+  CHECK(rec::validate_policy(policy).ok());
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
+  CHECK(rec::validate_policy(policy).ok());
+  auto recorder = fe_test::make_recorder(policy);
+  REQUIRE(recorder->stop().ok());
+  CHECK(fe_test::open_recording(policy.directory)
+            ->info()
+            .metadata_value("fe.policy.max_total_bytes") == "unbounded");
+  // Compression and encryption cannot share a chunk codec id.
+  policy.directory = dir.path() + "/other";
+  policy.compression = rec::lz_chunk_codec();
+  policy.encryption = rec::lz_chunk_codec();
+  CHECK(rec::validate_policy(policy).code() == fe::StatusCode::InvalidArgument);
 }

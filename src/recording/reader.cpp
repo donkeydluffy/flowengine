@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -118,6 +119,17 @@ void add_source(RecordingInfo& info, RecordedGraphSource source) {
   }
 }
 
+// Every segment repeats the Codec records.
+void add_codec(RecordingInfo& info, RecordedCodec codec) {
+  const bool known =
+      std::any_of(info.codecs.begin(), info.codecs.end(), [&](const RecordedCodec& existing) {
+        return existing.id == codec.id && existing.encryption == codec.encryption;
+      });
+  if (!known) {
+    info.codecs.push_back(std::move(codec));
+  }
+}
+
 // Counters are cumulative: a later segment's replace an earlier one's.
 void set_statistics(RecordingInfo& info,
                     std::vector<std::pair<std::string, std::uint64_t>> statistics) {
@@ -164,13 +176,13 @@ class SegmentScanner {
  private:
   // What the info held before a summary was read (rolled back if it is damaged).
   struct Mark {
-    std::size_t graphs, plans, channels, clock_syncs, chunks, memberships, sources;
+    std::size_t graphs, plans, channels, clock_syncs, chunks, memberships, sources, codecs;
     std::vector<std::pair<std::string, std::uint64_t>> statistics;
   };
   Mark mark() const {
     return {info_->graphs.size(),      info_->plans.size(),  info_->channels.size(),
             info_->clock_syncs.size(), info_->chunks.size(), info_->memberships.size(),
-            info_->sources.size(),     info_->statistics};
+            info_->sources.size(),     info_->codecs.size(), info_->statistics};
   }
   void rollback(const Mark& mark) {
     info_->graphs.resize(mark.graphs);
@@ -180,6 +192,7 @@ class SegmentScanner {
     info_->chunks.resize(mark.chunks);
     info_->memberships.resize(mark.memberships);
     info_->sources.resize(mark.sources);
+    info_->codecs.resize(mark.codecs);
     info_->statistics = mark.statistics;
   }
 
@@ -318,6 +331,14 @@ class SegmentScanner {
         add_source(*info_, std::move(source));
         return true;
       }
+      case Op::Codec: {
+        RecordedCodec codec;
+        if (!detail::decode_codec(body, codec)) {
+          return false;
+        }
+        add_codec(*info_, std::move(codec));
+        return true;
+      }
       case Op::ClockSync: {
         ClockSync sync;
         if (!detail::decode_clock(body, sync)) {
@@ -380,24 +401,56 @@ class SegmentScanner {
   std::uint64_t size_ = 0;
 };
 
-// Undoes the chunk's encryption, then its compression.
+// The decoder of chunk codec `id`: one of ReaderOptions::codecs, else the SDK's.
+std::shared_ptr<RecordingCodec> find_codec(
+    const std::vector<std::shared_ptr<RecordingCodec>>& codecs, std::uint32_t id) {
+  const auto codec = std::find_if(codecs.begin(), codecs.end(), [id](const auto& candidate) {
+    return candidate != nullptr && candidate->id() == id;
+  });
+  if (codec != codecs.end()) {
+    return *codec;
+  }
+  return id == kLzChunkCodecId ? lz_chunk_codec() : nullptr;
+}
+
+// Undoes the chunk's encryption, then its compression. The compression decodes to the raw
+// length of the chunk header (CRC-checked with the record), never more.
 Status decode_stored(const std::vector<std::shared_ptr<RecordingCodec>>& codecs,
-                     const std::string& path, const ChunkInfo& chunk,
+                     const RecordingInfo& info, const std::string& path, const ChunkInfo& chunk,
                      std::vector<std::uint8_t>& stored) {
-  for (const std::uint32_t id : {chunk.encryption, chunk.compression}) {
+  bool coded = false;
+  for (const auto& [chunk_id, chunk_encryption] :
+       {std::pair{chunk.encryption, true}, std::pair{chunk.compression, false}}) {
+    const std::uint32_t id = chunk_id;
+    const bool encryption = chunk_encryption;
     if (id == 0) {
       continue;
     }
-    const auto codec = std::find_if(codecs.begin(), codecs.end(), [id](const auto& candidate) {
-      return candidate != nullptr && candidate->id() == id;
-    });
-    if (codec == codecs.end()) {
+    const std::shared_ptr<RecordingCodec> codec = find_codec(codecs, id);
+    if (codec == nullptr) {
       return failed_precondition_error("recording '" + path + "' needs codec " +
                                        std::to_string(id) + " (ReaderOptions::codecs)");
     }
+    // Format 1.6 names the version the chunk was written with.
+    const auto recorded = std::find_if(
+        info.codecs.begin(), info.codecs.end(),
+        [&](const RecordedCodec& c) { return c.id == id && c.encryption == encryption; });
+    if (recorded != info.codecs.end() && recorded->version != codec->version()) {
+      return failed_precondition_error(
+          "recording '" + path + "' was written with codec " + std::to_string(id) + " '" +
+          recorded->name + "' version " + std::to_string(recorded->version) + "; this reader's '" +
+          std::string(codec->name()) + "' is version " + std::to_string(codec->version()));
+    }
+    const std::size_t bound = encryption ? std::numeric_limits<std::size_t>::max()
+                                         : static_cast<std::size_t>(chunk.raw_bytes);
     std::vector<std::uint8_t> decoded;
-    FE_RETURN_IF_ERROR((*codec)->decode(stored, decoded));
+    FE_RETURN_IF_ERROR(codec->decode_bounded(stored, bound, decoded));
     stored = std::move(decoded);
+    coded = true;
+  }
+  if (coded && stored.size() != chunk.raw_bytes) {
+    return corrupt(path, "chunk decoded to " + std::to_string(stored.size()) + " bytes, " +
+                             std::to_string(chunk.raw_bytes) + " expected");
   }
   return {};
 }
@@ -577,7 +630,7 @@ Result<std::vector<RecordingEntry>> RecordingReader::read_chunk(std::size_t inde
   }
   std::vector<std::uint8_t> raw(record.body.begin() + static_cast<std::ptrdiff_t>(body.offset()),
                                 record.body.end());
-  FE_RETURN_IF_ERROR(decode_stored(options_.codecs, segment.path, header, raw));
+  FE_RETURN_IF_ERROR(decode_stored(options_.codecs, info_, segment.path, header, raw));
   std::vector<RecordingEntry> entries;
   ByteReader in_chunk(raw);
   while (!in_chunk.at_end()) {

@@ -539,7 +539,10 @@ TEST_CASE("A draft that predates a membership change is still refused after a re
 TEST_CASE("A recording spanning a membership change holds both epochs and the switch") {
   TempDir dir("fe-membership-recording");
   Fixture f(/*deploy_now=*/false);
-  REQUIRE(f.plane->start_recording(kAdmin, {dir.file("rec"), "metadata", {}}).ok());
+  REQUIRE(f.plane
+              ->start_recording(
+                  kAdmin, {dir.file("rec"), "metadata", fe_test::unbounded_recording_policy()})
+              .ok());
   f.deploy();
   f.start();
   wait_until([&] { return f.outputs() >= 5; });

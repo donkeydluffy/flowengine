@@ -81,6 +81,7 @@ fe::GraphRevision source_graph(fe::NodeRegistry& registry, const fe::BufferPool&
 
 rec::RecordingPolicy payload_policy(const std::string& directory) {
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   policy.directory = directory;
   rec::RecordingPoint out = fe_test::point(PointKind::OutputPort, RecordLevel::FullPayload);
   out.node = "src";
@@ -545,6 +546,7 @@ TEST_CASE("fan-out, triggers and cancel while recording (stress)") {
   const fe::GraphRevision graph = source_graph(registry, pool, 0);  // unbounded source
   fe_test::ScratchDir dir;
   rec::RecordingPolicy policy;
+  policy.limits.max_total_bytes = rec::kUnboundedCapacity;
   policy.directory = dir.path();
   rec::RecordingPoint a = fe_test::point(PointKind::Edge, RecordLevel::FullPayload);
   a.edge = "pass.out->a.in";

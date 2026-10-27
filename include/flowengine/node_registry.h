@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "flowengine/codec.h"
 #include "flowengine/node.h"
 #include "flowengine/schema_registry.h"
 #include "flowengine/status.h"
@@ -105,6 +106,11 @@ class NodeRegistry {
   // against it (FR-DATA-030); a registry without schemas keeps the exact-version rule.
   SchemaRegistry& schemas() noexcept { return schemas_; }
   const SchemaRegistry& schemas() const noexcept { return schemas_; }
+  // The codecs and the data types bound to them (FR-DATA-032): process plugin and remote
+  // node loaders that register into this registry offer them to their hosts
+  // (flowengine/codec.h).
+  CodecRegistry& codecs() noexcept { return codecs_; }
+  const CodecRegistry& codecs() const noexcept { return codecs_; }
 
   // First failure reported by FE_REGISTER_NODE (static initializers cannot return a
   // Status; the failure is also logged to the default log sink). OK if none.
@@ -123,6 +129,7 @@ class NodeRegistry {
   std::map<std::string, Entry, std::less<>> entries_;
   Status static_status_;
   SchemaRegistry schemas_;
+  CodecRegistry codecs_;
 };
 
 namespace detail {

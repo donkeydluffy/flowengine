@@ -315,6 +315,7 @@ TEST_CASE("Every audit event class lands in the audit log") {
   // Built as JSON, not spliced into text: a Windows path has backslashes.
   JsonValue directory = JsonValue::object();
   directory.set("directory", JsonValue::string(dir.file("rec")));
+  directory.set("policy", fe_test::unbounded_recording_policy());
   const fe::Result<JsonValue> recording =
       fe::control::dispatch(p, kAdmin, "recording.start", directory);
   if (recording.ok()) {
@@ -888,7 +889,8 @@ TEST_CASE("Recording control starts and stops a recording of new instances") {
   TempDir dir("fe-control-recording");
   auto plane = fe_test::make_control(fe_test::control_options(registry));
   fe_test::publish_control_documents(*plane);
-  fe::control::RecordingRequest request{dir.file("rec"), "metadata", {}};
+  fe::control::RecordingRequest request{dir.file("rec"), "metadata",
+                                        fe_test::unbounded_recording_policy()};
   const fe::Status started = plane->start_recording(kAdmin, request);
   if (started.code() == fe::StatusCode::Unimplemented) {
     return;  // Built without fe_recording.
@@ -1262,12 +1264,14 @@ TEST_CASE("Recordings stay under the recording root") {
   options.recording_root = dir.file("recordings");
   auto plane = fe_test::make_control(std::move(options));
   for (const char* path : {"../escape", "/tmp/escape", "a/b", ".hidden", ""}) {
-    const fe::Status status = plane->start_recording(kAdmin, {path, "metadata", {}});
+    const fe::Status status =
+        plane->start_recording(kAdmin, {path, "metadata", fe_test::unbounded_recording_policy()});
     INFO(path << ": " << status.to_string());
     CHECK((status.code() == fe::StatusCode::InvalidArgument ||
            status.code() == fe::StatusCode::Unimplemented));
   }
-  const fe::Status started = plane->start_recording(kAdmin, {"session-1", "metadata", {}});
+  const fe::Status started = plane->start_recording(
+      kAdmin, {"session-1", "metadata", fe_test::unbounded_recording_policy()});
   if (started.code() == fe::StatusCode::Unimplemented) {
     return;
   }
@@ -1303,7 +1307,8 @@ TEST_CASE("A recording holds the artifacts it records until its directory is rem
   fe::ArtifactPolicy keep_one;
   keep_one.keep_last = 1;
   auto plane = open();
-  const fe::Status started = plane->start_recording(kAdmin, {"rec", "header", {}});
+  const fe::Status started =
+      plane->start_recording(kAdmin, {"rec", "header", fe_test::unbounded_recording_policy()});
   if (started.code() == fe::StatusCode::Unimplemented) {
     return;  // Built without fe_recording.
   }
@@ -1352,7 +1357,8 @@ TEST_CASE("A recording holds the artifacts it records until its directory is rem
   CHECK_FALSE(fe_test::file_exists(path));
 
   // A recording removed while the service is down releases its artifacts at start.
-  REQUIRE(plane->start_recording(kAdmin, {"rec-2", "header", {}}).ok());
+  REQUIRE(plane->start_recording(kAdmin, {"rec-2", "header", fe_test::unbounded_recording_policy()})
+              .ok());
   const fe_test::ArtifactSource::Published third = source.publish(*engine, "v3", keep_one);
   REQUIRE(plane->stop_recording(kAdmin).ok());
   (void)source.publish(*engine, "v4", keep_one);
@@ -1429,7 +1435,8 @@ TEST_CASE("Recording errors name the recording, never its path under the data di
   // recording.start into a directory that already holds a segment.
   fs::create_directories(root / "taken");
   std::ofstream(root / "taken" / "segment-000001.ferec") << "x";
-  const fe::Status taken = plane->start_recording(kAdmin, {"taken", "metadata", {}});
+  const fe::Status taken =
+      plane->start_recording(kAdmin, {"taken", "metadata", fe_test::unbounded_recording_policy()});
   INFO(taken.to_string());
   CHECK(taken.code() == fe::StatusCode::AlreadyExists);
   CHECK(taken.message().find("taken") != std::string::npos);
@@ -1468,7 +1475,8 @@ TEST_CASE("recording.status names the recording's directory under the recording 
   const fe::Result<JsonValue> started =
       fe::control::dispatch(*plane, kAdmin, "recording.start", parse(R"({"directory": "full",
        "policy": {"points": [{"kind": "Run", "level": "Timeline"}],
-                  "limits": {"segmentBytes": 4096, "chunkBytes": 1, "chunkIntervalNs": 1}}})"));
+                  "limits": {"segmentBytes": 4096, "chunkBytes": 1, "chunkIntervalNs": 1,
+                             "maxTotalBytes": "unbounded"}}})"));
   if (started.status().code() == fe::StatusCode::Unimplemented) {
     return;  // Built without fe_recording.
   }
@@ -1591,7 +1599,56 @@ TEST_CASE("A recording policy round-trips through the Control API and is audited
         fe::StatusCode::Unimplemented);
   CHECK(code_of(R"({"points": [{"kind": "Run"}], "encryption": "aes-256"})") ==
         fe::StatusCode::Unimplemented);
-  CHECK(code_of(R"({"points": [{"kind": "Run"}], "compression": "none"})") == fe::StatusCode::Ok);
+  CHECK(code_of(R"({"points": [{"kind": "Run"}], "compression": "none",
+                     "limits": {"maxTotalBytes": 1}})") == fe::StatusCode::Ok);
+}
+
+TEST_CASE("A recording policy needs an explicit capacity; compression is none or fe.lz") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  auto plane = fe_test::make_control(fe_test::control_options(registry));
+  const auto validate = [&](const std::string& args) {
+    return fe::control::dispatch(*plane, kAdmin, "recording.validate", parse(args));
+  };
+  const fe::Result<JsonValue> bare = validate(R"({"level": "header"})");
+  if (bare.status().code() == fe::StatusCode::Unimplemented) {
+    return;  // Built without fe_recording.
+  }
+  // FR-REC-005: no policy, or one without limits.maxTotalBytes, is refused and says how.
+  CHECK(bare.status().code() == fe::StatusCode::InvalidArgument);
+  CHECK(bare.status().message().find("maxTotalBytes") != std::string::npos);
+  const fe::Result<JsonValue> no_capacity =
+      validate(R"({"policy": {"points": [{"kind": "Run"}], "limits": {"chunkBytes": 4096}}})");
+  CHECK(no_capacity.status().code() == fe::StatusCode::InvalidArgument);
+  CHECK(no_capacity.status().message().find("limits.maxTotalBytes is required") !=
+        std::string::npos);
+  CHECK(validate(R"({"policy": {"limits": {"maxTotalBytes": 0}}})").status().code() ==
+        fe::StatusCode::InvalidArgument);
+  CHECK(validate(R"({"policy": {"limits": {"maxTotalBytes": "lots"}}})").status().code() ==
+        fe::StatusCode::InvalidArgument);
+  CHECK(validate(R"({"policy": {"limits": {"maxTotalBytes": -1}}})").status().code() ==
+        fe::StatusCode::InvalidArgument);
+  // Without points: the default ones at `level`. "unbounded" is said explicitly and stays so.
+  const JsonValue unbounded =
+      call(*plane, kAdmin, "recording.validate",
+           R"({"level": "header", "policy": {"limits": {"maxTotalBytes": "unbounded"}}})");
+  REQUIRE(unbounded.find("points")->size() == 3);
+  CHECK(unbounded.find("points")->items()[0].find("level")->as_string() == "HeaderOnly");
+  CHECK(unbounded.find("limits")->find("maxTotalBytes")->as_string() == "unbounded");
+  CHECK(unbounded.find("compression")->as_string() == "none");
+  JsonValue again = JsonValue::object();
+  again.set("policy", unbounded);
+  CHECK(call(*plane, kAdmin, "recording.validate", fe::text::write_json(again)) == unbounded);
+  // Compression: the SDK's fe.lz, or none; anything else is named.
+  const JsonValue compressed =
+      call(*plane, kAdmin, "recording.validate",
+           R"({"policy": {"limits": {"maxTotalBytes": 1048576}, "compression": "fe.lz"}})");
+  CHECK(compressed.find("compression")->as_string() == "fe.lz");
+  CHECK(compressed.find("limits")->find("maxTotalBytes")->as_uint() == 1048576);
+  const fe::Result<JsonValue> unknown =
+      validate(R"({"policy": {"limits": {"maxTotalBytes": 1}, "compression": "zstd"}})");
+  CHECK(unknown.status().code() == fe::StatusCode::InvalidArgument);
+  CHECK(unknown.status().message().find("fe.lz") != std::string::npos);
 }
 
 TEST_CASE("Recording events mark start, stop and self-stop; a self-stopped recording is inactive") {
@@ -1616,7 +1673,8 @@ TEST_CASE("Recording events mark start, stop and self-stop; a self-stopped recor
     return std::move(event).value();
   };
 
-  const fe::Status started = plane->start_recording(kAdmin, {"manual", "metadata", {}});
+  const fe::Status started =
+      plane->start_recording(kAdmin, {"manual", "metadata", fe_test::unbounded_recording_policy()});
   if (started.code() == fe::StatusCode::Unimplemented) {
     return;  // Built without fe_recording.
   }
@@ -1663,7 +1721,9 @@ TEST_CASE("Recording events mark start, stop and self-stop; a self-stopped recor
   }
   CHECK(listed);
   // recording.start replaces it (before, it refused: "a recording is active").
-  REQUIRE(plane->start_recording(kAdmin, {"after", "metadata", {}}).ok());
+  REQUIRE(
+      plane->start_recording(kAdmin, {"after", "metadata", fe_test::unbounded_recording_policy()})
+          .ok());
   CHECK(call(*plane, kAdmin, "recording.status").find("active")->as_bool());
   const fe::Result<fe::control::RecordingInfo> stopped = plane->stop_recording(kAdmin);
   REQUIRE(stopped.ok());
@@ -1785,7 +1845,8 @@ TEST_CASE("replay.compare replays a recording into published revisions; debug on
           "candidates": [{"graph": "scan", "revision": 2}, {"graph": "scan", "revision": 1}]})";
 
   const fe::Result<JsonValue> started = fe::control::dispatch(
-      *plane, kAdmin, "recording.start", parse(R"({"directory": "cmp", "level": "payload"})"));
+      *plane, kAdmin, "recording.start", parse(R"({"directory": "cmp", "level": "payload",
+                                    "policy": {"limits": {"maxTotalBytes": "unbounded"}}})"));
   if (started.status().code() == fe::StatusCode::Unimplemented) {
     CHECK(fe::control::dispatch(*plane, kAdmin, "replay.compare", parse(request)).status().code() ==
           fe::StatusCode::Unimplemented);
@@ -2089,7 +2150,7 @@ TEST_CASE("The timeline of a recording is paged by cursor and filtered by kind")
       *plane, kAdmin, "recording.start", parse(R"({"directory": "tl", "policy": {"points": [
         {"kind": "Edge", "graph": "scan", "edge": "source.out->sink.in", "level": "HeaderMetadata"},
         {"kind": "Run", "level": "Timeline"}],
-        "limits": {"chunkBytes": 4096}}})"));
+        "limits": {"chunkBytes": 4096, "maxTotalBytes": "unbounded"}, "compression": "fe.lz"}})"));
   if (started.status().code() == fe::StatusCode::Unimplemented) {
     return;
   }
@@ -2125,6 +2186,12 @@ TEST_CASE("The timeline of a recording is paged by cursor and filtered by kind")
   CHECK_FALSE(header.find("active")->as_bool());
   CHECK(header.find("name")->as_string() == "tl");
   CHECK(header.find("channels")->size() >= 1);
+  // Compressed with fe.lz (format 1.6): the reader knows it without being told.
+  CHECK(header.find("format")->as_string() == "1.6");
+  REQUIRE(header.find("codecs")->size() == 1);
+  CHECK(header.find("codecs")->items()[0].find("name")->as_string() == "fe.lz");
+  CHECK(header.find("codecs")->items()[0].find("version")->as_uint() == 1);
+  CHECK(header.find("codecs")->items()[0].find("role")->as_string() == "compression");
   const std::uint64_t total = header.find("entries")->as_uint();
   const std::uint64_t packets = header.find("packets")->as_uint();
   REQUIRE(packets > 10);
