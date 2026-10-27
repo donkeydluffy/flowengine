@@ -277,8 +277,9 @@ emits. Every payload of a packet carries one codec byte (0 = as it is); the payl
 keeps the decoded length, which bounds the decoder, and a payload that does not decode to
 exactly that length is a protocol violation (`DataLoss`). The message limit bounds a frame's
 decoded bytes too: a sender encodes no more payload bytes per frame than the limit, a receiver
-refuses a frame that would decode to more, and it takes the buffer from its pool before it
-decodes, so a peer cannot make it allocate more than an uncoded frame could. A payload is sent
+refuses a frame whose coded payloads would decode to more, and it takes the buffer from its pool
+before it decodes. Payloads sent as they are stay bounded by the frame's own size, so a frame
+materializes at most about twice the limit, all of it through the receiver's pool. A payload is sent
 as it is when its type is not bound, it is empty, encoding does not make it smaller (random
 data), or encoding it would pass that limit. Payloads that travel through shared memory (`FE_WITH_SHM_IPC`) are
 never encoded: a codec would defeat the zero copy.
