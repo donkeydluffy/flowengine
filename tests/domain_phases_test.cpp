@@ -19,9 +19,8 @@ namespace {
 
 using fe::PhaseKind;
 using fe::detail::PhaseDomainInput;
-using fe::detail::PhaseDomainState;
 
-std::array<bool, fe::kPhaseCount> holding(std::vector<PhaseKind> phases) {
+std::array<bool, fe::kPhaseCount> holding(const std::vector<PhaseKind>& phases) {
   std::array<bool, fe::kPhaseCount> occupied{};
   for (const PhaseKind phase : phases) {
     occupied[static_cast<std::size_t>(phase)] = true;

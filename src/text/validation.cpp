@@ -866,6 +866,17 @@ void validate_graph_document(Checker& checker, const JsonValue& document, detail
   }
 }
 
+// The phases of `plan` that run graph `name`, in plan order.
+std::vector<PhaseKind> phases_running(const PlanSpec& plan, std::string_view name) {
+  std::vector<PhaseKind> phases;
+  for (const detail::PhaseSpec& phase : plan.phases) {
+    if (phase.graph == name) {
+      phases.push_back(phase.kind);
+    }
+  }
+  return phases;
+}
+
 void validate_plan_document(Checker& checker, const JsonValue& document, detail::Validated& out) {
   Decoder decoder;
   PlanSpec plan;
@@ -901,13 +912,7 @@ void validate_plan_document(Checker& checker, const JsonValue& document, detail:
     if (instantiated) {
       specs.push_back(&expansions[i].flat);
     }
-    std::vector<PhaseKind> phases;
-    for (const detail::PhaseSpec& phase : plan.phases) {
-      if (phase.graph == entry.spec.name) {
-        phases.push_back(phase.kind);
-      }
-    }
-    checker.set_graph_phases(std::move(phases));
+    checker.set_graph_phases(phases_running(plan, entry.spec.name));
     std::optional<GraphRevision> graph = checker.check_graph(expansions[i].flat, instantiated);
     checker.set_graph_phases(std::nullopt);
     if (!graph.has_value()) {
@@ -927,12 +932,7 @@ void validate_plan_document(Checker& checker, const JsonValue& document, detail:
   }
   checker.check_plan(plan, graphs);
   for (auto& [name, graph] : graphs) {
-    std::vector<PhaseKind> phases;
-    for (const detail::PhaseSpec& phase : plan.phases) {
-      if (phase.graph == name) {
-        phases.push_back(phase.kind);
-      }
-    }
+    std::vector<PhaseKind> phases = phases_running(plan, name);
     if (!phases.empty()) {
       out.graphs.push_back({graph, std::move(phases), instances[name]});
     }

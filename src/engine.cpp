@@ -104,6 +104,7 @@ EngineCore::EngineCore(EngineEnvironment environment, std::string artifact_direc
           std::move(engine_id))),
       domain_phases_([this] {
         std::vector<std::shared_ptr<Domain>> domains;
+        domains.reserve(environment_.domains.size());
         for (const auto& entry : environment_.domains) {
           domains.push_back(entry.second);
         }

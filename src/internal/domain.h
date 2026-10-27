@@ -111,9 +111,20 @@ class Domain {
     std::deque<ReadyItem> items;
   };
 
+  // What a worker noted when it started an activation.
+  struct Dispatch {
+    std::int64_t started = 0;
+    // The CPU it runs on (-1 = unknown), and whether that lies outside its binding.
+    std::int32_t cpu = -1;
+    bool revoked = false;
+  };
+
   // Not noexcept: an exception (allocation failure) ends the process either way, as it
   // escapes a std::thread.
   void run_worker(std::uint32_t index);
+  // A worker bound to `cpus` (when `bound`) starts `item`: the CPU, migrations and counters.
+  Dispatch dispatch_locked(const ReadyItem& item, bool bound,
+                           const std::vector<std::uint32_t>& cpus, std::int32_t& last_cpu);
   bool pop_locked(ReadyItem& out);
   // A worker of a Restrict domain found itself on `cpu`, outside `cpus` (its binding).
   void handle_revocation(std::uint32_t index, std::int32_t cpu,

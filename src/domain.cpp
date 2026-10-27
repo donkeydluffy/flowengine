@@ -340,6 +340,32 @@ bool Domain::pop_locked(ReadyItem& out) {
   return true;
 }
 
+Domain::Dispatch Domain::dispatch_locked(const ReadyItem& item, bool bound,
+                                         const std::vector<std::uint32_t>& cpus,
+                                         std::int32_t& last_cpu) {
+  Dispatch dispatch;
+  if (support_.current_cpu) {
+    dispatch.cpu = platform::current_cpu();
+    if (dispatch.cpu >= 0) {
+      migrations_ += last_cpu >= 0 && dispatch.cpu != last_cpu ? 1 : 0;
+      last_cpu = dispatch.cpu;
+      current_cpu_ = dispatch.cpu;
+      dispatch.revoked = bound && !std::binary_search(cpus.begin(), cpus.end(),
+                                                      static_cast<std::uint32_t>(dispatch.cpu));
+    }
+  }
+  ++running_;
+  // Counted at dispatch: a run may observe its own completion (and read these metrics)
+  // before this worker returns from execute_activation().
+  ++activations_;
+  dispatch.started = monotonic_ns();
+  const auto waited =
+      static_cast<std::uint64_t>(std::max<std::int64_t>(0, dispatch.started - item.enqueued_ns));
+  total_queue_latency_ns_ += waited;
+  max_queue_latency_ns_ = std::max(max_queue_latency_ns_, waited);
+  return dispatch;
+}
+
 void Domain::run_worker(std::uint32_t index) {
   WorkerPlacement setup = apply_worker_placement(plan_, options_, index);
   for (const std::string& reason : setup.reasons) {
@@ -371,9 +397,7 @@ void Domain::run_worker(std::uint32_t index) {
   std::int32_t last_cpu = -1;
   for (;;) {
     ReadyItem item;
-    std::int64_t started = 0;
-    bool revoked = false;
-    std::int32_t cpu = -1;
+    Dispatch dispatch;
     std::vector<std::uint32_t> target;
     bool retarget = false;
     {
@@ -394,25 +418,7 @@ void Domain::run_worker(std::uint32_t index) {
       } else if (!pop_locked(item)) {
         return;  // stopping and drained
       } else {
-        if (support_.current_cpu) {
-          cpu = platform::current_cpu();
-          if (cpu >= 0) {
-            migrations_ += last_cpu >= 0 && cpu != last_cpu ? 1 : 0;
-            last_cpu = cpu;
-            current_cpu_ = cpu;
-            revoked = bound && !std::binary_search(cpus.begin(), cpus.end(),
-                                                   static_cast<std::uint32_t>(cpu));
-          }
-        }
-        ++running_;
-        // Counted at dispatch: a run may observe its own completion (and read these metrics)
-        // before this worker returns from execute_activation().
-        ++activations_;
-        started = monotonic_ns();
-        const auto waited =
-            static_cast<std::uint64_t>(std::max<std::int64_t>(0, started - item.enqueued_ns));
-        total_queue_latency_ns_ += waited;
-        max_queue_latency_ns_ = std::max(max_queue_latency_ns_, waited);
+        dispatch = dispatch_locked(item, bound, cpus, last_cpu);
       }
     }
     if (retarget) {
@@ -421,8 +427,9 @@ void Domain::run_worker(std::uint32_t index) {
       }
       continue;
     }
-    if (revoked) {
-      handle_revocation(index, cpu, cpus);
+    const std::int64_t started = dispatch.started;
+    if (dispatch.revoked) {
+      handle_revocation(index, dispatch.cpu, cpus);
       const std::scoped_lock lock(mutex_);
       bound = worker_modes_[index] == PlacementMode::Restrict;
     }
