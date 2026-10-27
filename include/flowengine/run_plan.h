@@ -12,7 +12,11 @@
 // Every phase is optional (FR-RUN-002): Main-only, Prepare->Main, Main->Finalize,
 // Prepare->Finalize, ... Each phase references a GraphRevision and runs it in one of the
 // three run modes with the same scheduling semantics as a directly run graph
-// (FR-SCHED-002); phases may place their nodes on different execution domains.
+// (FR-SCHED-002); phases may place their nodes on different execution domains. A domain may
+// be active in some phases only (ExecutionDomainOptions::active_phases, FR-EXEC-004): it is
+// active while some Run of the engine executes one of them, from entering the phase (before
+// its graph is instantiated) until the Run enters another phase or ends; a phase graph with a
+// node on a domain inactive in that phase fails to instantiate (FailedPrecondition).
 //
 // Control flow (FR-RUN-003) is finite: the sequence above, conditional skips
 // (PhaseOptions::skip_if, declarative conditions on an earlier phase's state or values),
@@ -82,6 +86,28 @@
 // atomically for every phase (FR-FINAL-007): outputs are candidates in a temporary area,
 // validated, then registered in the catalog in one step, so readers of the catalog or the
 // Run's results never see a partial result.
+//
+// Asynchronous Finalize (FR-RUN-007). Phases run on the Run's driver thread: start_run()
+// returns at once and Finalize runs in the background. A Main attempt ends in this order,
+// before Main is recorded Succeeded and before Finalize is entered:
+//   1. the graph run drains; with PhaseOptions::freeze the participants freeze (State
+//      Snapshot written, exports staged) while every node is still started;
+//   2. the attempt commits (the exports are registered in the catalog);
+//   3. every node of Main's graph is stopped (Node::stop()), its Thread Service threads are
+//      stopped and joined, and the nodes are destroyed: the devices, real-time resources and
+//      pools a node owns are released by its stop() and destructor;
+//   4. Main is recorded Succeeded (wait_for_phase_state(Main, Succeeded) returns from here);
+//   5. Finalize is entered: domains active only in Main are parked and their CPUs released
+//      (ExecutionDomainOptions::active_phases, FR-EXEC-004), then Finalize's graph is
+//      instantiated.
+// A failed or canceled attempt runs step 3 too, before it is rolled back. So no node of Main
+// exists while Finalize runs, and another Run's Main may acquire the same devices meanwhile.
+// Finalize reaches Main's results only through its bindings: committed artifacts (a freeze's
+// exports carry the FreezePoint; its snapshot_location names the State Snapshot in the
+// instance's state store, readable with read_checkpoint() and restorable while the store
+// keeps it), values and collected packets, valid while the Run holds them (until it ends)
+// and, for artifacts, in the catalog per their ArtifactPolicy. Not covered: resources a node
+// hands to something that outlives it (a thread or process it creates itself).
 //
 // Isolation (FR-MAIN-002): every Run instantiates its own graph instances, so node state,
 // collected outputs, context values, artifacts (file paths embed the Run ID) and

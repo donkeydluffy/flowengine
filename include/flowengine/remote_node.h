@@ -139,7 +139,8 @@ struct RemoteNodeOptions {
   // host may apply a lower limit of its own (RemotePeerInfo::limits_applied); 0 = unlimited.
   std::uint64_t max_bandwidth_bytes_per_s = 0;
   // The remote host's worker threads (`workers`, >= 1), placed by the remote host on its own
-  // CPUs (FR-CPU-009: CPU selectors are resolved there, not here).
+  // CPUs (FR-CPU-009: CPU selectors are resolved there, not here). active_phases and
+  // use_released_cpus must stay unset (InvalidArgument): the host's workers are always active.
   ExecutionDomainOptions host_domain = default_host_domain();
   // Receives the session's messages and the remote host's log lines; null = the default sink.
   LogSink* log_sink = nullptr;

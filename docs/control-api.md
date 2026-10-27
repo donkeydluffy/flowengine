@@ -148,7 +148,7 @@ prints this list from the binary.
 
 | Command | Permission | Arguments | Result |
 |---|---|---|---|
-| `engine.info` | read | — | `apiVersion`, `engineId` (the engine's ID in artifact handles), `capabilities`, `domains`, `topology` (`source`, `cpus`, `notes`), `nodeTypes` (ports, parameters, Input Groups, `threadModel` and `placementGuarantee`: see [Thread model](#thread-model-and-placement-guarantee); `determinism` (`Deterministic`, `OrderOnly`, `Numeric` or `Arbitrary`) and `tolerance` (`{abs, rel}`, zero unless `Numeric`): what replay comparison applies to the node's outputs, see [Version comparison](#version-comparison)) |
+| `engine.info` | read | — | `apiVersion`, `engineId` (the engine's ID in artifact handles), `capabilities`, `domains` (with their [phase activation](#phase-activation)), `topology` (`source`, `cpus`, `notes`), `nodeTypes` (ports, parameters, Input Groups, `threadModel` and `placementGuarantee`: see [Thread model](#thread-model-and-placement-guarantee); `determinism` (`Deterministic`, `OrderOnly`, `Numeric` or `Arbitrary`) and `tolerance` (`{abs, rel}`, zero unless `Numeric`): what replay comparison applies to the node's outputs, see [Version comparison](#version-comparison)) |
 | `session` | read | — | the caller's `name`, `role` and `permissions` |
 | `snapshot` | read | — | `eventSequence`, `deployments`, `runs`, `recording` |
 | `events.list` | read | `after`, `limit` (≤ 1000), `timeoutNs` (≤ 30 s), `kinds` | `events`, `lastSequence` |
@@ -174,7 +174,7 @@ prints this list from the binary.
 | `deployments.watchOperation` | read | `id`, `operation`, `timeoutNs` (≤ 30 s) | the Operation record (`504` while it runs) |
 | `deployments.cutover` | publish | `id`, `revision` (of the deployment's graph; 0 = current), `allowStopStart` (default false), `timeoutNs` (per step, 1 ns..30 s; default 30 s) | the cutover report (see [Revision cutover](#revision-cutover)) |
 | `deployments.membership` | publish | `id`, `instance` (a device template of the deployment's graph), `add` (`[{key, params}]`), `remove` (item keys), `allowStopStart` (default false), `timeoutNs` (per step, 1 ns..30 s; default 30 s) | `{instance, added, removed, fromRevision, revision, previousMembershipEpoch, membershipEpoch, cutover}` (see [Membership changes](#membership-changes)) |
-| `domains.update` | configure | `domain` (an `executionDomains` item of a deployment document: `name`, `workers`, `lowLatency`, `maxInflightPerNode`, `placement`, `cpus`, `onPlacementFailure`, `qos`, `memory`), `timeoutNs` (1 ns..30 s; default 30 s) | `{before, after, instances, heldNs}` (see [Execution domains](#execution-domains)) |
+| `domains.update` | configure | `domain` (an `executionDomains` item of a deployment document: `name`, `workers`, `lowLatency`, `maxInflightPerNode`, `placement`, `cpus`, `onPlacementFailure`, `qos`, `memory`, `activePhases`, `useReleasedCpus`), `timeoutNs` (1 ns..30 s; default 30 s) | `{before, after, instances, heldNs}` (see [Execution domains](#execution-domains)) |
 | `runs.start` | operate | `plan`, `revision`, `profile`, `runConfig` (a name or a run config document) | `{id}` |
 | `runs.cancel` | operate | `id` | `{}` |
 | `runs.stopPhase` | operate | `id`, `timeoutNs` | `{}` |
@@ -803,13 +803,52 @@ are restarted with the new placement, the Effective CPU Set is queried, and the 
 
 The result has `before` and `after` (the domain's metrics as in `engine.info`: `workers`,
 `placement`, `onPlacementFailure`, `cpu.requested`, `cpu.resolved`, `cpu.effective`, `cpu.reasons`, `memory`, ...),
-`instances` (graph instances held) and `heldNs`. `lowLatency` and `memory` cannot change (`400`); the
+`instances` (graph instances held) and `heldNs`. `lowLatency`, `memory`, `activePhases` and
+`useReleasedCpus` cannot change (`400`; repeat them as declared); the
 `default` domain takes worker count and QoS only; a placement the platform cannot honour fails
 under `onPlacementFailure: "Fail"` with nothing changed (macOS and iOS cannot bind:
 `Unimplemented`); runs that do not drain within `timeoutNs` fail it with `DeadlineExceeded`.
 Moving a node to another domain is a graph change: publish a revision and cut over to it.
 Thread Service threads of the domain's nodes keep the placement they started with (the engine
 cannot restart node code); their `predatesUpdate` says so (see below).
+
+### Phase activation
+
+A deployment's `executionDomains` item may list the Run phases the domain is active in
+(`ExecutionDomainOptions::active_phases`, FR-EXEC-004): `"activePhases": ["Main"]`. Without it
+the domain is always active, as before. A domain with phases is active only while some Run of
+the engine is in one of them (from entering the phase until the Run enters another phase or
+ends; concurrent Runs activate the union of their phases); otherwise it is parked: its workers
+stay alive but take no activation, and its CPUs count as released. A phase graph with a node
+on a domain inactive in that phase fails to instantiate (`FailedPrecondition`), and so does a
+deployment (`deployments.create`) or any other graph instance outside a Run that places a node
+on it. `documents.validate` and `documents.report` report it as `domain.inactive-phase` (an
+error in a Run Plan; a warning for a graph document) and list such nodes in `domainConflicts`.
+The `default` domain cannot have phases.
+
+`"useReleasedCpus": true` (Restrict domains only) also binds the domain's workers, while it is
+active, to the released CPUs: the resolved CPUs of parked Prefer or Restrict domains that no
+active domain resolved to. The workers rebind themselves before their next activation; Thread
+Service threads keep the binding they started with (`predatesUpdate`). Where workers cannot be
+bound (macOS and iOS, or a placement degraded by `onPlacementFailure`), nothing is reassigned:
+placement there is best effort, and `cpu.reasons` says `use_released_cpus is not applied`.
+
+Each domain in `engine.info` (and `snapshot`, `domains.update`) reports:
+
+| Field | Meaning |
+|---|---|
+| `activePhases` | the declared phases (empty: always active) |
+| `active` | whether the workers take activations now |
+| `deactivations` | times the domain went from active to parked (a domain with phases starts parked) |
+| `useReleasedCpus` | as declared |
+| `borrowedCpus` | released CPUs the workers are asked to use now, on top of `cpu.resolved`; `cpu.effective` is what the OS gave them (empty on macOS and iOS) |
+| `phases` | per phase (`Prepare`, `Main`, `Finalize`, `Cleanup`): `{phase, active, cpus}`, the domain while one Run is in that phase and no other Run is in another phase; empty `cpus` means any CPU (Automatic) |
+
+Asynchronous Finalize (FR-RUN-007): once `runs.get` reports `currentPhase: "Finalize"`, Main's
+nodes were already stopped and destroyed (after its freeze and commit) and domains active only
+in Main are parked; Finalize runs in the background on Main's frozen exports and State
+Snapshot only, so another Run's Main may take the devices meanwhile. The exact ordering is in `include/flowengine/run_plan.h` ("Asynchronous
+Finalize").
 
 ### Thread model and placement guarantee
 

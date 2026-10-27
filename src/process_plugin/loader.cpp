@@ -178,6 +178,11 @@ Result<ProcessPluginInfo> ProcessPluginLoader::load(const std::string& path,
     return invalid_argument_error("process plugin options out of range for '" + path + "'");
   }
   FE_RETURN_IF_ERROR(validate_execution_domain(options.host_domain));
+  if (!options.host_domain.active_phases.empty() || options.host_domain.use_released_cpus) {
+    return invalid_argument_error(
+        "host_domain: active_phases and use_released_cpus apply to the engine's execution "
+        "domains only; a plugin host's workers are always active");
+  }
   FE_RETURN_IF_ERROR(process_plugin::prepare_sandbox(path, options));
   std::error_code ec;
   const std::filesystem::path absolute =

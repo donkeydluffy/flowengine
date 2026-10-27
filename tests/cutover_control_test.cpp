@@ -615,3 +615,56 @@ TEST_CASE("Control API cutover: a profile over its resource budget is refused, n
   CHECK(info->graph_revision == second);
   REQUIRE(f.plane->stop(kAdmin, f.deployment, fe::StopRequest::immediate()).ok());
 }
+
+TEST_CASE("Control API phase activation: engine.info reports it, domains.update keeps it") {
+  fe::control::ControlOptions options;
+  fe::ExecutionDomainOptions post = fe_test::domain("post", 1);
+  post.active_phases = {fe::PhaseKind::Finalize};
+  options.engine.domains = {fe_test::domain("work", 1), post};
+  Fixture f(std::move(options), false);
+  const fe::Result<JsonValue> info =
+      fe::control::dispatch(*f.plane, kAdmin, "engine.info", parse("{}"));
+  REQUIRE(info.ok());
+  const JsonValue* domains = info->find("domains");
+  REQUIRE(domains != nullptr);
+  const JsonValue* found = nullptr;
+  const JsonValue* work = nullptr;
+  for (std::size_t i = 0; i < domains->size(); ++i) {
+    const JsonValue& d = domains->items()[i];
+    if (d.find("name")->as_string() == "post") {
+      found = &d;
+    } else if (d.find("name")->as_string() == "work") {
+      work = &d;
+    }
+  }
+  REQUIRE(found != nullptr);
+  REQUIRE(work != nullptr);
+  REQUIRE(found->find("activePhases")->size() == 1);
+  CHECK(found->find("activePhases")->items()[0].as_string() == "Finalize");
+  CHECK_FALSE(found->find("active")->as_bool());  // parked: no Run is in Finalize
+  CHECK(found->find("deactivations")->as_uint() == 0);
+  CHECK_FALSE(found->find("useReleasedCpus")->as_bool());
+  CHECK(found->find("borrowedCpus")->size() == 0);
+  const JsonValue* phases = found->find("phases");
+  REQUIRE(phases->size() == 4);
+  CHECK(phases->items()[0].find("phase")->as_string() == "Prepare");
+  CHECK_FALSE(phases->items()[0].find("active")->as_bool());
+  CHECK(phases->items()[2].find("phase")->as_string() == "Finalize");
+  CHECK(phases->items()[2].find("active")->as_bool());
+  CHECK(phases->items()[2].find("cpus")->size() == 0);  // Automatic: any CPU
+  CHECK(work->find("active")->as_bool());
+  CHECK(work->find("activePhases")->size() == 0);
+
+  // domains.update must repeat the phases: they cannot change.
+  const fe::Result<JsonValue> changed = fe::control::dispatch(
+      *f.plane, kAdmin, "domains.update", parse(R"({"domain": {"name": "post", "workers": 2}})"));
+  CHECK(changed.status().code() == fe::StatusCode::InvalidArgument);
+  CHECK(changed.status().message().find("active_phases") != std::string::npos);
+  const fe::Result<JsonValue> kept = fe::control::dispatch(
+      *f.plane, kAdmin, "domains.update",
+      parse(R"({"domain": {"name": "post", "workers": 2, "activePhases": ["Finalize"]}})"));
+  INFO(kept.status().to_string());
+  REQUIRE(kept.ok());
+  CHECK(kept->find("after")->find("workers")->as_uint() == 2);
+  CHECK_FALSE(kept->find("after")->find("active")->as_bool());
+}

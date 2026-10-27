@@ -34,7 +34,10 @@
 //                        and budget.resource-unbounded (the deployment's resourceBudget against
 //                        the plugin hosts and remote peers: check_resource_budget())
 //   execution domains    domain.unknown, domain.invalid, domain.blocking-on-low-latency,
-//                        domain.dedicated-thread (info)
+//                        domain.dedicated-thread (info), domain.inactive-phase (a node of a
+//                        Run Plan phase on a domain whose activePhases leave that phase out;
+//                        a warning for a graph document, which runs outside a Run unless a
+//                        plan uses it, see check_domain_phase())
 //   process / remote     remote.endpoint (a remote peer's endpoint is malformed or listed
 //                        twice), remote.untrusted-endpoint (a non-loopback endpoint without
 //                        trustedNetwork: RemoteNodeLoader::connect() refuses it, FR-REMOTE-005),
@@ -277,7 +280,8 @@ struct GraphReport {
   // Nodes that run one activation at a time on a data path.
   std::vector<ReportBottleneck> bottlenecks;
   // Domain and CPU placement conflicts (e.g. a blocking node allowed on a low-latency
-  // domain, a domain the deployment does not define, a placement the target lacks).
+  // domain, a domain the deployment does not define, a placement the target lacks), and the
+  // nodes on a domain that is active only in some Run phases (FR-EXEC-004).
   std::vector<std::string> domain_conflicts;
   // Parameters that cannot change without pausing (Warm) or a new revision (Cold).
   std::vector<ReportParam> non_hot_params;

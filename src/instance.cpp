@@ -8,6 +8,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -419,6 +420,19 @@ Status InstanceCore::add_user_node(const GraphNode& node, NodeFactory factory) {
   const Status placement = check_node_placement(node.descriptor, node.options, domains);
   if (!placement.ok()) {
     return {placement.code(), where + placement.message()};
+  }
+  if (concurrency.model != ConcurrencyModel::DedicatedThread) {
+    // Phase activation (FR-EXEC-004): the domain must be active in the instance's phase.
+    const std::string name =
+        node.options.domain.empty() ? std::string(kDefaultDomain) : node.options.domain;
+    const auto domain = std::find_if(domains.begin(), domains.end(),
+                                     [&name](const auto& d) { return d.name == name; });
+    const Status phase = check_domain_phase(
+        *domain, services_ != nullptr ? std::optional<PhaseKind>(services_->phase())
+                                      : std::nullopt);  // found by check_node_placement()
+    if (!phase.ok()) {
+      return {phase.code(), where + phase.message()};
+    }
   }
   if (concurrency.model == ConcurrencyModel::DedicatedThread) {
     ExecutionDomainOptions options;
@@ -1057,8 +1071,9 @@ bool InstanceCore::dispatch_locked(std::size_t n, Readiness readiness, std::int6
   if (!node.domain->enqueue(item)) {
     state->finished = true;
     release_slot_locked(*state);
-    fail_locked(
-        failed_precondition_error("execution domain '" + node.domain->name() + "' is stopped"));
+    fail_locked(failed_precondition_error(
+        "execution domain '" + node.domain->name() + "' is " +
+        (node.domain->active() ? "stopped" : "parked (inactive in the Run phases executing now)")));
     return false;
   }
   return true;

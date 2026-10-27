@@ -249,6 +249,10 @@ class RunCore {
 #endif
 
   // Driver-only state.
+  // The phase this Run holds for phase activation (DomainPhases): moved when the driver
+  // enters a phase (the previous phase's instance is destroyed by then), released when the
+  // Run finishes.
+  std::optional<PhaseKind> held_phase_;
   std::optional<Deployed> deployed_;
   // Main's graph expanded with the device list of `expanded_for_` (phase_graph()).
   std::optional<GraphRevision> expanded_;

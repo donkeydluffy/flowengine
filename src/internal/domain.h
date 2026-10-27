@@ -1,6 +1,9 @@
 // Execution domain: persistent workers with their own ready queue (FR-EXEC-001..003), placed
 // on CPUs and given a QoS class when they start (FR-EXEC-002, flowengine/cpu.h); rebind()
 // replaces them with workers of another count and placement (Engine::update_domain()).
+// Phase activation (FR-EXEC-004, internal/domain_phases.h) parks the workers while no Run is
+// in one of the domain's active phases, and widens a Restrict domain's binding to released
+// CPUs (use_released_cpus); the workers rebind themselves, between two activations.
 #pragma once
 
 #include <atomic>
@@ -68,7 +71,8 @@ class Domain {
   // worker of this domain.
   Status rebind(ExecutionDomainOptions options, PlacementPlan plan);
 
-  // False once the domain is stopping; the caller keeps ownership of the activation.
+  // False once the domain is stopping or while it is parked (phase activation); the caller
+  // keeps ownership of the activation.
   bool enqueue(ReadyItem& item);
   // Removes and returns the queued activations of `owner`.
   std::vector<ReadyItem> purge(const void* owner);
@@ -91,6 +95,14 @@ class Domain {
   std::uint32_t max_inflight_per_node() const;
   DomainMetrics metrics() const;
 
+  // Phase activation (DomainPhases): parks the workers (`active` false: they finish the
+  // activation they run and take no other, queued ones stay queued, enqueue() fails) or
+  // wakes them, and sets the released CPUs a bound domain's workers also use (`borrowed`,
+  // disjoint from the resolved set) and the per-phase table of metrics(). Never blocks.
+  void set_phase_state(bool active, std::vector<std::uint32_t> borrowed,
+                       std::vector<DomainPhasePlacement> phases);
+  bool active() const;
+
  private:
   struct NodeQueue {
     const void* owner = nullptr;
@@ -103,8 +115,15 @@ class Domain {
   // escapes a std::thread.
   void run_worker(std::uint32_t index);
   bool pop_locked(ReadyItem& out);
-  // A worker of a Restrict domain found itself on `cpu`, outside the resolved set.
-  void handle_revocation(std::uint32_t index, std::int32_t cpu);
+  // A worker of a Restrict domain found itself on `cpu`, outside `cpus` (its binding).
+  void handle_revocation(std::uint32_t index, std::int32_t cpu,
+                         const std::vector<std::uint32_t>& cpus);
+  // Rebinds Restrict worker `index` from `cpus` to `target` (bind_target_); false when the
+  // worker ended up unbound. `cpus` becomes the set it is bound to.
+  bool retarget_worker(std::uint32_t index, const std::vector<std::uint32_t>& target,
+                       std::vector<std::uint32_t>& cpus);
+  // A note for use_released_cpus on workers that are not bound (none otherwise).
+  void note_unbound_borrower_locked();
   void add_reason_locked(std::string reason);
   void warn(const std::string& message) const noexcept;
 
@@ -144,6 +163,15 @@ class Domain {
   std::uint64_t affinity_failures_ = 0;
   std::int32_t current_cpu_ = -1;
   std::uint64_t migrations_ = 0;
+
+  // Phase activation (set_phase_state()), guarded by mutex_. bind_target_ is plan_.resolved
+  // plus borrowed_ (what Restrict workers bind to); bind_epoch_ counts its changes.
+  bool active_;
+  std::uint64_t deactivations_ = 0;
+  std::vector<std::uint32_t> borrowed_;
+  std::vector<std::uint32_t> bind_target_;
+  std::uint64_t bind_epoch_ = 0;
+  std::vector<DomainPhasePlacement> phase_table_;
 
   // Metrics, guarded by mutex_.
   std::uint32_t running_ = 0;

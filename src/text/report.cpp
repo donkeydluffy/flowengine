@@ -23,6 +23,7 @@
 #include "flowengine/text/json.h"
 #include "flowengine/text/validation.h"
 
+#include "internal/domain_phases.h"
 #include "internal/endpoint.h"
 #include "text/tables.h"
 #include "text/validate_internal.h"
@@ -374,6 +375,12 @@ class GraphReporter {
             std::string(placement_mode_name(defined->placement)) +
             " placement the target platform does not support (" +
             std::string(cpu_failure_policy_name(defined->on_placement_failure)) + ")");
+      }
+      if (!defined->active_phases.empty()) {
+        report.domain_conflicts.push_back(
+            "node '" + node.id + "' runs on domain '" + name + "', active only in phase(s) " +
+            fe::detail::phase_list(defined->active_phases) +
+            " (parked, with its CPUs released, in the other phases and outside Runs)");
       }
       if (defined->memory.policy != NumaPolicy::Any && !caps.numa_placement) {
         report.domain_conflicts.push_back(

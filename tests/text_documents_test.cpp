@@ -968,3 +968,40 @@ TEST_CASE("saved documents always load back to the same document") {
   const std::string text = *fe::text::save_run_config(run_config);
   CHECK(*fe::text::save_run_config(*fe::text::load_run_config(text)) == text);
 }
+
+TEST_CASE("deployment phase activation fields round-trip and stay optional") {
+  const auto load = [](const std::string& domain) {
+    return fe::text::load_deployment(
+        R"({"schemaVersion": 1, "kind": "flowengine.deployment", "executionDomains": [)" + domain +
+        "]}");
+  };
+  const auto loaded = load(
+      R"({"name": "work", "placement": "Restrict", "cpus": {"logicalCpus": [1]},
+          "activePhases": ["Finalize", "Cleanup"], "useReleasedCpus": true})");
+  INFO(loaded.status().to_string());
+  REQUIRE(loaded.ok());
+  REQUIRE(loaded->domains.size() == 1);
+  const fe::ExecutionDomainOptions& work = loaded->domains[0];
+  CHECK(work.active_phases ==
+        std::vector<fe::PhaseKind>{fe::PhaseKind::Finalize, fe::PhaseKind::Cleanup});
+  CHECK(work.use_released_cpus);
+  const auto saved = fe::text::save_deployment(*loaded);
+  REQUIRE(saved.ok());
+  CHECK(saved->find(R"("activePhases": ["Finalize", "Cleanup"])") != std::string::npos);
+  CHECK(saved->find(R"("useReleasedCpus": true)") != std::string::npos);
+  const auto again = fe::text::load_deployment(*saved);
+  REQUIRE(again.ok());
+  CHECK(fe::text::save_deployment(*again).value() == *saved);
+
+  // Absent: always active, and nothing is written.
+  const auto plain = load(R"({"name": "io"})");
+  REQUIRE(plain.ok());
+  CHECK(plain->domains[0].active_phases.empty());
+  CHECK_FALSE(plain->domains[0].use_released_cpus);
+  CHECK(fe::text::save_deployment(*plain)->find("activePhases") == std::string::npos);
+
+  CHECK(load(R"({"name": "io", "activePhases": ["Main", "Teardown"]})").status().message() ==
+        "$.executionDomains[0].activePhases[1]: expected one of Prepare, Main, Finalize, Cleanup");
+  CHECK(load(R"({"name": "io", "activePhases": "Main"})").status().code() ==
+        fe::StatusCode::InvalidArgument);
+}

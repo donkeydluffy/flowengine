@@ -563,6 +563,10 @@ void RunCore::skip(PhaseKind kind, const std::string& why, const std::string& tr
 }
 
 void RunCore::execute_phase(PhaseKind kind) {
+  // Phase activation (FR-EXEC-004): domains inactive in `kind` park, before its graph is
+  // instantiated; the previous phase's instance was destroyed when its attempt returned.
+  engine_->domain_phases().move(held_phase_, kind);
+  held_phase_ = kind;
   const PhasePlan& phase = *plan_.phase(kind);
   const std::uint32_t max_attempts = phase.repeatable ? phase.options.max_retries + 1 : 1;
   for (std::uint32_t attempt = 1;; ++attempt) {
@@ -1442,6 +1446,8 @@ RunOutcome RunCore::compute_outcome_locked() const {
 
 void RunCore::finish() {
   discard_deployed();
+  engine_->domain_phases().move(held_phase_, std::nullopt);
+  held_phase_.reset();
   for (const std::uint64_t id : retained_) {
     engine_->catalog()->release(id);
   }

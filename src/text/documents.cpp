@@ -528,6 +528,12 @@ JsonValue encode_domains(const std::vector<ExecutionDomainOptions>& domains, boo
                d.on_placement_failure != CpuFailurePolicy::Fail);
     out.put_if("qos", name_of(kThreadQos, d.qos), d.qos != ThreadQos::Default);
     out.put_if("memory", encode_memory(d.memory, all), d.memory.policy != NumaPolicy::Any);
+    JsonValue phases = JsonValue::array();
+    for (const PhaseKind phase : d.active_phases) {
+      phases.push_back(name_of(kPhaseKinds, phase));
+    }
+    out.put_if("activePhases", std::move(phases), !d.active_phases.empty());
+    out.put_if("useReleasedCpus", JsonValue::boolean(d.use_released_cpus), d.use_released_cpus);
     array.push_back(out.take());
   }
   return array;
@@ -1042,6 +1048,15 @@ void decode_deployment(Decoder& decoder, const JsonValue& document, DeploymentDo
         d.enumeration("onPlacementFailure", CpuFailurePolicy::Fail, kCpuFailurePolicies);
     domain.qos = d.enumeration("qos", ThreadQos::Default, kThreadQos);
     domain.memory = decode_memory(decoder, d.get("memory"), d.path_of("memory"));
+    for_each_item(d, "activePhases", [&](const JsonValue& phase, const std::string& path) {
+      PhaseKind kind = PhaseKind::Main;
+      if (!phase.is_string() || !enum_value(kPhaseKinds, phase.as_string(), kind)) {
+        decoder.fail(path, "expected one of " + enum_choices(kPhaseKinds));
+        return;
+      }
+      domain.active_phases.push_back(kind);
+    });
+    domain.use_released_cpus = d.boolean("useReleasedCpus", false);
     d.finish();
     out.domains.push_back(std::move(domain));
   });
