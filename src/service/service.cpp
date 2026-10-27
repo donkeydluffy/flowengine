@@ -196,7 +196,10 @@ JsonValue engines_list_json(const EngineManager& engines, const control::Princip
   local.set("version", JsonValue::string(std::to_string(kApiVersionMajor) + "." +
                                          std::to_string(kApiVersionMinor) + "." +
                                          std::to_string(kApiVersionPatch)));
-  local.set("role", JsonValue::string(std::string(control::role_name(caller.role))));
+  // A gateway identity's grants decide: it has no single role (as session says).
+  local.set("role",
+            JsonValue::string(caller.grants.empty() ? std::string(control::role_name(caller.role))
+                                                    : std::string("grants")));
   local.set("error", JsonValue::null());
   JsonValue list = JsonValue::array();
   list.push_back(std::move(local));
@@ -293,11 +296,16 @@ class ServiceCore {
     std::optional<control::Principal> caller;
   };
   bool admit(const RequestParser& parser, platform::TcpStream& stream, Admission& admission);
+  // A request that needs no authentication (health, Web Studio) but asserts a gateway
+  // identity from a peer that is not a trusted gateway: refused (403, audited). False when the
+  // connection must end.
+  bool admit_identity(const HttpRequest& request, platform::TcpStream& stream);
   void handle(const HttpRequest& request, const std::optional<control::Principal>& caller,
               platform::TcpStream& stream);
   void send(platform::TcpStream& stream, const std::string& response) const;
-  // The caller of `request` (Authorization: Bearer, or ?token= when `allow_query`); answers
-  // 401 and audits when there is none.
+  // The caller of `request`: the identity a trusted gateway asserts (ControlOptions::gateway),
+  // else Authorization: Bearer, or ?token= when `allow_query`. Answers 401 or 403 and audits
+  // when there is none.
   std::optional<control::Principal> authenticate(const HttpRequest& request,
                                                  platform::TcpStream& stream, bool allow_query);
   void studio(const HttpRequest& request, platform::TcpStream& stream);
@@ -466,6 +474,8 @@ bool ServiceCore::admit(const RequestParser& parser, platform::TcpStream& stream
       if (!admission.caller.has_value()) {
         return false;
       }
+    } else if (!admit_identity(parser.request(), stream)) {
+      return false;
     }
   }
   if (parser.state() == RequestParser::State::NeedMore && parser.expects_continue() &&
@@ -559,6 +569,22 @@ std::string bearer_token(const HttpRequest& request, bool allow_query) {
 std::optional<control::Principal> ServiceCore::authenticate(const HttpRequest& request,
                                                             platform::TcpStream& stream,
                                                             bool allow_query) {
+  // A trusted gateway's assertion decides on its connections (a token is not consulted there);
+  // identity headers from any other peer are refused, never ignored.
+  control::GatewayAuthentication gateway =
+      plane_.authenticate_gateway(stream.peer(), request.headers);
+  switch (gateway.verdict) {
+    case control::GatewayVerdict::Accepted:
+      return std::move(gateway.principal);
+    case control::GatewayVerdict::Unauthenticated:
+      send(stream, error_response(401, "Unauthenticated", gateway.reason));
+      return std::nullopt;
+    case control::GatewayVerdict::Refused:
+      send(stream, error_response(403, "PermissionDenied", gateway.reason));
+      return std::nullopt;
+    case control::GatewayVerdict::NotGateway:
+      break;
+  }
   const std::string token = bearer_token(request, allow_query);
   std::optional<control::Principal> caller;
   if (!token.empty()) {
@@ -571,6 +597,32 @@ std::optional<control::Principal> ServiceCore::authenticate(const HttpRequest& r
                                 "WWW-Authenticate: Bearer\r\n"));
   }
   return caller;
+}
+
+bool ServiceCore::admit_identity(const HttpRequest& request, platform::TcpStream& stream) {
+  const control::GatewayOptions& gateway = plane_.gateway_options();
+  const auto named = [](const std::string& header, const std::string& name) {
+    return header.size() == name.size() &&
+           std::equal(header.begin(), header.end(), name.begin(), [](char a, char b) {
+             return a == std::tolower(static_cast<unsigned char>(b));
+           });
+  };
+  const bool asserted =
+      std::any_of(request.headers.begin(), request.headers.end(), [&](const auto& header) {
+        return named(header.first, gateway.user_header) ||
+               named(header.first, gateway.groups_header);
+      });
+  // A gateway may assert on every request; nothing here depends on who it asserts.
+  if (!asserted || plane_.trusted_gateway(stream.peer())) {
+    return true;
+  }
+  const control::GatewayAuthentication checked =
+      plane_.authenticate_gateway(stream.peer(), request.headers);
+  if (checked.verdict == control::GatewayVerdict::Refused) {
+    send(stream, error_response(403, "PermissionDenied", checked.reason));
+    return false;
+  }
+  return true;
 }
 
 void ServiceCore::command(const HttpRequest& request, const control::Principal& caller,
@@ -634,9 +686,21 @@ bool ServiceCore::manage(const control::Principal& caller, const std::string& na
     return false;
   }
   // The caller needs the command's permission here; the peer then checks the manager's token.
-  const Status allowed = plane_.authorize(caller, control::find_command(name)->permission, name);
+  const control::Permission permission = control::find_command(name)->permission;
+  const Status allowed = plane_.authorize(caller, permission, name);
   if (!allowed.ok()) {
     send(stream, status_response(allowed));
+    return true;
+  }
+  // The peer checks the manager's token, not the caller's grants: a caller whose grants are
+  // limited to resources would reach every resource there.
+  if (!control::principal_allows(caller, permission)) {
+    const Status refused(StatusCode::PermissionDenied,
+                         name + ": the caller holds '" +
+                             std::string(control::permission_name(permission)) +
+                             "' on some resources only; peer engines need it on every resource");
+    plane_.audit_proxy(caller, name, id, refused);
+    send(stream, status_response(refused));
     return true;
   }
   if (!engines_->has_peer(id)) {
@@ -833,19 +897,25 @@ void ServiceCore::stream_events(EventSubscription& subscription, const control::
   }
   std::int64_t quiet_since = now_ns();
   while (!stopping_.load()) {
-    const std::optional<control::Principal> still = plane_.authenticate(token);
-    if (!still.has_value() || still->name != caller.name || still->role != caller.role) {
-      return;  // The token was revoked.
+    // A token caller's token may be revoked; a gateway identity has no token (its grants come
+    // from the service's configuration).
+    if (caller.gateway.empty()) {
+      const std::optional<control::Principal> still = plane_.authenticate(token);
+      if (!still.has_value() || still->name != caller.name || still->role != caller.role) {
+        return;  // The token was revoked.
+      }
     }
     Result<Event> event = subscription.poll(kPollSliceNs);
+    // Another resource's event is not this caller's to see: as quiet as no event.
+    const bool shown = event.ok() && plane_.event_visible(caller, *event);
     std::string frame;
-    if (event.ok() && event->kind == EventKind::Gap) {
+    if (shown && event->kind == EventKind::Gap) {
       frame = "event: gap\ndata: " + compact(control::event_to_json(plane_, *event)) + "\n";
-    } else if (event.ok()) {
+    } else if (shown) {
       frame = "id: " + std::to_string(event->sequence) +
               "\nevent: " + std::string(event_kind_name(event->kind)) +
               "\ndata: " + compact(control::event_to_json(plane_, *event)) + "\n";
-    } else if (event.status().code() != StatusCode::DeadlineExceeded) {
+    } else if (!event.ok() && event.status().code() != StatusCode::DeadlineExceeded) {
       return;  // The engine is gone.
     } else if (now_ns() - quiet_since >= options_.keepalive_interval_ns) {
       frame = ": keepalive\n\n";

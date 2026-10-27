@@ -71,7 +71,7 @@
     const shadowHost = h('div');
     replace(el, h('div', { class: 'page' },
       h('div', { class: 'phead' }, h('div', null, h('h1', null, '版本对比'),
-        h('div', { class: 'meta' }, h('span', null, '同一录制回放到多个已发布版本并比较输出与成本；影子运行在线对比运行中的部署'), h('span', null, '需要「调试」权限，每次调用记入审计')))),
+        h('div', { class: 'meta' }, h('span', null, '同一录制回放到多个已发布版本并比较输出与成本；影子运行在线对比运行中的部署'), h('span', null, '版本对比需要「录制」权限，影子运行需要「调试」权限，每次调用记入审计')))),
       h('div', { class: 'sect first' }, h('header', null, h('h2', null, '回放对比'), h('span', { class: 'muted' }, 'replay.compare')), h('div', { class: 'cmp' }, formHost, resultHost)),
       h('div', { class: 'sect' }, h('header', null, h('h2', null, '影子运行'), h('span', { class: 'muted' }, 'shadow.status · start · stop')), shadowHost)));
     let left = false;
@@ -108,7 +108,7 @@
           field('超时（秒，≤ 30）', h('input', { class: 'inp num', value: f.timeoutS, placeholder: '30', oninput: upd('timeoutS'), 'aria-label': '超时' })),
           h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: f.allowPartialPackets, onchange: upd('allowPartialPackets') }), '允许不完整 Packet')),
         h('div', { class: 'inline' }, btn(st.running ? '对比中…' : '运行对比', {
-          cls: 'primary', icon: 'cmp', perm: 'debug', disabled: st.running, on: async () => {
+          cls: 'primary', icon: 'cmp', perm: 'record', disabled: st.running, on: async () => {
             const args = C.compareArgs(f);
             if (args.error) { toast(args.error, 'warn'); return; }
             st.running = true; drawForm();

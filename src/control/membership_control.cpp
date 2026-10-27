@@ -212,11 +212,22 @@ Result<MembershipReport> ControlCore::change_membership(const ControlPlane& plan
   if (!checked.ok()) {
     return fail(checked);
   }
-  Result<std::shared_ptr<Deployment>> found = find_deployment(request.deployment);
+  Result<std::shared_ptr<Deployment>> found =
+      deployment_for(caller, Permission::Publish, action, request.deployment);
   if (!found.ok()) {
     return fail(found.status());
   }
   Deployment& deployment = **found;
+  // It reads and publishes a revision of the deployment's graph as well.
+  Status publishable =
+      check_document(caller, Permission::Read, action, text::DocumentKind::Graph, deployment.graph);
+  if (publishable.ok()) {
+    publishable = check_document(caller, Permission::Publish, action, text::DocumentKind::Graph,
+                                 deployment.graph);
+  }
+  if (!publishable.ok()) {
+    return fail(publishable);
+  }
   // Claimed first: a concurrent change of the same deployment cannot edit the same revision.
   std::uint64_t revision = 0;
   Result<std::shared_ptr<GraphInstance>> from = claim_cutover(deployment, revision);

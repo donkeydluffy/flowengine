@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -67,6 +68,14 @@ std::string run_target(std::uint64_t id) {
   return "run " + std::to_string(id);
 }
 
+// "graph", "deployment", "recording", "artifact": a resource kind in an audit target.
+std::string lower_kind(ResourceKind kind) {
+  std::string out(resource_kind_name(kind));
+  std::transform(out.begin(), out.end(), out.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return out;
+}
+
 // "set a.gain=2.0, reset b.offset; boundary NextPacket; expected epoch 3".
 std::string transaction_summary(const ConfigTransaction& transaction) {
   std::string out;
@@ -87,19 +96,20 @@ std::string transaction_summary(const ConfigTransaction& transaction) {
   return out;
 }
 
-// Permission tags an operation sees: the caller's permission names (admin: also the
-// operation's own tag).
+// Permission tags an operation sees: the caller's permission names on the deployment of
+// graph `graph` (admin: also the operation's own tag).
 std::vector<std::string> operation_permissions(const Principal& caller,
                                                const GraphInstance& instance,
-                                               const OperationRequest& request) {
+                                               const OperationRequest& request,
+                                               const std::string& graph) {
   std::vector<std::string> tags;
   for (std::size_t i = 0; i < kPermissionCount; ++i) {
     const auto permission = static_cast<Permission>(i);
-    if (role_allows(caller.role, permission)) {
+    if (principal_allows(caller, permission, ResourceKind::Deployment, graph)) {
       tags.emplace_back(permission_name(permission));
     }
   }
-  if (caller.role == Role::Admin) {
+  if (principal_allows(caller, Permission::Admin, ResourceKind::Deployment, graph)) {
     const GraphNode* node = instance.revision().find_node(request.node);
     if (node != nullptr) {
       for (const OperationDescriptor& operation : node->descriptor.operations) {
@@ -229,15 +239,27 @@ ControlCore::~ControlCore() {
   engine_.reset();
 }
 
+namespace {
+
+// ControlOptions::allowed_remote_peers and ::gateway as create() checks them; the gateway
+// networks.
+Result<std::vector<IpNetwork>> check_access_options(const ControlOptions& options) {
+  for (const std::string& pattern : options.allowed_remote_peers) {
+    FE_RETURN_IF_ERROR(check_peer_pattern(pattern));
+  }
+  return gateway_networks(options.gateway);
+}
+
+}  // namespace
+
 Status ControlCore::init() {
   if (options_.engine.hooks.packet_tap != nullptr) {
     return invalid_argument_error(
         "ControlOptions::engine.hooks.packet_tap must be null (the control plane taps for "
         "recordings)");
   }
-  for (const std::string& pattern : options_.allowed_remote_peers) {
-    FE_RETURN_IF_ERROR(check_peer_pattern(pattern));
-  }
+  // The remote peer allow-list and the gateway addresses.
+  FE_ASSIGN_OR_RETURN(gateway_networks_, check_access_options(options_));
   FE_RETURN_IF_ERROR(repository_.open(options_.repository_directory));
   FE_RETURN_IF_ERROR(audit_.open(options_.audit_log, options_.audit_history));
   FE_RETURN_IF_ERROR(tokens_.open(options_.token_file));
@@ -276,6 +298,9 @@ Status ControlCore::audit(const Principal& caller, AuditClass audit_class, std::
   record.action = std::string(action);
   record.principal = caller.name;
   record.role = caller.role;
+  record.grants = grants_summary(caller.grants);
+  record.groups = caller.groups;
+  record.gateway = caller.gateway;
   record.target = std::move(target);
   record.outcome = status.code();
   if (!status.ok()) {
@@ -286,16 +311,120 @@ Status ControlCore::audit(const Principal& caller, AuditClass audit_class, std::
   return status;
 }
 
+namespace {
+
+// "role 'operate' lacks", or "the grants of 'alice' lack" for a caller whose grants decide.
+std::string who_lacks(const Principal& caller) {
+  return caller.grants.empty() ? "role '" + std::string(role_name(caller.role)) + "' lacks"
+                               : "the grants of '" + caller.name + "' lack";
+}
+
+}  // namespace
+
+bool ControlCore::plain_name(const Principal& caller, ResourceKind kind,
+                             const std::string& name) const {
+  // Without a recording root a recording is named by a path, which a prefix grant cannot bound
+  // ("line3-x/../elsewhere"): a caller whose grants decide gets plain names only.
+  return caller.grants.empty() || kind != ResourceKind::Recording ||
+         !options_.recording_root.empty() || valid_name(name);
+}
+
 Status ControlCore::authorize(const Principal& caller, Permission permission,
                               std::string_view action) {
-  if (role_allows(caller.role, permission)) {
+  if (principal_holds(caller, permission)) {
     return {};
   }
   const Status denied(StatusCode::PermissionDenied,
-                      std::string(action) + ": role '" + std::string(role_name(caller.role)) +
-                          "' lacks the '" + std::string(permission_name(permission)) +
-                          "' permission");
+                      std::string(action) + ": " + who_lacks(caller) + " the '" +
+                          std::string(permission_name(permission)) + "' permission");
   return audit(caller, AuditClass::Access, action, {}, denied);
+}
+
+Status ControlCore::authorize_engine(const Principal& caller, Permission permission,
+                                     std::string_view action) {
+  FE_RETURN_IF_ERROR(authorize(caller, permission, action));
+  if (principal_allows(caller, permission)) {
+    return {};
+  }
+  const Status denied(StatusCode::PermissionDenied,
+                      std::string(action) + ": " + who_lacks(caller) + " the '" +
+                          std::string(permission_name(permission)) +
+                          "' permission on every resource, which this call needs");
+  return audit(caller, AuditClass::Access, action, {}, denied);
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): action, target, name.
+Status ControlCore::check_resource(const Principal& caller, Permission permission,
+                                   std::string_view action, const std::string& target,
+                                   ResourceKind kind, const std::string& name,
+                                   const Status& missing) {
+  if (principal_allows(caller, permission, kind, name) && plain_name(caller, kind, name)) {
+    return {};
+  }
+  const std::string why = who_lacks(caller) + " the '" + std::string(permission_name(permission)) +
+                          "' permission on " + std::string(resource_kind_name(kind)) + " '" + name +
+                          "'";
+  if (!principal_allows(caller, Permission::Read, kind, name) || !plain_name(caller, kind, name)) {
+    // Hidden: the caller gets what a missing resource answers; the audit keeps the reason.
+    (void)audit(caller, AuditClass::Access, action, target, missing, why);
+    return missing;
+  }
+  return audit(caller, AuditClass::Access, action, target,
+               Status(StatusCode::PermissionDenied, std::string(action) + ": " + why));
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): action, kind, name.
+Status ControlCore::check_new_resource(const Principal& caller, Permission permission,
+                                       std::string_view action, ResourceKind kind,
+                                       const std::string& name) {
+  if (principal_allows(caller, permission, kind, name) && plain_name(caller, kind, name)) {
+    return {};
+  }
+  return audit(caller, AuditClass::Access, action, lower_kind(kind) + " " + name,
+               Status(StatusCode::PermissionDenied,
+                      std::string(action) + ": " + who_lacks(caller) + " the '" +
+                          std::string(permission_name(permission)) + "' permission on " +
+                          std::string(resource_kind_name(kind)) + " '" + name + "'"));
+}
+
+Status ControlCore::check_document(const Principal& caller, Permission permission,
+                                   std::string_view action, text::DocumentKind kind,
+                                   const std::string& name) {
+  return check_resource(caller, permission, action, target_of(kind, name), ResourceKind::Graph,
+                        name, not_found_error("no " + kind_label(kind) + " '" + name + "'"));
+}
+
+Status ControlCore::check_readable(
+    const Principal& caller, std::string_view action,
+    std::initializer_list<std::pair<text::DocumentKind, const std::string*>> documents) {
+  for (const auto& [kind, name] : documents) {
+    if (!name->empty()) {
+      FE_RETURN_IF_ERROR(check_document(caller, Permission::Read, action, kind, *name));
+    }
+  }
+  return {};
+}
+
+Result<std::shared_ptr<Deployment>> ControlCore::deployment_for(const Principal& caller,
+                                                                Permission permission,
+                                                                std::string_view action,
+                                                                std::uint64_t id) {
+  FE_ASSIGN_OR_RETURN(std::shared_ptr<Deployment> deployment, find_deployment(id));
+  FE_RETURN_IF_ERROR(check_resource(caller, permission, action, deployment_target(id),
+                                    ResourceKind::Deployment, deployment->graph,
+                                    not_found_error("no deployment " + std::to_string(id))));
+  return deployment;
+}
+
+Result<std::shared_ptr<PlanRunEntry>> ControlCore::run_for(const Principal& caller,
+                                                           Permission permission,
+                                                           std::string_view action,
+                                                           std::uint64_t id) {
+  FE_ASSIGN_OR_RETURN(std::shared_ptr<PlanRunEntry> entry, find_run(id));
+  FE_RETURN_IF_ERROR(check_resource(caller, permission, action, run_target(id),
+                                    ResourceKind::Deployment, entry->plan_name,
+                                    not_found_error("no run " + std::to_string(id))));
+  return entry;
 }
 
 std::string new_session_id() {
@@ -490,16 +619,23 @@ Result<text::RunConfigDocument> ControlCore::load_run_config(const std::string& 
   return text::load_run_config(json);
 }
 
-text::LoadOptions ControlCore::load_options() const {
+text::LoadOptions ControlCore::load_options(const Principal* reader) const {
   text::LoadOptions options;
   options.registry = options_.registry;
   // A reference "dir/x.json" or "x" names graph "x" of the repository.
-  options.read_file = [this](std::string_view reference) -> Result<std::string> {
+  options.read_file = [this, reader](std::string_view reference) -> Result<std::string> {
     std::string name(reference.substr(reference.find_last_of("/\\") + 1));
     constexpr std::string_view kExtension = ".json";
     if (name.size() > kExtension.size() &&
         name.compare(name.size() - kExtension.size(), kExtension.size(), kExtension) == 0) {
       name.resize(name.size() - kExtension.size());
+    }
+    const bool readable =
+        reader == nullptr || principal_allows(*reader, Permission::Read, ResourceKind::Graph, name);
+    if (!readable) {
+      // Not passed on to ControlOptions::read_file either, which may map names to the same
+      // documents.
+      return not_found_error("no published graph for reference '" + std::string(reference) + "'");
     }
     if (valid_name(name)) {
       Result<std::string> graph = repository_.get(text::DocumentKind::Graph, name, 0);
@@ -513,10 +649,13 @@ text::LoadOptions ControlCore::load_options() const {
     return not_found_error("no published graph for reference '" + std::string(reference) + "'");
   };
   // Subgraph versions are the published revisions of subgraph documents.
-  options.resolve_subgraph = [this](std::string_view name,
-                                    std::uint64_t version) -> Result<std::string> {
-    // kDraft would select the draft: only published revisions are versions.
-    if (version == 0 || version == kDraft) {
+  options.resolve_subgraph = [this, reader](std::string_view name,
+                                            std::uint64_t version) -> Result<std::string> {
+    // kDraft would select the draft: only published revisions are versions. A reader that may
+    // not read the subgraph finds no version of it.
+    if (version == 0 || version == kDraft ||
+        (reader != nullptr &&
+         !principal_allows(*reader, Permission::Read, ResourceKind::Graph, name))) {
       return not_found_error("subgraph '" + std::string(name) + "' has no published version " +
                              std::to_string(version));
     }
@@ -525,24 +664,25 @@ text::LoadOptions ControlCore::load_options() const {
   return options;
 }
 
-text::ValidationOptions ControlCore::validation_options() const {
+text::ValidationOptions ControlCore::validation_options(const Principal* reader) const {
   text::ValidationOptions options;
   options.registry = options_.registry;
-  const text::LoadOptions load = load_options();
+  const text::LoadOptions load = load_options(reader);
   options.read_file = load.read_file;
   options.resolve_subgraph = load.resolve_subgraph;
   options.capabilities = engine_->capabilities();
   return options;
 }
 
-Result<std::string> ControlCore::canonical(text::DocumentKind kind, const std::string& json) const {
+Result<std::string> ControlCore::canonical(text::DocumentKind kind, const std::string& json,
+                                           const Principal* reader) const {
   switch (kind) {
     case text::DocumentKind::Graph: {
-      FE_ASSIGN_OR_RETURN(const GraphRevision graph, text::load_graph(json, load_options()));
+      FE_ASSIGN_OR_RETURN(const GraphRevision graph, text::load_graph(json, load_options(reader)));
       return text::save_graph(graph);
     }
     case text::DocumentKind::RunPlan: {
-      FE_ASSIGN_OR_RETURN(const RunPlan plan, text::load_run_plan(json, load_options()));
+      FE_ASSIGN_OR_RETURN(const RunPlan plan, text::load_run_plan(json, load_options(reader)));
       return text::save_run_plan(plan);
     }
     case text::DocumentKind::Deployment: {
@@ -561,7 +701,7 @@ Result<std::string> ControlCore::canonical(text::DocumentKind kind, const std::s
             "$.version: the repository numbers subgraph versions (each published revision is "
             "one); remove \"version\" from the draft");
       }
-      return text::canonical_subgraph(json, load_options());
+      return text::canonical_subgraph(json, load_options(reader));
     }
   }
   return invalid_argument_error("unknown document kind");
@@ -619,12 +759,20 @@ Status ControlPlane::authorize(const Principal& caller, Permission permission,
 
 Result<std::vector<DocumentInfo>> ControlPlane::list_documents(const Principal& caller) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "documents.list"));
-  return core_->repository_.list();
+  std::vector<DocumentInfo> documents = core_->repository_.list();
+  documents.erase(std::remove_if(documents.begin(), documents.end(),
+                                 [&caller](const DocumentInfo& document) {
+                                   return !principal_allows(caller, Permission::Read,
+                                                            ResourceKind::Graph, document.name);
+                                 }),
+                  documents.end());
+  return documents;
 }
 
 Result<std::string> ControlPlane::get_document(const Principal& caller, text::DocumentKind kind,
                                                const std::string& name, std::uint64_t revision) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "documents.get"));
+  FE_RETURN_IF_ERROR(core_->check_document(caller, Permission::Read, "documents.get", kind, name));
   return core_->repository_.get(kind, name, revision);
 }
 
@@ -632,6 +780,9 @@ Status ControlPlane::put_draft(const Principal& caller, text::DocumentKind kind,
                                const std::string& name, const std::string& json) {
   constexpr std::string_view kAction = "documents.put";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Publish, kAction));
+  // Whether the document exists or not: the answer must not tell.
+  FE_RETURN_IF_ERROR(
+      core_->check_new_resource(caller, Permission::Publish, kAction, ResourceKind::Graph, name));
   const std::string target = detail::target_of(kind, name);
   const auto fail = [&](const Status& status) {
     return core_->audit(caller, AuditClass::Publish, kAction, target, status, "draft");
@@ -665,10 +816,14 @@ Result<text::ValidationReport> ControlPlane::validate_draft(const Principal& cal
                                                             const std::string& name,
                                                             const std::string& profile) {
   // NOLINTEND(bugprone-easily-swappable-parameters)
-  FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "documents.validate"));
+  constexpr std::string_view kAction = "documents.validate";
+  FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, kAction));
+  FE_RETURN_IF_ERROR(core_->check_document(caller, Permission::Read, kAction, kind, name));
+  FE_RETURN_IF_ERROR(
+      core_->check_readable(caller, kAction, {{text::DocumentKind::Deployment, &profile}}));
   FE_ASSIGN_OR_RETURN(const std::string draft, core_->repository_.get(kind, name, kDraft));
   FE_ASSIGN_OR_RETURN(const text::DeploymentDocument deployment, core_->load_profile(profile));
-  text::ValidationOptions options = core_->validation_options();
+  text::ValidationOptions options = core_->validation_options(&caller);
   options.deployment = profile.empty() ? nullptr : &deployment;
   text::ValidationReport report = text::validate_document(draft, options);
   for (text::Diagnostic& diagnostic : report.diagnostics) {
@@ -682,10 +837,14 @@ Result<text::CompileReport> ControlPlane::compile_report(const Principal& caller
                                                          const std::string& name,
                                                          std::uint64_t revision,
                                                          const std::string& profile) {
-  FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "documents.report"));
+  constexpr std::string_view kAction = "documents.report";
+  FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, kAction));
+  FE_RETURN_IF_ERROR(core_->check_document(caller, Permission::Read, kAction, kind, name));
+  FE_RETURN_IF_ERROR(
+      core_->check_readable(caller, kAction, {{text::DocumentKind::Deployment, &profile}}));
   FE_ASSIGN_OR_RETURN(const std::string draft, core_->repository_.get(kind, name, revision));
   FE_ASSIGN_OR_RETURN(const text::DeploymentDocument deployment, core_->load_profile(profile));
-  text::ValidationOptions options = core_->validation_options();
+  text::ValidationOptions options = core_->validation_options(&caller);
   options.deployment = profile.empty() ? nullptr : &deployment;
   text::CompileReport report = text::compile_report(draft, options);
   for (text::Diagnostic& diagnostic : report.validation.diagnostics) {
@@ -706,11 +865,14 @@ Result<std::uint64_t> ControlPlane::publish(const Principal& caller, text::Docum
                                             const std::string& name) {
   constexpr std::string_view kAction = "documents.publish";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Publish, kAction));
+  FE_RETURN_IF_ERROR(core_->check_document(caller, Permission::Publish, kAction, kind, name));
   const std::string target = detail::target_of(kind, name);
   std::uint64_t base = 0;
   Result<std::string> draft = core_->repository_.get_draft(kind, name, base);
+  // Graph references and subgraphs the caller may not read do not resolve: publishing would
+  // inline them into a document it may read.
   Result<std::string> canonical =
-      draft.ok() ? core_->canonical(kind, *draft) : Result<std::string>(draft.status());
+      draft.ok() ? core_->canonical(kind, *draft, &caller) : Result<std::string>(draft.status());
   // A profile's remote peers serve node types the graphs it deploys use: connected before the
   // profile is published, as --profile connects them before documents load.
   std::string peers;
@@ -738,6 +900,7 @@ Status ControlPlane::rollback(const Principal& caller, text::DocumentKind kind,
                               const std::string& name, std::uint64_t revision) {
   constexpr std::string_view kAction = "documents.rollback";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Publish, kAction));
+  FE_RETURN_IF_ERROR(core_->check_document(caller, Permission::Publish, kAction, kind, name));
   return core_->audit(caller, AuditClass::Rollback, kAction, detail::target_of(kind, name),
                       core_->repository_.set_current(kind, name, revision),
                       "revision " + std::to_string(revision));
@@ -748,11 +911,12 @@ Result<std::vector<text::DiffEntry>> ControlPlane::diff(const Principal& caller,
                                                         const std::string& name, std::uint64_t from,
                                                         std::uint64_t to) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "documents.diff"));
+  FE_RETURN_IF_ERROR(core_->check_document(caller, Permission::Read, "documents.diff", kind, name));
   FE_ASSIGN_OR_RETURN(const std::string before, core_->repository_.get(kind, name, from));
   FE_ASSIGN_OR_RETURN(const std::string after, core_->repository_.get(kind, name, to));
   text::DiffOptions options;
   options.registry = core_->options_.registry;
-  const text::LoadOptions load = core_->load_options();
+  const text::LoadOptions load = core_->load_options(&caller);
   options.read_file = load.read_file;
   options.resolve_subgraph = load.resolve_subgraph;
   return text::diff_documents(before, after, options);
@@ -763,6 +927,13 @@ Result<std::vector<text::DiffEntry>> ControlPlane::diff(const Principal& caller,
 Result<std::uint64_t> ControlPlane::deploy(const Principal& caller, const DeployRequest& request) {
   constexpr std::string_view kAction = "deployments.create";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Publish, kAction));
+  FE_RETURN_IF_ERROR(core_->check_new_resource(caller, Permission::Publish, kAction,
+                                               ResourceKind::Deployment, request.graph));
+  // The documents it reads: the graph, and the profile and run config when named.
+  FE_RETURN_IF_ERROR(core_->check_readable(caller, kAction,
+                                           {{text::DocumentKind::Graph, &request.graph},
+                                            {text::DocumentKind::Deployment, &request.profile},
+                                            {text::DocumentKind::RunConfig, &request.run_config}}));
   std::string detail = "graph " + request.graph;
   const auto fail = [&](const Status& status) {
     return core_->audit(caller, AuditClass::Publish, kAction, {}, status, detail);
@@ -824,7 +995,8 @@ Result<std::uint64_t> ControlPlane::deploy(const Principal& caller, const Deploy
 Status ControlPlane::undeploy(const Principal& caller, std::uint64_t id) {
   constexpr std::string_view kAction = "deployments.delete";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Publish, kAction));
-  Result<std::shared_ptr<Deployment>> found = core_->find_deployment(id);
+  Result<std::shared_ptr<Deployment>> found =
+      core_->deployment_for(caller, Permission::Publish, kAction, id);
   std::shared_ptr<Deployment> removed = found.ok() ? *found : nullptr;
   Status status = found.status();
   if (removed != nullptr) {
@@ -857,7 +1029,9 @@ Result<std::vector<DeploymentInfo>> ControlPlane::deployments(const Principal& c
   {
     const std::scoped_lock lock(core_->mutex_);
     for (const auto& [id, deployment] : core_->deployments_) {
-      all.push_back(deployment);
+      if (principal_allows(caller, Permission::Read, ResourceKind::Deployment, deployment->graph)) {
+        all.push_back(deployment);
+      }
     }
   }
   std::vector<DeploymentInfo> out;
@@ -870,14 +1044,16 @@ Result<std::vector<DeploymentInfo>> ControlPlane::deployments(const Principal& c
 
 Result<DeploymentInfo> ControlPlane::deployment(const Principal& caller, std::uint64_t id) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "deployments.get"));
-  FE_ASSIGN_OR_RETURN(const std::shared_ptr<Deployment> deployment, core_->find_deployment(id));
+  FE_ASSIGN_OR_RETURN(const std::shared_ptr<Deployment> deployment,
+                      core_->deployment_for(caller, Permission::Read, "deployments.get", id));
   return detail::ControlCore::describe(*deployment);
 }
 
 Result<DeploymentMetrics> ControlPlane::deployment_metrics(const Principal& caller,
                                                            std::uint64_t id) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "deployments.metrics"));
-  FE_ASSIGN_OR_RETURN(const std::shared_ptr<Deployment> deployment, core_->find_deployment(id));
+  FE_ASSIGN_OR_RETURN(const std::shared_ptr<Deployment> deployment,
+                      core_->deployment_for(caller, Permission::Read, "deployments.metrics", id));
   const std::shared_ptr<GraphInstance> instance = deployment->current();
   DeploymentMetrics metrics;
   metrics.nodes = instance->node_metrics();
@@ -889,7 +1065,8 @@ Status ControlPlane::start(const Principal& caller, std::uint64_t id, RunMode mo
   constexpr std::string_view kAction = "deployments.start";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Operate, kAction));
   const std::string detail = "mode " + std::string(run_mode_name(mode));
-  Result<std::shared_ptr<Deployment>> found = core_->find_deployment(id);
+  Result<std::shared_ptr<Deployment>> found =
+      core_->deployment_for(caller, Permission::Operate, kAction, id);
   if (!found.ok()) {
     return core_->audit(caller, AuditClass::RunStart, kAction, detail::deployment_target(id),
                         found.status(), detail);
@@ -922,10 +1099,17 @@ Status ControlPlane::start(const Principal& caller, std::uint64_t id, RunMode mo
 
 namespace {
 
-// The instance of deployment `id` a call acts on (NotFound once deleted).
-Result<std::shared_ptr<GraphInstance>> live_instance(const detail::ControlCore& core,
-                                                     std::uint64_t id) {
-  FE_ASSIGN_OR_RETURN(const std::shared_ptr<Deployment> deployment, core.find_deployment(id));
+// The instance of deployment `id` a call acts on (NotFound once deleted), when `caller` holds
+// `permission` on it (ControlCore::deployment_for()); `graph` receives its graph's name.
+Result<std::shared_ptr<GraphInstance>> live_instance(detail::ControlCore& core,
+                                                     const Principal& caller, Permission permission,
+                                                     std::string_view action, std::uint64_t id,
+                                                     std::string* graph = nullptr) {
+  FE_ASSIGN_OR_RETURN(const std::shared_ptr<Deployment> deployment,
+                      core.deployment_for(caller, permission, action, id));
+  if (graph != nullptr) {
+    *graph = deployment->graph;
+  }
   return deployment->live_instance();
 }
 
@@ -935,7 +1119,8 @@ Status control_deployment(detail::ControlCore& core, const Principal& caller, st
                           AuditClass audit_class, std::string_view action, const Control& control,
                           std::string detail = {}) {
   FE_RETURN_IF_ERROR(core.authorize(caller, Permission::Operate, action));
-  Result<std::shared_ptr<GraphInstance>> instance = live_instance(core, id);
+  Result<std::shared_ptr<GraphInstance>> instance =
+      live_instance(core, caller, Permission::Operate, action, id);
   const Status status = instance.ok() ? control(**instance) : instance.status();
   return core.audit(caller, audit_class, action, detail::deployment_target(id), status,
                     std::move(detail));
@@ -971,7 +1156,8 @@ Result<ConfigCommit> ControlPlane::commit_config(const Principal& caller, std::u
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Configure, kAction));
   transaction.caller = caller.name;
   std::string detail = detail::transaction_summary(transaction);
-  Result<std::shared_ptr<GraphInstance>> instance = live_instance(*core_, id);
+  Result<std::shared_ptr<GraphInstance>> instance =
+      live_instance(*core_, caller, Permission::Configure, kAction, id);
   Result<ConfigCommit> commit = instance.ok() ? (*instance)->commit_config(transaction)
                                               : Result<ConfigCommit>(instance.status());
   if (commit.ok()) {
@@ -987,7 +1173,9 @@ Result<std::vector<ParamProvenance>> ControlPlane::config_provenance(const Princ
                                                                      std::uint64_t id,
                                                                      const std::string& node) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "deployments.provenance"));
-  FE_ASSIGN_OR_RETURN(const std::shared_ptr<Deployment> deployment, core_->find_deployment(id));
+  FE_ASSIGN_OR_RETURN(
+      const std::shared_ptr<Deployment> deployment,
+      core_->deployment_for(caller, Permission::Read, "deployments.provenance", id));
   return deployment->current()->config_provenance(node);
 }
 
@@ -996,11 +1184,13 @@ Result<OperationRecord> ControlPlane::invoke_operation(const Principal& caller, 
   constexpr std::string_view kAction = "deployments.operation";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Operate, kAction));
   std::string detail = request.node + "." + request.operation;
-  Result<std::shared_ptr<GraphInstance>> instance = live_instance(*core_, id);
+  std::string graph;
+  Result<std::shared_ptr<GraphInstance>> instance =
+      live_instance(*core_, caller, Permission::Operate, kAction, id, &graph);
   Result<OperationRecord> record = instance.status();
   if (instance.ok()) {
     request.caller = caller.name;
-    request.permissions = detail::operation_permissions(caller, **instance, request);
+    request.permissions = detail::operation_permissions(caller, **instance, request, graph);
     record = (*instance)->invoke_operation(request);
   }
   if (record.ok()) {
@@ -1018,7 +1208,9 @@ Result<OperationRecord> ControlPlane::watch_operation(const Principal& caller, s
                                                       std::uint64_t operation,
                                                       std::int64_t timeout_ns) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "deployments.watchOperation"));
-  FE_ASSIGN_OR_RETURN(const std::shared_ptr<Deployment> deployment, core_->find_deployment(id));
+  FE_ASSIGN_OR_RETURN(
+      const std::shared_ptr<Deployment> deployment,
+      core_->deployment_for(caller, Permission::Read, "deployments.watchOperation", id));
   return deployment->current()->watch_operation(operation, timeout_ns);
 }
 
@@ -1028,6 +1220,17 @@ Result<std::uint64_t> ControlPlane::start_run(const Principal& caller,
                                               const PlanRunRequest& request) {
   constexpr std::string_view kAction = "runs.start";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Operate, kAction));
+  FE_RETURN_IF_ERROR(core_->check_new_resource(caller, Permission::Operate, kAction,
+                                               ResourceKind::Deployment, request.plan));
+  // The documents it reads: the plan, and the profile and run config when named (a run config
+  // given inline is no document).
+  const std::string inline_run_config;
+  FE_RETURN_IF_ERROR(core_->check_readable(
+      caller, kAction,
+      {{text::DocumentKind::RunPlan, &request.plan},
+       {text::DocumentKind::Deployment, &request.profile},
+       {text::DocumentKind::RunConfig,
+        request.run_config_document.has_value() ? &inline_run_config : &request.run_config}}));
   std::string detail = "runplan " + request.plan;
   const auto fail = [&](const Status& status) {
     return core_->audit(caller, AuditClass::RunStart, kAction, {}, status, detail);
@@ -1099,7 +1302,8 @@ Result<std::uint64_t> ControlPlane::rerun_phase(const Principal& caller, std::ui
     return core_->audit(caller, AuditClass::RunStart, kAction, detail::run_target(id), status,
                         detail);
   };
-  Result<std::shared_ptr<PlanRunEntry>> source = core_->find_run(id);
+  Result<std::shared_ptr<PlanRunEntry>> source =
+      core_->run_for(caller, Permission::Operate, kAction, id);
   if (!source.ok()) {
     return fail(source.status());
   }
@@ -1123,7 +1327,8 @@ Result<std::uint64_t> ControlPlane::rerun_phase(const Principal& caller, std::ui
 Status ControlPlane::cancel_run(const Principal& caller, std::uint64_t id) {
   constexpr std::string_view kAction = "runs.cancel";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Operate, kAction));
-  Result<std::shared_ptr<PlanRunEntry>> entry = core_->find_run(id);
+  Result<std::shared_ptr<PlanRunEntry>> entry =
+      core_->run_for(caller, Permission::Operate, kAction, id);
   if (entry.ok()) {
     (*entry)->run->cancel();
   }
@@ -1136,7 +1341,8 @@ Status ControlPlane::stop_phase(const Principal& caller, std::uint64_t id,
                                 std::int64_t timeout_ns) {
   constexpr std::string_view kAction = "runs.stopPhase";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Operate, kAction));
-  Result<std::shared_ptr<PlanRunEntry>> entry = core_->find_run(id);
+  Result<std::shared_ptr<PlanRunEntry>> entry =
+      core_->run_for(caller, Permission::Operate, kAction, id);
   const Status status = entry.ok() ? (*entry)->run->stop_phase(timeout_ns) : entry.status();
   return core_->audit(caller, AuditClass::RunStop, kAction, detail::run_target(id), status);
 }
@@ -1147,7 +1353,9 @@ Result<std::vector<PlanRunInfo>> ControlPlane::runs(const Principal& caller) {
   {
     const std::scoped_lock lock(core_->mutex_);
     for (const auto& [id, entry] : core_->runs_) {
-      all.push_back(entry);
+      if (principal_allows(caller, Permission::Read, ResourceKind::Deployment, entry->plan_name)) {
+        all.push_back(entry);
+      }
     }
   }
   std::vector<PlanRunInfo> out;
@@ -1160,7 +1368,8 @@ Result<std::vector<PlanRunInfo>> ControlPlane::runs(const Principal& caller) {
 
 Result<PlanRunInfo> ControlPlane::run(const Principal& caller, std::uint64_t id) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "runs.get"));
-  FE_ASSIGN_OR_RETURN(const std::shared_ptr<PlanRunEntry> entry, core_->find_run(id));
+  FE_ASSIGN_OR_RETURN(const std::shared_ptr<PlanRunEntry> entry,
+                      core_->run_for(caller, Permission::Read, "runs.get", id));
   return detail::ControlCore::describe(*entry);
 }
 
@@ -1168,7 +1377,8 @@ Result<PlanRunInfo> ControlPlane::run(const Principal& caller, std::uint64_t id)
 Result<PlanRunResult> ControlPlane::wait_run(const Principal& caller, std::uint64_t id,
                                              std::int64_t timeout_ns) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "runs.wait"));
-  FE_ASSIGN_OR_RETURN(const std::shared_ptr<PlanRunEntry> entry, core_->find_run(id));
+  FE_ASSIGN_OR_RETURN(const std::shared_ptr<PlanRunEntry> entry,
+                      core_->run_for(caller, Permission::Read, "runs.wait", id));
   return entry->run->wait(timeout_ns);
 }
 
@@ -1188,7 +1398,34 @@ Result<Snapshot> ControlPlane::snapshot(const Principal& caller) {
   FE_ASSIGN_OR_RETURN(snapshot.deployments, deployments(caller));
   FE_ASSIGN_OR_RETURN(snapshot.runs, runs(caller));
   snapshot.recording = core_->recording_info();
+  if (!snapshot.recording.name.empty() &&
+      !core_->allows(caller, Permission::Read, ResourceKind::Recording, snapshot.recording.name)) {
+    snapshot.recording = RecordingInfo();  // as if there were none
+  }
   return snapshot;
+}
+
+bool ControlPlane::event_visible(const Principal& caller, const Event& event) const {
+  if (event.kind == EventKind::Gap || principal_allows(caller, Permission::Read)) {
+    return true;
+  }
+  if (event.plan_run_id != 0) {
+    std::string plan;
+    {
+      const std::scoped_lock lock(core_->mutex_);
+      const auto it = core_->runs_.find(event.plan_run_id);
+      if (it == core_->runs_.end()) {
+        return false;  // forgotten: its plan is unknown
+      }
+      plan = it->second->plan_name;
+    }
+    return principal_allows(caller, Permission::Read, ResourceKind::Deployment, plan);
+  }
+  // A deployment's events name its graph, which is the deployment's resource name. The
+  // engine's own events (no graph: recordings, domains) and disk pressure (which names a graph
+  // a Run Plan author may have chosen, without the Run) need read on every resource.
+  return !event.graph.empty() && event.kind != EventKind::DiskPressure &&
+         principal_allows(caller, Permission::Read, ResourceKind::Deployment, event.graph);
 }
 
 Result<EngineInfo> ControlPlane::engine_info(const Principal& caller) {
@@ -1233,7 +1470,7 @@ void ControlPlane::audit_proxy(const Principal& caller, std::string_view command
 Result<std::string> ControlPlane::create_token(const Principal& caller, const std::string& name,
                                                Role role) {
   constexpr std::string_view kAction = "tokens.create";
-  FE_RETURN_IF_ERROR(authorize(caller, Permission::Admin, kAction));
+  FE_RETURN_IF_ERROR(core_->authorize_engine(caller, Permission::Admin, kAction));
   Result<std::string> token = core_->tokens_.create(name, role);
   if (token.ok()) {
     core_->secrets_.add(*token);
@@ -1246,19 +1483,19 @@ Result<std::string> ControlPlane::create_token(const Principal& caller, const st
 
 Status ControlPlane::revoke_token(const Principal& caller, const std::string& name) {
   constexpr std::string_view kAction = "tokens.revoke";
-  FE_RETURN_IF_ERROR(authorize(caller, Permission::Admin, kAction));
+  FE_RETURN_IF_ERROR(core_->authorize_engine(caller, Permission::Admin, kAction));
   return core_->audit(caller, AuditClass::Permission, kAction, "token " + name,
                       core_->tokens_.revoke(name));
 }
 
 Result<std::vector<TokenInfo>> ControlPlane::tokens(const Principal& caller) {
-  FE_RETURN_IF_ERROR(authorize(caller, Permission::Admin, "tokens.list"));
+  FE_RETURN_IF_ERROR(core_->authorize_engine(caller, Permission::Admin, "tokens.list"));
   return core_->tokens_.list();
 }
 
 Result<std::vector<AuditRecord>> ControlPlane::audit(const Principal& caller, std::uint64_t after,
                                                      std::size_t limit) {
-  FE_RETURN_IF_ERROR(authorize(caller, Permission::Admin, "audit.list"));
+  FE_RETURN_IF_ERROR(core_->authorize_engine(caller, Permission::Admin, "audit.list"));
   return core_->audit_.after(after, limit);
 }
 

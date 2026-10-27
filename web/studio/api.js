@@ -25,6 +25,10 @@
     } catch (_) { /* storage blocked: memory only */ }
   }
 
+  // Without a token (behind a trusted gateway that asserts the user) no Authorization header
+  // is sent: the gateway's identity headers authenticate.
+  const auth = () => (token ? { 'Authorization': 'Bearer ' + token } : {});
+
   // The selected peer engine of a manager (null = the service's own engine): every command
   // the manager forwards carries it.
   let engine = null;
@@ -37,7 +41,7 @@
     try {
       res = await fetch('/v1/' + command, {
         method: 'POST', cache: 'no-store', credentials: 'omit', signal,
-        headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+        headers: { ...auth(), 'Content-Type': 'application/json' },
         body: JSON.stringify(args),
       });
     } catch (e) {
@@ -109,7 +113,7 @@
       try {
         res = await fetch('/v1/events', {
           cache: 'no-store', credentials: 'omit', signal: ctl.signal,
-          headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'text/event-stream', 'Last-Event-ID': String(after) },
+          headers: { ...auth(), 'Accept': 'text/event-stream', 'Last-Event-ID': String(after) },
         });
       } catch (e) {
         throw new ApiError(0, 'Unavailable', '事件流中断');

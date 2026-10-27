@@ -564,8 +564,11 @@ test('Deep links select an engine with ?engine= and keep other parameters', () =
 });
 
 test('A peer allows what both the manager and the manager\'s token there allow', () => {
-  const admin = ['read', 'operate', 'configure', 'publish', 'debug', 'admin'];
+  const admin = ['read', 'operate', 'configure', 'publish', 'debug', 'admin', 'record'];
   assert.deepStrictEqual(plain(C.effectivePerms(admin, 'operate')), ['read', 'operate']);
+  // The debug role holds record, split from debug (E14).
+  assert.deepStrictEqual(plain(C.effectivePerms(admin, 'debug')), ['read', 'debug', 'record']);
+  assert.deepStrictEqual(plain(C.effectivePerms(['read', 'record'], 'debug')), ['read', 'record']);
   assert.deepStrictEqual(plain(C.effectivePerms(['read', 'operate'], 'admin')), ['read', 'operate']);
   assert.deepStrictEqual(plain(C.effectivePerms(['read', 'debug'], 'publish')), ['read']);
   assert.deepStrictEqual(plain(C.effectivePerms(admin, null)), admin, 'unknown role: the services decide');

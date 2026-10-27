@@ -529,7 +529,7 @@
     reproBlock(st) {
       const f = this.repro;
       const open = this.act === 'repro';
-      const toggle = btn(open ? '收起' : '生成最小复现包…', { cls: 'sm', icon: 'pkg', perm: 'debug', on: async () => {
+      const toggle = btn(open ? '收起' : '生成最小复现包…', { cls: 'sm', icon: 'pkg', perm: 'record', on: async () => {
         this.act = open ? '' : 'repro';
         if (!open) {
           const v = this.insp && (this.insp.packet || (this.insp.bundle && this.insp.bundle[0] && this.insp.bundle[0][0]));
@@ -553,7 +553,7 @@
         txt('node', '节点（可选）'), txt('directory', '输出目录', { placeholder: f.packetId ? `repro-${f.packetId}` : 'repro-…' }),
         txt('history', '每端口历史 Packet', { inputmode: 'numeric', placeholder: '1024' }), txt('lookahead', '其他端口后续 Packet', { inputmode: 'numeric', placeholder: '16' }),
         h('label', { class: 'chk full' }, h('input', { type: 'checkbox', checked: f.allowPartialPackets, onchange: e => { f.allowPartialPackets = e.target.checked; } }), '允许不完整 Packet（录制级别低于完整 Payload 的通道）')));
-      parts.push(h('div', { class: 'inline' }, btn('生成', { cls: 'sm primary', icon: 'pkg', perm: 'debug', on: async () => {
+      parts.push(h('div', { class: 'inline' }, btn('生成', { cls: 'sm primary', icon: 'pkg', perm: 'record', on: async () => {
         const int = v => (String(v).trim() === '' ? undefined : Number(v));
         const args = { directory: f.directory.trim() || `repro-${f.packetId || f.sequence}`, graph: this.ctx.name, revision: this.ctx.deployedRevision() || 0,
           recording: f.recording || undefined, packetId: int(f.packetId), sequence: int(f.sequence), node: f.node.trim() || undefined,

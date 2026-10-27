@@ -29,6 +29,29 @@ std::string artifact_target(std::uint64_t id) {
   return "artifact " + std::to_string(id);
 }
 
+// What the catalog answers for an id it does not hold (ArtifactCatalog::entry()).
+Status no_artifact(std::uint64_t id) {
+  return not_found_error("artifact #" + std::to_string(id) + " is not in the catalog");
+}
+
+// The catalog entry of artifact `id` when `caller` holds `permission` on it
+// (ControlCore::check_resource()); the catalog's error for an unknown id.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): action, then the id.
+Result<CatalogEntry> artifact_for(detail::ControlCore& core, const ArtifactCatalog& catalog,
+                                  const Principal& caller, Permission permission,
+                                  std::string_view action, std::uint64_t id) {
+  FE_ASSIGN_OR_RETURN(CatalogEntry entry, catalog.entry(id));
+  FE_RETURN_IF_ERROR(core.check_resource(caller, permission, action, artifact_target(id),
+                                         ResourceKind::Artifact, entry.info.name, no_artifact(id)));
+  return entry;
+}
+
+// Download tokens are bound to the principal they were issued to: a gateway user and a token
+// of the same name are different principals.
+std::string principal_key(const Principal& caller) {
+  return (caller.gateway.empty() ? "token:" : "gateway:") + caller.name;
+}
+
 // The recordings that hold an artifact (absolute directories) by their names under
 // `recording_root`, never by path; outside it (or without one) by their last component.
 std::vector<std::string> recording_names(const std::vector<std::string>& recordings,
@@ -90,12 +113,14 @@ Result<ArtifactPage> ControlPlane::artifacts(const Principal& caller, const Arti
   ArtifactPage page;
   for (CatalogEntry& entry : catalog.entries()) {
     const ArtifactInfo& info = entry.info;
-    const bool wanted = info.id > query.after && (query.name.empty() || info.name == query.name) &&
-                        (query.type.empty() || info.type == query.type) &&
-                        (query.run_id == 0 || info.run_id == query.run_id) &&
-                        (!query.storage.has_value() || info.storage == *query.storage) &&
-                        (!query.state.has_value() || info.state == *query.state) &&
-                        (!query.pinned || entry.pins > 0);
+    const bool wanted =
+        info.id > query.after && (query.name.empty() || info.name == query.name) &&
+        (query.type.empty() || info.type == query.type) &&
+        (query.run_id == 0 || info.run_id == query.run_id) &&
+        (!query.storage.has_value() || info.storage == *query.storage) &&
+        (!query.state.has_value() || info.state == *query.state) &&
+        (!query.pinned || entry.pins > 0) &&
+        principal_allows(caller, Permission::Read, ResourceKind::Artifact, info.name);
     if (!wanted) {
       continue;
     }
@@ -112,7 +137,8 @@ Result<ArtifactPage> ControlPlane::artifacts(const Principal& caller, const Arti
 Result<ArtifactListing> ControlPlane::artifact(const Principal& caller, std::uint64_t id) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "artifacts.get"));
   const ArtifactCatalog catalog = core_->engine_->artifacts();
-  FE_ASSIGN_OR_RETURN(CatalogEntry entry, catalog.entry(id));
+  FE_ASSIGN_OR_RETURN(CatalogEntry entry,
+                      artifact_for(*core_, catalog, caller, Permission::Read, "artifacts.get", id));
   return artifact_listing(catalog, std::move(entry), core_->options_.recording_root);
 }
 
@@ -120,16 +146,28 @@ Status ControlPlane::pin_artifact(const Principal& caller, std::uint64_t id) {
   constexpr std::string_view kAction = "artifacts.pin";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Operate, kAction));
   ArtifactCatalog catalog = core_->engine_->artifacts();
-  return core_->audit(caller, AuditClass::Artifact, kAction, artifact_target(id),
-                      relative_status(catalog.pin(id), catalog.directory()));
+  const Result<CatalogEntry> entry =
+      artifact_for(*core_, catalog, caller, Permission::Operate, kAction, id);
+  if (!entry.ok() && entry.status().code() != StatusCode::NotFound) {
+    return entry.status();  // PermissionDenied, audited
+  }
+  return core_->audit(
+      caller, AuditClass::Artifact, kAction, artifact_target(id),
+      entry.ok() ? relative_status(catalog.pin(id), catalog.directory()) : entry.status());
 }
 
 Status ControlPlane::unpin_artifact(const Principal& caller, std::uint64_t id) {
   constexpr std::string_view kAction = "artifacts.unpin";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Operate, kAction));
   ArtifactCatalog catalog = core_->engine_->artifacts();
-  return core_->audit(caller, AuditClass::Artifact, kAction, artifact_target(id),
-                      relative_status(catalog.unpin(id), catalog.directory()));
+  const Result<CatalogEntry> entry =
+      artifact_for(*core_, catalog, caller, Permission::Operate, kAction, id);
+  if (!entry.ok() && entry.status().code() != StatusCode::NotFound) {
+    return entry.status();  // PermissionDenied, audited
+  }
+  return core_->audit(
+      caller, AuditClass::Artifact, kAction, artifact_target(id),
+      entry.ok() ? relative_status(catalog.unpin(id), catalog.directory()) : entry.status());
 }
 
 Status ControlPlane::delete_artifact(const Principal& caller, std::uint64_t id) {
@@ -137,8 +175,13 @@ Status ControlPlane::delete_artifact(const Principal& caller, std::uint64_t id) 
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Operate, kAction));
   ArtifactCatalog catalog = core_->engine_->artifacts();
   // Named in the audit record: the artifact is gone afterwards.
-  const Result<CatalogEntry> entry = catalog.entry(id);
-  const Status status = relative_status(catalog.remove(id), catalog.directory());
+  const Result<CatalogEntry> entry =
+      artifact_for(*core_, catalog, caller, Permission::Operate, kAction, id);
+  if (!entry.ok() && entry.status().code() != StatusCode::NotFound) {
+    return entry.status();  // PermissionDenied, audited
+  }
+  const Status status =
+      entry.ok() ? relative_status(catalog.remove(id), catalog.directory()) : entry.status();
   if (status.ok()) {
     // Its download tokens are revoked.
     const std::scoped_lock lock(core_->downloads_mutex_);
@@ -167,7 +210,7 @@ Result<ArtifactDownload> detail::ControlCore::issue_download(const Principal& ca
                                        std::to_string(kMaxDownloadTtlNs)));
   }
   const ArtifactCatalog catalog = engine_->artifacts();
-  Result<CatalogEntry> entry = catalog.entry(id);
+  Result<CatalogEntry> entry = artifact_for(*this, catalog, caller, Permission::Debug, action, id);
   if (!entry.ok()) {
     return fail(entry.status());
   }
@@ -206,7 +249,7 @@ Result<ArtifactDownload> detail::ControlCore::issue_download(const Principal& ca
         return fail(leased);
       }
     }
-    downloads_.push_back({download.token, id, now + ttl_ns, caller.name, held});
+    downloads_.push_back({download.token, id, now + ttl_ns, principal_key(caller), held});
   }
   // Listed again with the lease, which shows in `retains`.
   if (held) {
@@ -249,7 +292,7 @@ Result<RedeemedDownload> ControlPlane::redeem_download(const Principal& caller,
     const std::int64_t now = fe::detail::monotonic_ns();
     for (auto it = downloads.begin(); it != downloads.end(); ++it) {
       if (detail::tokens_equal(it->token, token) && it->expires_ns > now &&
-          it->principal == caller.name) {
+          it->principal == principal_key(caller)) {
         id = it->artifact;
         held = it->held;
         downloads.erase(it);

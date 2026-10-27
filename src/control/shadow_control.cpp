@@ -358,6 +358,26 @@ Status reserve(detail::ControlCore& core, std::uint64_t deployment) {
 
 #endif
 
+namespace detail {
+namespace {
+
+// The shadow run of deployment `id` is the deployment's resource: refused (as
+// ControlCore::check_resource()) when the deployment exists and `caller` lacks `permission`
+// on it; `missing` is what a deployment without a shadow run answers.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): action, then the id.
+Status check_shadow_access(ControlCore& core, const Principal& caller, Permission permission,
+                           std::string_view action, std::uint64_t id, const Status& missing) {
+  const Result<std::shared_ptr<Deployment>> deployment = core.find_deployment(id);
+  if (!deployment.ok()) {
+    return {};  // Gone: the call answers as for any deployment without a shadow run.
+  }
+  return core.check_resource(caller, permission, action, shadow_target(id),
+                             ResourceKind::Deployment, (*deployment)->graph, missing);
+}
+
+}  // namespace
+}  // namespace detail
+
 Result<JsonValue> ControlPlane::shadow_start(const Principal& caller,
                                              const ShadowRequest& request) {
   constexpr std::string_view kAction = "shadow.start";
@@ -368,13 +388,20 @@ Result<JsonValue> ControlPlane::shadow_start(const Principal& caller,
   const auto fail = [&](const Status& status) {
     return core_->audit(caller, AuditClass::Debug, kAction, target, status, detail);
   };
+  // The resources first: a caller outside them learns nothing from argument errors.
+  Result<std::shared_ptr<Deployment>> deployment =
+      core_->deployment_for(caller, Permission::Debug, kAction, request.deployment);
+  if (!deployment.ok()) {
+    return fail(deployment.status());
+  }
+  const Status readable = core_->check_document(caller, Permission::Read, kAction,
+                                                text::DocumentKind::Graph, request.graph.graph);
+  if (!readable.ok()) {
+    return fail(readable);
+  }
   Result<recording::ShadowOptions> options = shadow_options(*core_, request);
   if (!options.ok()) {
     return fail(options.status());
-  }
-  Result<std::shared_ptr<Deployment>> deployment = core_->find_deployment(request.deployment);
-  if (!deployment.ok()) {
-    return fail(deployment.status());
   }
   std::uint64_t revision = 0;
   Result<GraphRevision> graph = load_published(*core_, request.graph, revision);
@@ -445,6 +472,10 @@ Result<JsonValue> ControlPlane::shadow_stop(const Principal& caller, std::uint64
   constexpr std::string_view kAction = "shadow.stop";
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
   const std::string target = shadow_target(deployment);
+  FE_RETURN_IF_ERROR(detail::check_shadow_access(
+      *core_, caller, Permission::Debug, kAction, deployment,
+      failed_precondition_error("deployment " + std::to_string(deployment) +
+                                " has no active shadow run")));
 #ifdef FE_CONTROL_RECORDING
   std::shared_ptr<recording::ShadowRun> run;
   ShadowEntry entry;
@@ -490,6 +521,9 @@ Result<JsonValue> ControlPlane::shadow_stop(const Principal& caller, std::uint64
 
 Result<JsonValue> ControlPlane::shadow_status(const Principal& caller, std::uint64_t deployment) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "shadow.status"));
+  FE_RETURN_IF_ERROR(detail::check_shadow_access(
+      *core_, caller, Permission::Read, "shadow.status", deployment,
+      not_found_error("deployment " + std::to_string(deployment) + " has no shadow run")));
 #ifdef FE_CONTROL_RECORDING
   std::shared_ptr<recording::ShadowRun> run;
   ShadowEntry entry;

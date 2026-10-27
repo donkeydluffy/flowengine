@@ -8,7 +8,7 @@
   const C = root.FECore;
   const Api = root.FEApi;
 
-  const PERM_ZH = { read: '只读', operate: '操作', configure: '配置', publish: '发布', debug: '调试', admin: '管理员' };
+  const PERM_ZH = { read: '只读', operate: '操作', configure: '配置', publish: '发布', debug: '调试', record: '录制', admin: '管理员' };
   const KIND_ZH = { graph: 'Graph', runplan: 'Run Plan', deployment: 'Deployment Profile', runconfig: 'Run Config' };
   const EVENT_CAP = 1000;
 
@@ -37,9 +37,12 @@
     return p ? C.effectivePerms(S.session.permissions, p.role) : S.session.permissions;
   };
   const can = p => perms().includes(p);
+  // A gateway identity (session.gateway) has grants, not a role: "网关身份" and its groups.
+  const viaGateway = () => !!(S.session && S.session.gateway);
   const roleText = () => {
     const p = peer();
-    return `当前角色 ${S.session ? S.session.role : '—'}${p ? `，管理端在 ${p.id} 上的角色 ${p.role || '—'}` : ''}`;
+    const mine = viaGateway() ? `网关身份 ${S.session.name}（按资源授权，服务端逐个资源检查）` : `当前角色 ${S.session ? S.session.role : '—'}`;
+    return `${mine}${p ? `，管理端在 ${p.id} 上的角色 ${p.role || '—'}` : ''}`;
   };
   // Disables `el` when the role lacks `perm` and says which permission it needs (FR-WEB-072).
   function gate(el, perm) {
@@ -411,7 +414,8 @@
       h('button', { class: `conn ${c.state === 'live' ? '' : 'off'}`, type: 'button', title: c.state === 'live' ? `点击断开${polled ? '轮询' : '事件流'}并重新同步（FR-WEB-071）` : '正在重连', onclick: () => App.live && App.live.drop() },
         h('span', { class: `dot ${c.state === 'live' ? 'good' : 'warn'}` }), `${label} · seq `, h('span', { class: 'mono', 'data-live': 'seq' }, String(c.seq))),
       h('div', { class: 'who' }, h('span', { class: 'av', 'aria-hidden': 'true' }, S.session.name.slice(0, 2).toUpperCase()),
-        h('span', { class: 'nm' }, S.session.name, h('span', { class: 'muted' }, ` · ${S.session.role}`))),
+        h('span', { class: 'nm', title: viaGateway() ? `由网关 ${S.session.gateway} 断言${S.session.groups.length ? `；组：${S.session.groups.join(', ')}` : ''}` : null },
+          S.session.name, h('span', { class: 'muted' }, viaGateway() ? ` · 网关${S.session.groups.length ? ` · ${S.session.groups.join(', ')}` : ''}` : ` · ${S.session.role}`))),
       btn('', { icon: 'out', cls: 'sm icon ghost', title: '退出登录', on: () => signOut() }));
     replace(navEl, (S.engines ? [ENGINES_NAV, ...NAV] : NAV).map(([id, label, ic]) => h('a', { href: `#/${id}`, 'aria-current': S.route === id ? 'page' : null }, icon(ic), h('span', null, label))),
       h('div', { class: 'foot' }, `${S.session.name} · ${perms().map(p => PERM_ZH[p]).join(' / ')}`, h('br'), 'Web 断开不影响引擎运行'));
@@ -719,8 +723,13 @@
   const ROLES = ['read-only', 'operate', 'configure', 'publish', 'debug', 'admin'];
   const ROLE_PERMS = {
     'read-only': ['read'], operate: ['read', 'operate'], configure: ['read', 'operate', 'configure'],
-    publish: ['read', 'operate', 'configure', 'publish'], debug: ['read', 'debug'], admin: Object.keys(PERM_ZH),
+    publish: ['read', 'operate', 'configure', 'publish'], debug: ['read', 'debug', 'record'], admin: Object.keys(PERM_ZH),
   };
+  // A gateway identity's grants (session.grants): each permission set and the resources it is
+  // limited to (none = every resource, which tokens and the audit log need).
+  const grantText = g => `${g.permissions.map(p => PERM_ZH[p] || p).join(' / ')}${g.resources.length ? ` · ${g.resources.map(r => `${r.kind} ${r.name}`).join(', ')}` : ' · 全部资源'}`;
+  const canEverywhere = p => can(p) && (!S.session.grants || !S.session.grants.length ||
+    S.session.grants.some(g => g.permissions.includes(p) && !g.resources.length));
   App.views.access = function (el) {
     const matrix = h('table', { class: 't matrix' },
       h('thead', null, h('tr', null, h('th', null, '角色'), Object.keys(PERM_ZH).map(p => h('th', { class: 'c' }, PERM_ZH[p])))),
@@ -730,8 +739,12 @@
     const audit = h('div');
     const page = h('div', { class: 'page' },
       h('div', { class: 'phead' }, h('div', null, h('h1', null, '权限与审计'),
-        h('div', { class: 'meta' }, h('span', null, `当前：${S.session.name} · ${S.session.role}`)))),
+        h('div', { class: 'meta' }, h('span', null, `当前：${S.session.name} · ${viaGateway() ? `网关身份（${S.session.gateway}）` : S.session.role}`)))),
       h('div', { class: 'sect first' }, h('header', null, h('h2', null, '角色与权限')), matrix),
+      viaGateway() ? h('div', { class: 'sect' }, h('header', null, h('h2', null, '网关身份')),
+        kv([['用户', S.session.name], ['组', S.session.groups.join(', ') || '—'], ['网关', S.session.gateway]]),
+        h('ul', { class: 'grants' }, S.session.grants.map(g => h('li', null, grantText(g)))),
+        h('p', { class: 'muted' }, '身份与授权由可信网关断言并按服务配置映射；服务端逐个资源检查，界面只按权限种类隐藏或禁用操作。')) : null,
       h('div', { class: 'sect' }, h('header', null, h('h2', null, 'Token')), tokens),
       h('div', { class: 'sect' }, h('header', null, h('h2', null, '审计日志')), audit));
     replace(el, page);
@@ -743,9 +756,9 @@
       replace(audit, note('审计日志'));
       return;
     }
-    if (!can('admin')) {
-      replace(tokens, empty('管理 Token 需要「管理员」权限。'));
-      replace(audit, empty('查看审计日志需要「管理员」权限。'));
+    if (!canEverywhere('admin')) {
+      replace(tokens, empty('管理 Token 需要对全部资源的「管理员」权限。'));
+      replace(audit, empty('查看审计日志需要对全部资源的「管理员」权限。'));
       return;
     }
     // `created`: a token just created, shown once.
@@ -787,7 +800,7 @@
       replace(audit, pager(state, null, drawAudit),
         h('table', { class: 't' }, h('thead', null, h('tr', null, ['#', '时间', '类别', '动作', '主体', '对象', '结果', '详情'].map(x => h('th', null, x)))),
           h('tbody', null, list.map(a => h('tr', null, h('td', { class: 'mono' }, String(a.sequence)), h('td', { class: 'muted' }, fmtTime(a.wallTimeNs)),
-            h('td', null, a.class), h('td', { class: 'mono' }, a.action), h('td', null, `${a.principal} · ${a.role}`), h('td', { class: 'mono' }, a.target),
+            h('td', null, a.class), h('td', { class: 'mono' }, a.action), h('td', { title: a.gateway ? `网关 ${a.gateway}${a.grants ? `；授权 ${a.grants}` : ''}` : null }, `${a.principal} · ${a.role}${a.groups && a.groups.length ? ` · ${a.groups.join(', ')}` : ''}${a.gateway ? ` · 经 ${a.gateway}` : ''}`), h('td', { class: 'mono' }, a.target),
             h('td', null, a.outcome === 'Ok' ? h('span', { class: 'ico-good' }, 'Ok') : h('span', { class: 'ico-crit' }, a.outcome)), h('td', { class: 'muted wrap' }, a.detail))))));
     };
     drawTokens().catch(() => {});
@@ -801,7 +814,14 @@
     if (Api.hasToken()) {
       try { await signIn(); return; } catch (e) { Api.setToken(null); }
     }
-    replace(app, loginView());
+    // Behind a trusted gateway the identity comes with every request: no token needed. A
+    // refused assertion (403) is shown; without a gateway the service answers 401.
+    let message = '';
+    try { await signIn(); return; } catch (e) {
+      S.session = null;
+      if (e.status === 403) message = `网关身份被拒绝：${e.message}`;
+    }
+    replace(app, loginView(message));
     const t = document.getElementById('token');
     if (t) t.focus();
   };

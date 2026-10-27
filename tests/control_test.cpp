@@ -130,10 +130,11 @@ TEST_CASE("Roles grant fixed permission sets") {
       {Role::Configure, {Permission::Read, Permission::Operate, Permission::Configure}},
       {Role::Publish,
        {Permission::Read, Permission::Operate, Permission::Configure, Permission::Publish}},
-      {Role::Debug, {Permission::Read, Permission::Debug}},
+      // The debug role holds Record, split from Debug: it authorizes what it did before.
+      {Role::Debug, {Permission::Read, Permission::Debug, Permission::Record}},
       {Role::Admin,
        {Permission::Read, Permission::Operate, Permission::Configure, Permission::Publish,
-        Permission::Debug, Permission::Admin}},
+        Permission::Debug, Permission::Admin, Permission::Record}},
   };
   for (const auto& [role, permissions] : expected) {
     for (std::size_t p = 0; p < fe::control::kPermissionCount; ++p) {
@@ -145,6 +146,15 @@ TEST_CASE("Roles grant fixed permission sets") {
     CHECK(*parsed == role);
   }
   CHECK_FALSE(fe::control::parse_role("root").ok());
+  for (std::size_t p = 0; p < fe::control::kPermissionCount; ++p) {
+    const auto permission = static_cast<Permission>(p);
+    const fe::Result<Permission> parsed =
+        fe::control::parse_permission(fe::control::permission_name(permission));
+    REQUIRE(parsed.ok());
+    CHECK(*parsed == permission);
+  }
+  CHECK(fe::control::permission_name(Permission::Record) == "record");
+  CHECK_FALSE(fe::control::parse_permission("recording").ok());
 }
 
 TEST_CASE("Every command is allowed or denied per role, and denials are audited") {
@@ -193,13 +203,13 @@ TEST_CASE("Every command is allowed or denied per role, and denials are audited"
       {"artifacts.delete", Permission::Operate},
       {"artifacts.download", Permission::Debug},
       {"artifacts.export", Permission::Debug},
-      {"recording.start", Permission::Debug},
-      {"recording.stop", Permission::Debug},
+      {"recording.start", Permission::Record},
+      {"recording.stop", Permission::Record},
       {"recording.status", Permission::Read},
       {"recording.validate", Permission::Read},
       {"recordings.list", Permission::Read},
       {"recording.timeline", Permission::Read},
-      {"replay.compare", Permission::Debug},
+      {"replay.compare", Permission::Record},
       {"shadow.start", Permission::Debug},
       {"shadow.stop", Permission::Debug},
       {"shadow.status", Permission::Read},
@@ -217,13 +227,35 @@ TEST_CASE("Every command is allowed or denied per role, and denials are audited"
       {"debug.replace", Permission::Debug},
       {"debug.drop", Permission::Debug},
       {"debug.duplicate", Permission::Debug},
-      {"debug.repro", Permission::Debug},
+      {"debug.repro", Permission::Record},
       {"tokens.list", Permission::Admin},
       {"tokens.create", Permission::Admin},
       {"tokens.revoke", Permission::Admin},
       {"audit.list", Permission::Admin},
   };
   REQUIRE(fe::control::commands().size() == needs.size());
+  // Before Record was split from Debug (E14) these needed Debug: every role must authorize
+  // every command exactly as it did then (old token files and roles keep working).
+  const std::set<std::string> was_debug = {"recording.start", "recording.stop", "replay.compare",
+                                           "debug.repro"};
+  const std::map<Role, std::set<Permission>> before = {
+      {Role::ReadOnly, {Permission::Read}},
+      {Role::Operate, {Permission::Read, Permission::Operate}},
+      {Role::Configure, {Permission::Read, Permission::Operate, Permission::Configure}},
+      {Role::Publish,
+       {Permission::Read, Permission::Operate, Permission::Configure, Permission::Publish}},
+      {Role::Debug, {Permission::Read, Permission::Debug}},
+      {Role::Admin,
+       {Permission::Read, Permission::Operate, Permission::Configure, Permission::Publish,
+        Permission::Debug, Permission::Admin}},
+  };
+  for (const auto& need : needs) {
+    const Permission old = was_debug.count(need.first) != 0 ? Permission::Debug : need.second;
+    for (const auto& role : before) {
+      INFO(need.first << " as " << fe::control::role_name(role.first));
+      CHECK(fe::control::role_allows(role.first, need.second) == (role.second.count(old) != 0));
+    }
+  }
 
   fe::NodeRegistry registry;
   fe_test::register_control_types(registry);

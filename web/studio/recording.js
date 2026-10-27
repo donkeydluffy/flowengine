@@ -233,7 +233,7 @@
           const r = await call('recording.validate', { policy: policy() }, '校验策略');
           replace(checkOut, h('p', { class: 'warnline' }, h('span', { class: 'ico-good' }, icon('ok')), `策略有效：${r.points.length} 个录制点 · ${r.mode === 'Triggered' ? '异常触发' : '连续'}`));
         } }),
-        btn('开始录制', { cls: 'primary', icon: 'rec', perm: 'debug', disabled: active, title: active ? '已有录制在进行' : null, on: async () => {
+        btn('开始录制', { cls: 'primary', icon: 'rec', perm: 'record', disabled: active, title: active ? '已有录制在进行' : null, on: async () => {
           const name = st.name || nameIn.placeholder;
           if (!/^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(name)) { toast('名称只能包含字母、数字、_ - .', 'warn'); return; }
           if (!hasCapacity(st)) { toast('请填写录制容量，或勾选“不限容量”（FR-REC-005）', 'warn'); return; }
@@ -286,7 +286,7 @@
     if (active) {
       host.append(h('div', { class: 'blk recnow' },
         h('div', { class: 'h' }, h('span', { class: 'pill st-crit' }, h('i', { class: 'dot' }), 'REC'), h('span', { class: 'mono' }, rec.name), h('span', { class: 'grow' }),
-          btn('停止录制', { cls: 'danger sm', icon: 'stop', perm: 'debug', on: async () => {
+          btn('停止录制', { cls: 'danger sm', icon: 'stop', perm: 'record', on: async () => {
             const r = await call('recording.stop', {}, '停止录制');
             S.recording = r;
             toast(`录制 ${r.name} 已停止 · ${C.fmtCount(r.packetsRecorded)} 个 Packet`);

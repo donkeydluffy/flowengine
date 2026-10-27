@@ -146,7 +146,8 @@ Result<JsonValue> deployments_json(ControlPlane& plane, const Principal& caller)
 Result<text::JsonValue> ControlPlane::export_diagnostics(const Principal& caller,
                                                          const DiagnosticOptions& options) {
   constexpr std::string_view kAction = "diagnostics.export";
-  FE_RETURN_IF_ERROR(authorize(caller, Permission::Debug, kAction));
+  // Every document, deployment and log record: no single resource.
+  FE_RETURN_IF_ERROR(core_->authorize_engine(caller, Permission::Debug, kAction));
   // Debug includes the read permission the parts below need.
   JsonValue bundle = JsonValue::object();
   bundle.set("kind", JsonValue::string("flowengine.diagnostics"));

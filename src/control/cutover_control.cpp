@@ -177,11 +177,18 @@ Result<CutoverReport> ControlCore::cutover_deployment(const ControlPlane& plane,
     return fail(invalid_argument_error("cutover: the timeout must be in 1.." +
                                        std::to_string(kMaxCutoverTimeoutNs) + " ns"));
   }
-  Result<std::shared_ptr<Deployment>> found = find_deployment(request.deployment);
+  Result<std::shared_ptr<Deployment>> found =
+      deployment_for(caller, Permission::Publish, action, request.deployment);
   if (!found.ok()) {
     return fail(found.status());
   }
   Deployment& deployment = **found;
+  // It reads a revision of the deployment's graph.
+  const Status readable =
+      check_document(caller, Permission::Read, action, text::DocumentKind::Graph, deployment.graph);
+  if (!readable.ok()) {
+    return fail(readable);
+  }
   std::uint64_t revision = 0;
   Result<std::string> json =
       repository_.get(text::DocumentKind::Graph, deployment.graph, request.revision, &revision);
@@ -230,7 +237,8 @@ Result<DomainUpdateReport> ControlPlane::update_domain(const Principal& caller,
                                                        const ExecutionDomainOptions& options,
                                                        std::int64_t timeout_ns) {
   constexpr std::string_view kAction = "domains.update";
-  FE_RETURN_IF_ERROR(authorize(caller, Permission::Configure, kAction));
+  // The engine's domains serve every deployment: no single resource.
+  FE_RETURN_IF_ERROR(core_->authorize_engine(caller, Permission::Configure, kAction));
   const std::string target = "domain " + options.name;
   std::string detail = domain_summary(options);
   if (!detail::valid_cutover_timeout(timeout_ns)) {

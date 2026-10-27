@@ -5,7 +5,7 @@
 //                      [--profile <deployment.json>] [--plugin <library>]...
 //                      [--plugin-sha256 <digest>]... [--plugin-requirement <text>]
 //                      [--allow-remote-peer <host>[:<port>]]... [--safe-mode]
-//                      [--no-debug] [--manage <engines.json>]
+//                      [--no-debug] [--manage <engines.json>] [--gateway <gateway.json>]
 //
 // <dir> (default ./flowengine-data) holds the token file (tokens), the audit log
 // (audit.jsonl), the document repository (repository/), recordings (recordings/) and file
@@ -89,9 +89,14 @@ options:
   --manage <engines.json>       engine manager: also lists, polls and forwards commands to
                                 the peer services of the manifest (http://<host>:<port>,
                                 tokens as SecretRefs; docs/control-api.md, Engine manager)
+  --gateway <gateway.json>      trusted gateways that assert the caller's user and groups in
+                                headers, and the grants those map to (addresses or CIDR
+                                blocks; loopback only when listed; docs/control-api.md,
+                                Gateway identity). Without it identity headers are refused
 
 On the first start an admin token is written to <dir>/tokens. Every request but GET
-/v1/health needs "Authorization: Bearer <token>". Stops on SIGINT or SIGTERM.
+/v1/health needs "Authorization: Bearer <token>", or, from a --gateway address, the
+gateway's identity headers. Stops on SIGINT or SIGTERM.
 )";
 
 std::atomic<bool> g_stop{false};  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
@@ -113,6 +118,7 @@ struct Options {
   bool safe_mode = false;
   bool debug = true;
   std::string manage;
+  std::string gateway;
 };
 
 int usage_error(const std::string& message) {
@@ -187,6 +193,8 @@ std::optional<Options> parse(int argc, char** argv, std::string& error) {
       options.profile = value;
     } else if (word == "--manage") {
       options.manage = value;
+    } else if (word == "--gateway") {
+      options.gateway = value;
     } else if (parse_plugin_option(word, value, options)) {
       continue;
     } else if (word == "--allow-remote-peer") {
@@ -212,6 +220,16 @@ fe::Result<fe::text::DeploymentDocument> load_profile(const std::string& path) {
   std::ostringstream content;
   content << in.rdbuf();
   return fe::text::load_deployment(content.str());
+}
+
+fe::Result<fe::control::GatewayOptions> load_gateway(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    return fe::not_found_error("cannot read '" + path + "'");
+  }
+  std::ostringstream content;
+  content << in.rdbuf();
+  return fe::control::parse_gateway_options(content.str());
 }
 
 // Secrets come from the environment: SecretRef "a/b" is FLOWENGINE_SECRET_A_B.
@@ -279,6 +297,15 @@ int serve(const Options& options, const fe::NodeRegistry& registry, const PeerCo
   control.engine.secret_resolver = environment_secret;
   control.engine.debug.safe_mode = options.safe_mode;
   control.engine.debug.enabled = options.debug;
+  if (!options.gateway.empty()) {
+    fe::Result<fe::control::GatewayOptions> gateway = load_gateway(options.gateway);
+    if (!gateway.ok()) {
+      std::cerr << "flowengine-service: " << options.gateway << ": " << gateway.status().to_string()
+                << "\n";
+      return kFailed;
+    }
+    control.gateway = std::move(gateway).value();
+  }
   if (!options.profile.empty()) {
     fe::Result<fe::text::DeploymentDocument> profile = load_profile(options.profile);
     if (!profile.ok()) {
