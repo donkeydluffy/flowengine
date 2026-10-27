@@ -63,7 +63,8 @@
 //                                   "coreClass": "Performance", "numaNode": 0,
 //                                   "avoidSmtSiblings": false, "preferSameLlc": false,
 //                                   "include": [], "exclude": []},
-//                          "onPlacementFailure": "DegradeToPrefer", "qos": "High"} ],
+//                          "onPlacementFailure": "DegradeToPrefer", "qos": "High",
+//                          "activePhases": ["Main"], "useReleasedCpus": false} ],
 //   "defaultDomainWorkers": 0,
 //   "remotePeers": [ {"endpoint": "10.0.0.5:7000", "trustedNetwork": true,
 //                     "callTimeoutNs": 0, "maxInflightBytes": 0,
@@ -82,7 +83,9 @@
 //   field. "maxBandwidthBytesPerS" (C3) is the declared rate the compile report uses.
 //   "resourceBudget" (D12, optional, added the same way; 0 or absent = no budget for that
 //   resource) bounds what the engine's plugin hosts and the deployment's remote sessions
-//   request together on the host (ResourceBudget).
+//   request together on the host (ResourceBudget). "activePhases" and "useReleasedCpus" (E12,
+//   ExecutionDomainOptions::active_phases / use_released_cpus, phase names as in "phases";
+//   optional, added the same way) declare phase activation (FR-EXEC-004).
 //
 // Run config document: { ..., "kind": "flowengine.runconfig",
 //   "params": {"<node>": {"<param>": <value>}},

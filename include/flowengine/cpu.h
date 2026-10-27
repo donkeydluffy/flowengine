@@ -62,6 +62,14 @@
 // declares ThreadModel::NodeManaged or ExternalRuntime, whose guarantee covers the entry
 // thread only.
 //
+// Phase activation (FR-EXEC-004, ExecutionDomainOptions::active_phases): a domain that is
+// active in some Run phases only is parked in the others, and its resolved CPUs count as
+// released unless an active domain resolved to them too. A Restrict domain with
+// use_released_cpus is bound to its resolved set plus the released CPUs while it is active:
+// its persistent workers rebind themselves between activations when a phase change alters
+// the released set (DomainMetrics::borrowed_cpus, cpu.effective). Where workers are not bound
+// (macOS/iOS, a degraded placement) nothing is reassigned and the reason says so.
+//
 // QoS (FR-QOS-001/002) is independent of placement. Only classes that need no privilege are
 // requested: Background / Low lower the priority (Linux nice, Windows thread priority,
 // Darwin QoS class); High raises it where an unprivileged process may (Windows above-normal,

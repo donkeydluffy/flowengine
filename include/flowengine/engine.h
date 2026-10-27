@@ -107,6 +107,27 @@ struct ExecutionDomainOptions {
   // processes and pools a node creates with its own options do not follow it. Fixed for the
   // engine's lifetime: update_domain() rejects a change.
   NumaPlacement memory;
+  // Phase activation (FR-EXEC-004): the Run phases the domain is active in, each at most once;
+  // empty = always active (also outside Runs), as before. A domain with phases is active only
+  // while some Run of the engine executes one of them (from entering the phase, before its
+  // graph is instantiated, until the Run enters another phase or ends; concurrent Runs
+  // activate the union of their phases); the
+  // rest of the time it is parked: its workers stay alive but take no activation, enqueueing
+  // fails, and its CPUs count as released. Only graph instances of a Run phase it is active
+  // in may place nodes on it (Engine::instantiate() outside a Run refuses them, see
+  // check_domain_phase()). Not on the "default" domain (graph inputs/outputs run there).
+  // Fixed for the engine's lifetime: update_domain() rejects a change.
+  std::vector<PhaseKind> active_phases;
+  // Restrict domains only: while active, also bind the workers to the released CPUs, i.e.
+  // the resolved CPUs of parked domains (Prefer or Restrict) that no active domain resolved
+  // to; back to the resolved set alone when they are claimed again. Workers rebind
+  // themselves between activations (persistent workers, FR-EXEC-002), so a domain that
+  // becomes active again shares its CPUs with a borrower's busy workers until each finished
+  // its current activation; Thread Service threads keep the binding they started with
+  // (NodeThreadMetrics::predates_update). Where the workers are not bound (macOS/iOS, a
+  // degraded placement) nothing is rebound and DomainMetrics::cpu.reasons says so. Fixed for
+  // the engine's lifetime.
+  bool use_released_cpus = false;
 };
 
 struct EngineOptions {
@@ -255,11 +276,18 @@ EngineCapabilities engine_capabilities() noexcept;
 
 // Checks one execution domain without a topology: InvalidArgument for a bad name, a worker
 // count outside [1, 256], a selector on an Automatic domain, a bad selector
-// (validate_cpu_selector()), Restrict on the "default" domain, which is the shared domain
-// graph inputs/outputs and unplaced nodes run on (NFR-PERF-005), or a memory hint that breaks
-// NumaPlacement's rules (FollowDomain with nodes or on an Automatic domain). Whether the
+// (validate_cpu_selector()), Restrict or active phases on the "default" domain, which is the
+// shared domain graph inputs/outputs and unplaced nodes run on (NFR-PERF-005), a memory hint
+// that breaks NumaPlacement's rules (FollowDomain with nodes or on an Automatic domain), a
+// phase listed twice in active_phases, or use_released_cpus without Restrict. Whether the
 // platform and the machine can honour the placement is checked by Engine::create().
 Status validate_execution_domain(const ExecutionDomainOptions& options);
+
+// Whether a node of a graph instance attached to Run phase `phase` (nullopt: an instance
+// outside a Run) may run on `domain` (ExecutionDomainOptions::active_phases):
+// FailedPrecondition naming the domain's phases otherwise. Always OK for a domain without
+// phases.
+Status check_domain_phase(const ExecutionDomainOptions& domain, std::optional<PhaseKind> phase);
 
 // Workers of the built-in default domain for EngineOptions::default_domain_workers =
 // `requested` (0 = hardware concurrency clamped to [2, 8]).
@@ -298,6 +326,16 @@ struct CpuMetrics {
   std::vector<std::string> reasons;
 };
 
+// A domain in one Run phase (FR-EXEC-004): whether it is active, and the CPUs its workers
+// are asked to use (Prefer: hinted), while one Run is in that phase and no other Run is in
+// another phase (concurrent Runs activate the union of their phases). Empty `cpus` = any CPU
+// (Automatic).
+struct DomainPhasePlacement {
+  PhaseKind phase = PhaseKind::Main;
+  bool active = true;
+  std::vector<std::uint32_t> cpus;
+};
+
 // Execution domain metrics (FR-EXEC-005).
 struct DomainMetrics {
   std::string name;
@@ -329,6 +367,19 @@ struct DomainMetrics {
   // the nodes followed) and how the domain's pools will place blocks; per-pool Effective nodes
   // are in BufferPoolStats::numa.
   NumaMetrics memory;
+  // Phase activation (FR-EXEC-004, ExecutionDomainOptions::active_phases; empty = always
+  // active). `active`: the workers take activations now. `deactivations`: times the domain
+  // went from active to parked (a domain with phases starts parked).
+  std::vector<PhaseKind> active_phases;
+  bool active = true;
+  std::uint64_t deactivations = 0;
+  // ExecutionDomainOptions::use_released_cpus, and the released CPUs the workers are asked to
+  // use now on top of `cpu.resolved` (empty while parked or when none are released);
+  // `cpu.effective` is what the OS gave them.
+  bool use_released_cpus = false;
+  std::vector<std::uint32_t> borrowed_cpus;
+  // Per Run phase, in phase order (DomainPhasePlacement).
+  std::vector<DomainPhasePlacement> phases;
 };
 
 // A Thread Service thread of a node (LifecycleContext::start_thread(), flowengine/node.h).
@@ -1123,7 +1174,8 @@ class Engine {
   // of the domain's nodes keep running with the placement they started with
   // (NodeThreadMetrics::predates_update; see flowengine/node.h). The default domain
   // takes a worker count and QoS only (it cannot be Restricted). InvalidArgument for bad
-  // options (validate_execution_domain()) or a change of low_latency; NotFound for an
+  // options (validate_execution_domain()) or a change of low_latency, active_phases or
+  // use_released_cpus; NotFound for an
   // unknown domain; the placement's error under CpuFailurePolicy::Fail (nothing changed);
   // FailedPrecondition when an instance on the domain runs SingleShot, is stopping or is
   // held by a Warm update or a cutover; DeadlineExceeded when the runs do not drain within

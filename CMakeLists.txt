@@ -116,6 +116,7 @@ add_library(fe_core
   src/debug.cpp
   src/device_backend.cpp
   src/domain.cpp
+  src/domain_phases.cpp
   src/edge_queue.cpp
   src/endpoint.cpp
   src/engine.cpp

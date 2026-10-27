@@ -246,6 +246,25 @@ JsonValue domain_metrics_json(const DomainMetrics& domain) {
   out.set("maxExecLatencyNs", u64(domain.max_exec_latency_ns));
   out.set("cpu", cpu_metrics_json(domain.cpu));
   out.set("memory", numa_metrics_json(domain.memory));
+  // Phase activation (FR-EXEC-004).
+  JsonValue phases = JsonValue::array();
+  for (const PhaseKind phase : domain.active_phases) {
+    phases.push_back(string_json(phase_kind_name(phase)));
+  }
+  out.set("activePhases", std::move(phases));
+  out.set("active", JsonValue::boolean(domain.active));
+  out.set("deactivations", u64(domain.deactivations));
+  out.set("useReleasedCpus", JsonValue::boolean(domain.use_released_cpus));
+  out.set("borrowedCpus", cpu_list(domain.borrowed_cpus));
+  JsonValue table = JsonValue::array();
+  for (const DomainPhasePlacement& entry : domain.phases) {
+    JsonValue item = JsonValue::object();
+    item.set("phase", string_json(phase_kind_name(entry.phase)));
+    item.set("active", JsonValue::boolean(entry.active));
+    item.set("cpus", cpu_list(entry.cpus));
+    table.push_back(std::move(item));
+  }
+  out.set("phases", std::move(table));
   return out;
 }
 
