@@ -563,6 +563,23 @@ if(FE_BUILD_TOOLS)
   add_subdirectory(tools/perf)
 endif()
 
+# Release engineering (E9; FR-DEP-003, NFR-MAINT-003): the supply-chain manifest of this
+# configuration (`cmake --build <dir> --target fe_supply_chain_manifest` writes
+# <dir>/flowengine-manifest.json) and, with tests, the plugin C ABI layout check
+# (tools/ci/check_abi_layout.py). Both are Python 3 standard-library scripts; without Python
+# the target and the tests are absent.
+if(FE_IS_TOP_LEVEL)
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+endif()
+if(Python3_Interpreter_FOUND)
+  add_custom_target(fe_supply_chain_manifest
+    COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/ci/supply_chain_manifest.py
+            --source-dir ${PROJECT_SOURCE_DIR} --build-dir ${PROJECT_BINARY_DIR}
+            --output ${PROJECT_BINARY_DIR}/flowengine-manifest.json
+    COMMENT "Writing the supply-chain manifest"
+    VERBATIM)
+endif()
+
 if(FE_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)

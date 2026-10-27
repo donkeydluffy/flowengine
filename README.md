@@ -80,7 +80,7 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 | `examples/basic_graph/` | per-platform minimal example (C++) and its JSON documents |
 | `examples/plugin/` | example dynamic plugin and a run plan that uses it |
 | `tests/` | doctest unit tests and CLI tests |
-| `tools/ci/` | CI helper scripts (public header check, emulator/simulator smoke runs) |
+| `tools/ci/` | CI helper scripts (public header check, plugin ABI layout check, supply-chain manifest, emulator/simulator smoke runs) |
 
 ## Build options
 
@@ -226,3 +226,23 @@ flowengine report basic_graph.json
 - Static analysis: `clang-tidy` (`.clang-tidy`) over `src/`, `tools/` and `examples/`.
 - `python3 tools/ci/check_public_headers.py` checks that public headers include only standard
   and `flowengine/` headers.
+- `python3 tools/ci/check_abi_layout.py` compares the layout (sizes, alignments, member
+  offsets) of every struct in the plugin C ABI header with `tools/ci/abi_layout_baseline.json`
+  (NFR-MAINT-003; also the ctest test `abi_layout_check`). Only appending members or structs
+  is allowed, and only by rerunning it with `--update-baseline`; any other change fails and
+  needs a new `FE_PLUGIN_ABI_VERSION`.
+
+## Release engineering
+
+- **Supply-chain manifest (FR-DEP-003).** `cmake --build build --target fe_supply_chain_manifest`
+  writes `build/flowengine-manifest.json` for the configured build (or run
+  `python3 tools/ci/supply_chain_manifest.py --build-dir build`): project version, commit
+  and source tree hash, the enabled `FE_*` options and optional modules, every third-party
+  component of that build with version, license and the sha256 of its vendored files (the
+  core and the optional modules have none; doctest is listed as test-only when
+  `FE_BUILD_TESTS=ON`), the platform libraries the targets link, and the CVE scan status
+  (not applicable while no shipped target has third-party code). CI uploads it as the
+  `supply-chain-manifest-<os>` artifact.
+- **Size and idle memory (NFR-LIGHT-004/005).** `tools/perf/measure_footprint.py` on a Release
+  build; method and results in
+  [docs/benchmarking.md](docs/benchmarking.md#footprint-core-size-increment-and-idle-memory).

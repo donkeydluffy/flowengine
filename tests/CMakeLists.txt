@@ -671,3 +671,15 @@ if(TARGET fe_perf)
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
   set_tests_properties(perf_soak_smoke perf_bench_smoke PROPERTIES LABELS perf TIMEOUT 180)
 endif()
+
+# Release engineering scripts (tools/ci, E9): the plugin C ABI layout against its committed
+# baseline (NFR-MAINT-003) and the supply-chain manifest generator (FR-DEP-003).
+if(Python3_Interpreter_FOUND)
+  add_test(NAME abi_layout_check
+           COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/ci/check_abi_layout.py
+                   --cxx ${CMAKE_CXX_COMPILER})
+  add_test(NAME supply_chain_manifest
+           COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/ci/supply_chain_manifest.py
+                   --source-dir ${PROJECT_SOURCE_DIR} --build-dir ${PROJECT_BINARY_DIR}
+                   --output ${CMAKE_CURRENT_BINARY_DIR}/flowengine-manifest.json)
+endif()

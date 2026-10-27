@@ -1,0 +1,1749 @@
+{
+ "layouts": {
+  "ptr8": {
+   "abi_version": 1,
+   "structs": {
+    "fe_error": {
+     "size": 512,
+     "align": 1,
+     "members": [
+      {
+       "name": "message",
+       "offset": 0,
+       "size": 512
+      }
+     ]
+    },
+    "fe_value": {
+     "size": 72,
+     "align": 8,
+     "members": [
+      {
+       "name": "type",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "int_value",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "double_value",
+       "offset": 16,
+       "size": 8
+      },
+      {
+       "name": "string",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "name": "string_size",
+       "offset": 32,
+       "size": 8
+      },
+      {
+       "name": "ints",
+       "offset": 40,
+       "size": 8
+      },
+      {
+       "name": "doubles",
+       "offset": 48,
+       "size": 8
+      },
+      {
+       "name": "strings",
+       "offset": 56,
+       "size": 8
+      },
+      {
+       "name": "count",
+       "offset": 64,
+       "size": 8
+      }
+     ]
+    },
+    "fe_packet_header": {
+     "size": 120,
+     "align": 8,
+     "members": [
+      {
+       "name": "packet_id",
+       "offset": 0,
+       "size": 8
+      },
+      {
+       "name": "run_id",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "graph_revision",
+       "offset": 16,
+       "size": 8
+      },
+      {
+       "name": "phase_id",
+       "offset": 24,
+       "size": 4
+      },
+      {
+       "name": "flags",
+       "offset": 28,
+       "size": 4
+      },
+      {
+       "name": "config_epoch",
+       "offset": 32,
+       "size": 8
+      },
+      {
+       "name": "membership_epoch",
+       "offset": 40,
+       "size": 8
+      },
+      {
+       "name": "stream_key",
+       "offset": 48,
+       "size": 8
+      },
+      {
+       "name": "sequence",
+       "offset": 56,
+       "size": 8
+      },
+      {
+       "name": "event_time_ns",
+       "offset": 64,
+       "size": 8
+      },
+      {
+       "name": "ingest_time_ns",
+       "offset": 72,
+       "size": 8
+      },
+      {
+       "name": "schema_id",
+       "offset": 80,
+       "size": 4
+      },
+      {
+       "name": "schema_version",
+       "offset": 84,
+       "size": 4
+      },
+      {
+       "name": "trace_id_high",
+       "offset": 88,
+       "size": 8
+      },
+      {
+       "name": "trace_id_low",
+       "offset": 96,
+       "size": 8
+      },
+      {
+       "name": "span_id",
+       "offset": 104,
+       "size": 8
+      },
+      {
+       "name": "trace_flags",
+       "offset": 112,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 116,
+       "size": 4
+      }
+     ]
+    },
+    "fe_view_layout": {
+     "size": 80,
+     "align": 8,
+     "members": [
+      {
+       "name": "rank",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "element_size",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "dims",
+       "offset": 16,
+       "size": 32
+      },
+      {
+       "name": "strides",
+       "offset": 48,
+       "size": 32
+      }
+     ]
+    },
+    "fe_payload_view": {
+     "size": 120,
+     "align": 8,
+     "members": [
+      {
+       "name": "data",
+       "offset": 0,
+       "size": 8
+      },
+      {
+       "name": "offset",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "length",
+       "offset": 16,
+       "size": 8
+      },
+      {
+       "name": "plane",
+       "offset": 24,
+       "size": 4
+      },
+      {
+       "name": "memory_domain",
+       "offset": 28,
+       "size": 4
+      },
+      {
+       "name": "buffer_id",
+       "offset": 32,
+       "size": 8
+      },
+      {
+       "name": "layout",
+       "offset": 40,
+       "size": 80
+      }
+     ]
+    },
+    "fe_buffer_info": {
+     "size": 40,
+     "align": 8,
+     "members": [
+      {
+       "name": "data",
+       "offset": 0,
+       "size": 8
+      },
+      {
+       "name": "size",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "capacity",
+       "offset": 16,
+       "size": 8
+      },
+      {
+       "name": "buffer_id",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "name": "memory_domain",
+       "offset": 32,
+       "size": 4
+      },
+      {
+       "name": "use_count",
+       "offset": 36,
+       "size": 4
+      }
+     ]
+    },
+    "fe_pool_size_class": {
+     "size": 16,
+     "align": 8,
+     "members": [
+      {
+       "name": "block_size",
+       "offset": 0,
+       "size": 8
+      },
+      {
+       "name": "max_blocks",
+       "offset": 8,
+       "size": 4
+      },
+      {
+       "name": "preallocate",
+       "offset": 12,
+       "size": 4
+      }
+     ]
+    },
+    "fe_pool_options": {
+     "size": 40,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "name",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "classes",
+       "offset": 16,
+       "size": 8
+      },
+      {
+       "name": "class_count",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "name": "alignment",
+       "offset": 32,
+       "size": 8
+      }
+     ]
+    },
+    "fe_match_info": {
+     "size": 80,
+     "align": 8,
+     "members": [
+      {
+       "name": "group",
+       "offset": 0,
+       "size": 8
+      },
+      {
+       "name": "group_id",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "matcher",
+       "offset": 16,
+       "size": 4
+      },
+      {
+       "name": "reason",
+       "offset": 20,
+       "size": 4
+      },
+      {
+       "name": "trigger_port",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "name": "partial",
+       "offset": 32,
+       "size": 4
+      },
+      {
+       "name": "defaulted",
+       "offset": 36,
+       "size": 4
+      },
+      {
+       "name": "key",
+       "offset": 40,
+       "size": 8
+      },
+      {
+       "name": "time_ns",
+       "offset": 48,
+       "size": 8
+      },
+      {
+       "name": "window_start_ns",
+       "offset": 56,
+       "size": 8
+      },
+      {
+       "name": "window_end_ns",
+       "offset": 64,
+       "size": 8
+      },
+      {
+       "name": "barrier_id",
+       "offset": 72,
+       "size": 8
+      }
+     ]
+    },
+    "fe_source_position": {
+     "size": 32,
+     "align": 8,
+     "members": [
+      {
+       "name": "offset",
+       "offset": 0,
+       "size": 8
+      },
+      {
+       "name": "range_begin",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "range_end",
+       "offset": 16,
+       "size": 8
+      },
+      {
+       "name": "total",
+       "offset": 24,
+       "size": 8
+      }
+     ]
+    },
+    "fe_config_update": {
+     "size": 48,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "mode",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "epoch",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "boundary",
+       "offset": 16,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 20,
+       "size": 4
+      },
+      {
+       "name": "values",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "name": "changed",
+       "offset": 32,
+       "size": 8
+      },
+      {
+       "name": "changed_count",
+       "offset": 40,
+       "size": 8
+      }
+     ]
+    },
+    "fe_node_info": {
+     "size": 104,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "type_id",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "display_name",
+       "offset": 16,
+       "size": 8
+      },
+      {
+       "name": "version_major",
+       "offset": 24,
+       "size": 4
+      },
+      {
+       "name": "version_minor",
+       "offset": 28,
+       "size": 4
+      },
+      {
+       "name": "version_patch",
+       "offset": 32,
+       "size": 4
+      },
+      {
+       "name": "concurrency_model",
+       "offset": 36,
+       "size": 4
+      },
+      {
+       "name": "implementation_version",
+       "offset": 40,
+       "size": 8
+      },
+      {
+       "name": "concurrency_limit",
+       "offset": 48,
+       "size": 4
+      },
+      {
+       "name": "thread_model",
+       "offset": 52,
+       "size": 4
+      },
+      {
+       "name": "state_kind",
+       "offset": 56,
+       "size": 4
+      },
+      {
+       "name": "state_schema_version",
+       "offset": 60,
+       "size": 4
+      },
+      {
+       "name": "may_block",
+       "offset": 64,
+       "size": 4
+      },
+      {
+       "name": "repeatable",
+       "offset": 68,
+       "size": 4
+      },
+      {
+       "name": "recovery",
+       "offset": 72,
+       "size": 4
+      },
+      {
+       "name": "source_recovery",
+       "offset": 76,
+       "size": 4
+      },
+      {
+       "name": "determinism",
+       "offset": 80,
+       "size": 4
+      },
+      {
+       "name": "reserved2",
+       "offset": 84,
+       "size": 4
+      },
+      {
+       "name": "abs_tolerance",
+       "offset": 88,
+       "size": 8
+      },
+      {
+       "name": "rel_tolerance",
+       "offset": 96,
+       "size": 8
+      }
+     ]
+    },
+    "fe_port_desc": {
+     "size": 56,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "id",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "display_name",
+       "offset": 16,
+       "size": 8
+      },
+      {
+       "name": "data_type",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "name": "schema_id",
+       "offset": 32,
+       "size": 4
+      },
+      {
+       "name": "schema_version",
+       "offset": 36,
+       "size": 4
+      },
+      {
+       "name": "memory_domain",
+       "offset": 40,
+       "size": 4
+      },
+      {
+       "name": "traffic_class",
+       "offset": 44,
+       "size": 4
+      },
+      {
+       "name": "required",
+       "offset": 48,
+       "size": 4
+      },
+      {
+       "name": "fan_in",
+       "offset": 52,
+       "size": 4
+      }
+     ]
+    },
+    "fe_param_desc": {
+     "size": 112,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "type",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "id",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "display_name",
+       "offset": 16,
+       "size": 8
+      },
+      {
+       "name": "default_value",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "name": "has_min",
+       "offset": 32,
+       "size": 4
+      },
+      {
+       "name": "has_max",
+       "offset": 36,
+       "size": 4
+      },
+      {
+       "name": "min",
+       "offset": 40,
+       "size": 8
+      },
+      {
+       "name": "max",
+       "offset": 48,
+       "size": 8
+      },
+      {
+       "name": "max_items",
+       "offset": 56,
+       "size": 8
+      },
+      {
+       "name": "unit",
+       "offset": 64,
+       "size": 8
+      },
+      {
+       "name": "enum_values",
+       "offset": 72,
+       "size": 8
+      },
+      {
+       "name": "enum_count",
+       "offset": 80,
+       "size": 8
+      },
+      {
+       "name": "help",
+       "offset": 88,
+       "size": 8
+      },
+      {
+       "name": "sensitive",
+       "offset": 96,
+       "size": 4
+      },
+      {
+       "name": "update_mode",
+       "offset": 100,
+       "size": 4
+      },
+      {
+       "name": "category",
+       "offset": 104,
+       "size": 4
+      },
+      {
+       "name": "immediate_safe",
+       "offset": 108,
+       "size": 4
+      }
+     ]
+    },
+    "fe_operation_desc": {
+     "size": 72,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "mode",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "id",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "display_name",
+       "offset": 16,
+       "size": 8
+      },
+      {
+       "name": "help",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "name": "params",
+       "offset": 32,
+       "size": 8
+      },
+      {
+       "name": "param_count",
+       "offset": 40,
+       "size": 8
+      },
+      {
+       "name": "permission",
+       "offset": 48,
+       "size": 8
+      },
+      {
+       "name": "result_type",
+       "offset": 56,
+       "size": 8
+      },
+      {
+       "name": "idempotent",
+       "offset": 64,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 68,
+       "size": 4
+      }
+     ]
+    },
+    "fe_packet_field": {
+     "size": 16,
+     "align": 8,
+     "members": [
+      {
+       "name": "source",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "key",
+       "offset": 8,
+       "size": 8
+      }
+     ]
+    },
+    "fe_port_role": {
+     "size": 16,
+     "align": 8,
+     "members": [
+      {
+       "name": "port",
+       "offset": 0,
+       "size": 8
+      },
+      {
+       "name": "role",
+       "offset": 8,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 12,
+       "size": 4
+      }
+     ]
+    },
+    "fe_input_group_desc": {
+     "size": 192,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "matcher",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "id",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "ports",
+       "offset": 16,
+       "size": 8
+      },
+      {
+       "name": "port_count",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "name": "matchers",
+       "offset": 32,
+       "size": 8
+      },
+      {
+       "name": "matcher_count",
+       "offset": 40,
+       "size": 8
+      },
+      {
+       "name": "roles",
+       "offset": 48,
+       "size": 8
+      },
+      {
+       "name": "role_count",
+       "offset": 56,
+       "size": 8
+      },
+      {
+       "name": "key_fields",
+       "offset": 64,
+       "size": 8
+      },
+      {
+       "name": "key_field_count",
+       "offset": 72,
+       "size": 8
+      },
+      {
+       "name": "timestamp_field",
+       "offset": 80,
+       "size": 16
+      },
+      {
+       "name": "primary_port",
+       "offset": 96,
+       "size": 8
+      },
+      {
+       "name": "tolerance_ns",
+       "offset": 104,
+       "size": 8
+      },
+      {
+       "name": "timeout_ns",
+       "offset": 112,
+       "size": 8
+      },
+      {
+       "name": "max_out_of_order_ns",
+       "offset": 120,
+       "size": 8
+      },
+      {
+       "name": "missing",
+       "offset": 128,
+       "size": 4
+      },
+      {
+       "name": "duplicate",
+       "offset": 132,
+       "size": 4
+      },
+      {
+       "name": "late",
+       "offset": 136,
+       "size": 4
+      },
+      {
+       "name": "overflow",
+       "offset": 140,
+       "size": 4
+      },
+      {
+       "name": "epoch_rule",
+       "offset": 144,
+       "size": 4
+      },
+      {
+       "name": "watermark",
+       "offset": 148,
+       "size": 4
+      },
+      {
+       "name": "max_packets",
+       "offset": 152,
+       "size": 8
+      },
+      {
+       "name": "max_bytes",
+       "offset": 160,
+       "size": 8
+      },
+      {
+       "name": "allow_reuse",
+       "offset": 168,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 172,
+       "size": 4
+      },
+      {
+       "name": "limit_max_packets",
+       "offset": 176,
+       "size": 8
+      },
+      {
+       "name": "limit_max_bytes",
+       "offset": 184,
+       "size": 8
+      }
+     ]
+    },
+    "fe_host_api": {
+     "size": 544,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "abi_version",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "get_extension",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "log",
+       "offset": 16,
+       "size": 8
+      },
+      {
+       "name": "packet_header",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "name": "packet_payload_count",
+       "offset": 32,
+       "size": 8
+      },
+      {
+       "name": "packet_payload",
+       "offset": 40,
+       "size": 8
+      },
+      {
+       "name": "packet_payload_buffer",
+       "offset": 48,
+       "size": 8
+      },
+      {
+       "name": "packet_metadata_count",
+       "offset": 56,
+       "size": 8
+      },
+      {
+       "name": "packet_metadata_at",
+       "offset": 64,
+       "size": 8
+      },
+      {
+       "name": "packet_metadata_get",
+       "offset": 72,
+       "size": 8
+      },
+      {
+       "name": "packet_retain",
+       "offset": 80,
+       "size": 8
+      },
+      {
+       "name": "packet_release",
+       "offset": 88,
+       "size": 8
+      },
+      {
+       "name": "builder_create",
+       "offset": 96,
+       "size": 8
+      },
+      {
+       "name": "builder_from_packet",
+       "offset": 104,
+       "size": 8
+      },
+      {
+       "name": "builder_set_header",
+       "offset": 112,
+       "size": 8
+      },
+      {
+       "name": "builder_add_payload",
+       "offset": 120,
+       "size": 8
+      },
+      {
+       "name": "builder_add_payload_of",
+       "offset": 128,
+       "size": 8
+      },
+      {
+       "name": "builder_clear_payloads",
+       "offset": 136,
+       "size": 8
+      },
+      {
+       "name": "builder_set_metadata",
+       "offset": 144,
+       "size": 8
+      },
+      {
+       "name": "builder_erase_metadata",
+       "offset": 152,
+       "size": 8
+      },
+      {
+       "name": "builder_finish",
+       "offset": 160,
+       "size": 8
+      },
+      {
+       "name": "builder_destroy",
+       "offset": 168,
+       "size": 8
+      },
+      {
+       "name": "buffer_retain",
+       "offset": 176,
+       "size": 8
+      },
+      {
+       "name": "buffer_release",
+       "offset": 184,
+       "size": 8
+      },
+      {
+       "name": "buffer_info",
+       "offset": 192,
+       "size": 8
+      },
+      {
+       "name": "pool_create",
+       "offset": 200,
+       "size": 8
+      },
+      {
+       "name": "pool_release",
+       "offset": 208,
+       "size": 8
+      },
+      {
+       "name": "pool_acquire",
+       "offset": 216,
+       "size": 8
+      },
+      {
+       "name": "lease_data",
+       "offset": 224,
+       "size": 8
+      },
+      {
+       "name": "lease_size",
+       "offset": 232,
+       "size": 8
+      },
+      {
+       "name": "lease_capacity",
+       "offset": 240,
+       "size": 8
+      },
+      {
+       "name": "lease_resize",
+       "offset": 248,
+       "size": 8
+      },
+      {
+       "name": "lease_publish",
+       "offset": 256,
+       "size": 8
+      },
+      {
+       "name": "lease_release",
+       "offset": 264,
+       "size": 8
+      },
+      {
+       "name": "params_count",
+       "offset": 272,
+       "size": 8
+      },
+      {
+       "name": "params_at",
+       "offset": 280,
+       "size": 8
+      },
+      {
+       "name": "params_get",
+       "offset": 288,
+       "size": 8
+      },
+      {
+       "name": "ctx_instance_id",
+       "offset": 296,
+       "size": 8
+      },
+      {
+       "name": "ctx_log",
+       "offset": 304,
+       "size": 8
+      },
+      {
+       "name": "ctx_config",
+       "offset": 312,
+       "size": 8
+      },
+      {
+       "name": "ctx_restoring",
+       "offset": 320,
+       "size": 8
+      },
+      {
+       "name": "ctx_checkpoint_id",
+       "offset": 328,
+       "size": 8
+      },
+      {
+       "name": "ctx_record_count",
+       "offset": 336,
+       "size": 8
+      },
+      {
+       "name": "ctx_record_at",
+       "offset": 344,
+       "size": 8
+      },
+      {
+       "name": "ctx_record_get",
+       "offset": 352,
+       "size": 8
+      },
+      {
+       "name": "ctx_write_state",
+       "offset": 360,
+       "size": 8
+      },
+      {
+       "name": "proc_instance_id",
+       "offset": 368,
+       "size": 8
+      },
+      {
+       "name": "proc_log",
+       "offset": 376,
+       "size": 8
+      },
+      {
+       "name": "proc_run_id",
+       "offset": 384,
+       "size": 8
+      },
+      {
+       "name": "proc_config",
+       "offset": 392,
+       "size": 8
+      },
+      {
+       "name": "proc_is_flush",
+       "offset": 400,
+       "size": 8
+      },
+      {
+       "name": "proc_match",
+       "offset": 408,
+       "size": 8
+      },
+      {
+       "name": "proc_input_count",
+       "offset": 416,
+       "size": 8
+      },
+      {
+       "name": "proc_input",
+       "offset": 424,
+       "size": 8
+      },
+      {
+       "name": "proc_emit",
+       "offset": 432,
+       "size": 8
+      },
+      {
+       "name": "proc_emit_watermark",
+       "offset": 440,
+       "size": 8
+      },
+      {
+       "name": "proc_cancelled",
+       "offset": 448,
+       "size": 8
+      },
+      {
+       "name": "proc_source_done",
+       "offset": 456,
+       "size": 8
+      },
+      {
+       "name": "proc_report_position",
+       "offset": 464,
+       "size": 8
+      },
+      {
+       "name": "op_id",
+       "offset": 472,
+       "size": 8
+      },
+      {
+       "name": "op_args",
+       "offset": 480,
+       "size": 8
+      },
+      {
+       "name": "op_log",
+       "offset": 488,
+       "size": 8
+      },
+      {
+       "name": "op_set_result",
+       "offset": 496,
+       "size": 8
+      },
+      {
+       "name": "desc_set_info",
+       "offset": 504,
+       "size": 8
+      },
+      {
+       "name": "desc_add_port",
+       "offset": 512,
+       "size": 8
+      },
+      {
+       "name": "desc_add_param",
+       "offset": 520,
+       "size": 8
+      },
+      {
+       "name": "desc_add_operation",
+       "offset": 528,
+       "size": 8
+      },
+      {
+       "name": "desc_add_input_group",
+       "offset": 536,
+       "size": 8
+      }
+     ]
+    },
+    "fe_artifact_info": {
+     "size": 56,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "storage",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "id",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "size",
+       "offset": 16,
+       "size": 8
+      },
+      {
+       "name": "checksum",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "name": "name",
+       "offset": 32,
+       "size": 8
+      },
+      {
+       "name": "type",
+       "offset": 40,
+       "size": 8
+      },
+      {
+       "name": "sha256",
+       "offset": 48,
+       "size": 8
+      }
+     ]
+    },
+    "fe_host_artifacts_ext": {
+     "size": 40,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "open",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "info",
+       "offset": 16,
+       "size": 8
+      },
+      {
+       "name": "read",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "name": "close",
+       "offset": 32,
+       "size": 8
+      }
+     ]
+    },
+    "fe_host_warmup_ext": {
+     "size": 24,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "report_estimate",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "report_progress",
+       "offset": 16,
+       "size": 8
+      }
+     ]
+    },
+    "fe_plugin_node_type": {
+     "size": 104,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "describe",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "create",
+       "offset": 16,
+       "size": 8
+      },
+      {
+       "name": "destroy",
+       "offset": 24,
+       "size": 8
+      },
+      {
+       "name": "configure",
+       "offset": 32,
+       "size": 8
+      },
+      {
+       "name": "prepare",
+       "offset": 40,
+       "size": 8
+      },
+      {
+       "name": "warmup",
+       "offset": 48,
+       "size": 8
+      },
+      {
+       "name": "start",
+       "offset": 56,
+       "size": 8
+      },
+      {
+       "name": "process",
+       "offset": 64,
+       "size": 8
+      },
+      {
+       "name": "flush",
+       "offset": 72,
+       "size": 8
+      },
+      {
+       "name": "stop",
+       "offset": 80,
+       "size": 8
+      },
+      {
+       "name": "on_cancel",
+       "offset": 88,
+       "size": 8
+      },
+      {
+       "name": "get_extension",
+       "offset": 96,
+       "size": 8
+      }
+     ]
+    },
+    "fe_node_state_ext": {
+     "size": 24,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "initialize_state",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "snapshot",
+       "offset": 16,
+       "size": 8
+      }
+     ]
+    },
+    "fe_node_freeze_ext": {
+     "size": 24,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "prepare_freeze",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "abort_freeze",
+       "offset": 16,
+       "size": 8
+      }
+     ]
+    },
+    "fe_node_config_update_ext": {
+     "size": 32,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "prepare_update",
+       "offset": 8,
+       "size": 8
+      },
+      {
+       "name": "abort_update",
+       "offset": 16,
+       "size": 8
+      },
+      {
+       "name": "apply_update",
+       "offset": 24,
+       "size": 8
+      }
+     ]
+    },
+    "fe_node_operations_ext": {
+     "size": 16,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "invoke",
+       "offset": 8,
+       "size": 8
+      }
+     ]
+    },
+    "fe_node_param_validator_ext": {
+     "size": 16,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "validate",
+       "offset": 8,
+       "size": 8
+      }
+     ]
+    },
+    "fe_plugin_manifest": {
+     "size": 112,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "abi_version",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "os",
+       "offset": 8,
+       "size": 4
+      },
+      {
+       "name": "arch",
+       "offset": 12,
+       "size": 4
+      },
+      {
+       "name": "pointer_size",
+       "offset": 16,
+       "size": 4
+      },
+      {
+       "name": "build_mode",
+       "offset": 20,
+       "size": 4
+      },
+      {
+       "name": "host_api_size",
+       "offset": 24,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 28,
+       "size": 4
+      },
+      {
+       "name": "required_host_extensions",
+       "offset": 32,
+       "size": 8
+      },
+      {
+       "name": "required_host_extension_count",
+       "offset": 40,
+       "size": 8
+      },
+      {
+       "name": "name",
+       "offset": 48,
+       "size": 8
+      },
+      {
+       "name": "version",
+       "offset": 56,
+       "size": 8
+      },
+      {
+       "name": "vendor",
+       "offset": 64,
+       "size": 8
+      },
+      {
+       "name": "init",
+       "offset": 72,
+       "size": 8
+      },
+      {
+       "name": "deinit",
+       "offset": 80,
+       "size": 8
+      },
+      {
+       "name": "node_type_count",
+       "offset": 88,
+       "size": 8
+      },
+      {
+       "name": "node_type",
+       "offset": 96,
+       "size": 8
+      },
+      {
+       "name": "get_extension",
+       "offset": 104,
+       "size": 8
+      }
+     ]
+    }
+   }
+  }
+ },
+ "comment": "Plugin C ABI layout (tools/ci/check_abi_layout.py). Only appends may change it, and only through --update-baseline."
+}

@@ -34,6 +34,13 @@ jobs:
         run: cmake --build build
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Supply-chain manifest (FR-DEP-003)
+        run: cmake --build build --target fe_supply_chain_manifest
+      - name: Upload supply-chain manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: supply-chain-manifest-${{ matrix.os }}
+          path: build/flowengine-manifest.json
       - name: CPU placement under a taskset restriction (Linux)
         # The process may only use CPU 0 (runners have 2+ CPUs): Restrict requests outside
         # that set must fail or degrade per policy, and the test fails if the restriction is
@@ -118,6 +125,8 @@ jobs:
           "clang-tidy-$LLVM_VERSION" --version
       - name: Public header check
         run: python3 tools/ci/check_public_headers.py
+      - name: Plugin ABI layout check (NFR-MAINT-003)
+        run: python3 tools/ci/check_abi_layout.py
       - name: clang-format
         run: |
           git ls-files '*.h' '*.cpp' ':!tests/third_party' \
@@ -209,6 +218,11 @@ jobs:
           ./build/tools/perf/flowengine-ipc-bench --payload-kib 1024 --consumers 1,2
           --frames 50 --rounds 1 --report ipc-bench-report.json
           --label "GitHub-hosted ubuntu-latest (CI smoke, not reference hardware)"
+      - name: Core size increment and idle memory (NFR-LIGHT-004/005)
+        run: |
+          cmake --build build --target fe_core fe_service_bin
+          python3 tools/perf/measure_footprint.py --build-dir build --report footprint-report.json \
+            --label "GitHub-hosted ubuntu-latest x86_64 (CI smoke, not reference hardware)"
       - name: Upload reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -219,6 +233,7 @@ jobs:
             soak-samples.csv
             bench-report.json
             ipc-bench-report.json
+            footprint-report.json
 
   minimal:
     name: minimal (optional modules off)
