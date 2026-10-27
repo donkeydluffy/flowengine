@@ -293,8 +293,10 @@ std::string tolerance_text(const ComparisonTolerance& tolerance);
 //   - for a source activation, or one that received no such packet: the time it was
 //     dispatched plus the node's budget.
 // Without a budget it has none; flush and snapshot activations never have one. A packet
-// staged by backpressure or spilled to disk counts from its entry into the queue; packets of
-// an Input Group restored from a checkpoint have no deadline.
+// staged by backpressure or spilled to disk counts from when it moves into the in-memory queue;
+// packets of an Input Group restored from a checkpoint have no deadline. Time the run spends
+// paused (pause(), a Warm update, a cutover, a domain update) counts too: activations queued
+// across it may start late.
 //
 // Scheduling: within one execution domain, among the node instances of the highest pending
 // priority (NodeOptions::priority stays the first key), the one whose next activation has the

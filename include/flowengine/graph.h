@@ -97,8 +97,10 @@ struct EdgeOptions {
   // Deadline Hint (FR-QOS-003, flowengine/node.h): the latency budget of a packet on this
   // edge, from its entry into the queue to the start of the consumer activation that receives
   // it; 0 = the consumer node's budget (DeadlineHint::budget_ns), >= 0. The consumer's miss
-  // policy applies. On an edge split by an inserted fe.transfer node (GraphTransfer) it is
-  // the budget of the transfer node's activation.
+  // policy applies. A packet the consumer receives as a side input (PortRole::Side) carries no
+  // deadline. On an edge split by an inserted fe.transfer node (GraphTransfer) both edges get
+  // the budget: the transfer node's activation and then the consumer's count it from the
+  // packet's entry into their own edge.
   std::int64_t latency_budget_ns = 0;
 
   // Default options with `policy` and a capacity of `max_packets`.

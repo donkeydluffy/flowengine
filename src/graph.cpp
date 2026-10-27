@@ -676,15 +676,17 @@ class Validator {
     }
     const InputPortRef into{node_id, "in"};
     const OutputPortRef out_of{node_id, "out"};
+    EdgeOptions onward = detail::default_edge_options(kTransferNodeType, output, ports.in);
+    // Deadline Hint: the consumer's packets keep the edge's budget (EdgeOptions).
+    onward.latency_budget_ns = options.latency_budget_ns;
     count_upstream(into);
     data_->edges.push_back(GraphEdge{id, ends.from, into, std::move(options), std::move(schema)});
     count_upstream(ends.to);
-    data_->edges.push_back(
-        GraphEdge{node_id + ".out->" + ends.to.node + "." + ends.to.port,
-                  out_of,
-                  ends.to,
-                  detail::default_edge_options(kTransferNodeType, output, ports.in),
-                  {}});
+    data_->edges.push_back(GraphEdge{node_id + ".out->" + ends.to.node + "." + ends.to.port,
+                                     out_of,
+                                     ends.to,
+                                     std::move(onward),
+                                     {}});
     data_->transfers.push_back(GraphTransfer{std::move(node_id), std::move(id),
                                              std::move(ends.from), std::move(ends.to),
                                              ports.out.memory_domain, ports.in.memory_domain});
