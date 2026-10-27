@@ -33,6 +33,11 @@ class RemoteHost {
     child_ = std::move(child).value();
     err_ = std::thread([this] { drain(child_.stderr_pipe(), &errors_); });
     endpoint_ = read_endpoint();
+    if (endpoint_.empty()) {
+      // The REQUIRE below throws out of the constructor: a drain thread still joinable then
+      // would end the whole test binary in std::terminate (SIGABRT).
+      stop();
+    }
     INFO(errors());
     REQUIRE_FALSE(endpoint_.empty());
   }
@@ -40,14 +45,7 @@ class RemoteHost {
   RemoteHost& operator=(const RemoteHost&) = delete;
   RemoteHost(RemoteHost&&) = delete;
   RemoteHost& operator=(RemoteHost&&) = delete;
-  ~RemoteHost() {
-    child_.kill();
-    static_cast<void>(child_.wait(-1));
-    done_.store(true);
-    if (err_.joinable()) {
-      err_.join();
-    }
-  }
+  ~RemoteHost() { stop(); }
 
   const std::string& endpoint() const noexcept { return endpoint_; }
   std::int64_t pid() const noexcept { return child_.pid(); }
@@ -58,6 +56,16 @@ class RemoteHost {
   }
 
  private:
+  // Kills the host and joins the drain thread (errors() keeps what the host wrote).
+  void stop() noexcept {
+    child_.kill();
+    static_cast<void>(child_.wait(-1));
+    done_.store(true);
+    if (err_.joinable()) {
+      err_.join();
+    }
+  }
+
   // "flowengine-remote-host: listening on 127.0.0.1:<port>" on stdout.
   std::string read_endpoint() {
     std::string out;

@@ -37,7 +37,7 @@ flowengine-remote-host --listen 127.0.0.1:7000 --plugin ./libacme_vision.so
 | `--resume-window-ms <ms>` | how long a session whose connections were lost waits to be resumed (default 30000; 0 = never) |
 | `--max-bandwidth <bytes/s>` | payload bytes per second per session, each direction |
 | `--max-call-ms <ms>` | an activation running longer is cancelled and fails with `DeadlineExceeded` |
-| `--idle-timeout-ms <ms>` | a session without calls this long ends |
+| `--idle-timeout-ms <ms>` | a session without calls this long ends (counted from its data connection) |
 | `--max-memory <bytes>`, `--max-cpu-seconds <s>`, `--max-open-files <n>`, `--max-file-bytes <bytes>` | process limits of the whole host (as for plugin hosts) |
 
 The host prints `flowengine-remote-host: listening on <host>:<port>` once it accepts engines.
@@ -225,7 +225,8 @@ The engine presents the session token of the lost session. The host decides:
   same token once plugin code started for the lost connections has returned. Node instances
   and their state are kept; calls of the lost connections were stopped and their replies
   dropped.
-- **New session:** the host restarted, or the window passed. It answers with a new token. A
+- **New session:** the host restarted, the window passed, or the host keeps no window
+  (`--resume-window-ms 0`; a session it still holds then ends). It answers with a new token. A
   `Stateless` node instance is created again and goes on; any other node fails the run in
   progress ("its state is gone"); a new run re-creates every instance.
 

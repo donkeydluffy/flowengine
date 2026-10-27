@@ -69,8 +69,9 @@ using fe_test::kSecond;
 using fe_test::RemoteHost;
 
 // A TCP relay on 127.0.0.1 in front of a remote host: cut() ends every relayed connection
-// (both peers see their connection end, neither process dies), retarget() sends later
-// connections to another host.
+// (both peers see their connection end, neither process dies), cut_engine_side() ends only
+// the engine's side of them (the host sees silence), retarget() sends later connections to
+// another host.
 class Relay {
  public:
   explicit Relay(std::string target) : target_(std::move(target)) {
@@ -105,6 +106,15 @@ class Relay {
       stream->shutdown();
     }
   }
+  // Ends the engine's side of every connection relayed so far; the host's side stays open
+  // (until cut() or the destructor).
+  void cut_engine_side() {
+    const std::scoped_lock lock(mutex_);
+    keep_host_side_.store(true);
+    for (const auto& stream : engine_side_) {
+      stream->shutdown();
+    }
+  }
 
  private:
   void accept_loop() {
@@ -132,12 +142,14 @@ class Relay {
       const std::scoped_lock lock(mutex_);
       streams_.push_back(in);
       streams_.push_back(out);
-      pumps_.emplace_back([in, out] { pump(*in, *out); });
-      pumps_.emplace_back([in, out] { pump(*out, *in); });
+      engine_side_.push_back(in);
+      pumps_.emplace_back([this, in, out] { pump(*in, *out, *in, *out); });
+      pumps_.emplace_back([this, in, out] { pump(*out, *in, *in, *out); });
     }
   }
 
-  static void pump(const platform::TcpStream& from, const platform::TcpStream& to) {
+  void pump(const platform::TcpStream& from, const platform::TcpStream& to,
+            const platform::TcpStream& engine, const platform::TcpStream& host) const {
     std::vector<char> buffer(std::size_t{64} << 10U);
     for (;;) {
       auto n = from.read_some(buffer.data(), buffer.size(), 100'000'000);
@@ -145,8 +157,10 @@ class Relay {
         continue;
       }
       if (!n.ok() || *n == 0 || !to.write_all(buffer.data(), *n, 10 * kSecond).ok()) {
-        from.shutdown();
-        to.shutdown();
+        engine.shutdown();
+        if (!keep_host_side_.load()) {
+          host.shutdown();
+        }
         return;
       }
     }
@@ -154,10 +168,12 @@ class Relay {
 
   platform::TcpListener listener_;
   std::atomic<bool> stopping_{false};
+  std::atomic<bool> keep_host_side_{false};
   std::thread accept_;
   std::mutex mutex_;
   std::string target_;
   std::vector<std::shared_ptr<platform::TcpStream>> streams_;
+  std::vector<std::shared_ptr<platform::TcpStream>> engine_side_;
   std::vector<std::thread> pumps_;
 };
 
@@ -913,20 +929,30 @@ TEST_CASE("A reconnect policy that runs out fails the run; the next run tries ag
   CHECK(peer.loader.info(endpoint)->last_reconnect == "new");
 }
 
+// Whichever end sees the loss first: the host (it ended the session before the engine came
+// back) or the engine, whose reconnection reaches the host while the session it presents has
+// not seen its connections end (only the engine's side was cut).
 TEST_CASE("A session that cannot be resumed is replaced by a new one at the first attempt") {
-  RemoteHost host({"--resume-window-ms", "0"});
-  Relay relay(host.endpoint());
-  fe::RemoteNodeOptions options = reconnect_options();
-  options.reconnect.max_attempts = 1;
-  RemotePeer peer(relay.endpoint(), options);
-  auto engine = fe_test::make_engine();
-  auto instance = engine->instantiate(counter_graph(peer.registry));
-  REQUIRE(instance.ok());
-  CHECK(count_run(**instance, 2) == std::vector<std::int64_t>{1, 2});
-  relay.cut();
-  REQUIRE(fe_test::eventually([&] { return !peer.loader.info(relay.endpoint())->connected; }));
-  CHECK(count_run(**instance, 1) == std::vector<std::int64_t>{1});
-  CHECK(peer.loader.info(relay.endpoint())->last_reconnect == "new");
+  for (const bool engine_side_only : {false, true}) {
+    CAPTURE(engine_side_only);
+    RemoteHost host({"--resume-window-ms", "0"});
+    Relay relay(host.endpoint());
+    fe::RemoteNodeOptions options = reconnect_options();
+    options.reconnect.max_attempts = 1;
+    RemotePeer peer(relay.endpoint(), options);
+    auto engine = fe_test::make_engine();
+    auto instance = engine->instantiate(counter_graph(peer.registry));
+    REQUIRE(instance.ok());
+    CHECK(count_run(**instance, 2) == std::vector<std::int64_t>{1, 2});
+    if (engine_side_only) {
+      relay.cut_engine_side();
+    } else {
+      relay.cut();
+    }
+    REQUIRE(fe_test::eventually([&] { return !peer.loader.info(relay.endpoint())->connected; }));
+    CHECK(count_run(**instance, 1) == std::vector<std::int64_t>{1});
+    CHECK(peer.loader.info(relay.endpoint())->last_reconnect == "new");
+  }
 }
 
 TEST_CASE("An activation in flight is not resent unless its node type is idempotent") {
@@ -1106,6 +1132,54 @@ TEST_CASE("The remote host limits the time of an activation and of an idle sessi
     CHECK(count_run(**instance, 1) == std::vector<std::int64_t>{1});
     CHECK(peer.loader.info(host.endpoint())->last_reconnect == "new");
   }
+}
+
+// An engine slow to open its data connection (a loaded machine) is still in the handshake,
+// which the attach timeout bounds: the session's idle time counts from the data connection.
+TEST_CASE("A remote session's idle time starts when its data connection is open") {
+  namespace pp = fe::process_plugin;
+  RemoteHost host({"--idle-timeout-ms", "300"});
+  const std::string endpoint = host.endpoint();
+  const auto port = static_cast<std::uint16_t>(std::stoi(endpoint.substr(endpoint.rfind(':') + 1)));
+  const fe::BufferPool pool = make_pool("remote_slow_attach");
+  pp::FrameLimits limits;
+  limits.max_head = std::size_t{1} << 20U;
+  const auto connect = [&](pp::ChannelRole role, std::uint64_t session, pp::HelloReply& reply) {
+    auto stream = platform::TcpStream::connect("127.0.0.1", port, 5 * kSecond);
+    REQUIRE(stream.ok());
+    auto channel = std::make_unique<pp::Channel>(
+        std::make_unique<platform::TcpTransport>(std::move(stream).value()), std::size_t{1} << 16U,
+        nullptr);
+    pp::Hello hello;
+    hello.min_version = pp::kSessionFieldsVersion;
+    hello.max_message_bytes = std::uint64_t{1} << 20U;
+    hello.chunk_bytes = std::uint64_t{1} << 16U;
+    hello.emit_window = std::uint64_t{1} << 20U;
+    hello.transport = platform::TransportKind::Tcp;
+    hello.channel = role;
+    hello.session = session;
+    pp::Outgoing message;
+    message.type = pp::MessageType::Hello;
+    pp::put_hello(message.head, hello);
+    REQUIRE(channel->send(message).ok());
+    auto answer = channel->receive(limits, pool);
+    REQUIRE(answer.ok());
+    fe::detail::ByteReader in = answer->reader();
+    REQUIRE(pp::get_hello_reply(in, reply));
+    return channel;
+  };
+  pp::HelloReply control_reply;
+  const auto control = connect(pp::ChannelRole::Control, 0, control_reply);
+  REQUIRE(control_reply.status.ok());
+  // Twice the idle limit before the data connection.
+  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+  pp::HelloReply data_reply;
+  const auto data = connect(pp::ChannelRole::Data, control_reply.session, data_reply);
+  INFO(data_reply.status.to_string());
+  INFO(host.errors());
+  CHECK(data_reply.status.ok());
+  // Idle from there on: the host ends the session.
+  CHECK(host_said(host, "idle limit"));
 }
 
 TEST_CASE("A remote host reads remote_readable artifacts by handle; others are refused") {
