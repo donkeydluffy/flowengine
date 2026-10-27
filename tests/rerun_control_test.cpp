@@ -180,7 +180,9 @@ TEST_CASE("runs.rerun: refusals carry their status code") {
   // A running Run names a graph per phase (here two different ones), in runs.get and snapshot.
   const std::vector<std::string> graphs{"Main:scan", "Finalize:counting"};
   CHECK(phase_graphs(call(*f.plane, kAdmin, "runs.get", with_id("id", streaming) + "}")) == graphs);
-  for (const JsonValue& run : call(*f.plane, kAdmin, "snapshot").find("runs")->items()) {
+  // Kept in a local: a range-for over a member of a temporary reads it after it is destroyed.
+  const JsonValue snapshot = call(*f.plane, kAdmin, "snapshot");
+  for (const JsonValue& run : snapshot.find("runs")->items()) {
     if (run.find("id")->as_uint() == streaming) {
       CHECK(phase_graphs(run) == graphs);
     }
