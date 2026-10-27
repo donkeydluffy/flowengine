@@ -89,10 +89,13 @@
 // (its length) is the decoded one; the frame's payload length table, the credits and
 // frame_cost() count the encoded bytes that travel. Either end encodes a payload whose packet's
 // PacketHeader::schema_id is bound to a shared codec, unless the connection shares memory, the
-// payload is empty or larger than the negotiated message limit, or encoding does not make it
-// smaller. The receiver decodes into its pool with the layout's length as the bound (a payload
-// that does not decode to exactly that length is a protocol violation). With an older peer no
-// codec is shared and there is no codec byte: payloads travel as before.
+// payload is empty, encoding does not make it smaller, or the decoded bytes of the payloads it
+// encoded in the frame would pass the negotiated message limit (the limit bounds the decoded
+// frame as it bounds an uncoded one). The receiver takes a buffer of its pool for the layout's
+// length first, then decodes with that length as the bound (a payload that does not decode to
+// exactly that length, or decoded bytes of a frame beyond the message limit, are a protocol
+// violation). With an older peer no codec is shared and there is no codec byte: payloads travel
+// as before.
 #pragma once
 
 #include <atomic>
@@ -181,6 +184,9 @@ enum class ChannelRole : std::uint8_t {
 
 inline constexpr std::uint32_t kFrameMagic = 0x48504546U;  // "FEPH"
 inline constexpr std::size_t kFrameHeaderSize = 32;
+// The largest message limit an engine asks for (ProcessPluginOptions::max_message_bytes,
+// RemoteNodeOptions::max_message_bytes); a host refuses a Hello with a larger one.
+inline constexpr std::uint64_t kMaxMessageBytes = std::uint64_t{256} << 20U;
 // Limits before the handshake settled them (Hello and HelloReply only).
 inline constexpr std::size_t kHandshakeMaxHead = std::size_t{4} << 20U;
 // Payloads per frame.
@@ -275,6 +281,9 @@ struct Outgoing {
   std::uint64_t call = 0;
   detail::ByteWriter head;
   std::vector<BufferView> payloads;
+  // put_packet(): the decoded bytes of the payloads it encoded so far (version 8), kept within
+  // the message limit like the payloads that travel as they are.
+  std::uint64_t coded_bytes = 0;
 };
 
 // What a frame costs the receiver's per-call credit: head bytes (with the payload length
@@ -327,6 +336,9 @@ struct Incoming {
   std::vector<BufferView> windows;
   // Payload bytes of the frame (logical: shared payloads count with their length).
   std::uint64_t payload_bytes = 0;
+  // get_packet(): the decoded bytes of the coded payloads of the frame so far (version 8). The
+  // frame is refused once they pass the message limit, as an uncoded frame would be.
+  mutable std::uint64_t decoded_bytes = 0;
 
   detail::ByteReader reader() const noexcept {
     return {head.data() + fields, head.size() - fields};

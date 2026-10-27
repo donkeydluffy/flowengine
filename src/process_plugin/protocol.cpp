@@ -1376,11 +1376,12 @@ const std::uint8_t* bytes_of(const BufferView& view) noexcept {
 
 // The codec byte of `view` in a packet with `schema_id`, and the payload that travels: the
 // encoding when it is smaller, else `view` itself (byte 0).
+// `coded`: the decoded bytes of the payloads the message encoded so far.
 std::uint8_t encode_payload(const PacketCoding& coding, std::uint32_t schema_id,
-                            const BufferView& view, BufferView& sent) {
+                            const BufferView& view, std::uint64_t& coded, BufferView& sent) {
   sent = view;
-  if (!coding.encode || view.length() == 0 || view.length() > coding.max_payload ||
-      view.data() == nullptr) {
+  if (!coding.encode || view.length() == 0 || view.data() == nullptr ||
+      view.length() > coding.max_payload - std::min(coded, coding.max_payload)) {
     return 0;
   }
   const auto bound = coding.bindings.find(schema_id);
@@ -1399,31 +1400,37 @@ std::uint8_t encode_payload(const PacketCoding& coding, std::uint32_t schema_id,
   }
   std::memcpy(lease->data(), encoded.data(), encoded.size());
   sent = BufferView(std::move(*lease).publish());
+  coded += view.length();
   return bound->second;
 }
 
-// Decodes a coded payload (`codec` >= 1) of `length` bytes into a buffer of `pool`.
+// Decodes a coded payload (`codec` >= 1) of `length` bytes into a buffer of `pool`. `decoded`:
+// the decoded bytes of the frame so far, within the message limit. The buffer is taken first,
+// so the pool bounds what a peer can make the receiver allocate, as for an uncoded payload.
 bool decode_payload(const PacketCoding& coding, std::uint8_t codec, const BufferView& encoded,
-                    std::uint64_t length, const BufferPool* pool, BufferView& decoded) {
+                    std::uint64_t length, const BufferPool* pool, std::uint64_t& decoded,
+                    BufferView& out) {
   if (codec > coding.codecs.size() || pool == nullptr || !pool->valid() ||
-      length > coding.max_decoded || encoded.data() == nullptr) {
+      encoded.data() == nullptr || length > coding.max_decoded ||
+      decoded > coding.max_decoded - length) {
+    return false;
+  }
+  decoded += length;
+  const auto size = static_cast<std::size_t>(length);
+  Result<WritableLease> lease = pool->acquire(size);
+  if (!lease.ok()) {
     return false;
   }
   std::vector<std::uint8_t> bytes;
-  const auto size = static_cast<std::size_t>(length);
   if (!coding.codecs[codec - 1U]->decode(bytes_of(encoded), encoded.length(), size, bytes).ok() ||
       bytes.size() != size) {
-    return false;
-  }
-  Result<WritableLease> lease = pool->acquire(size);
-  if (!lease.ok()) {
     return false;
   }
   if (size > 0) {
     std::memcpy(lease->data(), bytes.data(), size);
   }
   pool->copy_stats().record(CopyReason::Ipc, size);
-  decoded = BufferView(std::move(*lease).publish());
+  out = BufferView(std::move(*lease).publish());
   return true;
 }
 
@@ -1444,7 +1451,7 @@ void put_packet(Outgoing& message, const Packet& packet, const PacketCoding* cod
       continue;
     }
     BufferView sent;
-    out.put(encode_payload(*coding, packet.header().schema_id, view, sent));
+    out.put(encode_payload(*coding, packet.header().schema_id, view, message.coded_bytes, sent));
     message.payloads.push_back(std::move(sent));
   }
 }
@@ -1469,11 +1476,12 @@ bool get_packet(ByteReader& in, const Incoming& message, PacketRef& packet,
     BufferView view =
         message.windows.empty() ? BufferView(message.payloads[index]) : message.windows[index];
     if (codec != 0) {
-      BufferView decoded;
-      if (!decode_payload(*coding, codec, view, info.length, pool, decoded)) {
+      BufferView restored;
+      if (!decode_payload(*coding, codec, view, info.length, pool, message.decoded_bytes,
+                          restored)) {
         return false;
       }
-      view = std::move(decoded);
+      view = std::move(restored);
     }
     if (view.length() != info.length) {
       return false;

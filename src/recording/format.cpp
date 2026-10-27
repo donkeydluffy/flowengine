@@ -459,12 +459,12 @@ std::vector<std::uint8_t> encode_codec(const RecordedCodec& codec) {
   return finish(out);
 }
 
-bool decode_codec(ByteReader& in, RecordedCodec& codec) {
+bool decode_codec(ByteReader& in, RecordedCodec& codec, bool& known) {
   std::uint8_t role = 0;
-  if (!in.get(codec.id) || !in.get(role) || role > 1 || !in.get_text(codec.name) ||
-      !in.get(codec.version)) {
+  if (!in.get(codec.id) || !in.get(role) || !in.get_text(codec.name) || !in.get(codec.version)) {
     return false;
   }
+  known = role <= 1;
   codec.encryption = role == 1;
   return true;
 }

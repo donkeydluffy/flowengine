@@ -237,6 +237,10 @@ is invalid. Example: 20 bytes `a` encode to `01 14 00 00 00 00 00 00 00 | 1F 61 
 (mode 1, raw length 20; token: 1 literal, match nibble 15; `a`; offset 1; extension 0: a match
 of 4 + 15 + 0 = 19).
 
+The recording writer compresses chunks of up to 1 GiB raw; a larger chunk (one huge packet) is
+stored uncompressed (codec id 0), and a reader refuses a compressed chunk whose header claims
+more than 1 GiB (`DataLoss`), so a crafted file cannot make it allocate more.
+
 The encoder stores inputs shorter than 16 bytes, longer than 4 GiB - 1, or those whose
 sequences would not be smaller than the input (so an encoding is at most 9 bytes larger than
 its input). It hashes 4-byte prefixes (up to 16 Ki entries), takes the latest earlier position
@@ -245,7 +249,8 @@ through input that does not match. The format leaves the encoder free: any valid
 decodes.
 
 Decoding bounds (every input is untrusted): the raw length must not exceed the caller's bound
-(the chunk's raw length; across a connection the payload's decoded length, itself within the
+(the chunk's raw length, at most 1 GiB; across a connection the payload's decoded length, the
+buffer for it taken from the receiver's pool first, and the frame's decoded total within the
 message limit) and must be producible by the body (at most 255 output bytes per body byte),
 both checked before the output is allocated; a length extension stops once it passes the
 output still missing; literals must fit both the input left and the output left; an offset

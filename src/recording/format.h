@@ -70,6 +70,10 @@ enum class Inner : std::uint8_t {
   Intervention = 8,
 };
 inline constexpr std::size_t kInnerHeaderBytes = 25;
+// The largest chunk the writer compresses, and the largest raw length a reader decodes a
+// compressed chunk to: a larger chunk is stored as it is (its codec id 0), so a file of N bytes
+// never makes a reader allocate more than this per chunk, whatever its header claims.
+inline constexpr std::uint64_t kMaxCompressedChunkBytes = std::uint64_t{1} << 30U;
 
 std::uint32_t crc32(const std::uint8_t* data, std::size_t size) noexcept;
 
@@ -98,7 +102,9 @@ bool decode_plan(ByteReader& in, RecordedPlan& plan);
 bool decode_channel(ByteReader& in, RecordedChannel& channel);
 bool decode_membership(ByteReader& in, RecordedMembership& membership);
 bool decode_source(ByteReader& in, RecordedGraphSource& source);
-bool decode_codec(ByteReader& in, RecordedCodec& codec);
+// `known` false for a role this version does not know (a later minor version's): the record
+// is well formed and skipped.
+bool decode_codec(ByteReader& in, RecordedCodec& codec, bool& known);
 bool decode_clock(ByteReader& in, ClockSync& clock);
 bool decode_statistics(ByteReader& in,
                        std::vector<std::pair<std::string, std::uint64_t>>& statistics);

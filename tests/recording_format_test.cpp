@@ -493,4 +493,22 @@ TEST_CASE(
         fe::StatusCode::DataLoss);
   CHECK(open("long", file_of(codec_op, true, raw.size() + 1, false))->read_all().status().code() ==
         fe::StatusCode::DataLoss);
+  // A header that claims more than the writer ever compresses (1 GiB) is refused before
+  // anything is allocated: a file of N bytes cannot make the reader allocate 255 N.
+  const fe::Status huge =
+      open("huge", file_of(codec_op, true, std::uint64_t{1} << 31U, false))->read_all().status();
+  CHECK(huge.code() == fe::StatusCode::DataLoss);
+  CHECK(huge.message().find("raw bytes, more than") != std::string::npos);
+
+  // A Codec record of a role a later minor version adds is skipped, not corrupt.
+  std::vector<std::uint8_t> later = file_of(250, false, raw.size(), false);
+  fmt::ByteWriter role;
+  role.put(std::uint32_t{1500});
+  role.put(std::uint8_t{9});
+  role.put_text("acme.sign");
+  role.put(std::uint32_t{1});
+  fmt::append_record(later, fmt::Op::Codec, role.bytes());
+  const auto skipping = open("later_role", later);
+  CHECK(skipping->info().codecs.empty());
+  CHECK(fe_test::read_entries(*skipping).size() == 1);
 }

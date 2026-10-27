@@ -275,16 +275,20 @@ then on, on either side, a payload whose packet's `PacketHeader::schema_id` is b
 codec travels encoded, in both directions: the inputs the engine sends and the outputs the host
 emits. Every payload of a packet carries one codec byte (0 = as it is); the payload's layout
 keeps the decoded length, which bounds the decoder, and a payload that does not decode to
-exactly that length is a protocol violation (`DataLoss`). A payload is sent as it is when its
-type is not bound, it is empty, it is larger than the message limit, or encoding does not make
-it smaller (random data). Payloads that travel through shared memory (`FE_WITH_SHM_IPC`) are
+exactly that length is a protocol violation (`DataLoss`). The message limit bounds a frame's
+decoded bytes too: a sender encodes no more payload bytes per frame than the limit, a receiver
+refuses a frame that would decode to more, and it takes the buffer from its pool before it
+decodes, so a peer cannot make it allocate more than an uncoded frame could. A payload is sent
+as it is when its type is not bound, it is empty, encoding does not make it smaller (random
+data), or encoding it would pass that limit. Payloads that travel through shared memory (`FE_WITH_SHM_IPC`) are
 never encoded: a codec would defeat the zero copy.
 
 What it costs and counts. Encoding happens while the engine serializes a request
 (`serialize_ns`) and decoding while it reads an Emit (`deserialize_ns`); `bytes_sent` and
 `bytes_received` count the encoded bytes, and so do the credit window and the bandwidth limit.
-A decoded payload lands in the receiver's pool like a copied one and counts as one more
-`CopyReason::Ipc` copy of its decoded length. `fe.lz` pays off on a slow link and on data that
+On the receiving side a decoded payload lands in the pool like a copied one and counts as one
+more `CopyReason::Ipc` copy of its decoded length; the sender's encoding is not counted as a
+copy. `fe.lz` pays off on a slow link and on data that
 repeats (zeros, images with flat regions, text, metadata-like records); dense float data
 compresses little ([benchmarking.md](benchmarking.md#payload-compression-felz-e10) has the
 measured ratios and speeds), and on a local process plugin the CPU time is usually not worth

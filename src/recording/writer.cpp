@@ -266,14 +266,18 @@ Status SegmentWriter::encode_chunk(std::vector<std::uint8_t>& record) {
   std::vector<std::uint8_t> stored = chunk_.take();
   open_.raw_bytes = stored.size();
   open_.channels.assign(open_channels_.begin(), open_channels_.end());
-  for (const std::shared_ptr<RecordingCodec>& codec : {config_.compression, config_.encryption}) {
-    if (codec != nullptr) {
+  // A chunk larger than readers decode compressed is stored as it is (format.h).
+  const bool compress =
+      config_.compression != nullptr && open_.raw_bytes <= kMaxCompressedChunkBytes;
+  for (const auto& [codec, apply] :
+       {std::pair{config_.compression, compress}, std::pair{config_.encryption, true}}) {
+    if (codec != nullptr && apply) {
       std::vector<std::uint8_t> encoded;
       FE_RETURN_IF_ERROR(codec->encode(stored, encoded));
       stored = std::move(encoded);
     }
   }
-  open_.compression = config_.compression != nullptr ? config_.compression->id() : 0;
+  open_.compression = compress ? config_.compression->id() : 0;
   open_.encryption = config_.encryption != nullptr ? config_.encryption->id() : 0;
   open_.stored_bytes = stored.size();
   ByteWriter body;

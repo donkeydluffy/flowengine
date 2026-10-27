@@ -210,6 +210,9 @@ void Connection::serve(std::unique_ptr<Channel> control, std::unique_ptr<Channel
   Result<PacketCoding> coding = plugin_.coding(reply, plugin_.component() + ":codec");
   if (coding.ok()) {
     coding_ = std::move(coding).value();
+  } else {
+    // Unreachable after check_codecs(); the codec byte still follows the version.
+    coding_.fields = reply.version >= kCodecFieldsVersion;
   }
   const ProcessPluginOptions& options = plugin_.options();
   limits_.max_head = options.max_message_bytes;

@@ -333,10 +333,13 @@ class SegmentScanner {
       }
       case Op::Codec: {
         RecordedCodec codec;
-        if (!detail::decode_codec(body, codec)) {
+        bool known = true;
+        if (!detail::decode_codec(body, codec, known)) {
           return false;
         }
-        add_codec(*info_, std::move(codec));
+        if (known) {
+          add_codec(*info_, std::move(codec));
+        }
         return true;
       }
       case Op::ClockSync: {
@@ -435,11 +438,19 @@ Status decode_stored(const std::vector<std::shared_ptr<RecordingCodec>>& codecs,
     const auto recorded = std::find_if(
         info.codecs.begin(), info.codecs.end(),
         [&](const RecordedCodec& c) { return c.id == id && c.encryption == encryption; });
-    if (recorded != info.codecs.end() && recorded->version != codec->version()) {
+    if (recorded != info.codecs.end() &&
+        (recorded->version != codec->version() || recorded->name != codec->name())) {
       return failed_precondition_error(
           "recording '" + path + "' was written with codec " + std::to_string(id) + " '" +
           recorded->name + "' version " + std::to_string(recorded->version) + "; this reader's '" +
           std::string(codec->name()) + "' is version " + std::to_string(codec->version()));
+    }
+    // The writer compresses no chunk above kMaxCompressedChunkBytes: a header that claims more
+    // is not one it wrote, and is not decoded.
+    if (!encryption && chunk.raw_bytes > detail::kMaxCompressedChunkBytes) {
+      return corrupt(path, "compressed chunk claims " + std::to_string(chunk.raw_bytes) +
+                               " raw bytes, more than " +
+                               std::to_string(detail::kMaxCompressedChunkBytes));
     }
     const std::size_t bound = encryption ? std::numeric_limits<std::size_t>::max()
                                          : static_cast<std::size_t>(chunk.raw_bytes);

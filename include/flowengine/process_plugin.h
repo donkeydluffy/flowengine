@@ -165,7 +165,8 @@ struct ProcessPluginOptions {
   // From starting the host to the end of the handshake.
   std::int64_t start_timeout_ns = 10'000'000'000;
   // Largest message (head and payload bytes each); the host must accept it. 4 KiB to
-  // 256 MiB.
+  // 256 MiB. With codecs (protocol 8) the payload bytes that travel are the encoded ones, and
+  // the decoded bytes of a frame stay within it too.
   std::size_t max_message_bytes = std::size_t{64} << 20U;
   // Payload bytes per write (>= 4 KiB).
   std::size_t chunk_bytes = std::size_t{256} << 10U;

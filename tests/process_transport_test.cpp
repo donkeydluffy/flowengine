@@ -774,6 +774,59 @@ TEST_CASE("Payloads of bound data types cross a Channel encoded and arrive intac
   garbage.payloads[0] = pattern(pool, coded.payloads[0].length(), 77);
   CHECK(refused(*receiver, garbage));
   CHECK_FALSE(refused(*receiver, coded));
+
+  // The message limit bounds a frame's decoded bytes: the sender encodes no more than it per
+  // frame (the rest travels as it is) and the receiver refuses a frame that decodes to more.
+  pp::PacketCoding tight = *sender;
+  tight.max_payload = size + (size / 2);
+  pp::Outgoing two;
+  two.type = pp::MessageType::Emit;
+  pp::put_packet(two, packets[0], &tight);
+  pp::put_packet(two, packets[0], &tight);
+  CHECK(two.payloads[0].length() < size / 10);
+  CHECK(two.payloads[1].length() == size);
+  pp::Outgoing over;
+  over.type = pp::MessageType::Emit;
+  pp::put_packet(over, packets[0], &*sender);
+  pp::put_packet(over, packets[0], &*sender);
+  REQUIRE(over.payloads[1].length() < size / 10);
+  pp::PacketCoding small = *receiver;
+  small.max_decoded = size + (size / 2);
+  REQUIRE(pair.client->send(over).ok());
+  auto frame = pair.server->receive(big_limits(), pool);
+  REQUIRE(frame.ok());
+  fe::detail::ByteReader frame_in = frame->reader();
+  fe::PacketRef first;
+  fe::PacketRef second;
+  CHECK(pp::get_packet(frame_in, *frame, first, &small, &pool));
+  CHECK_FALSE(pp::get_packet(frame_in, *frame, second, &small, &pool));
+}
+
+TEST_CASE("The plugin host refuses a Hello whose message limit passes 256 MiB") {
+  auto listener = platform::IpcListener::create();
+  REQUIRE(listener.ok());
+  platform::SpawnOptions spawn;
+  spawn.executable = FE_PLUGIN_HOST_PATH;
+  spawn.args = {"--connect", listener->name()};
+  auto child = platform::ChildProcess::spawn(spawn);
+  REQUIRE(child.ok());
+  auto stream = listener->accept(fe_test::kHostStartTimeoutNs, child->pid());
+  REQUIRE(stream.ok());
+  pp::Channel channel(std::make_unique<platform::IpcStream>(std::move(stream).value()),
+                      std::size_t{1} << 16U, nullptr);
+  const fe::BufferPool pool = make_pool("huge_limit_test");
+  pp::Hello hello = engine_hello(pp::kProtocolVersion);
+  hello.max_message_bytes = pp::kMaxMessageBytes + 1;
+  pp::Outgoing message;
+  message.type = pp::MessageType::Hello;
+  pp::put_hello(message.head, hello);
+  REQUIRE(channel.send(message).ok());
+  auto answer = channel.receive(big_limits(), pool);
+  REQUIRE(answer.ok());
+  pp::HelloReply reply;
+  fe::detail::ByteReader in = answer->reader();
+  REQUIRE(pp::get_hello_reply(in, reply));
+  CHECK(reply.status.code() == fe::StatusCode::InvalidArgument);
 }
 
 TEST_CASE("A process plugin shares fe.lz from version 8 and bound payloads arrive intact") {
@@ -835,7 +888,8 @@ TEST_CASE("A plugin host of protocol version 1 shares no codec") {
   REQUIRE(loaded.ok());
   CHECK(loaded->protocol_version == 1);
   CHECK(loaded->codecs.empty());
-  // Packets of the bound type cross as before.
+  // A packet of the bound type is accepted by the old host (this host takes no payload bytes:
+  // the remote host test at version 7 carries real payloads).
   fe::GraphBuilder builder("old_coded", registry);
   builder.add_node("forward", "fe.bad.forward")
       .add_input("in", {"forward", "in"})

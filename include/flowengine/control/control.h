@@ -342,8 +342,9 @@ struct RecordingRequest {
   // Packet level of the default policy: "header", "metadata" (default) or "payload".
   std::string level = "metadata";
   // The recording policy in its JSON form (docs/control-api.md "Recording policy": points,
-  // filter, mode, trigger, limits); null = every packet of every graph at `level`, plus the
-  // timeline and artifact manifests (FR-REC-001..005).
+  // filter, mode, trigger, limits, compression). Required: it must set the capacity
+  // limits.maxTotalBytes (bytes or "unbounded", FR-REC-005); without points it records every
+  // packet of every graph at `level`, plus the timeline and artifact manifests.
   text::JsonValue policy;
 };
 

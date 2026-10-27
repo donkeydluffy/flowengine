@@ -143,8 +143,8 @@ codecs of the `RemoteNodeLoader`'s registry and the data types bound to them
 the host answers with those it has too (the SDK's `fe.lz`), listed in `RemotePeerInfo::codecs`
 (`"fe.lz/1"`). The data connection then carries the payloads of bound data types encoded with
 the shared codec, both ways, and `transport.data.bytes_sent` / `bytes_received` count the
-encoded bytes. A reconnection settles the codecs again, and an activation resent after it is
-encoded for the new session. With a host or engine of version 7 or older nothing is shared and
+encoded bytes. A new session settles the codecs again (a resumed one keeps those it had), and
+an activation resent after a reconnection is encoded for the session it is resent on. With a host or engine of version 7 or older nothing is shared and
 payloads cross as before. The details (the codec byte, the bounds, what is never encoded) are
 in [plugin-sdk.md](plugin-sdk.md#codecs). Bind a codec for a slow link and data that repeats:
 on dense float data `fe.lz` gains little ([benchmarking.md](benchmarking.md#payload-compression-felz-e10)).

@@ -799,7 +799,8 @@ Status Host::handshake(const Hello& hello, HelloReply& reply) {
     return failed_precondition_error("a session starts with its control connection");
   }
   reply.version = std::min(hello.max_version, max_version());
-  if (hello.max_message_bytes == 0 || hello.emit_window == 0) {
+  if (hello.max_message_bytes == 0 || hello.emit_window == 0 ||
+      hello.max_message_bytes > kMaxMessageBytes) {
     return invalid_argument_error("Hello without message limits");
   }
   limits_.max_head = static_cast<std::size_t>(hello.max_message_bytes);

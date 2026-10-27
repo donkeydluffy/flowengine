@@ -250,7 +250,8 @@ class RecordingCodec {
   // refuses a chunk whose codec has another version (FailedPrecondition).
   virtual std::uint32_t version() const noexcept { return 1; }
   // decode() into at most `max_output` bytes (the chunk's raw length, when it is known):
-  // DataLoss beyond. Readers call this one; the default decodes, then checks the size.
+  // DataLoss beyond. Readers call this one. The default decodes, then checks the size, so it
+  // bounds nothing while decoding: a codec that can should override it (chunk_codec() does).
   virtual Status decode_bounded(const std::vector<std::uint8_t>& input, std::size_t max_output,
                                 std::vector<std::uint8_t>& output);
 };
