@@ -102,7 +102,7 @@ enum class RemoteFailurePolicy : std::uint8_t {
 
 // Protocol version of the engine/remote host session (the process plugin protocol) and the
 // oldest one a remote host speaks (the one that gained the session fields).
-inline constexpr std::uint32_t kRemoteProtocolVersion = 7;
+inline constexpr std::uint32_t kRemoteProtocolVersion = 8;
 inline constexpr std::uint32_t kOldestRemoteProtocolVersion = 3;
 
 struct RemoteNodeOptions {
@@ -174,6 +174,11 @@ struct RemotePeerInfo {
   // "freeze", and "artifact-read" when the plugin can read the engine's artifacts by handle
   // (D8).
   std::vector<std::string> capabilities;
+  // Codecs the engine and the remote host share (protocol 8, FR-DATA-032), "name/version"
+  // ("fe.lz/1"): the payloads of data types bound to one of them (NodeRegistry::codecs() of
+  // the loader's registry when the peer connected) cross the data connection encoded. Empty
+  // with an older host.
+  std::vector<std::string> codecs;
   // The limits the remote host applies (FR-SEC-009), each with whether it holds per host or
   // per session ("bandwidth: 4194304 bytes/s each way (per session)"), and requested or
   // configured limits it could not apply.

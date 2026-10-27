@@ -77,6 +77,10 @@ pp::Hello RemoteConnection::hello(pp::ChannelRole role, std::uint64_t session) c
   if (plugin().artifacts() != nullptr) {
     hello.transport_capabilities |= pp::kTransportArtifactRead;
   }
+  // Codecs (E10) are settled on the control connection; the data connection uses them.
+  if (role == pp::ChannelRole::Control) {
+    plugin().offer_codecs(hello);
+  }
   return hello;
 }
 
@@ -111,6 +115,7 @@ Status RemoteConnection::start(pp::HelloReply& reply) {
   // A capability is in use only when both ends set it.
   reply.transport_capabilities &= offer.transport_capabilities;
   FE_RETURN_IF_ERROR(pp::check_reply(reply, describe()));
+  FE_RETURN_IF_ERROR(plugin().check_codecs(reply, describe()));
   control->set_chunk_checksums(reply.version >= pp::kChunkChecksumVersion);
   if (reply.version < pp::kSessionFieldsVersion || reply.session == 0) {
     return {StatusCode::FailedPrecondition,

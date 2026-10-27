@@ -79,11 +79,26 @@
 // message limit); the engine treats more as a protocol violation. The host verifies the
 // checksums when it reached the end. A transfer the host gave up on before its ArtifactOpened
 // arrived stays open on the engine until the call ends. No message carries a path.
+//
+// Codecs (E10, FR-DATA-032; from version 8). The engine's Hello offers the codecs of the
+// registry its loader registers into (name, version) and the data types bound to them (schema
+// ID, codec name; flowengine/codec.h); the HelloReply lists the offered codecs the host has too,
+// same name and version, in the order offered. On a connection of version 8 or later every
+// payload of a packet (put_packet()) carries a codec byte after its payload index: 0 = its
+// bytes as they are, n = encoded with the n-th codec of the HelloReply. The payload's layout
+// (its length) is the decoded one; the frame's payload length table, the credits and
+// frame_cost() count the encoded bytes that travel. Either end encodes a payload whose packet's
+// PacketHeader::schema_id is bound to a shared codec, unless the connection shares memory, the
+// payload is empty or larger than the negotiated message limit, or encoding does not make it
+// smaller. The receiver decodes into its pool with the layout's length as the bound (a payload
+// that does not decode to exactly that length is a protocol violation). With an older peer no
+// codec is shared and there is no codec byte: payloads travel as before.
 #pragma once
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -91,6 +106,7 @@
 
 #include "flowengine/buffer.h"
 #include "flowengine/buffer_view.h"
+#include "flowengine/codec.h"
 #include "flowengine/config.h"
 #include "flowengine/copy_stats.h"
 #include "flowengine/engine.h"
@@ -116,8 +132,10 @@ namespace fe::process_plugin {
 // later (the host answers min(engine's max_version, its own)); with an older peer neither
 // end writes or expects chunk headers, and the connection works as version 5 did. Version 7
 // appends the determinism declaration of every node type (E6, NFR-DET-002) to HelloReply;
-// with an older peer a type is deterministic.
-inline constexpr std::uint32_t kProtocolVersion = 7;
+// with an older peer a type is deterministic. Version 8 appends the codecs to Hello and
+// HelloReply and a codec byte to every payload of a packet (E10, see the top of this file);
+// with an older peer no codec is shared.
+inline constexpr std::uint32_t kProtocolVersion = 8;
 inline constexpr std::uint32_t kOldestProtocolVersion = 1;
 // The first version whose Hello and HelloReply carry the transport fields.
 inline constexpr std::uint32_t kTransportFieldsVersion = 2;
@@ -132,6 +150,12 @@ inline constexpr std::uint32_t kSandboxFieldsVersion = 5;
 inline constexpr std::uint32_t kChunkChecksumVersion = 6;
 // The first version whose HelloReply carries the determinism and tolerance of its node types.
 inline constexpr std::uint32_t kDeterminismFieldsVersion = 7;
+// The first version whose Hello and HelloReply carry codecs and whose packets carry a codec byte
+// per payload.
+inline constexpr std::uint32_t kCodecFieldsVersion = 8;
+// Codecs a Hello offers, and bindings it carries, at most.
+inline constexpr std::size_t kMaxCodecs = 64;
+inline constexpr std::size_t kMaxCodecBindings = 4096;
 
 // Transport capability bits of Hello and HelloReply (version 2). A capability is used only
 // when both ends set it; unknown bits are ignored.
@@ -472,12 +496,52 @@ bool get_cpu_metrics(detail::ByteReader& in, CpuMetrics& cpu);
 void put_domain(detail::ByteWriter& out, const ExecutionDomainOptions& domain);
 bool get_domain(detail::ByteReader& in, ExecutionDomainOptions& domain);
 
+// A codec as a handshake names it.
+struct CodecOffer {
+  std::string name;
+  std::uint32_t version = 0;
+};
+
+// What a connection negotiated about codecs (version 8), for put_packet() and get_packet().
+// Set once after the handshake; read-only afterwards.
+struct PacketCoding {
+  // The connection speaks version 8 or later: every payload carries a codec byte.
+  bool fields = false;
+  // The shared codecs, in HelloReply order: codec byte n is codecs[n - 1].
+  std::vector<std::shared_ptr<const Codec>> codecs;
+  // Data types whose payloads this end encodes: schema ID -> codec byte.
+  std::map<std::uint32_t, std::uint8_t> bindings;
+  // Payloads are encoded (no shared memory), up to this many bytes (the message limit).
+  bool encode = false;
+  std::uint64_t max_payload = 0;
+  // Where encoded payloads are put to be sent.
+  BufferPool encode_pool;
+  // Decoded payloads are at most this long (the receiver's message limit).
+  std::uint64_t max_decoded = 0;
+
+  // "fe.lz/1", ... of the shared codecs.
+  std::vector<std::string> names() const;
+};
+
+// The coding of a connection of protocol `version`: of `offered`, the codecs `shared` names (by
+// name and version; each must be offered, at most once: InvalidArgument otherwise naming it),
+// and `bindings` to them. `encode_pool` is created when a binding can encode.
+Result<PacketCoding> negotiate_coding(std::uint32_t version,
+                                      const std::vector<std::shared_ptr<const Codec>>& offered,
+                                      const std::vector<CodecOffer>& shared,
+                                      const std::vector<CodecBinding>& bindings, bool encode,
+                                      std::uint64_t max_message_bytes,
+                                      const std::string& pool_name);
+
 // A packet: header, metadata and payload descriptions; the payload bytes travel as payloads
-// of `message`.
-void put_packet(Outgoing& message, const Packet& packet);
-// The packet's payloads are views of `message.payloads`. False for a malformed packet
-// (unknown payload index, a length or layout that does not fit the payload).
-bool get_packet(detail::ByteReader& in, const Incoming& message, PacketRef& packet);
+// of `message`, encoded per `coding` (none when null: a connection before version 8).
+void put_packet(Outgoing& message, const Packet& packet, const PacketCoding* coding = nullptr);
+// The packet's payloads are views of `message.payloads`, or of buffers of `pool` the coded ones
+// were decoded into (per `coding`; null: before version 8). False for a malformed packet
+// (unknown payload index or codec, a length or layout that does not fit the payload, a coded
+// payload that does not decode to its length, or `pool` without a free buffer for it).
+bool get_packet(detail::ByteReader& in, const Incoming& message, PacketRef& packet,
+                const PacketCoding* coding = nullptr, const BufferPool* pool = nullptr);
 
 // ---- Handshake ----
 
@@ -527,7 +591,15 @@ struct Hello {
   std::string sandbox_scratch_dir;
   std::vector<std::string> sandbox_read_paths;
   bool sandbox_degrade = false;
+  // Version 8 (sent when max_version >= 8, on the Control connection): the codecs the engine
+  // offers and the data types bound to them. None from an older engine.
+  std::vector<CodecOffer> codecs;
+  std::vector<CodecBinding> codec_bindings;
 };
+
+void put_codec_offers(detail::ByteWriter& out, const std::vector<CodecOffer>& offers);
+// False for more than kMaxCodecs.
+bool get_codec_offers(detail::ByteReader& in, std::vector<CodecOffer>& offers);
 
 void put_hello(detail::ByteWriter& out, const Hello& hello);
 bool get_hello(detail::ByteReader& in, Hello& hello);
@@ -572,6 +644,9 @@ struct HelloReply {
   std::uint8_t sandbox_level = 0;
   std::vector<std::string> sandbox_applied;
   std::vector<std::string> sandbox_unsupported;
+  // Version 8 (sent when version >= 8): the offered codecs the host has too, in the order
+  // offered. None from an older host.
+  std::vector<CodecOffer> codecs;
   // Not on the wire: the library's code signature as the engine checked it before it started
   // the host (D14; Unchecked unless the loader options require one, and for remote hosts).
   PluginSignature signature;

@@ -237,6 +237,8 @@ class Host {
   // plugin's code runs.
   static Status confine(const Hello& hello, HelloReply& reply, PluginLoaderOptions& options);
   Status start_workers(const Hello& hello, HelloReply& reply);
+  // The codecs both ends have (reply.codecs) and the coding of the connection.
+  Status settle_codecs(const Hello& hello, HelloReply& reply);
   void worker(std::uint32_t index, const detail::PlacementPlan& plan);
   // Reader loop of one channel (`data`: a remote session's data channel); returns the exit
   // code (kExitShutdown after a Shutdown).
@@ -300,6 +302,8 @@ class Host {
   std::unique_ptr<ForwardingSink> sink_;
   RuntimeHooks hooks_;
   BufferPool pool_;
+  // The codecs the handshake settled on (E10); read-only once it answered.
+  PacketCoding coding_;
   FrameLimits limits_;
   std::uint64_t emit_window_ = 0;
   // Both ends offered kTransportArtifactRead (D8).
@@ -522,7 +526,7 @@ Status Host::emit(Channel& channel, std::uint64_t call, std::size_t port, const 
   message.type = MessageType::Emit;
   message.call = call;
   message.head.put(static_cast<std::uint64_t>(port));
-  put_packet(message, *packet);
+  put_packet(message, *packet, &coding_);
   FE_RETURN_IF_ERROR(check_limits(message, limits_));
   std::uint64_t payload = 0;
   for (const BufferView& view : message.payloads) {
@@ -850,6 +854,29 @@ Status Host::handshake(const Hello& hello, HelloReply& reply) {
     const bool has_validator = static_cast<bool>(descriptor.validate_params);
     reply.types.push_back(RemoteType{std::move(descriptor), has_validator});
   }
+  return settle_codecs(hello, reply);
+}
+
+Status Host::settle_codecs(const Hello& hello, HelloReply& reply) {
+  // Codecs (E10, version 8): of those offered, the ones this host has too (same name and
+  // version), in the engine's order. Payloads through shared memory are never encoded.
+  std::vector<std::shared_ptr<const Codec>> mine;
+  if (reply.version >= kCodecFieldsVersion) {
+    for (const CodecOffer& offer : hello.codecs) {
+      const std::shared_ptr<const Codec> codec = types().codecs().find(offer.name);
+      const bool repeated = std::any_of(reply.codecs.begin(), reply.codecs.end(),
+                                        [&](const CodecOffer& c) { return c.name == offer.name; });
+      if (codec != nullptr && codec->version() == offer.version && !repeated) {
+        reply.codecs.push_back(offer);
+        mine.push_back(codec);
+      }
+    }
+  }
+  const bool shared = (reply.transport_capabilities & kTransportSharedMemory) != 0;
+  FE_ASSIGN_OR_RETURN(
+      coding_,
+      negotiate_coding(reply.version, mine, reply.codecs, hello.codec_bindings, !shared,
+                       limits_.max_payload, remote_ ? "remote_host_codec" : "plugin_host_codec"));
   return {};
 }
 
@@ -1273,7 +1300,7 @@ Status Host::process(const std::shared_ptr<Instance>& instance, bool flush, Byte
     }
     for (std::uint32_t i = 0; i < count; ++i) {
       PacketRef packet;
-      if (!get_packet(in, request, packet)) {
+      if (!get_packet(in, request, packet, &coding_, &pool_)) {
         return {StatusCode::DataLoss, "malformed input packet"};
       }
       port.push_back(std::move(packet));

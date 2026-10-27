@@ -202,8 +202,9 @@ connection (control or data) and a session token, which bind the two connections
 the control role and token 0. A remote node's control connection that presents a token asks
 the remote host to resume that session (C3). Protocol version 4 adds the further resource
 limits to the engine's `Hello` (D12, below), 5 the sandbox (D13), 6 changes how payload
-bytes are written: sequence numbers and chunk checksums (below), and 7 appends the
-[determinism declaration](#declared-non-determinism) of every node type to `HelloReply`. An older host or engine still connects and
+bytes are written: sequence numbers and chunk checksums (below), 7 appends the
+[determinism declaration](#declared-non-determinism) of every node type to `HelloReply`, and 8
+the [codecs](#codecs) both ends share. An older host or engine still connects and
 omits the fields of the newer versions; the engine reports the limits an older host was not
 told of in `limits_unsupported`. Then every `fe::Node` call is a
 request with a reply carrying a Status code and message; heartbeats run both ways;
@@ -252,6 +253,48 @@ connects and runs, without the checks; `ProcessPluginInfo::protocol_version` (an
 checksum protects the bytes between the two channel ends, not what a plugin does with them,
 and a CRC32C detects accidents, not an attacker (it is not a MAC; the transport's trust model
 is unchanged, see [remote-nodes.md](remote-nodes.md)).
+
+<a id="codecs"></a>**Codecs** (E10, FR-DATA-032, FR-DATA-022, protocol version 8). Payloads can
+cross the connection encoded by a codec bound to their data type: `NodeRegistry::codecs()`
+(`include/flowengine/codec.h`) holds the codecs (the SDK ships `fe.lz`, a self-written LZ77
+block compressor, [recording-format.md](recording-format.md#codec-felz-version-1)) and binds
+schema IDs to them:
+
+```cpp
+fe::NodeRegistry registry;
+registry.codecs().bind(kPointCloudSchema, fe::kLzCodecName);  // PacketHeader::schema_id
+fe::ProcessPluginLoader loader(registry);                     // or fe::RemoteNodeLoader
+auto info = loader.load(path, options);                        // info->codecs == {"fe.lz/1"}
+```
+
+The engine's `Hello` offers every codec of the loader's registry (name and version) and the
+bindings in force when the plugin is loaded (a remote peer: connected; later `bind()` calls
+apply to the next load). The host answers with the offered codecs it has too, same name and
+version; `ProcessPluginInfo::codecs` and `RemotePeerInfo::codecs` list them (`"fe.lz/1"`). From
+then on, on either side, a payload whose packet's `PacketHeader::schema_id` is bound to a shared
+codec travels encoded, in both directions: the inputs the engine sends and the outputs the host
+emits. Every payload of a packet carries one codec byte (0 = as it is); the payload's layout
+keeps the decoded length, which bounds the decoder, and a payload that does not decode to
+exactly that length is a protocol violation (`DataLoss`). A payload is sent as it is when its
+type is not bound, it is empty, it is larger than the message limit, or encoding does not make
+it smaller (random data). Payloads that travel through shared memory (`FE_WITH_SHM_IPC`) are
+never encoded: a codec would defeat the zero copy.
+
+What it costs and counts. Encoding happens while the engine serializes a request
+(`serialize_ns`) and decoding while it reads an Emit (`deserialize_ns`); `bytes_sent` and
+`bytes_received` count the encoded bytes, and so do the credit window and the bandwidth limit.
+A decoded payload lands in the receiver's pool like a copied one and counts as one more
+`CopyReason::Ipc` copy of its decoded length. `fe.lz` pays off on a slow link and on data that
+repeats (zeros, images with flat regions, text, metadata-like records); dense float data
+compresses little ([benchmarking.md](benchmarking.md#payload-compression-felz-e10) has the
+measured ratios and speeds), and on a local process plugin the CPU time is usually not worth
+it. Plugin and remote hosts built from this SDK have the SDK's codecs only; a codec the
+application registers is offered too, but shared only with a host that has it (none of this
+SDK's), so it then simply does not apply.
+
+Compatibility. A host or engine of version 7 or earlier neither sends nor reads the codec
+fields: nothing is shared, there is no codec byte, and payloads travel as before. A version 8
+host started with `flowengine-remote-host --max-protocol-version 7` behaves the same.
 
 **Transport metrics** (E5, FR-OBS-006). The engine measures each connection to a host and
 reports it in `ProcessPluginInfo::transport` (remote peers: `RemotePeerInfo::transport`, with

@@ -250,6 +250,8 @@ Status ProcessConnection::handshake(Channel& channel, std::int64_t deadline, Hel
   if (plugin().artifacts() != nullptr) {
     hello.transport_capabilities |= kTransportArtifactRead;
   }
+  // Codecs (E10): of the loader's registry.
+  plugin().offer_codecs(hello);
   bool answered = false;
   Result<HelloReply> answer = exchange_hello(channel, hello, deadline, answered);
   if (!answer.ok()) {
@@ -262,7 +264,9 @@ Status ProcessConnection::handshake(Channel& channel, std::int64_t deadline, Hel
   reply = std::move(answer).value();
   // A capability is in use only when both ends set it.
   reply.transport_capabilities &= hello.transport_capabilities;
-  return check_reply(reply, "plugin host for '" + plugin().library() + "'");
+  const std::string who = "plugin host for '" + plugin().library() + "'";
+  FE_RETURN_IF_ERROR(check_reply(reply, who));
+  return plugin().check_codecs(reply, who);
 }
 
 Status ProcessConnection::handshake_failure(const Status& read, std::int64_t deadline) {

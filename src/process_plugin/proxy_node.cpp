@@ -426,26 +426,37 @@ class ProxyNode final : public Node, public TransportReporter {
     if (!connection.ok()) {
       return host_lost(ctx, connection.status(), false);
     }
-    Outgoing request = make(flush ? CallKind::Flush : CallKind::Process);
-    put_config(request.head, ctx.config());
-    request.head.put(ctx.run_id());
-    put_bool(request.head, ctx.cancelled());
-    put_match(request.head, ctx.match());
-    const std::size_t ports = type_->descriptor.inputs.size();
-    request.head.put(static_cast<std::uint32_t>(ports));
-    for (std::size_t port = 0; port < ports; ++port) {
-      const std::size_t count = ctx.input_count(port);
-      request.head.put(static_cast<std::uint32_t>(count));
-      for (std::size_t i = 0; i < count; ++i) {
-        const ScopedTransportTimer timer(&plugin_->counters(plugin_->remote().remote),
-                                         ScopedTransportTimer::Kind::Serialize);
-        put_packet(request, *ctx.input(port, i));
+    // The request with its payloads coded as `link` settled on (E10). A resend on another
+    // session builds it again: that session may have settled on other codecs.
+    const auto build = [&](const Connection& link) {
+      Outgoing request = make(flush ? CallKind::Flush : CallKind::Process);
+      put_config(request.head, ctx.config());
+      request.head.put(ctx.run_id());
+      put_bool(request.head, ctx.cancelled());
+      put_match(request.head, ctx.match());
+      const std::size_t ports = type_->descriptor.inputs.size();
+      request.head.put(static_cast<std::uint32_t>(ports));
+      for (std::size_t port = 0; port < ports; ++port) {
+        const std::size_t count = ctx.input_count(port);
+        request.head.put(static_cast<std::uint32_t>(count));
+        for (std::size_t i = 0; i < count; ++i) {
+          const ScopedTransportTimer timer(&plugin_->counters(plugin_->remote().remote),
+                                           ScopedTransportTimer::Kind::Serialize);
+          put_packet(request, *ctx.input(port, i), &link.coding());
+        }
       }
-    }
-    std::uint64_t bytes = 0;
-    for (const BufferView& view : request.payloads) {
-      bytes += view.length();
-    }
+      return request;
+    };
+    // Payload bytes as they travel (encoded where a codec applies).
+    const auto payload_bytes = [](const Outgoing& request) {
+      std::uint64_t bytes = 0;
+      for (const BufferView& view : request.payloads) {
+        bytes += view.length();
+      }
+      return bytes;
+    };
+    Outgoing request = build(**connection);
+    std::uint64_t bytes = payload_bytes(request);
     FE_RETURN_IF_ERROR((*connection)->check_size(request));
     // An activation lost with a remote session may be resent once the session is back
     // (FR-REMOTE-004); `resent` counts the resends.
@@ -461,6 +472,8 @@ class ProxyNode final : public Node, public TransportReporter {
       if (!connection.ok()) {
         return lost_in_flight(ctx, connection.status());
       }
+      request = build(**connection);
+      bytes = payload_bytes(request);
       plugin_->count_resent();
       ctx.log(LogLevel::Warn, "resending the activation of node '" + config_.instance_id +
                                   "' after its " + plugin_->noun() +
@@ -603,7 +616,7 @@ class ProxyNode final : public Node, public TransportReporter {
     {
       const ScopedTransportTimer timer(&connection.activation_counters(),
                                        ScopedTransportTimer::Kind::Deserialize);
-      if (!get_packet(in, message, packet)) {
+      if (!get_packet(in, message, packet, &connection.coding(), &connection.pool())) {
         return false;
       }
     }

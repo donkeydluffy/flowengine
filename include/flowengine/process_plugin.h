@@ -88,7 +88,7 @@
 namespace fe {
 
 // Protocol version of the engine/host channel and the oldest one this build speaks.
-inline constexpr std::uint32_t kProcessPluginProtocolVersion = 7;
+inline constexpr std::uint32_t kProcessPluginProtocolVersion = 8;
 inline constexpr std::uint32_t kOldestProcessPluginProtocolVersion = 1;
 
 enum class PluginFailurePolicy : std::uint8_t {
@@ -234,6 +234,10 @@ struct ProcessPluginInfo {
   // "freeze", "shared-memory" when payloads may travel without a copy (FE_WITH_SHM_IPC), and
   // "artifact-read" when the plugin can read the engine's artifacts by handle (D8).
   std::vector<std::string> capabilities;
+  // Codecs the engine and the host share (protocol 8, FR-DATA-032), "name/version"
+  // ("fe.lz/1"): the payloads of data types bound to one of them (NodeRegistry::codecs() of
+  // the loader's registry when the plugin was loaded) cross encoded. Empty with an older host.
+  std::vector<std::string> codecs;
   // Resource limits in effect in the host, and requested ones the OS cannot enforce there.
   std::vector<std::string> limits_applied;
   std::vector<std::string> limits_unsupported;

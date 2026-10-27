@@ -85,6 +85,9 @@ RemotePeerInfo peer_info(const Peer& peer) {
   info.pid = reply.pid;
   info.protocol_version = reply.version;
   info.capabilities = reply.capabilities;
+  for (const process_plugin::CodecOffer& codec : reply.codecs) {
+    info.codecs.push_back(codec.name + "/" + std::to_string(codec.version));
+  }
   if ((reply.transport_capabilities & process_plugin::kTransportArtifactRead) != 0) {
     // The remote host's plugin reads artifacts by handle (D8).
     info.capabilities.emplace_back("artifact-read");
@@ -197,6 +200,7 @@ Result<RemotePeerInfo> RemoteNodeLoader::connect(const std::string& endpoint,
       remote::RemoteConnection::launcher(std::move(target)),
       process_plugin::Plugin::Labels{"remote peer", "remote peer '" + endpoint + "'", "remote"},
       settings, impl_->artifacts);
+  plugin->set_codecs(impl_->registry.codecs());
   FE_RETURN_IF_ERROR(plugin->start());
   const std::scoped_lock lock(impl_->mutex);
   if (impl_->find(endpoint) != nullptr) {

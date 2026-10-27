@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -15,6 +16,7 @@
 
 #include "flowengine/buffer.h"
 #include "flowengine/buffer_view.h"
+#include "flowengine/codec.h"
 #include "flowengine/config.h"
 #include "flowengine/copy_stats.h"
 #include "flowengine/cpu.h"
@@ -28,6 +30,7 @@
 
 #include "internal/clock.h"
 #include "internal/crc32c.h"
+#include "internal/engine_access.h"
 #include "internal/packet_codec.h"
 #include "platform/transport.h"
 #include "process_plugin/transport_stats.h"
@@ -1302,35 +1305,176 @@ bool get_domain(ByteReader& in, ExecutionDomainOptions& domain) {
          get_enum(in, domain.qos, kMaxQos);
 }
 
-void put_packet(Outgoing& message, const Packet& packet) {
+std::vector<std::string> PacketCoding::names() const {
+  std::vector<std::string> out;
+  out.reserve(codecs.size());
+  for (const std::shared_ptr<const Codec>& codec : codecs) {
+    out.push_back(std::string(codec->name()) + "/" + std::to_string(codec->version()));
+  }
+  return out;
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the version, then the codecs.
+Result<PacketCoding> negotiate_coding(std::uint32_t version,
+                                      const std::vector<std::shared_ptr<const Codec>>& offered,
+                                      const std::vector<CodecOffer>& shared,
+                                      const std::vector<CodecBinding>& bindings, bool encode,
+                                      std::uint64_t max_message_bytes,
+                                      const std::string& pool_name) {
+  PacketCoding coding;
+  coding.fields = version >= kCodecFieldsVersion;
+  coding.max_payload = max_message_bytes;
+  coding.max_decoded = max_message_bytes;
+  if (!coding.fields) {
+    return coding;  // An older peer shares no codec.
+  }
+  if (shared.size() > kMaxCodecs) {
+    return invalid_argument_error(std::to_string(shared.size()) + " codecs, more than " +
+                                  std::to_string(kMaxCodecs));
+  }
+  for (const CodecOffer& offer : shared) {
+    const auto found = std::find_if(offered.begin(), offered.end(), [&](const auto& codec) {
+      return codec->name() == offer.name && codec->version() == offer.version;
+    });
+    const bool repeated =
+        std::any_of(coding.codecs.begin(), coding.codecs.end(),
+                    [&](const auto& codec) { return codec->name() == offer.name; });
+    if (found == offered.end() || repeated) {
+      return invalid_argument_error("codec '" + offer.name + "' version " +
+                                    std::to_string(offer.version) +
+                                    (repeated ? " named twice" : " was not offered"));
+    }
+    coding.codecs.push_back(*found);
+  }
+  for (const CodecBinding& binding : bindings) {
+    for (std::size_t i = 0; i < coding.codecs.size(); ++i) {
+      if (binding.schema_id != 0 && coding.codecs[i]->name() == binding.codec) {
+        coding.bindings[binding.schema_id] = static_cast<std::uint8_t>(i + 1);
+      }
+    }
+  }
+  coding.encode = encode && !coding.bindings.empty();
+  if (coding.encode) {
+    // Lazily allocated: no memory until a payload is encoded.
+    RuntimeHooks hooks;
+    Result<BufferPool> pool = detail::restore_pool(pool_name, hooks);
+    if (pool.ok()) {
+      coding.encode_pool = std::move(pool).value();
+    } else {
+      coding.encode = false;  // Payloads then travel as they are.
+    }
+  }
+  return coding;
+}
+
+namespace {
+
+// The bytes of a host-memory view, as codecs take them.
+const std::uint8_t* bytes_of(const BufferView& view) noexcept {
+  return reinterpret_cast<const std::uint8_t*>(view.data());  // NOLINT(*-reinterpret-cast)
+}
+
+// The codec byte of `view` in a packet with `schema_id`, and the payload that travels: the
+// encoding when it is smaller, else `view` itself (byte 0).
+std::uint8_t encode_payload(const PacketCoding& coding, std::uint32_t schema_id,
+                            const BufferView& view, BufferView& sent) {
+  sent = view;
+  if (!coding.encode || view.length() == 0 || view.length() > coding.max_payload ||
+      view.data() == nullptr) {
+    return 0;
+  }
+  const auto bound = coding.bindings.find(schema_id);
+  if (bound == coding.bindings.end()) {
+    return 0;
+  }
+  const Codec& codec = *coding.codecs[bound->second - 1U];
+  std::vector<std::uint8_t> encoded;
+  if (!codec.encode(bytes_of(view), view.length(), encoded).ok() ||
+      encoded.size() >= view.length()) {
+    return 0;
+  }
+  Result<WritableLease> lease = coding.encode_pool.acquire(encoded.size());
+  if (!lease.ok()) {
+    return 0;  // No room to encode: the payload travels as it is.
+  }
+  std::memcpy(lease->data(), encoded.data(), encoded.size());
+  sent = BufferView(std::move(*lease).publish());
+  return bound->second;
+}
+
+// Decodes a coded payload (`codec` >= 1) of `length` bytes into a buffer of `pool`.
+bool decode_payload(const PacketCoding& coding, std::uint8_t codec, const BufferView& encoded,
+                    std::uint64_t length, const BufferPool* pool, BufferView& decoded) {
+  if (codec > coding.codecs.size() || pool == nullptr || !pool->valid() ||
+      length > coding.max_decoded || encoded.data() == nullptr) {
+    return false;
+  }
+  std::vector<std::uint8_t> bytes;
+  const auto size = static_cast<std::size_t>(length);
+  if (!coding.codecs[codec - 1U]->decode(bytes_of(encoded), encoded.length(), size, bytes).ok() ||
+      bytes.size() != size) {
+    return false;
+  }
+  Result<WritableLease> lease = pool->acquire(size);
+  if (!lease.ok()) {
+    return false;
+  }
+  if (size > 0) {
+    std::memcpy(lease->data(), bytes.data(), size);
+  }
+  pool->copy_stats().record(CopyReason::Ipc, size);
+  decoded = BufferView(std::move(*lease).publish());
+  return true;
+}
+
+}  // namespace
+
+void put_packet(Outgoing& message, const Packet& packet, const PacketCoding* coding) {
   ByteWriter& out = message.head;
   detail::write_packet_header(out, packet.header());
   detail::write_metadata(out, packet.metadata());
   out.put(static_cast<std::uint32_t>(packet.payload_count()));
+  const bool fields = coding != nullptr && coding->fields;
   for (std::size_t i = 0; i < packet.payload_count(); ++i) {
     const BufferView& view = packet.payload(i);
     detail::write_payload_info(out, view);
     out.put(static_cast<std::uint32_t>(message.payloads.size()));
-    message.payloads.push_back(view);
+    if (!fields) {
+      message.payloads.push_back(view);
+      continue;
+    }
+    BufferView sent;
+    out.put(encode_payload(*coding, packet.header().schema_id, view, sent));
+    message.payloads.push_back(std::move(sent));
   }
 }
 
-bool get_packet(ByteReader& in, const Incoming& message, PacketRef& packet) {
+bool get_packet(ByteReader& in, const Incoming& message, PacketRef& packet,
+                const PacketCoding* coding, const BufferPool* pool) {
   auto out = std::make_shared<Packet>();
   std::uint32_t payloads = 0;
   if (!detail::read_packet_header(in, out->header()) ||
       !detail::read_metadata(in, out->metadata()) || !in.get(payloads)) {
     return false;
   }
+  const bool fields = coding != nullptr && coding->fields;
   for (std::uint32_t i = 0; i < payloads; ++i) {
     detail::PayloadInfo info;
     std::uint32_t index = 0;
+    std::uint8_t codec = 0;
     if (!detail::read_payload_info(in, info) || !in.get(index) ||
-        index >= message.payloads.size()) {
+        index >= message.payloads.size() || (fields && !in.get(codec))) {
       return false;
     }
     BufferView view =
         message.windows.empty() ? BufferView(message.payloads[index]) : message.windows[index];
+    if (codec != 0) {
+      BufferView decoded;
+      if (!decode_payload(*coding, codec, view, info.length, pool, decoded)) {
+        return false;
+      }
+      view = std::move(decoded);
+    }
     if (view.length() != info.length) {
       return false;
     }
@@ -1350,6 +1494,29 @@ bool get_packet(ByteReader& in, const Incoming& message, PacketRef& packet) {
 }
 
 // ---- Handshake ----
+
+void put_codec_offers(ByteWriter& out, const std::vector<CodecOffer>& offers) {
+  out.put(static_cast<std::uint32_t>(offers.size()));
+  for (const CodecOffer& offer : offers) {
+    out.put_text(offer.name);
+    out.put(offer.version);
+  }
+}
+
+bool get_codec_offers(ByteReader& in, std::vector<CodecOffer>& offers) {
+  std::uint32_t count = 0;
+  if (!in.get(count) || count > kMaxCodecs) {
+    return false;
+  }
+  for (std::uint32_t i = 0; i < count; ++i) {
+    CodecOffer offer;
+    if (!in.get_text(offer.name) || !in.get(offer.version)) {
+      return false;
+    }
+    offers.push_back(std::move(offer));
+  }
+  return true;
+}
 
 void put_hello(ByteWriter& out, const Hello& hello) {
   out.put(hello.min_version);
@@ -1388,7 +1555,34 @@ void put_hello(ByteWriter& out, const Hello& hello) {
     put_strings(out, hello.sandbox_read_paths);
     put_bool(out, hello.sandbox_degrade);
   }
+  if (hello.max_version >= kCodecFieldsVersion) {
+    put_codec_offers(out, hello.codecs);
+    out.put(static_cast<std::uint32_t>(hello.codec_bindings.size()));
+    for (const CodecBinding& binding : hello.codec_bindings) {
+      out.put(binding.schema_id);
+      out.put_text(binding.codec);
+    }
+  }
 }
+
+namespace {
+
+bool get_codec_bindings(ByteReader& in, std::vector<CodecBinding>& bindings) {
+  std::uint32_t count = 0;
+  if (!in.get(count) || count > kMaxCodecBindings) {
+    return false;
+  }
+  for (std::uint32_t i = 0; i < count; ++i) {
+    CodecBinding binding;
+    if (!in.get(binding.schema_id) || !in.get_text(binding.codec)) {
+      return false;
+    }
+    bindings.push_back(std::move(binding));
+  }
+  return true;
+}
+
+}  // namespace
 
 bool get_hello(ByteReader& in, Hello& hello) {
   return in.get(hello.min_version) && in.get(hello.max_version) && in.get_text(hello.library) &&
@@ -1408,7 +1602,9 @@ bool get_hello(ByteReader& in, Hello& hello) {
          (hello.max_version < kSandboxFieldsVersion ||
           (in.get(hello.sandbox_level) && in.get(hello.sandbox_network) &&
            in.get_text(hello.sandbox_scratch_dir) && get_strings(in, hello.sandbox_read_paths) &&
-           get_bool(in, hello.sandbox_degrade)));
+           get_bool(in, hello.sandbox_degrade))) &&
+         (hello.max_version < kCodecFieldsVersion ||
+          (get_codec_offers(in, hello.codecs) && get_codec_bindings(in, hello.codec_bindings)));
 }
 
 void put_hello_reply(ByteWriter& out, const HelloReply& reply) {
@@ -1449,6 +1645,9 @@ void put_hello_reply(ByteWriter& out, const HelloReply& reply) {
     for (const RemoteType& type : reply.types) {
       put_determinism(out, type.descriptor);
     }
+  }
+  if (reply.version >= kCodecFieldsVersion) {
+    put_codec_offers(out, reply.codecs);
   }
 }
 
@@ -1498,7 +1697,8 @@ bool get_hello_reply(ByteReader& in, HelloReply& reply) {
            (reply.version < kSandboxFieldsVersion ||
             (in.get(reply.sandbox_level) && get_strings(in, reply.sandbox_applied) &&
              get_strings(in, reply.sandbox_unsupported))) &&
-           (reply.version < kDeterminismFieldsVersion || get_determinisms(in, reply.types))));
+           (reply.version < kDeterminismFieldsVersion || get_determinisms(in, reply.types)) &&
+           (reply.version < kCodecFieldsVersion || get_codec_offers(in, reply.codecs))));
 }
 
 }  // namespace fe::process_plugin

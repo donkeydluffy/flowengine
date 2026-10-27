@@ -30,6 +30,7 @@
 #include "flowengine/artifact.h"
 #include "flowengine/buffer.h"
 #include "flowengine/buffer_view.h"
+#include "flowengine/codec.h"
 #include "flowengine/copy_stats.h"
 #include "flowengine/engine.h"
 #include "flowengine/event.h"
@@ -337,7 +338,7 @@ TEST_CASE("A remote node runs end to end and payloads round-trip in chunks") {
 }
 
 TEST_CASE("An engine of this version runs a remote node on a host of protocol version 5") {
-  static_assert(fe::kRemoteProtocolVersion == 7);
+  static_assert(fe::kRemoteProtocolVersion == 8);
   round_trip_in_chunks(5);
 }
 
@@ -1179,4 +1180,75 @@ TEST_CASE("A peer killed in the middle of an artifact read fails the run with a 
   CHECK(read.status.code() == fe::StatusCode::Unavailable);
   CHECK(read.status.message().find("disconnected") != std::string::npos);
   CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(20));
+}
+
+// E10 (FR-DATA-032): payloads of a data type bound to fe.lz cross the data connection encoded,
+// both ways, from protocol version 8; a host of version 7 shares no codec, and they cross as
+// they always did.
+TEST_CASE("Payloads of a bound data type cross a remote session compressed from version 8") {
+  for (const std::uint32_t version : {fe::kRemoteProtocolVersion, std::uint32_t{7}}) {
+    CAPTURE(version);
+    RemoteHost host(
+        version == fe::kRemoteProtocolVersion
+            ? std::vector<std::string>{}
+            : std::vector<std::string>{"--max-protocol-version", std::to_string(version)});
+    fe::NodeRegistry registry;
+    REQUIRE(registry.codecs().bind(7, fe::kLzCodecName).ok());
+    fe::RemoteNodeLoader loader(registry);
+    fe::CopyStats ipc;
+    auto connected = loader.connect(host.endpoint(), remote_options(&ipc));
+    INFO(connected.status().to_string());
+    INFO(host.errors());
+    REQUIRE(connected.ok());
+    CHECK(connected->protocol_version == version);
+    const bool coded = version >= 8;
+    CHECK(connected->codecs ==
+          (coded ? std::vector<std::string>{"fe.lz/1"} : std::vector<std::string>{}));
+
+    fe::GraphBuilder builder("coded", registry);
+    builder.add_node("forward", "fe.test.forward")
+        .add_input("in", {"forward", "in"})
+        .add_output("out", {"forward", "out"});
+    auto engine = fe_test::make_engine();
+    auto instance = engine->instantiate(fe_test::build(builder));
+    REQUIRE(instance.ok());
+    const fe::BufferPool pool = make_pool("remote_codec_inputs");
+    // Schema 7 (bound): 2 MiB of a repeating pattern; schema 9 (not bound): 64 KiB.
+    const std::size_t big = std::size_t{2} << 20U;
+    const std::size_t small = std::size_t{64} << 10U;
+    fe::SingleShotRequest request;
+    for (const auto& [schema, size] : {std::pair{7U, big}, std::pair{9U, small}}) {
+      fe::Packet packet;
+      packet.header().sequence = schema;
+      packet.header().schema_id = schema;
+      REQUIRE(packet.add_payload(pattern(pool, size, static_cast<std::uint8_t>(schema))).ok());
+      request.inputs["in"].push_back(std::move(packet));
+    }
+    auto result = (*instance)->run_single_shot(std::move(request));
+    INFO(result.status().to_string());
+    REQUIRE(result.ok());
+    const auto& out = result->outputs.at("out");
+    REQUIRE(out.size() == 2);
+    for (const fe::PacketRef& packet : out) {
+      const std::uint32_t schema = packet->header().schema_id;
+      REQUIRE(packet->payload_count() == 1);
+      CHECK(has_pattern(packet->payload(0), schema == 7 ? big : small,
+                        static_cast<std::uint8_t>(schema)));
+    }
+    // What crossed the data connection, each way: the bound payload compressed (a pattern
+    // that repeats every 256 bytes shrinks below a tenth), the other one as it is.
+    fe::RemotePeerInfo info;
+    REQUIRE(fe_test::eventually([&] {
+      info = *loader.info(host.endpoint());
+      return info.transport.data.bytes_received > small;
+    }));
+    const fe::TransportChannelMetrics& data = info.transport.data;
+    if (coded) {
+      CHECK(data.bytes_sent < small + (big / 10));
+      CHECK(data.bytes_received < small + (big / 10));
+    } else {
+      CHECK(data.bytes_sent >= small + big);
+      CHECK(data.bytes_received >= small + big);
+    }
+  }
 }

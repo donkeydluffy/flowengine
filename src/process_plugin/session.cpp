@@ -206,6 +206,11 @@ void Connection::serve(std::unique_ptr<Channel> control, std::unique_ptr<Channel
   channel_ = std::move(control);
   data_ = std::move(data);
   artifact_reads_ = (reply.transport_capabilities & kTransportArtifactRead) != 0;
+  // The handshake checked the codecs (check_codecs()): this cannot fail but on allocation.
+  Result<PacketCoding> coding = plugin_.coding(reply, plugin_.component() + ":codec");
+  if (coding.ok()) {
+    coding_ = std::move(coding).value();
+  }
   const ProcessPluginOptions& options = plugin_.options();
   limits_.max_head = options.max_message_bytes;
   limits_.max_payload = options.max_message_bytes;
@@ -994,6 +999,44 @@ TransportMetrics Plugin::transport_metrics() const {
   return metrics;
 }
 
+void Plugin::set_codecs(const CodecRegistry& registry) {
+  codecs_ = registry.codecs();
+  if (codecs_.size() > kMaxCodecs) {
+    codecs_.resize(kMaxCodecs);
+  }
+  for (CodecBinding& binding : registry.bindings()) {
+    const bool offered = std::any_of(codecs_.begin(), codecs_.end(), [&](const auto& codec) {
+      return codec->name() == binding.codec;
+    });
+    if (offered && bindings_.size() < kMaxCodecBindings) {
+      bindings_.push_back(std::move(binding));
+    }
+  }
+}
+
+void Plugin::offer_codecs(Hello& hello) const {
+  for (const std::shared_ptr<const Codec>& codec : codecs_) {
+    hello.codecs.push_back(CodecOffer{std::string(codec->name()), codec->version()});
+  }
+  hello.codec_bindings = bindings_;
+}
+
+Result<PacketCoding> Plugin::coding(const HelloReply& reply, const std::string& pool_name) const {
+  // Encoding would defeat payloads that travel through shared memory (C13).
+  const bool shared = (reply.transport_capabilities & kTransportSharedMemory) != 0;
+  return negotiate_coding(reply.version, codecs_, reply.codecs, bindings_, !shared,
+                          options_.max_message_bytes, pool_name);
+}
+
+Status Plugin::check_codecs(const HelloReply& reply, const std::string& who) const {
+  const Result<PacketCoding> coding = negotiate_coding(reply.version, codecs_, reply.codecs, {},
+                                                       false, options_.max_message_bytes, {});
+  if (!coding.ok()) {
+    return {StatusCode::DataLoss, who + " broke the handshake: " + coding.status().message()};
+  }
+  return {};
+}
+
 ProcessPluginInfo Plugin::info() const {
   const std::scoped_lock lock(mutex_);
   ProcessPluginInfo info;
@@ -1013,6 +1056,9 @@ ProcessPluginInfo Plugin::info() const {
   info.protocol_version = current_.version;
   info.max_message_bytes = options_.max_message_bytes;
   info.capabilities = current_.capabilities;
+  for (const CodecOffer& codec : current_.codecs) {
+    info.codecs.push_back(codec.name + "/" + std::to_string(codec.version));
+  }
   if ((current_.transport_capabilities & kTransportSharedMemory) != 0) {
     // Payloads of SharedMemory pools travel without a copy (C13).
     info.capabilities.emplace_back("shared-memory");
