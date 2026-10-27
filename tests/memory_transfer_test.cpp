@@ -475,6 +475,29 @@ TEST_CASE("A graph output bound to an fe.transfer node holds one packet unless c
   CHECK(configured.outputs()[0].options.max_packets == 16);
 }
 
+TEST_CASE("An edge's latency budget reaches the consumer behind an inserted transfer node") {
+  const ScopedConverter converter;
+  fe::NodeRegistry registry;
+  fe::NodeDescriptor source = fe_test::describe("t.source", {}, {"out"});
+  source.outputs[0].memory_domain = fe::MemoryDomain::ExternalDevice;
+  fe_test::add_type(registry, source, {});
+  fe_test::add_type(registry, fe_test::describe("t.sink", {"in"}, {}), {});
+  // The consumer sets no budget of its own: its Drop policy needs the edge's (FR-QOS-003).
+  fe::NodeOptions sink;
+  sink.deadline = fe::DeadlineHint{0, fe::DeadlineMissPolicy::Drop};
+  fe::EdgeOptions edge;
+  edge.latency_budget_ns = 2'000'000;
+  fe::GraphBuilder builder("g", registry);
+  builder.add_node("a", "t.source")
+      .add_node("b", "t.sink", sink)
+      .connect({"a", "out"}, {"b", "in"}, edge);
+  const fe::GraphRevision graph = fe_test::build(builder);
+  REQUIRE(graph.edges().size() == 2);
+  CHECK(graph.edges()[0].options.latency_budget_ns == 2'000'000);  // into the transfer node
+  CHECK(graph.edges()[1].options.latency_budget_ns == 2'000'000);  // into the consumer
+  CHECK(graph.edges()[1].options.max_packets == 1);
+}
+
 #ifdef FE_HAVE_DEBUG  // needs a debug session to stop at the edge
 TEST_CASE("The ID of an edge with an inserted transfer names the transfer's input edge") {
   const ScopedConverter converter;

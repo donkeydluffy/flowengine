@@ -31,6 +31,8 @@ text::JsonValue node_metrics_json(const NodeMetrics& node);
 // A node's warmup report: state, estimatedNs, done, total, fraction (null when the total is
 // unknown), elapsedNs.
 text::JsonValue warmup_json(const WarmupInfo& warmup);
+// A node's Deadline Hint outcomes (NodeMetrics::deadline).
+text::JsonValue deadline_metrics_json(const DeadlineMetrics& deadline);
 text::JsonValue edge_metrics_json(const EdgeMetrics& edge);
 text::JsonValue progress_json(const RunProgress& progress);
 // Revision cutover and Domain update reports (docs/control-api.md).

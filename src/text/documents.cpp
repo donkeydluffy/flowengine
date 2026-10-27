@@ -126,6 +126,27 @@ JsonValue encode_lifecycle(const LifecycleTimeouts& t, bool all) {
   return out.take();
 }
 
+std::optional<DeadlineHint> decode_deadline(Decoder& decoder, const JsonValue* value,
+                                            const std::string& path) {
+  if (value == nullptr) {
+    return std::nullopt;
+  }
+  DeadlineHint hint;
+  ObjectReader in(decoder, value, path);
+  hint.budget_ns = in.int64("budgetNs", 0);
+  hint.on_miss = in.enumeration("onMiss", DeadlineMissPolicy::Continue, kDeadlineMissPolicies);
+  in.finish();
+  return hint;
+}
+
+JsonValue encode_deadline(const DeadlineHint& hint, bool all) {
+  ObjectWriter out(all);
+  out.put("budgetNs", JsonValue::integer(hint.budget_ns));
+  out.put_if("onMiss", name_of(kDeadlineMissPolicies, hint.on_miss),
+             hint.on_miss != DeadlineMissPolicy::Continue);
+  return out.take();
+}
+
 void decode_input_groups(Decoder& decoder, const JsonValue* value, const std::string& path,
                          NodeOptions& options) {
   if (value == nullptr) {
@@ -171,6 +192,7 @@ NodeSpec decode_node(Decoder& decoder, const JsonValue& value, const std::string
   options.activation_timeout_policy = in.enumeration(
       "activationTimeoutPolicy", ActivationTimeoutPolicy::FailRun, kActivationTimeoutPolicies);
   options.lifecycle = decode_lifecycle(decoder, in.get("lifecycle"), in.path_of("lifecycle"));
+  options.deadline = decode_deadline(decoder, in.get("deadline"), in.path_of("deadline"));
   in.finish();
   return node;
 }
@@ -204,6 +226,9 @@ JsonValue encode_node(const NodeSpec& node, bool all, Decoder& errors) {
   JsonValue lifecycle = encode_lifecycle(o.lifecycle, all);
   const bool has_lifecycle = lifecycle.size() > 0;
   out.put_if("lifecycle", std::move(lifecycle), has_lifecycle);
+  if (o.deadline.has_value()) {
+    out.put("deadline", encode_deadline(*o.deadline, all));
+  }
   return out.take();
 }
 

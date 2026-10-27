@@ -470,7 +470,7 @@
      ]
     },
     "fe_node_info": {
-     "size": 104,
+     "size": 120,
      "align": 8,
      "members": [
       {
@@ -577,6 +577,21 @@
        "name": "rel_tolerance",
        "offset": 96,
        "size": 8
+      },
+      {
+       "name": "deadline_budget_ns",
+       "offset": 104,
+       "size": 8
+      },
+      {
+       "name": "deadline_miss_policy",
+       "offset": 112,
+       "size": 4
+      },
+      {
+       "name": "reserved3",
+       "offset": 116,
+       "size": 4
       }
      ]
     },
@@ -1441,6 +1456,27 @@
       {
        "name": "report_progress",
        "offset": 16,
+       "size": 8
+      }
+     ]
+    },
+    "fe_host_deadline_ext": {
+     "size": 16,
+     "align": 8,
+     "members": [
+      {
+       "name": "struct_size",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "name": "reserved",
+       "offset": 4,
+       "size": 4
+      },
+      {
+       "name": "activation",
+       "offset": 8,
        "size": 8
       }
      ]

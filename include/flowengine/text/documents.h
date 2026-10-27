@@ -21,15 +21,20 @@
 //                   "inputGroups": {"<group>": {"matcher": "NearestTimestamp", ...}},
 //                   "matcherBudget": {...}, "activationTimeoutNs": 0,
 //                   "activationTimeoutPolicy": "FailRun", "lifecycle": {...},
+//                   "deadline": {"budgetNs": 5000000, "onMiss": "Drop"},
 //                   "allowBlockingOnLowLatency": false} ],
-//     "edges":   [ {"from": "src.out", "to": "sink.in", "options": {"policy": "Block", ...}} ],
+//     "edges":   [ {"from": "src.out", "to": "sink.in", "options": {"policy": "Block", ...,
+//                   "latencyBudgetNs": 2000000}} ],
 //     "inputs":  [ {"name": "frames", "to": "node.port", "options": {...}} ],
 //     "outputs": [ {"name": "result", "from": "node.port", "options": {...}} ] }
 //   Ports are "<node>.<port>". An edge or port binding without "options" gets the defaults
 //   of GraphBuilder::connect() / add_input() / add_output() (EdgeOptions::defaults_for(), or
 //   one packet out of an fe.transfer node); "options" replaces them as a whole (omitted
 //   fields take EdgeOptions' member defaults). "config" holds the Graph layer of the
-//   declared parameters; "params" the free-form NodeOptions::params.
+//   declared parameters; "params" the free-form NodeOptions::params. "deadline" is
+//   NodeOptions::deadline (absent = the type's Deadline Hint; "budgetNs" is always written)
+//   and "latencyBudgetNs" EdgeOptions::latency_budget_ns (added without a schemaVersion
+//   change: an older release refuses them as unknown fields).
 //   An Input Group configuration starts from the factory defaults of its matcher
 //   (InputGroupConfig::zip_by_order(), ::nearest_timestamp(), ...); packet fields are
 //   written as PacketField::to_string() ("header.event_time_ns", "metadata:<key>").

@@ -10,8 +10,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -24,28 +22,19 @@
 #include "flowengine/status.h"
 
 #include "internal/cpu_placement.h"
+#include "internal/ready_queue.h"
 #include "platform/cpu.h"
 
 namespace fe::detail {
 
-class ActivationState;
 class EventBus;
 
-// One queued activation.
-struct ReadyItem {
-  std::shared_ptr<ActivationState> state;
-  // Fairness key: (owner, node) identifies a node instance across graph instances.
-  const void* owner = nullptr;
-  std::size_t node = 0;
-  std::int32_t priority = 0;
-  std::int64_t enqueued_ns = 0;
-};
-
 // Workers pick the highest pending priority and serve node instances round-robin within
-// it (FR-SCHED-004). Lock order: a graph instance's scheduling lock may be held while
-// calling enqueue()/purge(); the domain lock is never held while calling into an instance.
-// Workers own their threads: a domain's workers never run another domain's activations, so
-// a Restrict domain's CPUs serve only its own nodes (NFR-PERF-005).
+// it (FR-SCHED-004), earlier deadlines first (FR-QOS-003, internal/ready_queue.h). Lock order: a
+// graph instance's scheduling lock may be held while calling enqueue()/purge(); the domain lock is
+// never held while calling into an instance. Workers own their threads: a domain's workers never
+// run another domain's activations, so a Restrict domain's CPUs serve only its own nodes
+// (NFR-PERF-005).
 class Domain {
  public:
   // `plan` is the domain's placement (plan_placement()); `log` receives degradations (null =
@@ -104,13 +93,6 @@ class Domain {
   bool active() const;
 
  private:
-  struct NodeQueue {
-    const void* owner = nullptr;
-    std::size_t node = 0;
-    std::int32_t priority = 0;
-    std::deque<ReadyItem> items;
-  };
-
   // What a worker noted when it started an activation.
   struct Dispatch {
     std::int64_t started = 0;
@@ -125,7 +107,6 @@ class Domain {
   // A worker bound to `cpus` (when `bound`) starts `item`: the CPU, migrations and counters.
   Dispatch dispatch_locked(const ReadyItem& item, bool bound,
                            const std::vector<std::uint32_t>& cpus, std::int32_t& last_cpu);
-  bool pop_locked(ReadyItem& out);
   // A worker of a Restrict domain found itself on `cpu`, outside `cpus` (its binding).
   void handle_revocation(std::uint32_t index, std::int32_t cpu,
                          const std::vector<std::uint32_t>& cpus);
@@ -153,9 +134,7 @@ class Domain {
 
   mutable std::mutex mutex_;
   std::condition_variable ready_;
-  // Rotating FIFO of node queues (round-robin, see pop_locked()).
-  std::list<NodeQueue> queues_;
-  std::size_t queued_ = 0;
+  ReadyQueue queue_;
   bool stopping_ = false;
   // rebind(): the workers return at their next wait, leaving the queue as it is.
   bool restarting_ = false;

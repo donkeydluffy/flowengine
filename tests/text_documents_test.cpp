@@ -95,6 +95,7 @@ fe::GraphRevision rich_graph(const fe::NodeRegistry& registry) {
   all.lifecycle.freeze_ns = 11;
   all.lifecycle.action = fe::TimeoutAction::Warn;
   all.matcher_budget = {8, 1 << 20};
+  all.deadline = fe::DeadlineHint{5'000'000, fe::DeadlineMissPolicy::Degrade};
   REQUIRE(all.params.set_string("label", "café \"quoted\"").ok());
   REQUIRE(all.params.set_int("n", -1).ok());
   REQUIRE(all.params.set_double("ratio", 0.25).ok());
@@ -129,6 +130,7 @@ fe::GraphRevision rich_graph(const fe::NodeRegistry& registry) {
   spill.spill.max_packets = 100;
   fe::EdgeOptions sample = fe::EdgeOptions::with_policy(fe::QueueFullPolicy::Sample, 2);
   sample.sample_every = 3;
+  sample.latency_budget_ns = 2'000'000;
 
   fe::GraphBuilder builder("rich", registry);
   builder.add_node("src", "t.source")
@@ -183,6 +185,11 @@ TEST_CASE("a graph survives save -> load -> save unchanged") {
     CHECK(a.options.priority == b.options.priority);
     CHECK(a.options.lifecycle.freeze_ns == b.options.lifecycle.freeze_ns);
     CHECK(a.options.params.entries() == b.options.params.entries());
+    REQUIRE(a.options.deadline.has_value() == b.options.deadline.has_value());
+    if (a.options.deadline.has_value()) {
+      CHECK(a.options.deadline->budget_ns == b.options.deadline->budget_ns);
+      CHECK(a.options.deadline->on_miss == b.options.deadline->on_miss);
+    }
     CHECK(a.input_groups.size() == b.input_groups.size());
   }
   const fe::GraphNode* join = loaded->find_node("join");
@@ -203,6 +210,8 @@ TEST_CASE("a graph survives save -> load -> save unchanged") {
     CHECK(loaded->edges()[i].options.spill.max_packets ==
           graph.edges()[i].options.spill.max_packets);
     CHECK(loaded->edges()[i].options.sample_every == graph.edges()[i].options.sample_every);
+    CHECK(loaded->edges()[i].options.latency_budget_ns ==
+          graph.edges()[i].options.latency_budget_ns);
   }
   CHECK(loaded->matcher_budget().max_packets == 1000);
   CHECK(loaded->inputs()[0].name == "extra");
@@ -216,6 +225,13 @@ TEST_CASE("a graph survives save -> load -> save unchanged") {
   CHECK(edges.items()[1].find("options") == nullptr);  // Data -> Block 16
   CHECK(edges.items()[3].find("options") == nullptr);  // Preview -> LatestOnly 1
   CHECK(edges.items()[0].find("options")->find("policy")->as_string() == "SpillToDisk");
+  // Deadline Hint (FR-QOS-003): a node's override and an edge budget; absent when unset.
+  CHECK(edges.items()[2].find("options")->find("latencyBudgetNs")->as_int() == 2'000'000);
+  CHECK(edges.items()[0].find("options")->find("latencyBudgetNs") == nullptr);
+  const fe::text::JsonValue& nodes = *doc.find("nodes");
+  CHECK(nodes.items()[2].find("deadline")->find("budgetNs")->as_int() == 5'000'000);
+  CHECK(nodes.items()[2].find("deadline")->find("onMiss")->as_string() == "Degrade");
+  CHECK(nodes.items()[0].find("deadline") == nullptr);
   CHECK(text.find("\"token\": {\n          \"secretRef\": \"db-token\"") != std::string::npos);
   CHECK(text.find("\"da\": {\n          \"type\": \"DoubleArray\"") != std::string::npos);
   CHECK(text.find("\"d\": 2.0") != std::string::npos);
@@ -374,6 +390,19 @@ TEST_CASE("documents are rejected with precise paths") {
 
   status = load("{" + head + R"(, "nodes": [{"id": "a", "type": "t.all", "config": {"i": "x"}}]})");
   CHECK(status.message().find("$.nodes[0].config: ") == 0);
+
+  status = load(
+      "{" + head +
+      R"(, "nodes": [{"id": "a", "type": "t.sink", "deadline": {"budgetNs": 5, "onMiss": "Later"}}]})");
+  CHECK(status.message().find("$.nodes[0].deadline.onMiss: expected one of Continue, Drop") == 0);
+  status = load("{" + head +
+                R"(, "nodes": [{"id": "a", "type": "t.sink", "deadline": {"budgetNs": -5}}]})");
+  CHECK(status.code() == fe::StatusCode::InvalidArgument);
+  CHECK(status.message().find("the deadline budget must not be negative") != std::string::npos);
+  status = load(
+      "{" + head +
+      R"(, "nodes": [{"id": "a", "type": "t.source"}, {"id": "b", "type": "t.sink"}], "edges": [{"from": "a.out", "to": "b.in", "options": {"latencyBudgetNs": -1}}]})");
+  CHECK(status.message().find("latency_budget_ns must not be negative") != std::string::npos);
 
   status = load("{" + head + R"(, "nodes": {}})");
   CHECK(status.message() == "$.nodes: expected an array, found an object");
@@ -902,6 +931,7 @@ TEST_CASE("document enum names are the core enumerator names") {
   check_table(d::kParamTypes, fe::param_type_name);
   check_table(d::kNumaPolicies, fe::numa_policy_name);
   check_table(d::kNumaFailurePolicies, fe::numa_failure_policy_name);
+  check_table(d::kDeadlineMissPolicies, fe::deadline_miss_policy_name);
 }
 
 TEST_CASE("text output escapes control characters taken from documents") {

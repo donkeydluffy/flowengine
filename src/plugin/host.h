@@ -73,6 +73,10 @@ class ActivationSink {
   virtual const MatchInfo& match() const noexcept = 0;
   virtual Status emit(std::size_t port, const PacketRef& packet) = 0;
   virtual bool cancelled() const noexcept = 0;
+  // The activation's Deadline Hint (FE_HOST_EXT_DEADLINE): none outside the engine process.
+  virtual bool has_deadline() const noexcept { return false; }
+  virtual std::int64_t lateness_ns() const noexcept { return 0; }
+  virtual bool degraded() const noexcept { return false; }
   virtual void source_done() noexcept = 0;
   virtual Status report_position(const SourcePosition& position) = 0;
   // The artifact `handle` names (fe_host_artifacts_ext::open). Only an activation forwarded
@@ -198,8 +202,13 @@ static_assert(
     offsetof(fe_node_info, determinism) % alignof(fe_node_info) == 0,
     "a version 1 plugin's sizeof(fe_node_info) must equal where the appended members begin");
 
-// struct_size of an fe_node_info that carries the determinism declaration.
-inline constexpr std::size_t kNodeInfoDeterminismSize = sizeof(fe_node_info);
+// struct_size of an fe_node_info that carries the determinism declaration (where the Deadline
+// Hint members begin), and of one that carries the Deadline Hint too.
+inline constexpr std::size_t kNodeInfoDeterminismSize = offsetof(fe_node_info, deadline_budget_ns);
+inline constexpr std::size_t kNodeInfoDeadlineSize = sizeof(fe_node_info);
+static_assert(offsetof(fe_node_info, deadline_budget_ns) % alignof(fe_node_info) == 0,
+              "a determinism-era plugin's sizeof(fe_node_info) must equal where the Deadline "
+              "Hint members begin");
 
 // The host function table handed to every plugin.
 const fe_host_api& host_api() noexcept;

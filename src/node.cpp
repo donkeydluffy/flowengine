@@ -66,6 +66,29 @@ Status validate_determinism(const NodeDescriptor& descriptor) {
   return {};
 }
 
+// Drop on a source would only skip turns; a source's policy without a budget never applies
+// (a type with inputs may get its deadlines from its edges, which GraphBuilder checks).
+Status validate_deadline(const NodeDescriptor& descriptor) {
+  const std::string where = "node type '" + descriptor.type_id + "': ";
+  const DeadlineHint& hint = descriptor.deadline;
+  if (hint.on_miss > DeadlineMissPolicy::Fail) {
+    return invalid_argument_error(where + "unknown deadline miss policy");
+  }
+  if (hint.budget_ns < 0) {
+    return invalid_argument_error(where + "the deadline budget must not be negative");
+  }
+  if (hint.on_miss == DeadlineMissPolicy::Drop && descriptor.inputs.empty()) {
+    return invalid_argument_error(where + "deadline miss policy Drop needs input ports");
+  }
+  if (hint.budget_ns == 0 && hint.on_miss != DeadlineMissPolicy::Continue &&
+      descriptor.inputs.empty()) {
+    return invalid_argument_error(where + "deadline miss policy " +
+                                  std::string(deadline_miss_policy_name(hint.on_miss)) +
+                                  " needs a deadline budget");
+  }
+  return {};
+}
+
 Status validate_operations(const NodeDescriptor& descriptor, const std::string& where) {
   for (std::size_t i = 0; i < descriptor.operations.size(); ++i) {
     const OperationDescriptor& operation = descriptor.operations[i];
@@ -192,6 +215,20 @@ std::string_view determinism_name(Determinism determinism) noexcept {
   return "Unknown";
 }
 
+std::string_view deadline_miss_policy_name(DeadlineMissPolicy policy) noexcept {
+  switch (policy) {
+    case DeadlineMissPolicy::Continue:
+      return "Continue";
+    case DeadlineMissPolicy::Drop:
+      return "Drop";
+    case DeadlineMissPolicy::Degrade:
+      return "Degrade";
+    case DeadlineMissPolicy::Fail:
+      return "Fail";
+  }
+  return "Unknown";
+}
+
 std::string tolerance_text(const ComparisonTolerance& tolerance) {
   std::ostringstream out;
   out.imbue(std::locale::classic());
@@ -276,6 +313,7 @@ Status validate_descriptor(const NodeDescriptor& descriptor) {
                                   " needs a limit >= 1");
   }
   FE_RETURN_IF_ERROR(validate_determinism(descriptor));
+  FE_RETURN_IF_ERROR(validate_deadline(descriptor));
   FE_RETURN_IF_ERROR(detail::validate_input_group_declarations(descriptor));
   return validate_configuration(descriptor);
 }

@@ -35,6 +35,13 @@ inline constexpr EnumTable<ActivationTimeoutPolicy, 2> kActivationTimeoutPolicie
     {ActivationTimeoutPolicy::Drop, "Drop"},
 }};
 
+inline constexpr EnumTable<DeadlineMissPolicy, 4> kDeadlineMissPolicies{{
+    {DeadlineMissPolicy::Continue, "Continue"},
+    {DeadlineMissPolicy::Drop, "Drop"},
+    {DeadlineMissPolicy::Degrade, "Degrade"},
+    {DeadlineMissPolicy::Fail, "Fail"},
+}};
+
 inline constexpr EnumTable<MatcherKind, 9> kMatcherKinds{{
     {MatcherKind::ZipByOrder, "ZipByOrder"},
     {MatcherKind::ExactKey, "ExactKey"},

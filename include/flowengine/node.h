@@ -284,6 +284,58 @@ struct ComparisonTolerance {
 // "abs=<abs> rel=<rel>", 6 significant digits, locale independent.
 std::string tolerance_text(const ComparisonTolerance& tolerance);
 
+// Deadline Hint (FR-QOS-003): a soft real-time scheduling hint, never a guarantee (node code
+// is not preempted; see FR-CPU-010). A process activation gets a deadline from the budgets
+// that apply to it, the earliest of:
+//   - for each data packet it receives for the first time from an input edge with a budget
+//     (EdgeOptions::latency_budget_ns, else the node's DeadlineHint::budget_ns): the time the
+//     packet entered that edge's queue plus the budget;
+//   - for a source activation, or one that received no such packet: the time it was
+//     dispatched plus the node's budget.
+// Without a budget it has none; flush and snapshot activations never have one. A packet
+// staged by backpressure or spilled to disk counts from when it moves into the in-memory queue;
+// packets of an Input Group restored from a checkpoint have no deadline. Time the run spends
+// paused (pause(), a Warm update, a cutover, a domain update) counts too: activations queued
+// across it may start late.
+//
+// Scheduling: within one execution domain, among the node instances of the highest pending
+// priority (NodeOptions::priority stays the first key), the one whose next activation has the
+// earliest deadline runs first; node instances without a deadline keep their round-robin
+// order among themselves. A node's own activations keep their dispatch order, and a deadline
+// reorders only activations already dispatched: admission, serialization, input matching and
+// backpressure decide as without it. After 8 consecutive activations ran out of round-robin
+// order, the round-robin turn is served, so a node instance without a deadline waits at most
+// 8 extra activations per turn ahead of it. A domain parked outside its Run phases
+// (ExecutionDomainOptions::active_phases) runs nothing, deadline or not; its queue order and
+// the overtake count are kept across the park.
+//
+// Misses: an activation that starts after its deadline missed it (NodeMetrics::deadline); the
+// node's DeadlineMissPolicy decides what happens. In a debug-tainted run (flowengine/debug.h)
+// a breakpoint makes everything late: misses are counted but Drop and Fail act as Continue.
+enum class DeadlineMissPolicy : std::uint8_t {
+  // Run it anyway (the default).
+  Continue = 0,
+  // Skip it: process() is not called and its inputs are released; DeadlineMetrics::drops
+  // counts it. Needs input ports (a skipped source activation would only be dispatched again).
+  Drop = 1,
+  // Run it and tell the node it is late (ProcessContext::degraded()), so it can take a cheaper
+  // path (lower resolution, a skipped refinement, a cached result).
+  Degrade = 2,
+  // Fail the run with DeadlineExceeded naming the node; process() is not called.
+  Fail = 3,
+};
+
+std::string_view deadline_miss_policy_name(DeadlineMissPolicy policy) noexcept;
+
+// A node's expected latency (FR-QOS-003): its budget in nanoseconds, >= 0 (0 = none of its
+// own; its input edges may still set one, EdgeOptions::latency_budget_ns), and what happens to
+// an activation that misses its deadline, whichever budget gave it. A policy other than
+// Continue needs a budget: the node's, or (checked by GraphBuilder) one of its input edges'.
+struct DeadlineHint {
+  std::int64_t budget_ns = 0;
+  DeadlineMissPolicy on_miss = DeadlineMissPolicy::Continue;
+};
+
 // Static description of a node type (FR-NODE-001).
 struct NodeDescriptor {
   static constexpr std::size_t kNoPort = static_cast<std::size_t>(-1);
@@ -332,6 +384,11 @@ struct NodeDescriptor {
   // fields above keep their meaning. `tolerance` is zero unless `determinism` is Numeric.
   Determinism determinism = Determinism::Deterministic;
   ComparisonTolerance tolerance;
+  // The type's default Deadline Hint (FR-QOS-003; NodeOptions::deadline overrides it per
+  // graph). After `tolerance`, so aggregate initializers of the fields above keep their
+  // meaning. Appended to the plugin ABI; not carried by the plugin protocol (a process plugin
+  // or remote type has none unless the graph sets one).
+  DeadlineHint deadline;
 
   // Index of the port with `id`, or kNoPort.
   std::size_t input_index(std::string_view id) const noexcept;
@@ -344,9 +401,10 @@ struct NodeDescriptor {
 // default configurations valid and within the declared limits, custom matchers with
 // unique IDs and a factory), the parameter schema
 // (validate_param_specs) and operation IDs, a state schema version >= 1 and migrators that
-// step forward (from < to <= state_schema_version), and a tolerance that is finite, >= 0 and
-// zero unless the type declares Determinism::Numeric. Port and group IDs use letters,
-// digits, '_' and '-'.
+// step forward (from < to <= state_schema_version), a tolerance that is finite, >= 0 and
+// zero unless the type declares Determinism::Numeric, and a Deadline Hint with a budget >= 0,
+// a known policy, no Drop on a type without input ports and, on such a type, Continue without
+// a budget. Port and group IDs use letters, digits, '_' and '-'.
 Status validate_descriptor(const NodeDescriptor& descriptor);
 
 // Immutable configuration snapshot handed to Node::configure (FR-NODE-011).
@@ -653,6 +711,14 @@ class ProcessContext {
 
   // True for a flush() call, which carries no inputs.
   bool is_flush() const noexcept;
+
+  // Deadline Hint (FR-QOS-003): whether the activation has a deadline, how late it started
+  // (nanoseconds, 0 when on time or without a deadline), and whether it runs degraded: it
+  // missed its deadline under DeadlineMissPolicy::Degrade, so the node should take its
+  // cheaper path.
+  bool has_deadline() const noexcept;
+  std::int64_t lateness_ns() const noexcept;
+  bool degraded() const noexcept;
 
   // Group, trigger port and reason of this activation (group kNoInputGroup for sources
   // and flush).

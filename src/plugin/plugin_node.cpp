@@ -259,6 +259,9 @@ class PluginNode final : public Node {
       return ctx_.emit(port, packet);
     }
     bool cancelled() const noexcept override { return ctx_.cancelled(); }
+    bool has_deadline() const noexcept override { return ctx_.has_deadline(); }
+    std::int64_t lateness_ns() const noexcept override { return ctx_.lateness_ns(); }
+    bool degraded() const noexcept override { return ctx_.degraded(); }
     void source_done() noexcept override { ctx_.source_done(); }
     Status report_position(const SourcePosition& position) override {
       return ctx_.report_position(position);

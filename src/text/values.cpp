@@ -832,7 +832,7 @@ bool same_edge_options(const EdgeOptions& a, const EdgeOptions& b) noexcept {
   return a.policy == b.policy && a.max_packets == b.max_packets && a.max_bytes == b.max_bytes &&
          a.max_staged_packets == b.max_staged_packets && a.sample_every == b.sample_every &&
          a.spill.max_packets == b.spill.max_packets && a.spill.max_bytes == b.spill.max_bytes &&
-         !a.coalesce && !b.coalesce;
+         a.latency_budget_ns == b.latency_budget_ns && !a.coalesce && !b.coalesce;
 }
 
 JsonValue encode_edge_options(const EdgeOptions& options, bool all, Decoder& errors,
@@ -860,6 +860,8 @@ JsonValue encode_edge_options(const EdgeOptions& options, bool all, Decoder& err
                  options.spill.max_bytes != base.spill.max_bytes);
     out.put("spill", spill.take());
   }
+  out.put_if("latencyBudgetNs", JsonValue::integer(options.latency_budget_ns),
+             options.latency_budget_ns != base.latency_budget_ns);
   return out.take();
 }
 
@@ -879,6 +881,7 @@ EdgeOptions decode_edge_options(Decoder& decoder, const JsonValue& value, const 
     options.spill.max_bytes = s.unsigned_value<std::size_t>("maxBytes", options.spill.max_bytes);
     s.finish();
   }
+  options.latency_budget_ns = in.int64("latencyBudgetNs", options.latency_budget_ns);
   in.finish();
   return options;
 }

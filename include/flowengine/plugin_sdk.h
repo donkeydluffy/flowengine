@@ -309,6 +309,29 @@ inline Status report_warmup_progress(fe_lifecycle_ctx* ctx, std::uint64_t done,
   return check(ext->report_progress(ctx, done, total, &error), error);
 }
 
+// The Deadline Hint of the activation (FE_HOST_EXT_DEADLINE), for process(): no deadline when
+// the host predates the extension or runs the plugin in a plugin host process.
+struct ActivationDeadline {
+  bool has_deadline = false;
+  std::int64_t lateness_ns = 0;
+  // Late under DeadlineMissPolicy::Degrade: take the cheaper path.
+  bool degraded = false;
+};
+inline ActivationDeadline activation_deadline(const fe_process_ctx* ctx) {
+  const auto* ext =
+      static_cast<const fe_host_deadline_ext*>(api().get_extension(host(), FE_HOST_EXT_DEADLINE));
+  ActivationDeadline out;
+  if (ext == nullptr || ext->struct_size < sizeof(fe_host_deadline_ext)) {
+    return out;
+  }
+  std::uint32_t has_deadline = 0;
+  std::uint32_t degraded = 0;
+  ext->activation(ctx, &has_deadline, &out.lateness_ns, &degraded);
+  out.has_deadline = has_deadline != 0;
+  out.degraded = degraded != 0;
+  return out;
+}
+
 // ---- Node base class ----
 
 // Extensions a node type provides (Node::kExtensions bit set).

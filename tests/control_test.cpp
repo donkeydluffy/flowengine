@@ -665,6 +665,14 @@ TEST_CASE("Deployments run, pause, drain and stop; runs report their outcome") {
   const JsonValue& unreported = *metrics.find("nodes")->items()[0].find("warmup");
   CHECK(unreported.find("state")->as_string() == "Unknown");
   CHECK(unreported.find("fraction")->is_null());
+  // A node without deadlines has zero Deadline Hint counters (FR-QOS-003).
+  const JsonValue& deadline = *metrics.find("nodes")->items()[0].find("deadline");
+  CHECK(deadline.find("activations")->as_int() == 0);
+  CHECK(deadline.find("misses")->as_int() == 0);
+  CHECK(deadline.find("drops")->as_int() == 0);
+  CHECK(deadline.find("degraded")->as_int() == 0);
+  CHECK(deadline.find("totalLatenessNs")->as_int() == 0);
+  CHECK(deadline.find("maxLatenessNs")->as_int() == 0);
   CHECK(call(*plane, kAdmin, "deployments.list").size() == 1);
   call(*plane, kAdmin, "deployments.delete", target + "}");
   CHECK(call(*plane, kAdmin, "deployments.list").size() == 0);
@@ -920,6 +928,7 @@ TEST_CASE("session reports the caller's role; engine.info lists node types and C
   fe::NodeDescriptor noisy = fe_test::describe("d.noisy", {"in"}, {"out"});
   noisy.determinism = fe::Determinism::Numeric;
   noisy.tolerance = {1e-3, 1e-6};
+  noisy.deadline = {5'000'000, fe::DeadlineMissPolicy::Degrade};
   fe_test::add_type(registry, noisy, fe_test::NodeHooks{});
   auto plane = fe_test::make_control(fe_test::control_options(registry));
   const JsonValue viewer = call(*plane, fe_test::as(Role::ReadOnly), "session", "{}");
@@ -946,6 +955,11 @@ TEST_CASE("session reports the caller's role; engine.info lists node types and C
   CHECK(types.items()[2].find("determinism")->as_string() == "Numeric");
   CHECK(types.items()[2].find("tolerance")->find("abs")->as_double() == 1e-3);
   CHECK(types.items()[2].find("tolerance")->find("rel")->as_double() == 1e-6);
+  // The type's default Deadline Hint (FR-QOS-003).
+  CHECK(types.items()[0].find("deadline")->find("budgetNs")->as_int() == 0);
+  CHECK(types.items()[0].find("deadline")->find("onMiss")->as_string() == "Continue");
+  CHECK(types.items()[2].find("deadline")->find("budgetNs")->as_int() == 5'000'000);
+  CHECK(types.items()[2].find("deadline")->find("onMiss")->as_string() == "Degrade");
   const JsonValue& cpus = *info.find("topology")->find("cpus");
   CHECK(cpus.size() >= 1);
   CHECK(cpus.items()[0].find("coreClass")->is_string());
@@ -2710,4 +2724,23 @@ TEST_CASE("Calls that act on a deployment find it gone once a concurrent delete 
       [](const fe::control::AuditRecord& record) { return record.action == "deployments.start"; });
   REQUIRE(started != records->end());
   CHECK(started->outcome == fe::StatusCode::NotFound);
+}
+
+TEST_CASE("Node metrics carry the Deadline Hint counters") {
+  fe::NodeMetrics node;
+  node.id = "late";
+  node.deadline.activations = 7;
+  node.deadline.misses = 4;
+  node.deadline.drops = 2;
+  node.deadline.degraded = 1;
+  node.deadline.total_lateness_ns = 9'000;
+  node.deadline.max_lateness_ns = 5'000;
+  const JsonValue json = fe::control::detail::node_metrics_json(node);
+  const JsonValue& deadline = *json.find("deadline");
+  CHECK(deadline.find("activations")->as_int() == 7);
+  CHECK(deadline.find("misses")->as_int() == 4);
+  CHECK(deadline.find("drops")->as_int() == 2);
+  CHECK(deadline.find("degraded")->as_int() == 1);
+  CHECK(deadline.find("totalLatenessNs")->as_int() == 9'000);
+  CHECK(deadline.find("maxLatenessNs")->as_int() == 5'000);
 }

@@ -53,6 +53,9 @@ struct GroupPacket {
   std::uint64_t barrier_id = 0;
   // Delivered in at least one bundle.
   bool used = false;
+  // Deadline Hint (FR-QOS-003): entry into its edge queue plus the edge's latency budget, or
+  // kNever; it applies to the first bundle that delivers the packet.
+  std::int64_t due_ns = kNever;
 };
 
 struct MatchBundle {
@@ -62,6 +65,9 @@ struct MatchBundle {
   // Packets the bundle took out of the group buffer (reused values, side inputs and
   // defaults are not counted).
   std::size_t consumed = 0;
+  // Earliest GroupPacket::due_ns of the packets it delivers for the first time (side inputs
+  // and defaults excluded), or kNever.
+  std::int64_t due_ns = kNever;
 };
 
 // Packet field readers shared by the matchers.
@@ -143,10 +149,10 @@ class InputGroupRuntime {
   // True when the Block overflow policy keeps `packet` in its edge for now.
   bool must_wait(std::size_t local, const Packet& packet, std::size_t bytes) const;
   // Admits a packet taken from an edge of `local`: late, duplicate and overflow policies
-  // apply. An error must fail the run.
+  // apply. `due_ns` is its GroupPacket::due_ns. An error must fail the run.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): port, packet, size, time.
   Status admit(std::size_t local, PacketRef packet, std::size_t bytes, std::int64_t now,
-               std::vector<SideOutput>& side);
+               std::vector<SideOutput>& side, std::int64_t due_ns = kNever);
 
   // Resolves expired matches and forms at most one bundle. An error must fail the run.
   Result<PollResult> poll(std::int64_t now, MatchBundle& out);

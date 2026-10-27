@@ -167,6 +167,60 @@ class OldAbiForward : public Forward {
   }
 };
 
+// ---- fe.test.deadline, fe.test.e6-abi ----
+
+// A forwarder that declares a Deadline Hint (FR-QOS-003) and reports what the host's deadline
+// extension says of each activation in the metadata of its output: "has_deadline",
+// "lateness_ns" and "degraded".
+class DeadlineForward : public sdk::Node {
+ public:
+  static Status describe(const fe_host_api& /*api*/, fe_descriptor_builder* b) {
+    fe_node_info info = sdk::node_info("fe.test.deadline", 1, 0, 0);
+    info.deadline_budget_ns = 5000000;
+    info.deadline_miss_policy = 2;  // Degrade
+    return describe_forwarder(b, info);
+  }
+  Status process(fe_process_ctx* ctx) override {
+    const fe_host_api& api = sdk::api();
+    const fe_packet* in = api.proc_input(ctx, 0, 0);
+    if (in == nullptr) {
+      return {};
+    }
+    const sdk::ActivationDeadline deadline = sdk::activation_deadline(ctx);
+    sdk::OwnedBuilder builder(api.builder_from_packet(in));
+    const std::pair<const char*, std::int64_t> fields[] = {
+        {"has_deadline", deadline.has_deadline ? 1 : 0},
+        {"lateness_ns", deadline.lateness_ns},
+        {"degraded", deadline.degraded ? 1 : 0}};
+    for (const auto& [key, number] : fields) {
+      fe_error error{};
+      const fe_value value = sdk::int_value(number);
+      const Status s =
+          sdk::check(api.builder_set_metadata(builder.get(), key, &value, &error), error);
+      if (!s.ok()) {
+        return s;
+      }
+    }
+    const sdk::OwnedPacket out(api.builder_finish(builder.release()));
+    return emit(ctx, 0, out.get());
+  }
+};
+
+// A forwarder from a plugin built against the header of the determinism declaration (E6): its
+// fe_node_info ends before the Deadline Hint members, which hold values the host must not read.
+class E6AbiForward : public Forward {
+ public:
+  static Status describe(const fe_host_api& /*api*/, fe_descriptor_builder* b) {
+    fe_node_info info = sdk::node_info("fe.test.e6-abi", 1, 0, 0);
+    info.determinism = 2;  // Numeric
+    info.abs_tolerance = 0.5;
+    info.deadline_budget_ns = -3;
+    info.deadline_miss_policy = 9;
+    info.struct_size = offsetof(fe_node_info, deadline_budget_ns);
+    return describe_forwarder(b, info);
+  }
+};
+
 // ---- fe.test.hold ----
 
 class Hold : public sdk::Node {
@@ -1152,6 +1206,7 @@ class ReadArtifact : public sdk::Node {
 
 FE_PLUGIN_ENTRY {
   return fe::plugin::manifest<Forward, Hold, Annotate, Produce, Counter, Throw, Join, Stash, Slow,
-                              SlowIdempotent, ReadArtifact, NumericForward, OldAbiForward>(
-      "fe.test", "1.0.0", "FlowEngine tests");
+                              SlowIdempotent, ReadArtifact, NumericForward, OldAbiForward,
+                              DeadlineForward, E6AbiForward>("fe.test", "1.0.0",
+                                                             "FlowEngine tests");
 }

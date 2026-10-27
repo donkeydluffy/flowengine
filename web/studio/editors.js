@@ -634,6 +634,11 @@
           ['输入', C.fmtCount(m.inputs)], ['输出', C.fmtCount(m.outputs)], ['在途', String(m.inFlight)]].map(([k, v]) => h('div', null, h('b', null, v), h('span', null, k))))
         : h('p', { class: 'muted' }, '等待指标…'));
       if (m) out.push(kv([['Domain', m.domain], ['Activations', C.fmtCount(m.activations)], ['最大时延', C.fmtNs(m.latency.maxNs)]]));
+      // Deadline Hint (FR-QOS-003): activations that started after their deadline and what the miss policy did.
+      if (m && m.deadline && m.deadline.activations > 0) {
+        const dl = m.deadline;
+        out.push(kv([['截止时间', `${C.fmtCount(dl.misses)} / ${C.fmtCount(dl.activations)} 超期 · 丢弃 ${C.fmtCount(dl.drops)} · 降级 ${C.fmtCount(dl.degraded)} · 最大超期 ${C.fmtNs(dl.maxLatenessNs)}`]]));
+      }
       // Warmup report (FR-NODE-014): what the node said about its warmup() while the deployment was created.
       if (m && m.warmup) {
         const w = C.warmupView(m.warmup);

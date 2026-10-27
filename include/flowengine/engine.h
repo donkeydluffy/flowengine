@@ -12,8 +12,9 @@
 // execution domain, whose persistent workers run them. Each domain has its own ready queue,
 // worker count and per-node concurrency limit (FR-EXEC-001..003); it serves nodes
 // round-robin within the highest pending priority so one busy source or long queue cannot
-// monopolize it (FR-SCHED-004). Cancelling or failing a run purges its queued activations,
-// releases its queued packets and notifies its nodes (FR-SCHED-005).
+// monopolize it (FR-SCHED-004), earlier deadlines first within that priority (Deadline Hint,
+// FR-QOS-003: DeadlineMissPolicy in flowengine/node.h). Cancelling or failing a run purges its
+// queued activations, releases its queued packets and notifies its nodes (FR-SCHED-005).
 //
 // Runs (FR-MAIN-001). A graph instance executes one run at a time, in one of three modes
 // that drive nodes through exactly the same calls (the node SDK is mode-agnostic):
@@ -400,6 +401,20 @@ struct NodeThreadMetrics {
   bool predates_update = false;
 };
 
+// Deadline Hint outcomes of a node instance (FR-QOS-003, flowengine/node.h). Cumulative over
+// the instance lifetime.
+struct DeadlineMetrics {
+  // Process activations that started with a deadline, and those that started after it.
+  std::uint64_t activations = 0;
+  std::uint64_t misses = 0;
+  // Misses skipped (DeadlineMissPolicy::Drop) and run degraded (Degrade).
+  std::uint64_t drops = 0;
+  std::uint64_t degraded = 0;
+  // How late the missed activations started, summed and at most, nanoseconds.
+  std::uint64_t total_lateness_ns = 0;
+  std::uint64_t max_lateness_ns = 0;
+};
+
 // Node instance metrics (FR-OBS-002). Counters are cumulative over the instance lifetime;
 // rates are the differences between two snapshots divided by their timestamps' difference.
 struct NodeMetrics {
@@ -438,6 +453,8 @@ struct NodeMetrics {
   // of their connection, shared by every node of the same plugin or peer. Unset for other
   // nodes.
   std::optional<TransportMetrics> transport;
+  // Deadline Hint misses and their outcome (all zero for a node without deadlines).
+  DeadlineMetrics deadline;
 };
 
 // Edge queue metrics (FR-QUEUE-006). Counters are cumulative over the instance lifetime.
