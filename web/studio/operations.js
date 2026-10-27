@@ -407,7 +407,7 @@
     // A Run Plan run's phases, as the RunPlan events report them (FR-WEB-042).
     function phaseStrip(r) {
       return h('div', { class: 'phstrip' }, C.runPhases(S.events, r).map(({ ev, kind, graph, state, unseen }) =>
-        h('div', { class: `phs${state === 'Running' ? ' run' : ''}${state === 'Skipped' ? ' skipped' : ''}` }, h('div', { class: 'h' }, h('b', null, kind), graph ? h('span', { class: 'mono muted phg', title: `${graph}：该阶段运行的 Graph（Run 内独立实例，不是部署）` }, graph) : null, h('span', { class: 'grow' }, ''), pill(state)),
+        h('div', { class: `phs${state === 'Running' ? ' run' : ''}${state === 'Skipped' ? ' skipped' : ''}` }, h('div', { class: 'h' }, h('b', null, kind), graph ? h('span', { class: 'mono muted', title: '该阶段运行的 Graph（Run 内独立实例，不是部署）' }, graph) : null, h('span', { class: 'grow' }, ''), pill(state)),
           h('span', { class: 'muted' }, ev ? (ev.kind === 'PhaseReused' ? '沿用源 Run 的结果，未重新执行' : `第 ${ev.attempt} 次 · ${ev.kind}`) : unseen ? '页面加载前已进入，无事件记录' : '未开始'))));
     }
 
