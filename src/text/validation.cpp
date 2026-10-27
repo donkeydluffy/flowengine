@@ -198,7 +198,8 @@ class Checker {
   // The Run Plan phases that run the graph check_graph() checks next (nullopt: a graph
   // document, which runs outside a Run unless a plan uses it).
   void set_graph_phases(std::optional<std::vector<PhaseKind>> phases) {
-    graph_phases_ = std::move(phases);
+    in_plan_ = phases.has_value();
+    graph_phases_ = in_plan_ ? std::move(*phases) : std::vector<PhaseKind>{};
   }
 
   void add(Severity severity, std::string code, std::string path, std::string message,
@@ -673,13 +674,13 @@ class Checker {
       return;
     }
     const std::string path = member_path(node.path, "domain");
-    if (!graph_phases_.has_value()) {
+    if (!in_plan_) {
       add(Severity::Warning, "domain.inactive-phase", path,
           "node '" + node.id + "': " + check_domain_phase(*domain, std::nullopt).message() +
               "; the graph runs only as a phase of a Run Plan that the domain is active in");
       return;
     }
-    for (const PhaseKind phase : *graph_phases_) {
+    for (const PhaseKind phase : graph_phases_) {
       const Status active = check_domain_phase(*domain, phase);
       if (!active.ok()) {
         error("domain.inactive-phase", path,
@@ -835,7 +836,10 @@ class Checker {
   const ValidationOptions* options_;
   const NodeRegistry* registry_;
   ValidationReport* report_;
-  std::optional<std::vector<PhaseKind>> graph_phases_;
+  // A flag and a plain vector rather than an optional vector: GCC 13 reports the optional's
+  // vector as maybe-uninitialized (-Wmaybe-uninitialized, a false positive).
+  bool in_plan_ = false;
+  std::vector<PhaseKind> graph_phases_;
 };
 
 std::vector<InstanceExpansion> infos(const detail::Expansion& expansion) {
