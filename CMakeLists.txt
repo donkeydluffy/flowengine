@@ -145,6 +145,7 @@ add_library(fe_core
   src/run.cpp
   src/run_plan.cpp
   src/schema_registry.cpp
+  src/snapshot_ledger.cpp
   src/spill_store.cpp
   src/state.cpp
   src/state_services.cpp

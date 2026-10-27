@@ -408,7 +408,7 @@
     function phaseStrip(r) {
       return h('div', { class: 'phstrip' }, C.runPhases(S.events, r).map(({ ev, kind, state, unseen }) =>
         h('div', { class: `phs${state === 'Running' ? ' run' : ''}${state === 'Skipped' ? ' skipped' : ''}` }, h('div', { class: 'h' }, h('b', null, kind), h('span', { class: 'grow' }, ''), pill(state)),
-          h('span', { class: 'muted' }, ev ? `第 ${ev.attempt} 次 · ${ev.kind}` : unseen ? '页面加载前已进入，无事件记录' : '未开始'))));
+          h('span', { class: 'muted' }, ev ? (ev.kind === 'PhaseReused' ? '沿用源 Run 的结果，未重新执行' : `第 ${ev.attempt} 次 · ${ev.kind}`) : unseen ? '页面加载前已进入，无事件记录' : '未开始'))));
     }
 
     function sampleLabel(m) {
@@ -540,11 +540,26 @@
     function drawPlanRun(r) {
       return h('div', null,
         h('div', { class: 'phead' }, h('div', null, h('h2', null, `Run #${r.id} · `, h('span', { class: 'mono' }, `${r.plan} r${r.planRevision}`), ' ', pill(r.done ? r.outcome : 'Running'), r.debugTainted ? [' ', App.taintPill()] : null),
-          h('div', { class: 'meta' }, h('span', null, `当前阶段 ${r.currentPhase || '—'}`), r.status && r.status.code !== 'Ok' ? h('span', { class: 'ico-crit' }, `${r.status.code}: ${r.status.message}`) : null))),
+          h('div', { class: 'meta' }, h('span', null, `当前阶段 ${r.currentPhase || '—'}`),
+            r.rerunOf != null ? h('span', null, '重跑自 ', h('a', { href: '#', onclick: e => { e.preventDefault(); go('run', 'plan-' + r.rerunOf); } }, `Run #${r.rerunOf}`), ` 的 ${r.rerunPhase}（Main 未重新执行）`) : null,
+            r.status && r.status.code !== 'Ok' ? h('span', { class: 'ico-crit' }, `${r.status.code}: ${r.status.message}`) : null))),
         h('div', { class: 'runbar' },
           btn('结束当前阶段', { icon: 'drain', perm: 'operate', disabled: r.done, on: async () => { await call('runs.stopPhase', { id: r.id }, '结束阶段'); } }),
           btn('取消 Run', { cls: 'danger', icon: 'x', perm: 'operate', disabled: r.done, on: async () => { await call('runs.cancel', { id: r.id }, '取消 Run'); } }),
-          btn('重试阶段', { icon: 'retry', disabled: true, title: 'Control API 没有手动重试；阶段按 Run Plan 的 maxRetries 自动重试' }),
+          // runs.rerun (FR-RUN-008): the phase runs again as a new Run, Main is not executed; the
+          // service refuses with the reason when the inputs are gone (shown by call()).
+          C.RERUN_PHASES.map(kind => {
+            const why = C.rerunGate(r, kind);
+            return btn(`重跑 ${kind}`, {
+              icon: 'retry', perm: 'operate', disabled: !!why,
+              title: why || `作为新的 Run 单独重跑 ${kind}，不重新执行 Main；源 Run 的 Artifact 与冻结快照需仍然有效`,
+              on: async () => {
+                const next = await call('runs.rerun', { run: r.id, phase: kind }, `重跑 ${kind}`);
+                toast(`Run #${next.id} 已启动（重跑 Run #${r.id} 的 ${kind}）`);
+                go('run', 'plan-' + next.id);
+              },
+            });
+          }),
           h('span', { class: 'grow' }),
           btn('调试', { icon: 'bug', disabled: r.done, title: r.done ? 'Run 已结束' : '在图编辑器的调试模式中打开当前阶段的 Graph（Phase 断点与按阶段单步）', on: async () => {
             const plan = (await call('documents.get', { kind: 'runplan', name: r.plan, revision: r.planRevision }, '读取 Run Plan')).document;

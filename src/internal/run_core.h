@@ -51,17 +51,39 @@ inline std::size_t phase_index(PhaseKind kind) noexcept {
   return static_cast<std::size_t>(kind);
 }
 
+// What a rerun of one phase starts from (Engine::rerun_phase): the source Run's results.
+struct RerunSeed {
+  std::uint64_t source = 0;
+  // Finalize or Cleanup: the one phase the rerun executes.
+  PhaseKind phase = PhaseKind::Finalize;
+  // The source's results by phase; those before `phase` are reused.
+  std::array<PhaseResult, kPhaseCount> results;
+  std::shared_ptr<const PreparedRunContext> prepared;
+  // Cleanup: the failure it compensates (the source's root cause, failed phase, cancel).
+  Status root_cause;
+  std::optional<PhaseKind> failed_phase;
+  bool canceled = false;
+};
+
 class RunCore {
  public:
-  RunCore(std::shared_ptr<EngineCore> engine, RunPlan plan, RunRequest request);
+  RunCore(std::shared_ptr<EngineCore> engine, RunPlan plan, RunRequest request,
+          std::optional<RerunSeed> rerun = std::nullopt);
   RunCore(const RunCore&) = delete;
   RunCore& operator=(const RunCore&) = delete;
   RunCore(RunCore&&) = delete;
   RunCore& operator=(RunCore&&) = delete;
   ~RunCore();
 
+  // Rerun only, before start(): takes the references the rerun needs until it ends, on the
+  // artifacts its bindings consume and on the State Snapshot of Main's freeze. On an error
+  // nothing stays taken (FailedPrecondition naming what was released or changed).
+  Status bind_rerun();
   // Launches the driver thread.
   void start();
+
+  const std::shared_ptr<EngineCore>& engine() const noexcept { return engine_; }
+  const RunRequest& request() const noexcept { return request_; }
 
   std::uint64_t id() const noexcept { return id_; }
   const RunPlan& plan() const noexcept { return plan_; }
@@ -195,6 +217,17 @@ class RunCore {
   // the deployed next phase is discarded and the error returned (the phase rolls back).
   Status register_artifacts(PhaseKind kind, const PhaseServices& services,
                             const StagedOutputs& staged);
+  // Holds the State Snapshot of Main's committed freeze until the Run ends.
+  void hold_snapshot(const std::string& location);
+  // Rerun: references on the artifacts the phase's bindings consume (retained_).
+  Status retain_rerun_artifacts();
+  // RunStarted, and for a rerun one PhaseReused record per reused phase.
+  void announce_start();
+  // Whether, and why not, Cleanup runs (neither `why` nor `trigger` set: it runs).
+  void cleanup_skip_locked(std::string& why, std::string& trigger) const;
+  // Main's committed freeze for the Finalize and Cleanup phases (null = none).
+  std::shared_ptr<const FreezePoint> snapshot_locked(PhaseKind kind,
+                                                     const Overrides* overrides) const;
   void finish();
   RunOutcome compute_outcome_locked() const;
 
@@ -254,6 +287,10 @@ class RunCore {
   std::optional<GraphRevision> expanded_;
   std::shared_ptr<const PreparedRunContext> expanded_for_;
   std::vector<std::uint64_t> retained_;
+  // State Snapshots held until the Run ends (SnapshotLedger::hold()).
+  std::vector<std::string> held_snapshots_;
+  // Set for a rerun; read-only once the driver started.
+  std::optional<RerunSeed> rerun_;
   std::thread driver_;
 };
 

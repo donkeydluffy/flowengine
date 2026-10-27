@@ -99,7 +99,8 @@ EngineCore::EngineCore(EngineEnvironment environment, std::string artifact_direc
             record.message = message;
             report(hooks.log_sink_or_default(), events.get(), record, {});
           },
-          std::move(engine_id))) {}
+          std::move(engine_id))),
+      snapshots_(environment_.state_store) {}
 
 EngineCore::~EngineCore() {
   shutdown();

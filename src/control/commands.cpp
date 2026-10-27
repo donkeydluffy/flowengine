@@ -754,6 +754,15 @@ Result<JsonValue> runs_stop_phase(ControlPlane& plane, const Principal& caller, 
   return done(plane.stop_phase(caller, id, timeout_ns));
 }
 
+Result<JsonValue> runs_rerun(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t run = args.u64("run", true);
+  const PhaseKind phase =
+      args.enumeration("phase", PhaseKind::Finalize, kPhaseCount, phase_kind_name);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const std::uint64_t id, plane.rerun_phase(caller, run, phase));
+  return id_result(id);
+}
+
 Result<JsonValue> runs_list(ControlPlane& plane, const Principal& caller, Args& args) {
   FE_RETURN_IF_ERROR(args.finish());
   FE_ASSIGN_OR_RETURN(const std::vector<PlanRunInfo> runs, plane.runs(caller));
@@ -1347,6 +1356,9 @@ const std::vector<Command>& command_table() {
       {{"runs.start", P::Operate, "starts a Run of a published Run Plan"}, runs_start},
       {{"runs.cancel", P::Operate, "cancels a Run"}, runs_cancel},
       {{"runs.stopPhase", P::Operate, "ends the current phase gracefully"}, runs_stop_phase},
+      {{"runs.rerun", P::Operate,
+        "starts a Run that reruns only Finalize or Cleanup of a finished Run"},
+       runs_rerun},
       {{"runs.list", P::Read, "every kept Run"}, runs_list},
       {{"runs.get", P::Read, "one Run"}, runs_get},
       {{"runs.wait", P::Read, "waits for a Run's result"}, runs_wait},
