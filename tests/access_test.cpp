@@ -1042,7 +1042,8 @@ TEST_CASE("The resource each Control API command checks") {
       {"recording.start", Scope::Engine, R"({"directory": "rec1", "policy": )" + policy + "}",
        true},
       {"recording.stop", Scope::Resource, "{}", true},
-      {"shadow.start", Scope::Resource, dep + R"(, "graph": {"graph": "scan"}})"},
+      // Without recording support it answers Unimplemented before any resource check.
+      {"shadow.start", Scope::Resource, dep + R"(, "graph": {"graph": "scan"}})", true},
       {"shadow.status", Scope::Resource, dep + "}"},
       {"shadow.stop", Scope::Resource, dep + "}"},
       {"diagnostics.export", Scope::Engine, "{}"},
