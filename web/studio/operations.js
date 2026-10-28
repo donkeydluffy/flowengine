@@ -434,10 +434,6 @@
     const seg = (options, value, label, onPick) => h('div', { class: 'seg', role: 'group', 'aria-label': label },
       options.map(([v, zh]) => h('button', { type: 'button', 'aria-pressed': String(v === value), onclick: () => onPick(v) }, zh)));
 
-    // The deployment's node and edge status on one screen (FR-WEB-042, FR-WEB-050): summary
-    // tiles, a strip with one cell per node, the nodes (the problem ones first; graphs over
-    // C.OVERVIEW_BIG nodes open on those only), the edges with something to report, and, when
-    // `alertScope` is given, the alerts beside the edges. Only a page of each list is in the DOM.
     // The summary tiles of a statusOverview() result: nodes by state, edges by health, the
     // summed push rate with drops, the Thread Service threads.
     function statusTiles(ov) {
@@ -463,6 +459,10 @@
       return strip;
     }
 
+    // The deployment's node and edge status on one screen (FR-WEB-042, FR-WEB-050): summary
+    // tiles, a strip with one cell per node, the nodes (the problem ones first; graphs over
+    // C.OVERVIEW_BIG nodes open on those only), the edges with something to report, and, when
+    // `alertScope` is given, the alerts beside the edges. Only a page of each list is in the DOM.
     function statusSections(d, m, alertScope) {
       if (!m) return h('div', { class: 'sect' }, empty('等待指标…'));
       const ov = C.statusOverview(m);
