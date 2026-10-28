@@ -137,6 +137,14 @@ refused from every peer that is not a configured gateway, also when no gateway i
 a reverse proxy that sets them in front of a token-authenticated service must stop sending
 them or be configured with `--gateway`.
 
+**Upgrade note (Run Plan graphs).** Starting (`runs.start`) or rerunning (`runs.rerun`) a Run
+now also needs read on Graph for every graph its plan runs, by the graph's name (a published
+plan inlines its graphs, which were checked only with the publisher's rights). A caller whose
+grants are limited to resources and that could start a plan without read on its graphs,
+including graphs defined inline in the plan, is now refused with `404` `no graph '<name>'`
+(audited `Access` with the reason): add read on those graph names to its grants. Tokens, roles
+and local trust are unaffected.
+
 ### Gateway identity
 
 `flowengine-service --gateway gateway.json` trusts the identity a gateway (a reverse proxy that
@@ -274,8 +282,9 @@ Every command, the permission it needs and the resource it checks (FR-SEC-002):
 | `deployments.start`, `pause`, `resume`, `drain`, `stop`, `deployments.operation` | operate | Deployment |
 | `deployments.config` | configure | Deployment |
 | `domains.update` | configure | every resource |
-| `runs.start` | operate | Deployment (named by the plan); read on Graph: plan, profile, run config |
-| `runs.cancel`, `runs.stopPhase`, `runs.rerun` | operate | Deployment (the Run's plan) |
+| `runs.start` | operate | Deployment (named by the plan); read on Graph: plan, profile, run config, and every graph the plan runs |
+| `runs.rerun` | operate | Deployment (the Run's plan); read on Graph: every graph the plan runs |
+| `runs.cancel`, `runs.stopPhase` | operate | Deployment (the Run's plan) |
 | `runs.list` | read | filtered: Deployment |
 | `runs.get`, `runs.wait` | read | Deployment (the Run's plan) |
 | `artifacts.list` | read | filtered: Artifact |

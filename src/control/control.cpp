@@ -1220,6 +1220,23 @@ Result<OperationRecord> ControlPlane::watch_operation(const Principal& caller, s
 
 // ---- Runs ----
 
+namespace {
+
+// A Run runs every graph of its plan: `caller` needs read on each (a published plan inlines its
+// graphs, checked with the publisher's rights only). One it may not read answers as missing.
+Status check_plan_graphs(detail::ControlCore& core, const Principal& caller,
+                         std::string_view action, const RunPlan& plan) {
+  const std::vector<PhaseKind> phases = plan.phases();
+  for (const PhaseKind kind : phases) {
+    FE_RETURN_IF_ERROR(core.check_document(caller, Permission::Read, action,
+                                           text::DocumentKind::Graph,
+                                           plan.phase(kind)->graph.name()));
+  }
+  return {};
+}
+
+}  // namespace
+
 Result<std::uint64_t> ControlPlane::start_run(const Principal& caller,
                                               const PlanRunRequest& request) {
   constexpr std::string_view kAction = "runs.start";
@@ -1269,6 +1286,7 @@ Result<std::uint64_t> ControlPlane::start_run(const Principal& caller,
       return fail(*status);
     }
   }
+  FE_RETURN_IF_ERROR(check_plan_graphs(*core_, caller, kAction, *plan));
   RunRequest run_request;
   run_request.inputs = run_config->inputs;
   run_request.deployment = profile->profile;
@@ -1311,6 +1329,7 @@ Result<std::uint64_t> ControlPlane::rerun_phase(const Principal& caller, std::ui
   if (!source.ok()) {
     return fail(source.status());
   }
+  FE_RETURN_IF_ERROR(check_plan_graphs(*core_, caller, kAction, (*source)->plan));
   Result<std::unique_ptr<Run>> run = core_->engine_->rerun_phase(*(*source)->run, phase, {});
   if (!run.ok()) {
     return fail(run.status());
