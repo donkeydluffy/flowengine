@@ -238,6 +238,9 @@ Result<MembershipReport> ControlCore::change_membership(const ControlPlane& plan
   Result<GraphRevision> graph = plan_membership(*this, deployment, revision, request, plan);
   Status planned = graph.status();
   if (planned.ok()) {
+    planned = check_subgraphs(caller, action, *graph);
+  }
+  if (planned.ok()) {
     planned = load_cutover_documents(caller, action, deployment, plan.documents, detail);
   }
   if (!planned.ok()) {

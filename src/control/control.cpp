@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -40,6 +41,7 @@
 #include "control/test_access.h"
 #include "internal/engine_access.h"
 #include "internal/event_bus.h"
+#include "internal/graph_data.h"
 
 #ifdef FE_CONTROL_RECORDING
 #include "flowengine/recording/reader.h"
@@ -400,6 +402,30 @@ Status ControlCore::check_readable(
   for (const auto& [kind, name] : documents) {
     if (!name->empty()) {
       FE_RETURN_IF_ERROR(check_document(caller, Permission::Read, action, kind, *name));
+    }
+  }
+  return {};
+}
+
+Status ControlCore::check_subgraphs(const Principal& caller, std::string_view action,
+                                    const GraphRevision& graph) {
+  // The document a graph with instances was loaded from (empty for a flat graph); parsed here
+  // so that a document that does not parse refuses rather than skips the check.
+  const std::string& source = fe::detail::GraphAccess::data(graph).document;
+  if (source.empty()) {
+    return {};
+  }
+  FE_ASSIGN_OR_RETURN(const text::JsonValue document, text::parse_json(source));
+  const text::JsonValue* instances = document.find("instances");
+  if (instances == nullptr) {
+    return {};
+  }
+  std::set<std::string> checked;
+  for (const text::JsonValue& instance : instances->items()) {
+    const text::JsonValue* name = instance.find("subgraph");
+    if (name != nullptr && name->is_string() && checked.insert(name->as_string()).second) {
+      FE_RETURN_IF_ERROR(check_document(caller, Permission::Read, action,
+                                        text::DocumentKind::Subgraph, name->as_string()));
     }
   }
   return {};
@@ -969,6 +995,7 @@ Result<std::uint64_t> ControlPlane::deploy(const Principal& caller, const Deploy
       return fail(*status);
     }
   }
+  FE_RETURN_IF_ERROR(core_->check_subgraphs(caller, kAction, *graph));
   InstanceOptions options;
   options.deployment = profile->profile;
   options.run_config = run_config->params;
@@ -1222,15 +1249,17 @@ Result<OperationRecord> ControlPlane::watch_operation(const Principal& caller, s
 
 namespace {
 
-// A Run runs every graph of its plan: `caller` needs read on each (a published plan inlines its
-// graphs, checked with the publisher's rights only). One it may not read answers as missing.
+// A Run runs every graph of its plan: `caller` needs read on each and on the subgraphs they use
+// (a published plan inlines its graphs, and they their subgraphs, checked with the publisher's
+// rights only). One it may not read answers as missing.
 Status check_plan_graphs(detail::ControlCore& core, const Principal& caller,
                          std::string_view action, const RunPlan& plan) {
   const std::vector<PhaseKind> phases = plan.phases();
   for (const PhaseKind kind : phases) {
+    const GraphRevision& graph = plan.phase(kind)->graph;
     FE_RETURN_IF_ERROR(core.check_document(caller, Permission::Read, action,
-                                           text::DocumentKind::Graph,
-                                           plan.phase(kind)->graph.name()));
+                                           text::DocumentKind::Graph, graph.name()));
+    FE_RETURN_IF_ERROR(core.check_subgraphs(caller, action, graph));
   }
   return {};
 }

@@ -989,6 +989,19 @@ Status published_and_readable(detail::ControlCore& core, const Principal& caller
                              ref.graph);
 }
 
+// A revision replay.compare replays, loaded as deployments load it, when the caller may read it
+// and every subgraph it uses; `revision` gets its number.
+Result<GraphRevision> load_compared(detail::ControlCore& core, const Principal& caller,
+                                    const RevisionRef& ref, std::uint64_t& revision) {
+  FE_RETURN_IF_ERROR(published_and_readable(core, caller, ref));
+  FE_ASSIGN_OR_RETURN(
+      const std::string json,
+      core.repository_.get(text::DocumentKind::Graph, ref.graph, ref.revision, &revision));
+  FE_ASSIGN_OR_RETURN(GraphRevision graph, text::load_graph(json, core.load_options()));
+  FE_RETURN_IF_ERROR(core.check_subgraphs(caller, "replay.compare", graph));
+  return graph;
+}
+
 // The text of revision `revision` of the graph of a repro bundle, when the caller may read it
 // and the profile and run config it names.
 Result<std::string> repro_graph(detail::ControlCore& core, const Principal& caller,
@@ -1683,14 +1696,11 @@ Result<JsonValue> ControlPlane::compare_revisions(const Principal& caller,
   }
   // Published revisions, loaded as deployments load them.
   std::vector<std::uint64_t> revisions;
-  const auto load = [this, &caller, &revisions](const RevisionRef& ref) -> Result<GraphRevision> {
-    FE_RETURN_IF_ERROR(published_and_readable(*core_, caller, ref));
+  const auto load = [this, &caller, &revisions](const RevisionRef& ref) {
     std::uint64_t resolved = 0;
-    FE_ASSIGN_OR_RETURN(
-        const std::string json,
-        core_->repository_.get(text::DocumentKind::Graph, ref.graph, ref.revision, &resolved));
+    Result<GraphRevision> graph = load_compared(*core_, caller, ref, resolved);
     revisions.push_back(resolved);
-    return text::load_graph(json, core_->load_options());
+    return graph;
   };
   Result<GraphRevision> base = load(request.base);
   if (!base.ok()) {
@@ -1828,6 +1838,11 @@ Result<ReproBundleInfo> ControlPlane::debug_repro(const Principal& caller,
                                           : Result<GraphRevision>(json.status());
   if (!graph.ok()) {
     return fail(graph.status());
+  }
+  // The bundle holds the revision's document, with the subgraphs it inlines.
+  const Status subgraphs = core_->check_subgraphs(caller, kAction, *graph);
+  if (!subgraphs.ok()) {
+    return fail(subgraphs);
   }
   // The Deployment and Run Config layers, as the CLI takes them from its documents.
   ReproRequest repro = request.repro;

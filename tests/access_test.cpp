@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -652,6 +653,154 @@ TEST_CASE("Starting or rerunning a Run needs read on every graph its plan uses")
   CHECK(access_records(p, "runs.rerun") == unscoped_rerun);
 }
 
+TEST_CASE("Acting on a graph or plan needs read on every subgraph it uses") {
+  World w;
+  fe::control::ControlPlane& p = *w.plane;
+  // Published subgraphs "camsrc", "camaux" and "tally"; graph "rig" uses camsrc twice (once as
+  // a device template) and camaux; plan "rigplan" runs graph "tallied", which uses tally.
+  const auto subgraph = [](const std::string& name, const std::string& body) {
+    return R"({"kind": "subgraph", "name": ")" + name +
+           R"(", "document": {"schemaVersion": 1, "kind": "flowengine.subgraph", "name": ")" +
+           name + "\", " + body + "}}";
+  };
+  const std::string source_body =
+      R"("nodes": [{"id": "src", "type": "c.source"}, {"id": "sink", "type": "c.sink"}],
+         "edges": [{"from": "src.out", "to": "sink.in"}])";
+  call(p, kAdmin, "documents.put", subgraph("camsrc", source_body));
+  call(p, kAdmin, "documents.put", subgraph("camaux", source_body));
+  call(p, kAdmin, "documents.put", subgraph("tally", R"("nodes": [{"id": "sink", "type": "c.sink"}],
+                            "inputs": [{"name": "frames", "to": "sink.in"}])"));
+  call(p, kAdmin, "documents.put",
+       R"({"kind": "graph", "name": "rig", "document": {"schemaVersion": 1,
+           "kind": "flowengine.graph", "name": "rig", "nodes": [],
+           "instances": [{"id": "a", "subgraph": "camsrc", "version": 1},
+                         {"id": "cams", "subgraph": "camsrc", "version": 1,
+                          "items": [{"key": "d0"}]},
+                         {"id": "c", "subgraph": "camaux", "version": 1}]}})");
+  call(p, kAdmin, "documents.put",
+       R"({"kind": "graph", "name": "tallied", "document": {"schemaVersion": 1,
+           "kind": "flowengine.graph", "name": "tallied", "nodes": [],
+           "instances": [{"id": "t", "subgraph": "tally", "version": 1}],
+           "inputs": [{"name": "frames", "to": "t.frames"}]}})");
+  call(p, kAdmin, "documents.put",
+       R"({"kind": "runplan", "name": "rigplan", "document": {"schemaVersion": 1,
+           "kind": "flowengine.runplan", "name": "rigplan", "graphs": [{"file": "tallied.json"}],
+           "phases": [{"kind": "Main", "graph": "tallied", "options": {"mode": "FiniteBatch"}},
+                      {"kind": "Finalize", "graph": "tallied",
+                       "options": {"mode": "FiniteBatch"}}]}})");
+  for (const char* kind_name : {"subgraph:camsrc", "subgraph:camaux", "subgraph:tally", "graph:rig",
+                                "graph:tallied", "runplan:rigplan"}) {
+    const std::string spec = kind_name;
+    const std::size_t colon = spec.find(':');
+    call(p, kAdmin, "documents.publish",
+         R"({"kind": ")" + spec.substr(0, colon) + R"(", "name": ")" + spec.substr(colon + 1) +
+             "\"}");
+  }
+  const std::string deployment =
+      w.id(call(p, kAdmin, "deployments.create", R"({"graph": "rig"})").find("id")->as_uint());
+  call(p, kAdmin, "deployments.start", R"({"id": )" + deployment + "}");
+  const auto start_rigplan = [&p](const Principal& caller) {
+    const std::uint64_t id =
+        call(p, caller, "runs.start", R"({"plan": "rigplan"})").find("id")->as_uint();
+    REQUIRE(p.wait_run(kAdmin, id, 30'000'000'000).ok());
+    return id;
+  };
+  const std::string rerun =
+      R"({"run": )" + w.id(start_rigplan(kAdmin)) + R"(, "phase": "Finalize"})";
+  const std::string dep = R"({"deployment": )" + deployment;
+  const std::string id = R"({"id": )" + deployment;
+
+  // Every permission on the deployments, Runs and graph documents, none on the subgraphs.
+  const std::vector<Grant> documents_only = {
+      grant(every_permission(), {{ResourceKind::Deployment, "rig"},
+                                 {ResourceKind::Deployment, "rigplan"},
+                                 {ResourceKind::Graph, "rig"},
+                                 {ResourceKind::Graph, "rigplan"},
+                                 {ResourceKind::Graph, "tallied"},
+                                 {ResourceKind::Recording, "rec0"}})};
+  const Principal outsider = scoped("outsider", documents_only);
+  // Hidden: what a missing subgraph document answers; one Access record with the reason.
+  struct Refused {
+    const char* command;
+    std::string args;
+    const char* subgraph;
+    bool needs_recording;
+  };
+  const std::vector<Refused> refused = {
+      {"runs.start", R"({"plan": "rigplan"})", "tally", false},
+      {"runs.rerun", rerun, "tally", false},
+      {"deployments.create", R"({"graph": "rig"})", "camsrc", false},
+      {"deployments.cutover", id + R"(, "timeoutNs": 1000000000})", "camsrc", false},
+      {"deployments.membership",
+       id + R"(, "instance": "cams", "add": [{"key": "d1"}], "timeoutNs": 1000000000})", "camsrc",
+       false},
+      {"shadow.start", dep + R"(, "graph": {"graph": "rig"}})", "camsrc", true},
+      {"replay.compare",
+       R"({"recording": "rec0", "base": {"graph": "rig"}, "candidates": [{"graph": "rig"}]})",
+       "camsrc", true},
+  };
+  for (const Refused& row : refused) {
+    if (row.needs_recording && !w.recording) {
+      continue;
+    }
+    CAPTURE(row.command);
+    const std::size_t before = access_records(p, row.command);
+    const fe::Result<JsonValue> result = run(p, outsider, row.command, row.args);
+    CHECK(result.status().code() == StatusCode::NotFound);
+    CHECK(result.status().message() == "no subgraph '" + std::string(row.subgraph) + "'");
+    CHECK(access_records(p, row.command) == before + 1);
+  }
+  // The same answer as for a subgraph document that does not exist.
+  CHECK(run(p, kAdmin, "documents.get", R"({"kind": "subgraph", "name": "nothing"})")
+            .status()
+            .message() == "no subgraph 'nothing'");
+  // Read on one of the graph's subgraphs is not enough: each one is checked.
+  std::vector<Grant> one_subgraph = documents_only;
+  one_subgraph.push_back(grant({Permission::Read}, {{ResourceKind::Graph, "camsrc"}}));
+  const fe::Result<JsonValue> partial =
+      run(p, scoped("partial", one_subgraph), "deployments.create", R"({"graph": "rig"})");
+  CHECK(partial.status().code() == StatusCode::NotFound);
+  CHECK(partial.status().message() == "no subgraph 'camaux'");
+
+  // With read on every subgraph the checks pass: no Access record.
+  std::vector<Grant> with_subgraphs = documents_only;
+  with_subgraphs.push_back(
+      grant({Permission::Read}, {{ResourceKind::Graph, "cam*"}, {ResourceKind::Graph, "tally"}}));
+  const Principal reader = scoped("reader", with_subgraphs);
+  const auto unchanged = [&p](const std::vector<const char*>& commands,
+                              const std::function<void()>& calls) {
+    std::vector<std::size_t> before;
+    for (const char* command : commands) {
+      before.push_back(access_records(p, command));
+    }
+    calls();
+    for (std::size_t i = 0; i < commands.size(); ++i) {
+      CAPTURE(commands[i]);
+      CHECK(access_records(p, commands[i]) == before[i]);
+    }
+  };
+  const std::vector<const char*> commands = {"runs.start", "runs.rerun", "deployments.create",
+                                             "deployments.cutover"};
+  const auto act = [&](const Principal& caller) {
+    CAPTURE(caller.name);
+    const std::uint64_t started = start_rigplan(caller);
+    const std::uint64_t again =
+        call(p, caller, "runs.rerun",
+             R"({"run": )" + std::to_string(started) + R"(, "phase": "Finalize"})")
+            .find("id")
+            ->as_uint();
+    REQUIRE(p.wait_run(kAdmin, again, 30'000'000'000).ok());
+    call(p, caller, "deployments.create", R"({"graph": "rig"})");
+    call(p, caller, "deployments.cutover", id + R"(, "timeoutNs": 1000000000})");
+  };
+  unchanged(commands, [&] { act(reader); });
+  // Unscoped roles (tokens) and local trust are unchanged: no Access record.
+  unchanged(commands, [&] {
+    act(fe_test::as(fe::control::Role::Publish));
+    act(kAdmin);
+  });
+}
+
 TEST_CASE("Recording and Artifact grants; engine-wide calls need every resource") {
   World w;
   fe::control::ControlPlane& p = *w.plane;
@@ -893,7 +1042,8 @@ TEST_CASE("The resource each Control API command checks") {
       {"recording.start", Scope::Engine, R"({"directory": "rec1", "policy": )" + policy + "}",
        true},
       {"recording.stop", Scope::Resource, "{}", true},
-      {"shadow.start", Scope::Resource, dep + R"(, "graph": {"graph": "scan"}})"},
+      // Without recording support it answers Unimplemented before any resource check.
+      {"shadow.start", Scope::Resource, dep + R"(, "graph": {"graph": "scan"}})", true},
       {"shadow.status", Scope::Resource, dep + "}"},
       {"shadow.stop", Scope::Resource, dep + "}"},
       {"diagnostics.export", Scope::Engine, "{}"},
