@@ -409,10 +409,13 @@ Status ControlCore::check_readable(
 
 Status ControlCore::check_subgraphs(const Principal& caller, std::string_view action,
                                     const GraphRevision& graph) {
-  if (fe::detail::GraphAccess::data(graph).document.empty()) {
-    return {};  // A flat graph: no instances.
+  // The document a graph with instances was loaded from (empty for a flat graph); parsed here
+  // so that a document that does not parse refuses rather than skips the check.
+  const std::string& source = fe::detail::GraphAccess::data(graph).document;
+  if (source.empty()) {
+    return {};
   }
-  FE_ASSIGN_OR_RETURN(const text::JsonValue document, text::graph_to_json(graph));
+  FE_ASSIGN_OR_RETURN(const text::JsonValue document, text::parse_json(source));
   const text::JsonValue* instances = document.find("instances");
   if (instances == nullptr) {
     return {};
