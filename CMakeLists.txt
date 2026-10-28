@@ -491,6 +491,7 @@ if(FE_WITH_TEXT AND (FE_BUILD_CLI OR FE_WITH_SERVICE))
     src/control/gateway.cpp
     src/control/json_forms.cpp
     src/control/recording_control.cpp
+    src/control/redaction.cpp
     src/control/repository.cpp
     src/control/repro.cpp
     src/control/shadow_control.cpp
