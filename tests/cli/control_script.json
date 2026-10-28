@@ -90,5 +90,6 @@
   {"command": "session"},
   {"command": "artifacts.download", "args": {"id": 999999}, "expect": "NotFound"},
   {"command": "artifacts.export", "args": {"id": 999999}, "expect": "NotFound"},
-  {"command": "runs.rerun", "args": {"run": "$30.id", "phase": "Finalize"}, "expect": "NotFound"}
+  {"command": "runs.rerun", "args": {"run": "$30.id", "phase": "Finalize"}, "expect": "NotFound"},
+  {"command": "runs.metrics", "args": {"id": 999999}, "expect": "NotFound"}
 ]

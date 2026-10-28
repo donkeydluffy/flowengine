@@ -75,35 +75,33 @@
 
   /* ---------- metrics poller (FR-WEB-050, FR-WEB-070) ---------- */
 
-  // Polls the selected deployment's counters once a second and turns them into rates.
+  // Polls the counters of deployment `id` (deployments.metrics), or with `run` set those of Run
+  // `id`'s current phase graph instance (runs.metrics), once a second and turns them into rates.
   class Monitor {
-    constructor(onData) { this.onData = onData; this.id = null; this.timer = 0; this.rates = new C.Rates(120); this.data = null; }
+    constructor(onData, run) { this.onData = onData; this.run = !!run; this.id = null; this.timer = 0; this.rates = new C.Rates(120); this.data = null; this.phase = null; }
     watch(id) {
       this.stop();
       this.id = id;
       this.rates.clear();
+      this.phase = null;
       this.data = null;
       if (id == null) { this.onData(null); return; }
       const tick = async () => {
         if (this.id !== id) return;
         try {
-          const m = await call('deployments.metrics', { id }, null);
-          // Progress counters (activations, packets) are not events: read them with the metrics.
-          const info = await call('deployments.get', { id }, null);
-          S.deployments.set(info.id, info);
-          const counters = {};
-          for (const n of m.nodes) counters['n:' + n.id] = { activations: n.activations, errors: n.errors };
-          for (const e of m.edges) counters['e:' + e.id] = { pushed: e.pushed, dropped: e.dropped, backpressureNs: e.backpressureNs };
-          const r = this.rates.sample(performance.now(), counters);
-          const dep = S.deployments.get(id);
-          const out = { id, at: Date.now(), state: dep ? dep.progress.state : '', nodes: {}, edges: {} };
-          for (const n of m.nodes) {
-            const q = r['n:' + n.id];
-            out.nodes[n.id] = Object.assign({}, n, { p50Ns: n.latency.p50Ns, p95Ns: n.latency.p95Ns, p99Ns: n.latency.p99Ns, activationsRate: q.activations, errorsRate: q.errors });
-          }
-          for (const e of m.edges) {
-            const q = r['e:' + e.id];
-            out.edges[e.id] = Object.assign({}, e, { pushedRate: q.pushed, droppedRate: q.dropped, backpressureRate: q.backpressureNs });
+          let out;
+          if (this.run) {
+            const m = await call('runs.metrics', { id }, null);
+            const key = C.phaseInstanceKey(m);
+            if (key !== this.phase) { this.phase = key; this.rates.clear(); }
+            out = Object.assign({ id, at: Date.now(), phase: m.phase, attempt: m.attempt, graph: m.graph }, C.metricsSample(m, this.rates, performance.now()));
+          } else {
+            const m = await call('deployments.metrics', { id }, null);
+            // Progress counters (activations, packets) are not events: read them with the metrics.
+            const info = await call('deployments.get', { id }, null);
+            S.deployments.set(info.id, info);
+            const dep = S.deployments.get(id);
+            out = Object.assign({ id, at: Date.now(), state: dep ? dep.progress.state : '' }, C.metricsSample(m, this.rates, performance.now()));
           }
           if (this.id !== id) return;
           this.data = out;

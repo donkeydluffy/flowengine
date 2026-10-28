@@ -275,6 +275,7 @@ if(TARGET fe_control)
   fe_add_test(access_test fe_control)
   target_include_directories(access_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
   fe_add_test(rerun_control_test fe_control)
+  fe_add_test(run_metrics_control_test fe_control)
   # Revision cutover and Domain updates through the Control API (shadow runs and recordings
   # need fe_recording).
   if(TARGET fe_recording)

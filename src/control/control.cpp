@@ -1377,6 +1377,13 @@ Result<PlanRunInfo> ControlPlane::run(const Principal& caller, std::uint64_t id)
   return detail::ControlCore::describe(*entry);
 }
 
+Result<RunPhaseMetrics> ControlPlane::run_metrics(const Principal& caller, std::uint64_t id) {
+  FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "runs.metrics"));
+  FE_ASSIGN_OR_RETURN(const std::shared_ptr<PlanRunEntry> entry,
+                      core_->run_for(caller, Permission::Read, "runs.metrics", id));
+  return entry->run->phase_metrics();
+}
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): IDs, then a timeout.
 Result<PlanRunResult> ControlPlane::wait_run(const Principal& caller, std::uint64_t id,
                                              std::int64_t timeout_ns) {

@@ -737,5 +737,34 @@ test('metrics are stale after three missed polls', () => {
   assert.strictEqual(C.metricsStale(0, 5), true);
 });
 
+test('A metrics answer becomes a sample keyed by ID with per-second rates', () => {
+  const rates = new C.Rates(10);
+  const answer = (activations, pushed) => ({
+    nodes: [{ id: 'a', activations, errors: 0, latency: { p50Ns: 1, p95Ns: 2, p99Ns: 3 } }],
+    edges: [{ id: 'a.out->b.in', pushed, dropped: 0, backpressureNs: 0 }],
+  });
+  const first = C.metricsSample(answer(10, 4), rates, 1000);
+  assert.strictEqual(first.nodes.a.p95Ns, 2);
+  assert.strictEqual(first.nodes.a.activationsRate, 0);
+  const second = C.metricsSample(answer(30, 14), rates, 3000);
+  assert.strictEqual(second.nodes.a.activationsRate, 10);
+  assert.strictEqual(second.edges['a.out->b.in'].pushedRate, 5);
+  assert.strictEqual(second.edges['a.out->b.in'].pushed, 14);
+  const empty = C.metricsSample({ nodes: [], edges: [] }, rates, 4000);
+  assert.deepStrictEqual([Object.keys(empty.nodes), Object.keys(empty.edges)], [[], []]);
+});
+
+test('Run phase metrics are polled while the Run runs, and restart with each phase instance', () => {
+  assert.strictEqual(C.runMetricsTarget(null), null);
+  assert.strictEqual(C.runMetricsTarget({ id: 4, done: true }), null);
+  assert.strictEqual(C.runMetricsTarget({ id: 4, done: false }), 4);
+  assert.strictEqual(C.phaseInstanceKey(null), null);
+  assert.strictEqual(C.phaseInstanceKey({ phase: null, attempt: null, graphRevision: null, nodes: [], edges: [] }), null);
+  const main = C.phaseInstanceKey({ phase: 'Main', attempt: 1, graphRevision: 9 });
+  assert.notStrictEqual(main, C.phaseInstanceKey({ phase: 'Main', attempt: 2, graphRevision: 9 }));
+  assert.notStrictEqual(main, C.phaseInstanceKey({ phase: 'Finalize', attempt: 1, graphRevision: 9 }));
+  assert.strictEqual(main, C.phaseInstanceKey({ phase: 'Main', attempt: 1, graphRevision: 9 }));
+});
+
 if (failures) { console.log(`${failures} failed`); process.exit(1); }
 console.log('all passed');

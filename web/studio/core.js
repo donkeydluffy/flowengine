@@ -976,13 +976,40 @@
     const all = [...deployments].sort((a, b) => a.id - b.id);
     return all.find(d => d.progress && (d.progress.state === 'Running' || d.progress.state === 'Starting')) || all[0] || null;
   }
+  // A metrics answer ({nodes, edges} lists of deployments.metrics or runs.metrics) as the
+  // monitor sample the views draw: nodes and edges keyed by ID, with latency percentiles and
+  // per-second rates from `rates` (a Rates) sampled at `tMs`.
+  function metricsSample(m, rates, tMs) {
+    const counters = {};
+    for (const n of m.nodes) counters['n:' + n.id] = { activations: n.activations, errors: n.errors };
+    for (const e of m.edges) counters['e:' + e.id] = { pushed: e.pushed, dropped: e.dropped, backpressureNs: e.backpressureNs };
+    const r = rates.sample(tMs, counters);
+    const out = { nodes: {}, edges: {} };
+    for (const n of m.nodes) {
+      const q = r['n:' + n.id];
+      out.nodes[n.id] = Object.assign({}, n, { p50Ns: n.latency.p50Ns, p95Ns: n.latency.p95Ns, p99Ns: n.latency.p99Ns, activationsRate: q.activations, errorsRate: q.errors });
+    }
+    for (const e of m.edges) {
+      const q = r['e:' + e.id];
+      out.edges[e.id] = Object.assign({}, e, { pushedRate: q.pushed, droppedRate: q.dropped, backpressureRate: q.backpressureNs });
+    }
+    return out;
+  }
+  // The Run whose current phase metrics (runs.metrics) the overview polls: the chosen Run while
+  // it is not done (a done Run has no live phase instance), else none.
+  const runMetricsTarget = run => (run && !run.done ? run.id : null);
+  // What identifies the graph instance of a runs.metrics answer: each phase and attempt runs a
+  // fresh one whose counters start from zero, so rates restart when this changes. Null when no
+  // phase instance is live.
+  const phaseInstanceKey = m => (m && m.phase ? `${m.phase}/${m.attempt}/${m.graphRevision}` : null);
+
   // Whether a sample taken at `at` (ms since the epoch) is too old at `now`: the Monitor polls
   // once a second, so three missed polls mean the service is unreachable or slow.
   const STALE_MS = 3000;
   const metricsStale = (at, now) => !at || now - at > STALE_MS;
 
   root.FECore = {
-    NODE_STATUS, EDGE_STATUS, nodeStatus, edgeStatus, statusOverview, NODE_FILTERS, OVERVIEW_BIG, defaultNodeFilter, filterNodes, filterEdges, isAlert, recentAlerts, PHASE_ORDER, runPhases, RERUN_PHASES, rerunGate, pickRun, pickDeployment, STALE_MS, metricsStale,
+    NODE_STATUS, EDGE_STATUS, nodeStatus, edgeStatus, statusOverview, NODE_FILTERS, OVERVIEW_BIG, defaultNodeFilter, filterNodes, filterEdges, isAlert, recentAlerts, PHASE_ORDER, runPhases, RERUN_PHASES, rerunGate, pickRun, pickDeployment, metricsSample, runMetricsTarget, phaseInstanceKey, STALE_MS, metricsStale,
     LOCAL_ONLY, forwardable, engineArgs, engineFromSearch, engineSearch, enginesFrom, errorScope, ROLE_PERMS, effectivePerms, ENGINE_STATUS, engineSummary,
     warmupView, runningWarmups, SseParser, EventSync, recordingEvent, recordingKey, liveRefresh, planGraph, cutoverGate, cutoverView, cutoverDowngradable, membershipTemplates, deviceTemplateChoices, membershipArgs,
     PLACEMENTS, QOS, PLACEMENT_FAILURE, domainUpdateForm, domainUpdateArgs, splitRef, edgeKey, groupOf, groups, collapse, layout, cull, Rates, page, fmtNs, fmtRate, fmtBytes, fmtCount,

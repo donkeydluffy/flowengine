@@ -822,6 +822,22 @@ Result<JsonValue> runs_get(ControlPlane& plane, const Principal& caller, Args& a
   return detail::plan_run_json(info);
 }
 
+Result<JsonValue> runs_metrics(ControlPlane& plane, const Principal& caller, Args& args) {
+  const std::uint64_t id = args.u64("id", true);
+  FE_RETURN_IF_ERROR(args.finish());
+  FE_ASSIGN_OR_RETURN(const RunPhaseMetrics metrics, plane.run_metrics(caller, id));
+  JsonValue out = JsonValue::object();
+  const bool live = metrics.phase.has_value();
+  out.set("phase", live ? detail::string_json(phase_kind_name(*metrics.phase)) : JsonValue::null());
+  out.set("attempt", live ? JsonValue::unsigned_integer(metrics.attempt) : JsonValue::null());
+  out.set("graph", live ? JsonValue::string(metrics.graph) : JsonValue::null());
+  out.set("graphRevision",
+          live ? JsonValue::unsigned_integer(metrics.graph_revision) : JsonValue::null());
+  out.set("nodes", list_json(metrics.nodes, detail::node_metrics_json));
+  out.set("edges", list_json(metrics.edges, detail::edge_metrics_json));
+  return out;
+}
+
 Result<JsonValue> runs_wait(ControlPlane& plane, const Principal& caller, Args& args) {
   const std::uint64_t id = args.u64("id", true);
   const std::int64_t timeout_ns = args.wait("timeoutNs");
@@ -1407,6 +1423,7 @@ const std::vector<Command>& command_table() {
        runs_rerun},
       {{"runs.list", P::Read, "every kept Run"}, runs_list},
       {{"runs.get", P::Read, "one Run"}, runs_get},
+      {{"runs.metrics", P::Read, "node and edge metrics of a Run's current phase"}, runs_metrics},
       {{"runs.wait", P::Read, "waits for a Run's result"}, runs_wait},
       {{"artifacts.list", P::Read, "artifacts of the catalog, filtered, page by page"},
        artifacts_list},

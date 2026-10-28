@@ -195,6 +195,7 @@ TEST_CASE("Every command is allowed or denied per role, and denials are audited"
       {"runs.rerun", Permission::Operate},
       {"runs.list", Permission::Read},
       {"runs.get", Permission::Read},
+      {"runs.metrics", Permission::Read},
       {"runs.wait", Permission::Read},
       {"artifacts.list", Permission::Read},
       {"artifacts.get", Permission::Read},

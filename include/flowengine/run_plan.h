@@ -558,6 +558,22 @@ struct PlanRunResult {
   const PhaseResult* phase(PhaseKind kind) const noexcept;
 };
 
+// Node and edge metrics of the graph instance a Run's current phase executes
+// (Run::phase_metrics). Each phase runs its own graph instance inside the Run, so these exist
+// only while that instance is live: the phase is Ready or Running (or Draining while a
+// stop_phase() drains its graph run). Otherwise (before the first phase, while a phase
+// prepares or commits, between phases, after the Run) `phase` is unset and the lists are empty.
+struct RunPhaseMetrics {
+  std::optional<PhaseKind> phase;
+  std::uint32_t attempt = 0;
+  // The graph the instance runs: for a Main phase with a device list, the expanded graph
+  // (its revision differs from the plan's).
+  std::string graph;
+  std::uint64_t graph_revision = 0;
+  std::vector<NodeMetrics> nodes;
+  std::vector<EdgeMetrics> edges;
+};
+
 namespace detail {
 class RunCore;
 }  // namespace detail
@@ -604,6 +620,9 @@ class Run {
   std::vector<RunEvent> events() const;
   // The committed PreparedRunContext, once Prepare committed.
   std::shared_ptr<const PreparedRunContext> prepared() const;
+  // Node and edge metrics of the current phase's graph instance (RunPhaseMetrics: `phase`
+  // unset when no phase instance is live).
+  RunPhaseMetrics phase_metrics() const;
   // Opens a debug session on the Run (flowengine/debug.h): it attaches to the graph instance
   // of the current phase and of every later phase, and Phase breakpoints and steps hold the
   // driver before a phase starts. FailedPrecondition when EngineOptions::debug disables

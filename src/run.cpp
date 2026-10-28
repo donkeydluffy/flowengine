@@ -371,6 +371,22 @@ std::optional<PhaseKind> RunCore::current_phase() const {
   return current_;
 }
 
+RunPhaseMetrics RunCore::phase_metrics() const {
+  RunPhaseMetrics metrics;
+  const std::scoped_lock lock(mutex_);
+  if (current_instance_ == nullptr || !current_.has_value()) {
+    return metrics;
+  }
+  metrics.phase = current_;
+  metrics.attempt = results_[phase_index(*current_)].attempts;
+  const GraphRevision& graph = current_instance_->revision();
+  metrics.graph = graph.name();
+  metrics.graph_revision = graph.revision();
+  metrics.nodes = current_instance_->node_metrics();
+  metrics.edges = current_instance_->edge_metrics();
+  return metrics;
+}
+
 RunOutcome RunCore::outcome() const {
   const std::scoped_lock lock(mutex_);
   return done_ ? result_.outcome : RunOutcome::Running;
@@ -1694,6 +1710,10 @@ PhaseState Run::phase_state(PhaseKind kind) const {
 
 std::optional<PhaseKind> Run::current_phase() const {
   return core_->current_phase();
+}
+
+RunPhaseMetrics Run::phase_metrics() const {
+  return core_->phase_metrics();
 }
 
 RunOutcome Run::outcome() const {
