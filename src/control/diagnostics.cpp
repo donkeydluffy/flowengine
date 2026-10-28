@@ -93,9 +93,9 @@ JsonValue retained_events(ControlPlane& plane, const Principal& caller) {
   return out;
 }
 
-// Execution domains and every document the caller may read with its current revision, without
-// the inlined subgraphs and plan graphs it may not read (as documents.list and documents.get:
-// Debug on every resource does not include read).
+// Execution domains and every document with its current revision. The caller may read every
+// resource (export_diagnostics), so the filter and redaction below only keep this in step with
+// documents.list and documents.get.
 JsonValue config_json(detail::ControlCore& core, const Principal& caller,
                       const DiagnosticOptions& options) {
   JsonValue config = JsonValue::object();
@@ -156,10 +156,11 @@ Result<JsonValue> deployments_json(ControlPlane& plane, const Principal& caller)
 Result<text::JsonValue> ControlPlane::export_diagnostics(const Principal& caller,
                                                          const DiagnosticOptions& options) {
   constexpr std::string_view kAction = "diagnostics.export";
-  // Every document, deployment and log record: no single resource.
+  // Every document, deployment and log record: no single resource. Read on every resource as
+  // well, as for a recording's contents: the logs and events below are not filtered per
+  // resource (their messages are free text), and Debug on every resource is not read on it.
   FE_RETURN_IF_ERROR(core_->authorize_engine(caller, Permission::Debug, kAction));
-  // A role's Debug includes read; the documents, deployments and Runs below are those a
-  // caller whose grants decide may read.
+  FE_RETURN_IF_ERROR(core_->authorize_engine(caller, Permission::Read, kAction));
   JsonValue bundle = JsonValue::object();
   bundle.set("kind", JsonValue::string("flowengine.diagnostics"));
   bundle.set("createdNs", JsonValue::integer(detail::wall_ns()));

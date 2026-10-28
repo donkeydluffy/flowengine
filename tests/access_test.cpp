@@ -961,20 +961,22 @@ TEST_CASE("Returned documents leave out the inlined subgraphs and graphs the cal
     CAPTURE(commands[i]);
     CHECK(access_records(p, commands[i]) == audited[i]);
   }
-  // diagnostics.export: Debug on every resource is not read on every resource; the bundle
-  // holds the documents the caller may read, redacted the same way.
+  // diagnostics.export: Debug on every resource is not read on every resource, and the bundle's
+  // logs and events are not filtered per resource: refused (audited), even with read on some.
   std::vector<Grant> debugger_grants = {grant({Permission::Debug})};
   debugger_grants.push_back(grant({Permission::Read}, {{ResourceKind::Graph, "rig"},
                                                        {ResourceKind::Graph, "camsrc"},
                                                        {ResourceKind::Deployment, "*"}}));
-  const JsonValue bundle = call(p, scoped("debugger", debugger_grants), "diagnostics.export");
-  const JsonValue& documents = *bundle.find("config")->find("documents");
-  CHECK(text(documents).find("hid") == std::string::npos);
-  std::set<std::string> listed;
-  for (const JsonValue& item : documents.items()) {
-    listed.insert(item.find("name")->as_string());
-  }
-  CHECK(listed == std::set<std::string>{"camsrc", "rig"});
+  const std::size_t exports = access_records(p, "diagnostics.export");
+  const fe::Result<JsonValue> refused =
+      run(p, scoped("debugger", debugger_grants), "diagnostics.export", "{}");
+  CHECK(refused.status().code() == StatusCode::PermissionDenied);
+  CHECK(access_records(p, "diagnostics.export") == exports + 1);
+  // With read and debug on every resource it holds every document, unredacted.
+  const JsonValue bundle =
+      call(p, scoped("all", {grant({Permission::Debug}), grant({Permission::Read})}),
+           "diagnostics.export");
+  CHECK(text(*bundle.find("config")->find("documents")).find("hid") != std::string::npos);
 
   // Read on every document, an unscoped role, local trust: the whole documents.
   const Principal everything =
