@@ -526,6 +526,10 @@ PlanRunInfo ControlCore::describe(const PlanRunEntry& entry) {
   info.current_phase = entry.run->current_phase();
   info.rerun_of = entry.rerun_of;
   info.rerun_phase = entry.rerun_phase;
+  for (const PhaseKind kind : entry.plan.phases()) {
+    const PhasePlan* phase = entry.plan.phase(kind);
+    info.phases.push_back({kind, phase->graph.name(), phase->graph.revision()});
+  }
   info.done = entry.run->done();
   if (info.done) {
     Result<PlanRunResult> result = entry.run->wait(0);

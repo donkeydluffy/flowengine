@@ -400,6 +400,16 @@ struct PlanRunRequest {
   std::optional<text::RunConfigDocument> run_config_document;
 };
 
+// A phase of a Run's plan and the graph it executes. Each phase runs its own graph instance
+// inside the Run (no deployment), so the graph is what identifies it.
+struct PlanRunPhase {
+  PhaseKind phase = PhaseKind::Main;
+  // The graph as the plan defines it (a Main phase with a device list runs it expanded).
+  std::string graph;
+  // GraphRevision::revision(): the engine's process-unique number, not a repository revision.
+  std::uint64_t graph_revision = 0;
+};
+
 struct PlanRunInfo {
   std::uint64_t id = 0;
   std::string plan;
@@ -415,6 +425,8 @@ struct PlanRunInfo {
   // A rerun (runs.rerun): the Run it reran a phase of, and the phase.
   std::optional<std::uint64_t> rerun_of;
   std::optional<PhaseKind> rerun_phase;
+  // The planned phases, in execution order, with their graphs.
+  std::vector<PlanRunPhase> phases;
 };
 
 // ---- Recording ----

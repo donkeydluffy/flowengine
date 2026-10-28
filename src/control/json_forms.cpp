@@ -558,6 +558,15 @@ JsonValue plan_run_json(const PlanRunInfo& info) {
   out.set("rerunPhase", info.rerun_phase.has_value()
                             ? string_json(phase_kind_name(*info.rerun_phase))
                             : JsonValue::null());
+  JsonValue phases = JsonValue::array();
+  for (const PlanRunPhase& phase : info.phases) {
+    JsonValue item = JsonValue::object();
+    item.set("phase", string_json(phase_kind_name(phase.phase)));
+    item.set("graph", JsonValue::string(phase.graph));
+    item.set("graphRevision", u64(phase.graph_revision));
+    phases.push_back(std::move(item));
+  }
+  out.set("phases", std::move(phases));
   return out;
 }
 
