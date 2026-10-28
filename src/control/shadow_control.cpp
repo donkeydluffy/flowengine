@@ -408,6 +408,10 @@ Result<JsonValue> ControlPlane::shadow_start(const Principal& caller,
   if (!graph.ok()) {
     return fail(graph.status());
   }
+  const Status subgraphs = core_->check_subgraphs(caller, kAction, *graph);
+  if (!subgraphs.ok()) {
+    return fail(subgraphs);
+  }
   std::shared_ptr<GraphInstance> production;
   {
     const std::scoped_lock lock((*deployment)->mutex);

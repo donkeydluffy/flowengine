@@ -473,6 +473,12 @@ class ControlCore {
   Status check_readable(
       const Principal& caller, std::string_view action,
       std::initializer_list<std::pair<text::DocumentKind, const std::string*>> documents);
+  // check_document() for read on each subgraph document `graph` uses, once per name: what a
+  // call that runs, deploys or hands out a loaded graph needs. A published graph inlines the
+  // subgraphs its instances name (checked with the publisher's rights only); a subgraph holds
+  // no instances itself, so these are all it uses.
+  Status check_subgraphs(const Principal& caller, std::string_view action,
+                         const GraphRevision& graph);
   // find_deployment() / find_run() and check_resource() on the deployment's graph / the Run's
   // plan.
   Result<std::shared_ptr<Deployment>> deployment_for(const Principal& caller, Permission permission,

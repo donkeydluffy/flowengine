@@ -204,6 +204,10 @@ Result<CutoverReport> ControlCore::cutover_deployment(const ControlPlane& plane,
   if (!graph.ok()) {
     return fail(graph.status());
   }
+  const Status subgraphs = check_subgraphs(caller, action, *graph);
+  if (!subgraphs.ok()) {
+    return fail(subgraphs);
+  }
   std::uint64_t old_revision = 0;
   Result<std::shared_ptr<GraphInstance>> from = claim_cutover(deployment, old_revision);
   if (!from.ok()) {

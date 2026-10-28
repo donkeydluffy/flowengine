@@ -145,6 +145,16 @@ including graphs defined inline in the plan, is now refused with `404` `no graph
 (audited `Access` with the reason): add read on those graph names to its grants. Tokens, roles
 and local trust are unaffected.
 
+**Upgrade note (subgraphs).** Calls that run, deploy or hand out a published graph or plan
+(`runs.start`, `runs.rerun`, `deployments.create`, `deployments.cutover`,
+`deployments.membership`, `shadow.start`, `replay.compare`, `debug.repro`) now also need read
+on Graph for every subgraph its graphs' instances use, by the subgraph's name (a published
+graph inlines its subgraphs, which were checked only with the publisher's rights). This
+includes subgraphs a graph defines inline. A caller whose grants are limited to resources and
+lacks that read is now refused with `404` `no subgraph '<name>'`, as for a missing subgraph
+document (audited `Access` with the reason): add read on those subgraph names to its grants.
+Tokens, roles and local trust are unaffected.
+
 ### Gateway identity
 
 `flowengine-service --gateway gateway.json` trusts the identity a gateway (a reverse proxy that
@@ -254,7 +264,9 @@ resource. A grant scoped to resources is checked as follows:
   graphs of `replay.compare` and `shadow.start`. A draft cannot inline what its author may not
   read: graph references and subgraph versions it may not read do not resolve when it is
   published, validated, reported or diffed. A published revision keeps what was inlined when
-  it was published.
+  it was published; a call that runs, deploys or hands out a graph (the calls whose row below
+  says "every subgraph") needs read on every subgraph its instances use, by name, whether the
+  graph inlined it from the repository or defines it itself.
 
 `session` returns the caller's `name`, `role` (`"grants"` for a gateway identity),
 `permissions` (held on at least one resource), `grants` (`[{permissions, resources}]`),
@@ -275,15 +287,15 @@ Every command, the permission it needs and the resource it checks (FR-SEC-002):
 | `documents.publish`, `documents.rollback` | publish | Graph |
 | `deployments.list` | read | filtered: Deployment |
 | `deployments.get`, `deployments.metrics`, `deployments.provenance`, `deployments.watchOperation` | read | Deployment |
-| `deployments.create` | publish | Deployment (named by the graph); read on Graph: graph, profile, run config |
+| `deployments.create` | publish | Deployment (named by the graph); read on Graph: graph, profile, run config, and every subgraph the graph uses |
 | `deployments.delete` | publish | Deployment |
-| `deployments.cutover` | publish | Deployment; read on Graph (the graph) |
-| `deployments.membership` | publish | Deployment, and read and publish on Graph (the graph) |
+| `deployments.cutover` | publish | Deployment; read on Graph (the graph, and every subgraph the revision uses) |
+| `deployments.membership` | publish | Deployment, and read and publish on Graph (the graph); read on every subgraph the graph uses |
 | `deployments.start`, `pause`, `resume`, `drain`, `stop`, `deployments.operation` | operate | Deployment |
 | `deployments.config` | configure | Deployment |
 | `domains.update` | configure | every resource |
-| `runs.start` | operate | Deployment (named by the plan); read on Graph: plan, profile, run config, and every graph the plan runs |
-| `runs.rerun` | operate | Deployment (the Run's plan); read on Graph: every graph the plan runs |
+| `runs.start` | operate | Deployment (named by the plan); read on Graph: plan, profile, run config, every graph the plan runs and every subgraph those graphs use |
+| `runs.rerun` | operate | Deployment (the Run's plan); read on Graph: every graph the plan runs and every subgraph those graphs use |
 | `runs.cancel`, `runs.stopPhase` | operate | Deployment (the Run's plan) |
 | `runs.list` | read | filtered: Deployment |
 | `runs.get`, `runs.wait`, `runs.metrics` | read | Deployment (the Run's plan) |
@@ -298,9 +310,9 @@ Every command, the permission it needs and the resource it checks (FR-SEC-002):
 | `recording.validate` | read | — (any grant) |
 | `recordings.list` | read | filtered: Recording |
 | `recording.timeline` | read | Recording, and read on every resource |
-| `replay.compare` | record | Recording, and read on every resource; read on Graph: base and candidates |
-| `debug.repro` | record | Recording (the recording, and read on every resource; the bundle directory, named); read on Graph: graph, profile, run config |
-| `shadow.start` | debug | Deployment; read on Graph (the shadow graph) |
+| `replay.compare` | record | Recording, and read on every resource; read on Graph: base and candidates, and every subgraph they use |
+| `debug.repro` | record | Recording (the recording, and read on every resource; the bundle directory, named); read on Graph: graph, profile, run config, and every subgraph the graph uses |
+| `shadow.start` | debug | Deployment; read on Graph (the shadow graph, and every subgraph it uses) |
 | `shadow.stop` | debug | Deployment |
 | `shadow.status` | read | Deployment |
 | `diagnostics.export` | debug | every resource |
