@@ -589,6 +589,63 @@ TEST_CASE("Deployment grants: deployments by graph, Runs by plan; lists filtered
   }
 }
 
+TEST_CASE("Starting or rerunning a Run needs read on every graph its plan uses") {
+  World w;
+  fe::control::ControlPlane& p = *w.plane;
+  // "batch" with a Finalize phase too (only Finalize and Cleanup rerun).
+  call(p, kAdmin, "documents.put",
+       R"({"kind": "runplan", "name": "batch", "document": {"schemaVersion": 1,
+           "kind": "flowengine.runplan", "name": "batch", "graphs": [{"file": "counting.json"}],
+           "phases": [{"kind": "Main", "graph": "counting", "options": {"mode": "FiniteBatch"}},
+                      {"kind": "Finalize", "graph": "counting",
+                       "options": {"mode": "FiniteBatch"}}]}})");
+  call(p, kAdmin, "documents.publish", R"({"kind": "runplan", "name": "batch"})");
+  const auto start_batch = [&p](const Principal& caller) {
+    const std::uint64_t id =
+        call(p, caller, "runs.start", R"({"plan": "batch"})").find("id")->as_uint();
+    REQUIRE(p.wait_run(kAdmin, id, 30'000'000'000).ok());
+    return id;
+  };
+  const auto rerun_args = [](std::uint64_t id) {
+    return R"({"run": )" + std::to_string(id) + R"(, "phase": "Finalize"})";
+  };
+  const std::uint64_t source = start_batch(kAdmin);
+  // Operate on Runs of "batch" and read on the plan document, not on graph "counting" that
+  // the plan runs (a published plan inlines it).
+  const std::vector<Grant> plan_only = {
+      grant({Permission::Read, Permission::Operate}, {{ResourceKind::Deployment, "batch"}}),
+      grant({Permission::Read}, {{ResourceKind::Graph, "batch"}})};
+  const Principal starter = scoped("starter", plan_only);
+  // Hidden: what a missing graph answers; audited (Access) with the reason.
+  const std::size_t started_before = access_records(p, "runs.start");
+  const fe::Result<JsonValue> start = run(p, starter, "runs.start", R"({"plan": "batch"})");
+  CHECK(start.status().code() == StatusCode::NotFound);
+  CHECK(start.status().message() == "no graph 'counting'");
+  CHECK(access_records(p, "runs.start") == started_before + 1);
+  const std::size_t rerun_before = access_records(p, "runs.rerun");
+  const fe::Result<JsonValue> again = run(p, starter, "runs.rerun", rerun_args(source));
+  CHECK(again.status().code() == StatusCode::NotFound);
+  CHECK(again.status().message() == "no graph 'counting'");
+  CHECK(access_records(p, "runs.rerun") == rerun_before + 1);
+  // With read on the graph both pass.
+  std::vector<Grant> with_graph = plan_only;
+  with_graph.push_back(grant({Permission::Read}, {{ResourceKind::Graph, "counting"}}));
+  const Principal reader = scoped("reader", with_graph);
+  const std::uint64_t started = start_batch(reader);
+  const std::uint64_t rerun =
+      call(p, reader, "runs.rerun", rerun_args(started)).find("id")->as_uint();
+  REQUIRE(p.wait_run(kAdmin, rerun, 30'000'000'000).ok());
+  // Unscoped roles (tokens) and local trust are unchanged: no Access record.
+  const std::size_t unscoped_start = access_records(p, "runs.start");
+  const std::size_t unscoped_rerun = access_records(p, "runs.rerun");
+  for (const Principal& caller : {fe_test::as(fe::control::Role::Operate), kAdmin}) {
+    CAPTURE(caller.name);
+    call(p, caller, "runs.rerun", rerun_args(start_batch(caller)));
+  }
+  CHECK(access_records(p, "runs.start") == unscoped_start);
+  CHECK(access_records(p, "runs.rerun") == unscoped_rerun);
+}
+
 TEST_CASE("Recording and Artifact grants; engine-wide calls need every resource") {
   World w;
   fe::control::ControlPlane& p = *w.plane;
