@@ -3,10 +3,10 @@
 // A RunCore executes one Run on its driver thread: phases in order, each attempt with a
 // fresh graph instance attached to fresh PhaseServices. Concurrency: `mutex_` guards the
 // Run's observable state (phase results, events, current attempt); the driver never holds
-// it while calling into a graph instance, node code or user callbacks. Run::cancel() and
-// stop_phase() call into the current graph instance with `mutex_` held (thread-safe
-// instance calls that never call back into the Run); the driver clears the instance
-// pointer under `mutex_` before destroying the instance.
+// it while calling into a graph instance, node code or user callbacks. Run::cancel(),
+// stop_phase() and phase_metrics() call into the current graph instance with `mutex_` held
+// (thread-safe instance calls that never call back into the Run); the driver clears the
+// instance pointer under `mutex_` before destroying the instance.
 #pragma once
 
 #include <array>
@@ -99,6 +99,10 @@ class RunCore {
   Result<PlanRunResult> wait(std::int64_t timeout_ns);
   std::vector<RunEvent> events() const;
   std::shared_ptr<const PreparedRunContext> prepared() const;
+  // Run::phase_metrics(): reads the current instance with `mutex_` held, because the driver
+  // destroys an instance's nodes (InstanceCore::destroy_nodes(), without the instance lock)
+  // right after clearing `current_instance_` under `mutex_`.
+  RunPhaseMetrics phase_metrics() const;
   // Waits until the driver finished (engine shutdown).
   void wait_finished() noexcept;
   // Joins the driver thread (Run destruction).

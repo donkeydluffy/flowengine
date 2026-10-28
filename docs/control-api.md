@@ -286,7 +286,7 @@ Every command, the permission it needs and the resource it checks (FR-SEC-002):
 | `runs.rerun` | operate | Deployment (the Run's plan); read on Graph: every graph the plan runs |
 | `runs.cancel`, `runs.stopPhase` | operate | Deployment (the Run's plan) |
 | `runs.list` | read | filtered: Deployment |
-| `runs.get`, `runs.wait` | read | Deployment (the Run's plan) |
+| `runs.get`, `runs.wait`, `runs.metrics` | read | Deployment (the Run's plan) |
 | `artifacts.list` | read | filtered: Artifact |
 | `artifacts.get` | read | Artifact |
 | `artifacts.pin`, `artifacts.unpin`, `artifacts.delete` | operate | Artifact |
@@ -395,6 +395,7 @@ prints this list from the binary.
 | `runs.rerun` | operate | `run` (a finished Run), `phase` (`Finalize` or `Cleanup`) | `{id}`: the new Run (see [Rerunning a phase](#rerunning-a-phase)) |
 | `runs.list` | read | — | runs |
 | `runs.get` | read | `id` | `{id, plan, planRevision, outcome, currentPhase, done, status, debugTainted, rerunOf, rerunPhase, phases}` (`rerunOf`, `rerunPhase`: the Run and phase a rerun reran, else `null`; `phases`: the planned phases in execution order, each `{phase, graph, graphRevision}`, see [Phase graphs](#phase-graphs)) |
+| `runs.metrics` | read | `id` | `{phase, attempt, graph, graphRevision, nodes, edges}`: the node and edge metrics of the graph instance the Run's current phase executes, `nodes` and `edges` as in `deployments.metrics`; `phase`, `attempt`, `graph` and `graphRevision` are `null` and the lists empty when no phase instance is live (see [Phase graphs](#phase-graphs)) |
 | `runs.wait` | read | `id`, `timeoutNs` (≤ 30 s) | `{runId, outcome, status, debugTainted, rerunOf, rerunPhase, phases}`; each phase has `phase`, `state`, `status`, `attempts`, `detail` (why it was skipped, or `reused from run <id>`) and `outputs` (`504` while it runs) |
 | `artifacts.list` | read | `name`, `type`, `runId`, `storage` (`Memory`, `File`), `state` (`Ok`, `Missing`, `Damaged`), `pinned` (bool), `after` (an id), `limit` (1..1000, default 100) | `{artifacts, next}` (`next`: the `after` of the next page, 0 = last page; see [Artifacts](#artifacts)) |
 | `artifacts.get` | read | `id` | one artifact |
@@ -682,8 +683,20 @@ graphRevision}]`:
 - The list is shown to whoever may read the Run (read on its plan's Deployment resource), as the
   Run's events are, which already name these graphs; it needs no read on the graph documents.
 
-There is no per-Run node or edge metrics command: `deployments.metrics` covers deployments
-only.
+`runs.metrics {"id": 7}` reads the node and edge metrics of the graph instance Run 7's current
+phase executes, in the form of `deployments.metrics` (`nodes`, `edges`), with `phase`,
+`attempt`, `graph` and `graphRevision` naming that phase, its attempt and the graph instance:
+
+- Metrics exist while the phase's graph instance is live: the phase is `Ready` or `Running`, or
+  `Draining` while `runs.stopPhase` drains its graph run. Before the first phase, while a phase
+  prepares or commits, between phases and once the Run is done, the answer is OK with `phase`,
+  `attempt`, `graph` and `graphRevision` `null` and empty `nodes` and `edges` (not an error, so a
+  client can poll it for the whole Run).
+- Each attempt and each phase runs a fresh instance: counters start again from zero.
+- `graphRevision` is the revision of the instance's graph; for a Main phase with a device list it
+  is the expanded graph's, which differs from `phases[].graphRevision`.
+- It needs read on the Run's plan, like `runs.get`; a Run the caller may not read answers
+  `NotFound`, as an unknown one does.
 
 ## Rerunning a phase
 

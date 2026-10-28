@@ -133,10 +133,14 @@ Plan phases, the nodes, the edges and the alerts on one page, refreshed from the
   default the newest one still running): each phase's latest `RunPlan` event (state, attempt),
   the current phase and each phase's graph from `runs.get`. The browser keeps the events since
   the page loaded; a phase that began before has no event and says so instead of showing 未开始.
+  While the chosen Run has a phase whose graph instance is live, the section also shows that
+  instance's node and edge tiles and node strip (`runs.metrics`, polled once a second while the
+  Run is not done), named by the phase and its graph; otherwise it says that no phase graph is
+  running. Its counters start again with each phase and attempt. The strip only shows state:
+  the Run's instance has no monitor view to open.
 - **部署.** The chosen deployment (by default the first running one). A Run's phases do not run
   deployments: each runs its own graph instance inside the Run (`runs.get` `phases` names its
-  graph), so the Run and the deployment are chosen separately, and a Run Plan run has no node
-  or edge metrics of its own.
+  graph), so the Run and the deployment are chosen separately.
   - Tiles: nodes by state, edges by health, the summed Edge push rate with drops, and the
     Thread Service threads of all nodes.
   - A strip with one cell per node (the worst 1200 when there are more), coloured by state; a

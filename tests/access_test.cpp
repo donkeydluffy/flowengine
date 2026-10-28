@@ -541,6 +541,12 @@ TEST_CASE("Deployment grants: deployments by graph, Runs by plan; lists filtered
         StatusCode::PermissionDenied);
   CHECK(run(p, reader, "runs.get", R"({"id": )" + w.id(w.run) + "}").status().code() ==
         StatusCode::NotFound);
+  // Its metrics too: a Run the caller cannot read answers as a missing one.
+  const fe::Result<JsonValue> hidden_metrics =
+      run(p, reader, "runs.metrics", R"({"id": )" + w.id(w.run) + "}");
+  CHECK(hidden_metrics.status().code() == StatusCode::NotFound);
+  CHECK(hidden_metrics.status().message() == "no run " + w.id(w.run));
+  CHECK(run(p, operator_, "runs.metrics", R"({"id": )" + w.id(w.run) + "}").ok());
   // A Run names the graphs of its phases to whoever may read the Run (its events name them
   // too), without read on the graph document.
   const fe::Result<JsonValue> scoped_run =
@@ -860,6 +866,7 @@ TEST_CASE("The resource each Control API command checks") {
       {"domains.update", Scope::Engine, R"({"domain": {"name": "nowhere", "workers": 1}})"},
       {"runs.list", Scope::Filtered, "{}"},
       {"runs.get", Scope::Resource, run_id + "}"},
+      {"runs.metrics", Scope::Resource, run_id + "}"},
       {"runs.wait", Scope::Resource, run_id + R"(, "timeoutNs": 0})"},
       {"runs.cancel", Scope::Resource, run_id + "}"},
       {"runs.stopPhase", Scope::Resource, run_id + "}"},

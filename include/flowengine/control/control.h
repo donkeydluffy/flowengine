@@ -1032,6 +1032,9 @@ class ControlPlane {
   Result<std::uint64_t> rerun_phase(const Principal& caller, std::uint64_t id, PhaseKind phase);
   Result<std::vector<PlanRunInfo>> runs(const Principal& caller);
   Result<PlanRunInfo> run(const Principal& caller, std::uint64_t id);
+  // Run::phase_metrics: the node and edge metrics of the Run's current phase graph instance
+  // (`phase` unset, lists empty, when no phase instance is live).
+  Result<RunPhaseMetrics> run_metrics(const Principal& caller, std::uint64_t id);
   // Run::wait; DeadlineExceeded on timeout.
   Result<PlanRunResult> wait_run(const Principal& caller, std::uint64_t id,
                                  std::int64_t timeout_ns = kWaitForever);

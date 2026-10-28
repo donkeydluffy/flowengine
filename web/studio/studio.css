@@ -440,6 +440,9 @@ table.t { width: 100%; border-collapse: collapse; }
 .tile .parts .dot { margin-right: 5px; }
 .nstrip { display: flex; flex-wrap: wrap; gap: 2px; padding: 8px; background: var(--s1); border-radius: var(--r2); margin-bottom: 8px; }
 .nstrip i { width: 9px; height: 9px; border-radius: 2px; background: var(--s3); cursor: pointer; }
+.nstrip.static i { cursor: default; }
+.runphm { margin-top: 12px; }
+.runphm > .meta { color: var(--ink-3); font-size: 12px; display: flex; flex-wrap: wrap; gap: 4px 16px; margin-bottom: 8px; }
 .nstrip i.good { background: var(--good); }
 .nstrip i.warn { background: var(--warn); }
 .nstrip i.crit { background: var(--crit); }
