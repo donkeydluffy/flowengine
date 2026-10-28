@@ -20,6 +20,7 @@
 
 #include "control/control_core.h"
 #include "control/json_forms.h"
+#include "control/redaction.h"
 #include "platform/build_info.h"
 
 namespace fe::control {
@@ -92,8 +93,11 @@ JsonValue retained_events(ControlPlane& plane, const Principal& caller) {
   return out;
 }
 
-// Execution domains and every document with its current revision.
-JsonValue config_json(detail::ControlCore& core, const DiagnosticOptions& options) {
+// Execution domains and every document the caller may read with its current revision, without
+// the inlined subgraphs and plan graphs it may not read (as documents.list and documents.get:
+// Debug on every resource does not include read).
+JsonValue config_json(detail::ControlCore& core, const Principal& caller,
+                      const DiagnosticOptions& options) {
   JsonValue config = JsonValue::object();
   JsonValue domains = JsonValue::array();
   for (const DomainMetrics& domain : core.engine_->domain_metrics()) {
@@ -102,10 +106,16 @@ JsonValue config_json(detail::ControlCore& core, const DiagnosticOptions& option
   config.set("domains", std::move(domains));
   JsonValue documents = JsonValue::array();
   for (const DocumentInfo& info : core.repository_.list()) {
+    if (!principal_allows(caller, Permission::Read, ResourceKind::Graph, info.name)) {
+      continue;
+    }
     JsonValue item = detail::document_info_json(info);
     Result<std::string> current = options.include_documents && info.current != 0
                                       ? core.repository_.get(info.kind, info.name, 0)
                                       : Result<std::string>(not_found_error("not included"));
+    if (current.ok()) {
+      current = detail::redact_document(caller, info.kind, std::move(current).value());
+    }
     Result<JsonValue> parsed =
         current.ok() ? text::parse_json(*current) : Result<JsonValue>(current.status());
     if (parsed.ok()) {
@@ -148,13 +158,14 @@ Result<text::JsonValue> ControlPlane::export_diagnostics(const Principal& caller
   constexpr std::string_view kAction = "diagnostics.export";
   // Every document, deployment and log record: no single resource.
   FE_RETURN_IF_ERROR(core_->authorize_engine(caller, Permission::Debug, kAction));
-  // Debug includes the read permission the parts below need.
+  // A role's Debug includes read; the documents, deployments and Runs below are those a
+  // caller whose grants decide may read.
   JsonValue bundle = JsonValue::object();
   bundle.set("kind", JsonValue::string("flowengine.diagnostics"));
   bundle.set("createdNs", JsonValue::integer(detail::wall_ns()));
   bundle.set("version", version_json());
   bundle.set("system", system_json(core_->engine_->capabilities()));
-  bundle.set("config", config_json(*core_, options));
+  bundle.set("config", config_json(*core_, caller, options));
   FE_ASSIGN_OR_RETURN(JsonValue deployments, deployments_json(*this, caller));
   bundle.set("deployments", std::move(deployments));
   JsonValue runs = JsonValue::array();

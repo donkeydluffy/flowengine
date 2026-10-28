@@ -801,6 +801,225 @@ TEST_CASE("Acting on a graph or plan needs read on every subgraph it uses") {
   });
 }
 
+TEST_CASE("Returned documents leave out the inlined subgraphs and graphs the caller may not read") {
+  World w;
+  fe::control::ControlPlane& p = *w.plane;
+  // Subgraphs "camsrc" (nodes src, sink) and "camaux", whose node IDs all contain "hid" so that
+  // any trace of its body shows; version 2 of each adds a node. Graph "rig" uses camsrc (a) and
+  // camaux (c, wired to the graph's output); revision 2 moves both to version 2. Plan
+  // "rigplan" inlines graph "tallied", which inlines subgraph "tally" (node "hidtally").
+  const auto subgraph = [](const std::string& name, const std::string& body) {
+    return R"({"kind": "subgraph", "name": ")" + name +
+           R"(", "document": {"schemaVersion": 1, "kind": "flowengine.subgraph", "name": ")" +
+           name + "\", " + body + "}}";
+  };
+  const auto publish = [&p](const std::string& kind, const std::string& name) {
+    call(p, kAdmin, "documents.publish", R"({"kind": ")" + kind + R"(", "name": ")" + name + "\"}");
+  };
+  const auto pair_body = [](const std::string& src, const std::string& sink,
+                            const std::string& extra) {
+    std::string nodes = R"({"id": ")" + src + R"(", "type": "c.source"}, {"id": ")" + sink +
+                        R"(", "type": "c.sink"})";
+    if (!extra.empty()) {
+      nodes += R"(, {"id": ")" + extra + R"(", "type": "c.source"})";
+    }
+    return R"("nodes": [)" + nodes + R"(], "edges": [{"from": ")" + src + R"(.out", "to": ")" +
+           sink + R"(.in"}], "outputs": [{"name": "o", "from": ")" + src + R"(.out"}])";
+  };
+  for (const bool extra : {false, true}) {
+    call(p, kAdmin, "documents.put",
+         subgraph("camsrc", pair_body("src", "sink", extra ? "srcextra" : "")));
+    call(p, kAdmin, "documents.put",
+         subgraph("camaux", pair_body("hidsrc", "hidsink", extra ? "hidextra" : "")));
+    publish("subgraph", "camsrc");
+    publish("subgraph", "camaux");
+  }
+  call(p, kAdmin, "documents.put",
+       subgraph("tally", R"("nodes": [{"id": "hidtally", "type": "c.sink"}],
+                            "inputs": [{"name": "frames", "to": "hidtally.in"}])"));
+  publish("subgraph", "tally");
+  for (const int version : {1, 2}) {
+    const std::string v = std::to_string(version);
+    call(p, kAdmin, "documents.put",
+         R"({"kind": "graph", "name": "rig", "document": {"schemaVersion": 1,
+             "kind": "flowengine.graph", "name": "rig", "nodes": [],
+             "instances": [{"id": "a", "subgraph": "camsrc", "version": )" +
+             v + R"(}, {"id": "c", "subgraph": "camaux", "version": )" + v + R"(}],
+             "outputs": [{"name": "out", "from": "c.o"}]}})");
+    publish("graph", "rig");
+  }
+  call(p, kAdmin, "documents.put",
+       R"({"kind": "graph", "name": "tallied", "document": {"schemaVersion": 1,
+           "kind": "flowengine.graph", "name": "tallied", "nodes": [],
+           "instances": [{"id": "t", "subgraph": "tally", "version": 1}],
+           "inputs": [{"name": "frames", "to": "t.frames"}]}})");
+  publish("graph", "tallied");
+  call(p, kAdmin, "documents.put",
+       R"({"kind": "runplan", "name": "rigplan", "document": {"schemaVersion": 1,
+           "kind": "flowengine.runplan", "name": "rigplan", "graphs": [{"file": "tallied.json"}],
+           "phases": [{"kind": "Main", "graph": "tallied", "options": {"mode": "FiniteBatch"}}]}})");
+  publish("runplan", "rigplan");
+  // The draft of "rig": its current revision as stored, both subgraphs inlined.
+  const fe::Result<std::string> stored =
+      p.get_document(kAdmin, fe::text::DocumentKind::Graph, "rig", 0);
+  REQUIRE(stored.ok());
+  REQUIRE(stored->find("hidsrc") != std::string::npos);
+  REQUIRE(p.put_draft(kAdmin, fe::text::DocumentKind::Graph, "rig", *stored).ok());
+
+  const auto text = [](const JsonValue& value) { return fe::text::write_json(value); };
+  const std::string get_rig = R"({"kind": "graph", "name": "rig", "revision": 0})";
+  const std::string get_plan = R"({"kind": "runplan", "name": "rigplan", "revision": 0})";
+  const std::string report_rig = R"({"kind": "graph", "name": "rig", "revision": 2})";
+  const std::string report_plan = R"({"kind": "runplan", "name": "rigplan", "revision": 1})";
+  const std::string diff_rig = R"({"kind": "graph", "name": "rig", "from": 1, "to": 2})";
+  const std::string validate_rig = R"({"kind": "graph", "name": "rig"})";
+
+  // Read on the graphs, the plan and camsrc; none on camaux and tally.
+  const Principal partial =
+      scoped("partial", {grant({Permission::Read}, {{ResourceKind::Graph, "rig"},
+                                                    {ResourceKind::Graph, "rigplan"},
+                                                    {ResourceKind::Graph, "tallied"},
+                                                    {ResourceKind::Graph, "camsrc"}})});
+  const std::vector<std::string> commands = {"documents.get", "documents.report", "documents.diff",
+                                             "documents.validate"};
+  std::vector<std::size_t> audited;
+  for (const std::string& command : commands) {
+    audited.push_back(access_records(p, command));
+  }
+  // documents.get: camaux's body is replaced by the marker; camsrc's and the instances stay.
+  const JsonValue got = *call(p, partial, "documents.get", get_rig).find("document");
+  INFO(text(got));
+  CHECK(text(got).find("hid") == std::string::npos);
+  REQUIRE(got.find("subgraphs") != nullptr);
+  REQUIRE(got.find("subgraphs")->size() == 2);
+  CHECK(got.find("subgraphs")->items()[0] ==
+        parse(R"({"schemaVersion": 1, "kind": "flowengine.subgraph", "name": "camaux",
+                  "version": 2, "redacted": true})"));
+  CHECK(got.find("subgraphs")->items()[1].find("name")->as_string() == "camsrc");
+  CHECK(got.find("subgraphs")->items()[1].find("nodes")->size() == 3);
+  CHECK(got.find("instances")->size() == 2);
+  // The draft the same way.
+  const JsonValue draft =
+      *call(p, partial, "documents.get", R"({"kind": "graph", "name": "rig", "revision": "draft"})")
+           .find("document");
+  CHECK(text(draft).find("hid") == std::string::npos);
+  CHECK(draft.find("subgraphs")->items()[0] == got.find("subgraphs")->items()[0]);
+  // A plan: the inlined graph stays, its subgraph tally is replaced.
+  const JsonValue plan = *call(p, partial, "documents.get", get_plan).find("document");
+  INFO(text(plan));
+  CHECK(text(plan).find("hid") == std::string::npos);
+  const JsonValue& tallied = plan.find("graphs")->items()[0];
+  CHECK(tallied.find("name")->as_string() == "tallied");
+  CHECK(tallied.find("subgraphs")->items()[0] ==
+        parse(R"({"schemaVersion": 1, "kind": "flowengine.subgraph", "name": "tally",
+                  "version": 1, "redacted": true})"));
+  // Without read on the graph a plan inlines, the whole graph is replaced.
+  const Principal plan_only =
+      scoped("plan-only", {grant({Permission::Read}, {{ResourceKind::Graph, "rigplan"}})});
+  const JsonValue bare = *call(p, plan_only, "documents.get", get_plan).find("document");
+  INFO(text(bare));
+  CHECK(text(bare).find("hid") == std::string::npos);
+  CHECK(bare.find("graphs")->items()[0] ==
+        parse(R"({"schemaVersion": 1, "kind": "flowengine.graph", "name": "tallied",
+                  "redacted": true})"));
+  CHECK(bare.find("phases")->items()[0].find("graph")->as_string() == "tallied");
+  // documents.diff: what changed inside instance c is one entry; instance a shows.
+  const JsonValue diff = call(p, partial, "documents.diff", diff_rig);
+  INFO(text(diff));
+  CHECK(text(diff).find("hid") == std::string::npos);
+  CHECK(text(diff).find("a__srcextra") != std::string::npos);
+  std::size_t markers = 0;
+  for (const JsonValue& entry : diff.find("entries")->items()) {
+    if (entry.find("path")->as_string() == "instances[c]") {
+      ++markers;
+      CHECK(entry.find("change")->as_string() == "changed");
+      CHECK(*entry.find("before") == parse(R"({"redacted": true})"));
+      CHECK(*entry.find("after") == parse(R"({"redacted": true})"));
+    }
+  }
+  CHECK(markers == 1);
+  // documents.report and documents.validate: camaux and tally do not resolve for this caller,
+  // as when its own draft names them; nothing of their bodies shows.
+  for (const std::string& args : {report_rig, report_plan}) {
+    const JsonValue report = call(p, partial, "documents.report", args);
+    INFO(text(report));
+    CHECK(text(report).find("hid") == std::string::npos);
+    CHECK(text(report).find("has no published version") != std::string::npos);
+  }
+  const JsonValue validation = call(p, partial, "documents.validate", validate_rig);
+  INFO(text(validation));
+  CHECK(text(validation).find("hid") == std::string::npos);
+  CHECK(!validation.find("ok")->as_bool());
+  CHECK(text(validation).find("subgraph 'camaux' has no published version 2") != std::string::npos);
+  // A plan graph the caller may not read does not resolve either.
+  const JsonValue unread = call(p, plan_only, "documents.report", report_plan);
+  INFO(text(unread));
+  CHECK(text(unread).find("hid") == std::string::npos);
+  CHECK(text(unread).find("no published graph for reference 'tallied'") != std::string::npos);
+  // Redaction is no refusal: no Access record.
+  for (std::size_t i = 0; i < commands.size(); ++i) {
+    CAPTURE(commands[i]);
+    CHECK(access_records(p, commands[i]) == audited[i]);
+  }
+  // diagnostics.export: Debug on every resource is not read on every resource; the bundle
+  // holds the documents the caller may read, redacted the same way.
+  std::vector<Grant> debugger_grants = {grant({Permission::Debug})};
+  debugger_grants.push_back(grant({Permission::Read}, {{ResourceKind::Graph, "rig"},
+                                                       {ResourceKind::Graph, "camsrc"},
+                                                       {ResourceKind::Deployment, "*"}}));
+  const JsonValue bundle = call(p, scoped("debugger", debugger_grants), "diagnostics.export");
+  const JsonValue& documents = *bundle.find("config")->find("documents");
+  CHECK(text(documents).find("hid") == std::string::npos);
+  std::set<std::string> listed;
+  for (const JsonValue& item : documents.items()) {
+    listed.insert(item.find("name")->as_string());
+  }
+  CHECK(listed == std::set<std::string>{"camsrc", "rig"});
+
+  // Read on every document, an unscoped role, local trust: the whole documents.
+  const Principal everything =
+      scoped("everything", {grant({Permission::Read}, {{ResourceKind::Graph, "rig"},
+                                                       {ResourceKind::Graph, "rigplan"},
+                                                       {ResourceKind::Graph, "tallied"},
+                                                       {ResourceKind::Graph, "cam*"},
+                                                       {ResourceKind::Graph, "tally"}})});
+  const auto full_view = [&](const Principal& caller) {
+    std::string out;
+    for (const std::pair<const char*, std::string>& row :
+         {std::pair<const char*, std::string>{"documents.get", get_rig},
+          {"documents.get", get_plan},
+          {"documents.report", report_rig},
+          {"documents.report", report_plan},
+          {"documents.diff", diff_rig},
+          {"documents.validate", validate_rig}}) {
+      out += text(call(p, caller, row.first, row.second)) + "\n";
+    }
+    return out;
+  };
+  const std::string admin_view = full_view(kAdmin);
+  CHECK(admin_view.find("hidsrc") != std::string::npos);
+  CHECK(admin_view.find("hidtally") != std::string::npos);
+  CHECK(admin_view.find("redacted") == std::string::npos);
+  CHECK(full_view(fe_test::as(fe::control::Role::ReadOnly)) == admin_view);
+  CHECK(full_view(everything) == admin_view);
+  // Byte for byte the stored text when nothing is left out.
+  const std::string spaced =
+      "{ \"schemaVersion\":1,  \"kind\": \"flowengine.graph\",\n"
+      "\"name\": \"rig\", \"nodes\": [],\n  \"subgraphs\": [ ] }";
+  REQUIRE(p.put_draft(kAdmin, fe::text::DocumentKind::Graph, "rig", spaced).ok());
+  for (const Principal& caller :
+       {kAdmin, fe_test::as(fe::control::Role::ReadOnly), everything, partial}) {
+    CAPTURE(caller.name);
+    CHECK(*p.get_document(caller, fe::text::DocumentKind::Graph, "rig", fe::control::kDraft) ==
+          spaced);
+  }
+  CHECK(*p.get_document(everything, fe::text::DocumentKind::Graph, "rig", 0) == *stored);
+  // A redacted document does not publish: the marker is no subgraph.
+  REQUIRE(p.put_draft(kAdmin, fe::text::DocumentKind::Graph, "rig", text(got)).ok());
+  CHECK(p.publish(kAdmin, fe::text::DocumentKind::Graph, "rig").status().code() ==
+        StatusCode::InvalidArgument);
+}
+
 TEST_CASE("Recording and Artifact grants; engine-wide calls need every resource") {
   World w;
   fe::control::ControlPlane& p = *w.plane;

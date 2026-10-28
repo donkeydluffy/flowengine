@@ -38,6 +38,7 @@
 
 #include "control/control_core.h"
 #include "control/json_forms.h"
+#include "control/redaction.h"
 #include "control/test_access.h"
 #include "internal/engine_access.h"
 #include "internal/event_bus.h"
@@ -803,7 +804,10 @@ Result<std::string> ControlPlane::get_document(const Principal& caller, text::Do
                                                const std::string& name, std::uint64_t revision) {
   FE_RETURN_IF_ERROR(authorize(caller, Permission::Read, "documents.get"));
   FE_RETURN_IF_ERROR(core_->check_document(caller, Permission::Read, "documents.get", kind, name));
-  return core_->repository_.get(kind, name, revision);
+  FE_ASSIGN_OR_RETURN(std::string json, core_->repository_.get(kind, name, revision));
+  // Without the bodies of the subgraphs (and plan graphs) it inlines that the caller may not
+  // read.
+  return detail::redact_document(caller, kind, std::move(json));
 }
 
 Status ControlPlane::put_draft(const Principal& caller, text::DocumentKind kind,
@@ -851,10 +855,13 @@ Result<text::ValidationReport> ControlPlane::validate_draft(const Principal& cal
   FE_RETURN_IF_ERROR(core_->check_document(caller, Permission::Read, kAction, kind, name));
   FE_RETURN_IF_ERROR(
       core_->check_readable(caller, kAction, {{text::DocumentKind::Deployment, &profile}}));
-  FE_ASSIGN_OR_RETURN(const std::string draft, core_->repository_.get(kind, name, kDraft));
+  FE_ASSIGN_OR_RETURN(std::string draft, core_->repository_.get(kind, name, kDraft));
   FE_ASSIGN_OR_RETURN(const text::DeploymentDocument deployment, core_->load_profile(profile));
   text::ValidationOptions options = core_->validation_options(&caller);
   options.deployment = profile.empty() ? nullptr : &deployment;
+  // Inlined subgraphs and plan graphs the caller may not read resolve as if not inlined.
+  draft = detail::strip_document(caller, kind, std::move(draft));
+  options.read_file = detail::strip_reader(caller, std::move(options.read_file));
   text::ValidationReport report = text::validate_document(draft, options);
   for (text::Diagnostic& diagnostic : report.diagnostics) {
     diagnostic.message = core_->name_libraries(std::move(diagnostic.message));
@@ -872,10 +879,13 @@ Result<text::CompileReport> ControlPlane::compile_report(const Principal& caller
   FE_RETURN_IF_ERROR(core_->check_document(caller, Permission::Read, kAction, kind, name));
   FE_RETURN_IF_ERROR(
       core_->check_readable(caller, kAction, {{text::DocumentKind::Deployment, &profile}}));
-  FE_ASSIGN_OR_RETURN(const std::string draft, core_->repository_.get(kind, name, revision));
+  FE_ASSIGN_OR_RETURN(std::string draft, core_->repository_.get(kind, name, revision));
   FE_ASSIGN_OR_RETURN(const text::DeploymentDocument deployment, core_->load_profile(profile));
   text::ValidationOptions options = core_->validation_options(&caller);
   options.deployment = profile.empty() ? nullptr : &deployment;
+  // As documents.validate: what the caller may not read does not resolve.
+  draft = detail::strip_document(caller, kind, std::move(draft));
+  options.read_file = detail::strip_reader(caller, std::move(options.read_file));
   text::CompileReport report = text::compile_report(draft, options);
   for (text::Diagnostic& diagnostic : report.validation.diagnostics) {
     diagnostic.message = core_->name_libraries(std::move(diagnostic.message));
@@ -947,9 +957,16 @@ Result<std::vector<text::DiffEntry>> ControlPlane::diff(const Principal& caller,
   text::DiffOptions options;
   options.registry = core_->options_.registry;
   const text::LoadOptions load = core_->load_options(&caller);
-  options.read_file = load.read_file;
+  // The entries of instances whose subgraph, and of plan graphs, the caller may not read fold
+  // into one redacted entry each.
+  detail::DiffRedaction redaction(caller);
+  redaction.add_document(kind, before);
+  redaction.add_document(kind, after);
+  options.read_file = redaction.reader(load.read_file);
   options.resolve_subgraph = load.resolve_subgraph;
-  return text::diff_documents(before, after, options);
+  FE_ASSIGN_OR_RETURN(std::vector<text::DiffEntry> entries,
+                      text::diff_documents(before, after, options));
+  return redaction.apply(kind, std::move(entries));
 }
 
 // ---- Deployments ----
