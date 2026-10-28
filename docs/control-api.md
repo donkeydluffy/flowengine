@@ -161,8 +161,8 @@ Tokens, roles and local trust are unaffected.
 not read: they are marked `"redacted": true` or do not resolve, as described in
 [Per-resource grants](#per-resource-grants). Such a caller can no longer republish a graph it
 fetched with an inlined subgraph it may not read: the marker does not decode. `diagnostics.export`
-now lists only the documents the caller may read (a grant of `debug` on every resource does
-not include `read`). Tokens, roles, local trust and callers that may read every inlined name
+now needs `read` on every resource besides `debug` (a grant of `debug` on every resource does
+not include `read`, and the bundle's logs and events are not filtered per resource). Tokens, roles, local trust and callers that may read every inlined name
 get exactly the stored documents, byte for byte.
 
 ### Gateway identity
@@ -268,7 +268,8 @@ resource. A grant scoped to resources is checked as follows:
   `recording.status` and `recording.stop`.
 - Calls that act on no single resource need the permission on every resource:
   `domains.update`, `diagnostics.export`, `tokens.*`, `audit.list`, and forwarding to a peer
-  engine. `engine.info`, `session` and `recording.validate` need `read` on some resource.
+  engine. `diagnostics.export` needs `read` on every resource as well as `debug`: its logs and
+  events are not filtered per resource. `engine.info`, `session` and `recording.validate` need `read` on some resource.
 - A command that reads other documents needs `read` on each: the profile and run config of
   `deployments.create`, `runs.start`, `debug.repro` and `documents.validate` / `report`; the
   graphs of `replay.compare` and `shadow.start`. A draft cannot inline what its author may not
@@ -277,14 +278,20 @@ resource. A grant scoped to resources is checked as follows:
   it was published; a call that runs, deploys or hands out a graph (the calls whose row below
   says "every subgraph") needs read on every subgraph its instances use, by name, whether the
   graph inlined it from the repository or defines it itself.
+- Document grants cover a document's source, not what runs. A caller with a permission on a
+  deployment or Run sees the graph it runs, expanded: the nodes and edges that come from its
+  subgraphs (flat IDs such as `cam__src`) appear in its metrics, events, debug session and
+  recordings, whether or not the caller may read those subgraph documents. To keep a
+  subgraph's internals from someone, do not give them a permission on the deployments and Runs
+  that use it.
 - A returned document leaves out what the caller may not read, by name: the inlined subgraphs
   of a graph (and of the graphs a Run Plan inlines) and the graphs a Run Plan inlines. This is
   not a refusal (the call succeeds and nothing is audited), and it does not depend on whether
   a document of that name exists:
-  - `documents.get` (a revision or the draft) and the documents of `diagnostics.export`
-    replace such a subgraph with `{"schemaVersion", "kind", "name", "version", "redacted":
-    true}` and such a plan graph with `{"schemaVersion", "kind", "name", "redacted": true}`;
-    `instances` and `phases`, which name them, stay. A draft that is not valid JSON is
+  - `documents.get` (a revision or the draft) replaces such a subgraph with
+    `{"schemaVersion", "kind", "name", "version", "redacted": true}` and such a plan graph
+    with `{"schemaVersion", "kind", "name", "redacted": true}`; `instances` and `phases`,
+    which name them, stay. A draft that is not valid JSON is
     returned as it is.
   - `documents.validate` and `documents.report` check the document without them: they do not
     resolve, as when the caller's own draft names them (`subgraph '<name>' has no published
@@ -344,7 +351,7 @@ Every command, the permission it needs and the resource it checks (FR-SEC-002):
 | `shadow.start` | debug | Deployment; read on Graph (the shadow graph, and every subgraph it uses) |
 | `shadow.stop` | debug | Deployment |
 | `shadow.status` | read | Deployment |
-| `diagnostics.export` | debug | every resource; documents filtered and redacted by read on Graph |
+| `diagnostics.export` | debug | every resource, and read on every resource |
 | `debug.open`, `close`, `break`, `unbreak`, `resume`, `step`, `inspect`, `wait`, `inject`, `replace`, `drop`, `duplicate` | debug | Deployment (the deployment's graph or the Run's plan) |
 | `debug.status` | read | Deployment |
 | `tokens.list`, `tokens.create`, `tokens.revoke`, `audit.list` | admin | every resource |
@@ -1481,7 +1488,7 @@ JSON document:
 | `kind` | `"flowengine.diagnostics"` |
 | `version` | API version, document schema version, compiler |
 | `system` | OS, architecture, hardware concurrency, capabilities, CPU topology summary |
-| `config` | execution domains (with CPU placement) and every document the caller may read with its current revision (redacted as `documents.get`) |
+| `config` | execution domains (with CPU placement) and every document with its current revision |
 | `deployments` | each deployment's status, node metrics and edge metrics (topology) |
 | `runs`, `recording` | Run Plan runs and the recording state |
 | `logs`, `events` | the last 1000 log records and the retained events (`includeLogs`) |
