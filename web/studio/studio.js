@@ -486,6 +486,7 @@
         icon: 'plus', perm: 'publish', on: async () => {
           const name = nameIn.value.trim();
           if (!/^[A-Za-z0-9_.-]+$/.test(name)) { toast('名称只能包含字母、数字、_ - .', 'warn'); return; }
+          await refreshDocs();  // Another client may have created it since the list was read.
           if (docInfo(wsState.kind, name)) { toast(`${KIND_ZH[wsState.kind]} ${name} 已存在`, 'warn'); return; }
           await call('documents.put', { kind: wsState.kind, name, document: TEMPLATES[wsState.kind](name) }, '创建草稿');
           await refreshDocs();

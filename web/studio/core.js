@@ -1026,10 +1026,11 @@
   }
 
   // A document as text with object keys sorted: two reads of one document compare equal
-  // whatever order the service or an editor wrote its keys in.
+  // whatever order the service or an editor wrote its keys in. Like JSON.stringify (what is
+  // sent), a member whose value is undefined is left out.
   function canonicalJson(v) {
     if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;
-    if (v && typeof v === 'object') return `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(',')}}`;
+    if (v && typeof v === 'object') return `{${Object.keys(v).filter(k => v[k] !== undefined).sort().map(k => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(',')}}`;
     return JSON.stringify(v === undefined ? null : v);
   }
 

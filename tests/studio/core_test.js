@@ -798,6 +798,9 @@ test('Documents compare equal whatever their key order', () => {
   assert.notStrictEqual(C.canonicalJson({ nodes: [{ id: 'a' }, { id: 'b' }] }), C.canonicalJson({ nodes: [{ id: 'null_sink1' }] }));
   assert.notStrictEqual(C.canonicalJson({ a: 1 }), C.canonicalJson({ a: '1' }));
   assert.strictEqual(C.canonicalJson('x'), '"x"');
+  // What JSON.stringify sends (and the service stores) for a member left undefined by an editor.
+  const edited = { nodes: [{ id: 'a', config: undefined }] };
+  assert.strictEqual(C.canonicalJson(edited), C.canonicalJson(JSON.parse(JSON.stringify(edited))));
 });
 
 test('The timeline retries an active recording it cannot read yet, with a bounded back-off', () => {
