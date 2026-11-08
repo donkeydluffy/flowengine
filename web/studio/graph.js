@@ -447,7 +447,7 @@
             s('text', { class: 'glyph-t', x: -w / 2 + 10, y: 3, 'text-anchor': 'middle' }, 'S'),
             s('text', { x: 8, y: 3.5, 'text-anchor': 'middle' }, text)));
         } else if (em) {
-          const text = `${C.fmtRate(em.pushedRate)} · 队列 ${em.depth}/${em.maxPackets}${em.droppedRate > 0 ? ` · 丢弃 ${C.fmtRate(em.droppedRate)}` : ''}`;
+          const text = `${C.fmtRate(em.pushedRate)} · 队列 ${em.depth}/${em.maxPackets}${em.droppedRate > 0 ? ` · 丢弃 ${C.fmtRate(em.droppedRate)}` : ''}${em.coalescedRate > 0 ? ` · 合并 ${C.fmtRate(em.coalescedRate)}` : ''}`;
           const w = text.length * 5.6 + 12;
           g.append(s('g', { class: `elab${bp ? ' bp' : ''}` }, s('rect', { x: -w / 2, y: -8, width: w, height: 16, rx: 3 }), s('text', { x: 0, y: 3.5, 'text-anchor': 'middle' }, text)));
         } else if (conv) {

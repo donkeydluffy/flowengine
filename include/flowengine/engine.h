@@ -477,8 +477,10 @@ struct EdgeMetrics {
   // Arrivals that could not enter the queue directly: it was full, or earlier packets
   // were still staged or spilled.
   std::uint64_t overflows = 0;
-  // Packets discarded by DropOldest/DropNewest/LatestOnly/Sample/Coalesce.
+  // Packets discarded by DropOldest/DropNewest/LatestOnly/Sample, and by Coalesce when it
+  // evicts the oldest queued packets to stay within max_bytes.
   std::uint64_t dropped = 0;
+  // Coalesce: arriving packets merged into the newest queued packet (not in `dropped`).
   std::uint64_t coalesced = 0;
   // SpillToDisk: data packets written / restored, and the current spill store contents
   // (control packets keep their place in the store but are not counted here).

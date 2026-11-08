@@ -625,6 +625,11 @@ test('edge status: drops, back-pressure, near-full queue, else ok', () => {
   assert.strictEqual(C.edgeStatus(medge('e', { backpressureRate: 9.9e6 })), 'ok');
   assert.strictEqual(C.edgeStatus(medge('e', { backpressureRate: 1e7 })), 'backpressured');
   assert.strictEqual(C.edgeStatus(medge('e', { backpressureRate: 1e8, droppedRate: 2 })), 'dropping');
+  // Coalesce merges are not drops, but the edge is no longer "ok" (B3-D1).
+  assert.strictEqual(C.edgeStatus(medge('e', { policy: 'Coalesce', depth: 2, coalescedRate: 136 })), 'coalescing');
+  assert.strictEqual(C.edgeStatus(medge('e', { depth: 10, coalescedRate: 136 })), 'coalescing');
+  assert.strictEqual(C.edgeStatus(medge('e', { backpressureRate: 1e8, coalescedRate: 1 })), 'backpressured');
+  assert.strictEqual(C.edgeStatus(medge('e', { droppedRate: 1, coalescedRate: 1 })), 'dropping');
 });
 
 test('status overview counts, sorts worst first and totals threads and rates', () => {
@@ -634,7 +639,7 @@ test('status overview counts, sorts worst first and totals threads and rates', (
   assert.deepStrictEqual(plain(ov.nodes.map(x => x.id)), ['d', 'a', 'w', 'b', 'c']);
   assert.deepStrictEqual(plain(ov.nodeCounts), { failing: 1, faulted: 1, warming: 1, active: 1, idle: 1 });
   assert.deepStrictEqual(plain(ov.edges.map(x => x.id)), ['e4', 'e2', 'e3', 'e5', 'e1']);
-  assert.deepStrictEqual(plain(ov.edgeCounts), { dropping: 1, backpressured: 2, full: 1, ok: 1 });
+  assert.deepStrictEqual(plain(ov.edgeCounts), { dropping: 1, backpressured: 2, coalescing: 0, full: 1, ok: 1 });
   assert.strictEqual(ov.threads, 2);
   assert.strictEqual(ov.pushedRate, 31);
   assert.strictEqual(ov.droppedRate, 4);
@@ -741,7 +746,7 @@ test('A metrics answer becomes a sample keyed by ID with per-second rates', () =
   const rates = new C.Rates(10);
   const answer = (activations, pushed) => ({
     nodes: [{ id: 'a', activations, errors: 0, latency: { p50Ns: 1, p95Ns: 2, p99Ns: 3 } }],
-    edges: [{ id: 'a.out->b.in', pushed, dropped: 0, backpressureNs: 0 }],
+    edges: [{ id: 'a.out->b.in', pushed, dropped: 0, coalesced: pushed * 2, backpressureNs: 0 }],
   });
   const first = C.metricsSample(answer(10, 4), rates, 1000);
   assert.strictEqual(first.nodes.a.p95Ns, 2);
@@ -750,6 +755,8 @@ test('A metrics answer becomes a sample keyed by ID with per-second rates', () =
   assert.strictEqual(second.nodes.a.activationsRate, 10);
   assert.strictEqual(second.edges['a.out->b.in'].pushedRate, 5);
   assert.strictEqual(second.edges['a.out->b.in'].pushed, 14);
+  assert.strictEqual(second.edges['a.out->b.in'].coalescedRate, 10);
+  assert.strictEqual(second.edges['a.out->b.in'].coalesced, 28);
   const empty = C.metricsSample({ nodes: [], edges: [] }, rates, 4000);
   assert.deepStrictEqual([Object.keys(empty.nodes), Object.keys(empty.edges)], [[], []]);
 });

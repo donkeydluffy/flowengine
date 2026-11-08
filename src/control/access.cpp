@@ -378,6 +378,56 @@ AuditTail read_audit_tail(const std::string& path) {
   return out;
 }
 
+// A line of the audit log back as the record audit_record_to_json() wrote; nullopt for a
+// line that is not one (a line cut short by a crash).
+std::optional<AuditRecord> audit_record_from_line(std::string_view line) {
+  const Result<text::JsonValue> json = text::parse_json(line);
+  const text::JsonValue* sequence = json.ok() ? json->find("sequence") : nullptr;
+  if (sequence == nullptr || sequence->as_uint() == 0) {
+    return std::nullopt;
+  }
+  const auto field = [&json](std::string_view key) {
+    const text::JsonValue* value = json->find(key);
+    return value != nullptr ? value->as_string() : std::string();
+  };
+  AuditRecord record;
+  record.sequence = sequence->as_uint();
+  if (const text::JsonValue* time = json->find("wallTimeNs"); time != nullptr) {
+    record.wall_time_ns =
+        time->as_uint() > 0 ? static_cast<std::int64_t>(time->as_uint()) : time->as_int();
+  }
+  const std::string audit_class = field("class");
+  for (std::size_t i = 0; i < kAuditClassNames.size(); ++i) {
+    if (kAuditClassNames[i] == audit_class) {
+      record.audit_class = static_cast<AuditClass>(i);
+    }
+  }
+  record.action = field("action");
+  record.principal = field("principal");
+  // "grants" stands for a caller whose grants decide: no role of its own.
+  if (const Result<Role> role = parse_role(field("role")); role.ok()) {
+    record.role = *role;
+  }
+  record.target = field("target");
+  const std::string outcome = field("outcome");
+  record.outcome = StatusCode::Unknown;
+  for (auto code = static_cast<std::uint32_t>(StatusCode::Ok);
+       code <= static_cast<std::uint32_t>(StatusCode::RequiresNewGraphRevision); ++code) {
+    if (status_code_name(static_cast<StatusCode>(code)) == outcome) {
+      record.outcome = static_cast<StatusCode>(code);
+    }
+  }
+  record.detail = field("detail");
+  record.grants = field("grants");
+  if (const text::JsonValue* groups = json->find("groups"); groups != nullptr) {
+    for (const text::JsonValue& group : groups->items()) {
+      record.groups.push_back(group.as_string());
+    }
+  }
+  record.gateway = field("gateway");
+  return record;
+}
+
 }  // namespace
 
 Status AuditLog::open(const std::string& path, std::size_t history) {
@@ -432,6 +482,19 @@ void AuditLog::append(AuditRecord record, LogSink& sink) {
 std::vector<AuditRecord> AuditLog::after(std::uint64_t after, std::size_t limit) const {
   const std::scoped_lock lock(mutex_);
   std::vector<AuditRecord> out;
+  // Records older than those kept in memory (written before a restart, or evicted from the
+  // history) are read back from the file.
+  const std::uint64_t first_in_memory =
+      records_.empty() ? next_sequence_ : records_.front().sequence;
+  if (!path_.empty() && after + 1 < first_in_memory) {
+    std::ifstream in(path_, std::ios::binary);
+    for (std::string line; out.size() < limit && std::getline(in, line);) {
+      std::optional<AuditRecord> record = audit_record_from_line(line);
+      if (record && record->sequence > after && record->sequence < first_in_memory) {
+        out.push_back(std::move(*record));
+      }
+    }
+  }
   for (const AuditRecord& record : records_) {
     if (out.size() >= limit) {
       break;

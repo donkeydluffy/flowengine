@@ -496,12 +496,12 @@
       const edgeSect = h('div', { class: 'sect' }, h('header', null, h('h2', null, 'Edge 速率与队列'), h('span', { class: 'muted' }, `${edges.length} / ${ov.edges.length}`), h('span', { class: 'grow' }),
         seg([[false, '仅异常'], [true, '全部']], runState.edgeAll, 'Edge 范围', v => { runState.edgeAll = v; runState.edgePage = 0; drawMain(true); }),
         pager(ep, null, n => { runState.edgePage = n; drawMain(); })),
-      ep.items.length ? h('div', { class: 'tscroll' }, h('table', { class: 't' }, h('thead', null, h('tr', null, ['Edge', '状态', '策略', '速率', '队列', '峰值', '丢弃/s', 'Spill', '背压'].map((x, i) => h('th', { class: i > 2 ? 'r' : '' }, x)))),
+      ep.items.length ? h('div', { class: 'tscroll' }, h('table', { class: 't' }, h('thead', null, h('tr', null, ['Edge', '状态', '策略', '速率', '队列', '峰值', '丢弃/s', '合并/s', 'Spill', '背压'].map((x, i) => h('th', { class: i > 2 ? 'r' : '' }, x)))),
         h('tbody', null, ep.items.map(({ e, status }) => h('tr', { class: C.EDGE_STATUS[status].problem ? 'warnrow' : '' }, h('td', { class: 'mono' }, e.id),
           h('td', { style: { whiteSpace: 'nowrap' } }, h('span', { class: `dot ${C.EDGE_STATUS[status].cls}` }), ` ${C.EDGE_STATUS[status].zh}`), h('td', null, e.policy),
           h('td', { class: 'r mono' }, C.fmtRate(e.pushedRate)), h('td', { class: 'r mono' }, `${e.depth}/${e.maxPackets}`), h('td', { class: 'r mono' }, String(e.peakDepth)),
-          h('td', { class: 'r mono' }, C.fmtRate(e.droppedRate)), h('td', { class: 'r mono' }, String(e.spilled)), h('td', { class: 'r mono' }, `${(e.backpressureRate / 1e7).toFixed(1)}%`))))))
-        : empty(runState.edgeAll ? '没有 Edge。' : `没有背压、丢弃或将满的队列（共 ${ov.edges.length} 条 Edge）。`));
+          h('td', { class: 'r mono' }, C.fmtRate(e.droppedRate)), h('td', { class: 'r mono' }, C.fmtRate(e.coalescedRate || 0)), h('td', { class: 'r mono' }, String(e.spilled)), h('td', { class: 'r mono' }, `${(e.backpressureRate / 1e7).toFixed(1)}%`))))))
+        : empty(runState.edgeAll ? '没有 Edge。' : `没有背压、丢弃、合并或将满的队列（共 ${ov.edges.length} 条 Edge）。`));
       return h('div', null, h('div', { class: 'sect' }, tiles),
         nodeSect,
         alertScope ? h('div', { class: 'ovlow' }, edgeSect, h('div', { class: 'sect' }, alertsPanel(alertScope))) : edgeSect);

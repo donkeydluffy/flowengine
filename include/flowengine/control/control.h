@@ -73,7 +73,7 @@
 // refused for lack of permission (on a resource too) and failed authentications are recorded
 // as Access.
 // Records are appended to ControlOptions::audit_log (JSON lines, flushed per record) and the last
-// ones kept in memory.
+// ones kept in memory; audit() reads older ones (earlier lifetimes too) back from the file.
 //
 // Secrets (FR-SEC-004). Documents only hold SecretRefs. Values resolved through
 // EngineOptions::secret_resolver and token values are remembered so redact() can remove
@@ -249,7 +249,7 @@ inline constexpr std::size_t kAuditClassCount = 12;
 std::string_view audit_class_name(AuditClass audit_class) noexcept;
 
 struct AuditRecord {
-  // Increasing from 1 within the control plane's lifetime.
+  // Increasing from 1; with ControlOptions::audit_log it continues across restarts.
   std::uint64_t sequence = 0;
   // Wall clock (system_clock since the epoch), nanoseconds.
   std::int64_t wall_time_ns = 0;
@@ -1226,7 +1226,8 @@ class ControlPlane {
   Result<std::string> create_token(const Principal& caller, const std::string& name, Role role);
   Status revoke_token(const Principal& caller, const std::string& name);
   Result<std::vector<TokenInfo>> tokens(const Principal& caller);
-  // Audit records with a sequence greater than `after`, at most `limit`.
+  // Audit records with a sequence greater than `after`, at most `limit`, oldest first. Those
+  // no longer in memory (from before a restart, or past audit_history) come from audit_log.
   Result<std::vector<AuditRecord>> audit(const Principal& caller, std::uint64_t after = 0,
                                          std::size_t limit = 100);
 

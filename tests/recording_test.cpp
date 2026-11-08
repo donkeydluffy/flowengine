@@ -714,6 +714,22 @@ TEST_CASE("a recording cut off mid-write is readable up to the last complete chu
   CHECK(rec::RecordingReader::open(junk).status().code() == fe::StatusCode::FailedPrecondition);
   CHECK(rec::RecordingReader::open(dir.path() + "/missing").status().code() ==
         fe::StatusCode::NotFound);
+  // A segment a writer has just rolled over to is still empty: nothing in it yet, not damage.
+  // An empty first segment has no header and stays a DataLoss.
+  const std::string rolled = dir.path() + "/rolled";
+  fs::create_directories(rolled);
+  fe_test::write_file(rolled + "/segment-000001.ferec", "");
+  CHECK(rec::RecordingReader::open(rolled).status().code() == fe::StatusCode::DataLoss);
+  fe_test::write_file(rolled + "/segment-000001.ferec", bytes);
+  fe_test::write_file(rolled + "/segment-000002.ferec", "");
+  {
+    const auto reader = fe_test::open_recording(rolled);
+    REQUIRE(reader->info().segments.size() == 2);
+    CHECK(reader->info().truncated);
+    CHECK(reader->info().segments[1].truncation == "no segment header yet");
+    CHECK(reader->info().chunks.size() == chunks.size());
+    CHECK(fe_test::read_entries(*reader).size() == full->info().entries);
+  }
 }
 
 TEST_CASE("chunk codecs are pluggable and required for reading") {

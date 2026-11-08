@@ -142,7 +142,10 @@ class SegmentScanner {
   SegmentScanner(RecordingInfo& info, std::size_t segment, std::string path)
       : info_(&info), segment_(segment), path_(std::move(path)) {}
 
-  Status scan() {
+  // `segments`: how many the recording has. The last one after at least one other may have
+  // just been created by a writer rolling over: while still empty it holds nothing yet
+  // (truncated), not damage.
+  Status scan(std::size_t segments) {
     SegmentInfo& segment = info_->segments[segment_];
     in_.open(path_, std::ios::binary);
     std::error_code error;
@@ -151,6 +154,11 @@ class SegmentScanner {
       return {StatusCode::NotFound, "cannot open recording segment '" + path_ + "'"};
     }
     segment.size = size_;
+    if (size_ == 0 && segment_ > 0 && segment_ + 1 == segments) {
+      info_->truncated = true;
+      segment.truncation = "no segment header yet";
+      return {};
+    }
     FE_RETURN_IF_ERROR(check_header());
     // The first record is the segment's metadata.
     RawRecord record;
@@ -599,7 +607,7 @@ Result<std::unique_ptr<RecordingReader>> RecordingReader::open(const std::string
     segment.path = files[i];
     info.segments.push_back(std::move(segment));
     SegmentScanner scanner(info, i, files[i]);
-    FE_RETURN_IF_ERROR(scanner.scan());
+    FE_RETURN_IF_ERROR(scanner.scan(files.size()));
   }
   bool first = true;
   for (const ChunkInfo& chunk : info.chunks) {
