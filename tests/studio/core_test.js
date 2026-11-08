@@ -766,5 +766,56 @@ test('Run phase metrics are polled while the Run runs, and restart with each pha
   assert.strictEqual(main, C.phaseInstanceKey({ phase: 'Main', attempt: 1, graphRevision: 9 }));
 });
 
+test('Run controls follow the engine run state machine in every RunState', () => {
+  // [state, start, pause, resume, drain, stop (Graceful)] from engine.h GraphInstance run control.
+  const rows = [
+    ['Idle', 1, 0, 0, 0, 0],
+    ['Starting', 0, 0, 0, 0, 1],
+    ['Running', 0, 1, 0, 1, 1],
+    ['Pausing', 0, 0, 1, 1, 1],
+    ['Paused', 0, 0, 1, 1, 1],
+    ['Draining', 0, 1, 1, 0, 1],
+    ['Drained', 0, 1, 1, 0, 1],
+    ['Stopping', 0, 0, 0, 0, 0],
+    ['Completed', 1, 0, 0, 0, 0],
+    ['Cancelled', 1, 0, 0, 0, 0],
+    ['Aborted', 1, 0, 0, 0, 0],
+    ['Failed', 1, 0, 0, 0, 0],
+  ];
+  for (const [state, start, pause, resume, drain, stop] of rows) {
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(C.runControls(state, 'Graceful'))),
+      { start: !!start, pause: !!pause, resume: !!resume, drain: !!drain, stop: !!stop }, state);
+  }
+  // A stop in Stopping may only escalate.
+  assert.strictEqual(C.runControls('Stopping', 'Immediate').stop, true);
+  assert.strictEqual(C.runControls('Stopping', 'Abort').stop, true);
+  assert.strictEqual(C.runControls('Drained', 'Abort').stop, true);
+  assert.strictEqual(C.runControls('Idle', 'Abort').stop, false);
+});
+
+test('Documents compare equal whatever their key order', () => {
+  assert.strictEqual(C.canonicalJson({ b: 1, a: [{ y: 2, x: null }] }), C.canonicalJson({ a: [{ x: null, y: 2 }], b: 1 }));
+  assert.notStrictEqual(C.canonicalJson({ nodes: [{ id: 'a' }, { id: 'b' }] }), C.canonicalJson({ nodes: [{ id: 'null_sink1' }] }));
+  assert.notStrictEqual(C.canonicalJson({ a: 1 }), C.canonicalJson({ a: '1' }));
+  assert.strictEqual(C.canonicalJson('x'), '"x"');
+});
+
+test('The timeline retries an active recording it cannot read yet, with a bounded back-off', () => {
+  const rec = { active: true, name: 'r1' };
+  const dataLoss = { status: 500, code: 'DataLoss' };
+  assert.deepStrictEqual([0, 1, 2, 3, 4].map(n => C.tlRetryDelay(dataLoss, n, rec, 'r1')), [250, 500, 1000, 2000, 2000]);
+  assert.strictEqual(C.tlRetryDelay(dataLoss, 0, rec, ''), 250);  // the active or last recording
+  assert.strictEqual(C.tlRetryDelay({ status: 0 }, 0, rec, 'r1'), 250);  // connection lost
+  assert.strictEqual(C.tlRetryDelay(dataLoss, C.TL_RETRIES, rec, 'r1'), null);
+  assert.strictEqual(C.tlRetryDelay({ status: 404 }, 0, rec, 'r1'), null);
+  assert.strictEqual(C.tlRetryDelay({ status: 403 }, 0, rec, 'r1'), null);
+  assert.strictEqual(C.tlRetryDelay(dataLoss, 0, { active: false, name: 'r1' }, 'r1'), null);
+  assert.strictEqual(C.tlRetryDelay(dataLoss, 0, null, 'r1'), null);
+  assert.strictEqual(C.tlRetryDelay(dataLoss, 0, rec, 'older'), null);  // a finished recording
+  let total = 0;
+  for (let n = 0; C.tlRetryDelay(dataLoss, n, rec, 'r1') != null; n++) total += C.tlRetryDelay(dataLoss, n, rec, 'r1');
+  assert.ok(total >= 5000 && total <= 15000, String(total));
+});
+
 if (failures) { console.log(`${failures} failed`); process.exit(1); }
 console.log('all passed');

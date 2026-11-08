@@ -4,7 +4,7 @@
 'use strict';
 
 (function (root) {
-  const { h, clear, replace, icon, pill, toast, select, field, kv, STATE_ZH } = root.FEDom;
+  const { h, clear, replace, icon, pill, toast, select, confirmDialog, field, kv, STATE_ZH } = root.FEDom;
   const C = root.FECore;
   const Api = root.FEApi;
 
@@ -671,11 +671,16 @@
   App.views.document = async function (el) {
     const kind = S.query.kind || 'runconfig';
     const name = S.arg;
+    // A name the cached list lacks may have been created by another client.
+    if (!docInfo(kind, name)) await refreshDocs();
     const info = docInfo(kind, name);
     let doc;
+    // The stored draft as loaded: saving refuses to overwrite one that changed since.
+    const loaded = { draft: null };
     try {
       doc = info && info.hasDraft ? (await call('documents.get', { kind, name, revision: 'draft' }, null)).document
         : info && info.current ? (await call('documents.get', { kind, name, revision: 0 }, null)).document : TEMPLATES[kind](name);
+      if (info && info.hasDraft) loaded.draft = C.canonicalJson(doc);
     } catch (e) { report(e, '读取文档'); doc = TEMPLATES[kind](name); }
     const ta = h('textarea', { class: 'inp json', spellcheck: 'false', 'aria-label': `${KIND_ZH[kind]} JSON` });
     ta.value = JSON.stringify(doc, null, 2);
@@ -683,17 +688,34 @@
     replace(el, h('div', { class: 'page' },
       h('div', { class: 'phead' }, h('div', null, h('h1', null, `${KIND_ZH[kind]} · ${name}`), h('div', { class: 'meta' }, h('span', null, info && info.current ? `当前 r${info.current}` : '未发布'))),
         h('div', { class: 'actions' },
-          btn('保存草稿', { perm: 'publish', on: () => App.saveDraft(kind, name, () => JSON.parse(ta.value)) }),
+          btn('保存草稿', { perm: 'publish', on: () => App.saveDraft(kind, name, () => JSON.parse(ta.value), loaded) }),
           btn('校验', { on: () => App.validate(kind, name, diag) }),
           btn('发布', { cls: 'primary', perm: 'publish', on: () => App.publishDoc(kind, name) }))),
       ta, diag));
   };
 
   // Shared document actions (editors call them with their own document).
-  App.saveDraft = async function (kind, name, getDoc) {
+  // `loaded.draft` (when given) is the stored draft the editor loaded (C.canonicalJson, null for
+  // none): documents.put has no precondition, so the draft is read again first, and a draft
+  // another client created or changed since is overwritten only after a confirmation. Resolves
+  // false when the user keeps the other draft.
+  App.saveDraft = async function (kind, name, getDoc, loaded) {
     let doc;
     try { doc = getDoc(); } catch (e) { toast(`JSON 无效：${e.message}`, 'err'); throw new Api.ApiError(0, 'InvalidArgument', e.message); }
+    if (loaded && loaded.draft !== undefined) {
+      let now = null;
+      try { now = C.canonicalJson((await Api.call('documents.get', { kind, name, revision: 'draft' })).document); } catch (e) { if (e.status !== 404) { report(e, '保存草稿'); throw e; } }
+      if (now !== loaded.draft) {
+        const overwrite = await confirmDialog({
+          title: '草稿已被修改', danger: true, ok: '覆盖草稿',
+          warn: `${KIND_ZH[kind]} ${name} 的草稿在打开后已被其他客户端${loaded.draft === null ? '创建' : '修改'}；保存会覆盖它。`,
+          lines: ['取消则不保存：重新打开文档可载入对方的草稿（此处未保存的修改会丢失）。'],
+        });
+        if (!overwrite) { toast('未保存：草稿已被其他客户端修改', 'warn'); return false; }
+      }
+    }
     await call('documents.put', { kind, name, document: doc }, '保存草稿');
+    if (loaded) loaded.draft = C.canonicalJson(doc);
     await refreshDocs();
     toast(`已保存 ${KIND_ZH[kind]} ${name} 的草稿`);
     return true;

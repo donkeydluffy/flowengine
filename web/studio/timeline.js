@@ -107,8 +107,10 @@
     bins() { return Math.max(20, Math.min(2000, Math.floor((this.width() - LW - 8) / 3))); }
     kindsArg() { return [...this.kinds]; }
 
-    async load(source) {
+    // attempt: retries so far of a recording that could not be read yet (C.tlRetryDelay).
+    async load(source, attempt) {
       if (source !== undefined) this.source = source;
+      clearTimeout(this.timer);
       // Responses to earlier requests (pages of another source) are dropped from here on.
       const req = ++this.req;
       this.header = null; this.overview = null; this.entries = []; this.sel = null; this.bounds = null; this.win = null;
@@ -123,6 +125,16 @@
       } catch (e) {
         if (req !== this.req) return;
         this.drawControls(names);
+        // An active recording is unreadable until its first segment is written: try again.
+        const n = attempt || 0;
+        const delay = C.tlRetryDelay(e, n, S.recording, this.source);
+        if (delay != null) {
+          replace(this.status, `正在等待录制写入首个分段…（第 ${n + 1} 次重试）`);
+          this.timer = setTimeout(() => { if (req === this.req) this.load(undefined, n + 1); }, delay);
+          clear(this.list);
+          this.draw();
+          return;
+        }
         replace(this.status, e.status === 404 ? '还没有录制。在图编辑器的“录制”模式中配置录制点并开始录制。' : `无法读取录制：${e.code || ''} ${e.message}`);
         clear(this.list);
         this.draw();

@@ -17,18 +17,27 @@
   const MISSING = ['Wait', 'DropIncomplete', 'EmitPartial', 'UseDefault', 'FailRun'];
   const LATE = ['Drop', 'SideOutput', 'ReopenWindow', 'Fail'];
   const OVERFLOW = ['Block', 'DropOldest', 'DropNewest', 'Fail'];
+  const WINDOW_KINDS = ['Tumbling', 'Sliding', 'Session'];
+  const WINDOW_TRIGGERS = ['OnClose', 'OnCount'];
   const QUEUE = ['Block', 'DropOldest', 'DropNewest', 'LatestOnly', 'Sample', 'SpillToDisk', 'Fail'];
   const RUN_MODES = ['SingleShot', 'FiniteBatch', 'ContinuousStream'];
   const clone = v => JSON.parse(JSON.stringify(v));
 
   // Loads the working copy of a document: its draft, else its current revision, else a
-  // new document. `revision` (a number) loads that published revision read-only.
+  // new document. `revision` (a number) loads that published revision read-only. A name the
+  // cached list lacks may have been created by another client: the list is read again first.
+  // `draft` is the stored draft as loaded (C.canonicalJson, null for none): App.saveDraft
+  // refuses to overwrite a draft that changed since.
   async function loadDoc(kind, name, revision) {
-    const info = docInfo(kind, name);
     if (revision) return { doc: (await call('documents.get', { kind, name, revision }, '读取版本')).document, readonly: true, rev: revision };
-    if (info && info.hasDraft) return { doc: (await call('documents.get', { kind, name, revision: 'draft' }, '读取草稿')).document, rev: 'draft' };
-    if (info && info.current) return { doc: (await call('documents.get', { kind, name, revision: 0 }, '读取文档')).document, rev: 'draft' };
-    return { doc: App.TEMPLATES[kind](name), rev: 'draft' };
+    if (!docInfo(kind, name)) await App.refreshDocs();
+    const info = docInfo(kind, name);
+    if (info && info.hasDraft) {
+      const doc = (await call('documents.get', { kind, name, revision: 'draft' }, '读取草稿')).document;
+      return { doc, rev: 'draft', draft: C.canonicalJson(doc) };
+    }
+    if (info && info.current) return { doc: (await call('documents.get', { kind, name, revision: 0 }, '读取文档')).document, rev: 'draft', draft: null };
+    return { doc: App.TEMPLATES[kind](name), rev: 'draft', draft: null };
   }
   // A graph inline in a Run Plan revision (no graph document of its own), read-only.
   async function loadPlanGraph(plan, revision, name) {
@@ -128,9 +137,9 @@
       go('graph', graphs[0].name, Object.keys(S.query).length ? S.query : null);
       return;
     }
-    const info = docInfo('graph', name);
     const loaded = S.query.plan ? await loadPlanGraph(S.query.plan, Number(S.query.planRev) || 0, name)
       : await loadDoc('graph', name, S.query.rev ? Number(S.query.rev) : 0);
+    const info = docInfo('graph', name);
     const qmode = ['record', 'debug'].includes(S.query.mode) ? S.query.mode : S.query.dep ? 'monitor' : 'edit';
     const ed = { name, doc: loaded.doc, rev: loaded.rev, dirty: false, diag: null, sel: null, mode: qmode, dep: S.query.dep ? Number(S.query.dep) : null,
       report: null, profile: '',
@@ -339,7 +348,7 @@
         ed.mode === 'debug' && App.Debugger.tainted(ed.dbgT, dbg.session) ? App.Debugger.taintPill() : null,
         modeSeg,
         btn('保存草稿', { perm: 'publish', disabled: loaded.readonly || ed.mode !== 'edit', on: async () => {
-          await App.saveDraft('graph', name, () => ed.doc);
+          if (!await App.saveDraft('graph', name, () => ed.doc, loaded)) return;
           ed.dirty = false;
           drawBar();
           loadReport();
@@ -531,20 +540,35 @@
       return declared.map(g => {
         node.inputGroups = node.inputGroups || {};
         const cfg = node.inputGroups[g.id] || {};
+        const win = cfg.window || {};
         const commit = () => {
+          if (Object.keys(win).length) cfg.window = win; else delete cfg.window;
+          // An earlier commit may have removed the node's last group (and inputGroups).
+          node.inputGroups = node.inputGroups || {};
           if (Object.keys(cfg).length) node.inputGroups[g.id] = cfg; else delete node.inputGroups[g.id];
           if (!Object.keys(node.inputGroups).length) delete node.inputGroups;
           ed.dirty = true; drawBar(); canvas.rebuild();
         };
         const allowed = g.matchers.length ? g.matchers : MATCHERS;
-        const keyIn = h('input', { class: 'inp', placeholder: 'frame_id, stream', value: (cfg.keyFields || []).join(', ') });
+        // WindowJoin's window (WindowSpec), shown only for that matcher.
+        const windowFields = (cfg.matcher || g.matcher) !== 'WindowJoin' ? [] : [
+          h('label', { class: 'field' }, h('span', { class: 'lbl' }, '窗口类型'), selIn(win, 'kind', WINDOW_KINDS, commit, 'Tumbling')),
+          h('label', { class: 'field' }, h('span', { class: 'lbl' }, '窗口长度 ns（sizeNs）'), numIn(win, 'sizeNs', commit)),
+          h('label', { class: 'field' }, h('span', { class: 'lbl' }, '滑动步长 ns（slideNs）'), numIn(win, 'slideNs', commit)),
+          h('label', { class: 'field' }, h('span', { class: 'lbl' }, '会话间隔 ns（gapNs）'), numIn(win, 'gapNs', commit)),
+          h('label', { class: 'field' }, h('span', { class: 'lbl' }, '窗口起点 ns（originNs）'), numIn(win, 'originNs', commit)),
+          h('label', { class: 'field' }, h('span', { class: 'lbl' }, '触发方式'), selIn(win, 'trigger', WINDOW_TRIGGERS, commit, 'OnClose')),
+          h('label', { class: 'field' }, h('span', { class: 'lbl' }, '触发 Packet 数（triggerCount）'), numIn(win, 'triggerCount', commit)),
+          h('label', { class: 'field' }, h('span', { class: 'lbl' }, '允许迟到 ns（allowedLatenessNs）'), numIn(win, 'allowedLatenessNs', commit)),
+        ];
+        const keyIn = h('input', { class: 'inp', placeholder: 'header.stream_key, metadata:frame_id', value: (cfg.keyFields || []).join(', ') });
         keyIn.addEventListener('change', () => { const v = keyIn.value.split(',').map(x => x.trim()).filter(Boolean); if (v.length) cfg.keyFields = v; else delete cfg.keyFields; commit(); });
         const prim = selIn(cfg, 'primaryPort', g.ports, commit);
         return h('div', { class: 'ig' },
           h('div', { class: 'h' }, h('b', { class: 'mono' }, g.id), g.implicit ? h('span', { class: 'muted' }, '（隐式组）') : null, h('span', { class: 'grow' }),
             h('div', { class: 'ports' }, g.ports.map(p => h('span', { class: 'chip mono' }, p)))),
           h('div', { class: 'fields' },
-            h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'Matcher'), selIn(cfg, 'matcher', allowed, commit, g.matcher)),
+            h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'Matcher'), selIn(cfg, 'matcher', allowed, () => { commit(); drawInspector(); }, g.matcher)),
             h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'Key 字段'), keyIn),
             h('label', { class: 'field' }, h('span', { class: 'lbl' }, '主端口'), prim),
             h('label', { class: 'field' }, h('span', { class: 'lbl' }, '容差 ns'), numIn(cfg, 'toleranceNs', commit)),
@@ -554,6 +578,7 @@
             h('label', { class: 'field' }, h('span', { class: 'lbl' }, '缓存溢出'), selIn(cfg, 'overflow', OVERFLOW, commit)),
             h('label', { class: 'field' }, h('span', { class: 'lbl' }, '缓存 Packet 上限'), numIn(cfg, 'maxPackets', commit)),
             h('label', { class: 'field' }, h('span', { class: 'lbl' }, '缓存字节上限'), numIn(cfg, 'maxBytes', commit)),
+            ...windowFields,
             h('label', { class: 'field full' }, h('span', { class: 'lbl' }, '端口角色（roles，JSON）'), jsonIn(cfg, 'roles', commit, 2))));
       });
     }
@@ -897,7 +922,7 @@
         h('div', { class: 'actions' },
           select(plans.map(p => p.name), name, { 'aria-label': 'Run Plan', onchange: e => go('runplan', e.target.value) }),
           btn(st.json ? '表单' : 'JSON', { on: () => { st.json = !st.json; draw(); } }),
-          btn('保存草稿', { perm: 'publish', on: async () => { await App.saveDraft('runplan', name, () => doc); st.dirty = false; draw(); } }),
+          btn('保存草稿', { perm: 'publish', on: async () => { if (!await App.saveDraft('runplan', name, () => doc, loaded)) return; st.dirty = false; draw(); } }),
           btn('校验', { on: async () => { st.diag = await App.validate('runplan', name); draw(); } }),
           btn('发布…', { cls: 'primary', icon: 'pub', on: () => go('publish', name, { kind: 'runplan' }) }))),
         st.json ? ta : [
@@ -977,8 +1002,8 @@
     const profiles = docsOf('deployment');
     const name = S.arg || (profiles[0] && profiles[0].name) || '';
     const st = { dom: S.query.domain || (S.info.domains[0] && S.info.domains[0].name), dirty: false, diag: null };
-    let doc = null;
-    if (name) doc = (await loadDoc('deployment', name, 0)).doc;
+    let doc = null, loaded = null;
+    if (name) { loaded = await loadDoc('deployment', name, 0); doc = loaded.doc; }
     const left = h('div', { class: 'page' });
     const right = h('aside', { class: 'insp', 'aria-label': 'Domain 检查器' });
     replace(el, h('div', { class: 'dp' }, left, right));
@@ -1181,7 +1206,7 @@
       replace(profileHost,
         h('div', { class: 'inline' }, pSel, st.dirty ? h('span', { class: 'chip add' }, '未保存') : null, h('span', { class: 'grow' }),
           btn('添加 Domain', { cls: 'sm', icon: 'plus', perm: 'publish', on: () => { doc.executionDomains.push({ name: `domain${doc.executionDomains.length + 1}`, workers: 1 }); upd(); } }),
-          btn('保存草稿', { perm: 'publish', on: async () => { doc.executionDomains.forEach(d => { if (d.cpus && !Object.keys(d.cpus).length) delete d.cpus; }); if (!doc.executionDomains.length) delete doc.executionDomains; await App.saveDraft('deployment', name, () => doc); st.dirty = false; drawProfile(); } }),
+          btn('保存草稿', { perm: 'publish', on: async () => { doc.executionDomains.forEach(d => { if (d.cpus && !Object.keys(d.cpus).length) delete d.cpus; }); if (!doc.executionDomains.length) delete doc.executionDomains; if (!await App.saveDraft('deployment', name, () => doc, loaded)) return; st.dirty = false; drawProfile(); } }),
           btn('校验', { on: async () => { st.diag = await App.validate('deployment', name); drawProfile(); } }),
           btn('发布', { cls: 'primary', perm: 'publish', on: async () => { await App.publishDoc('deployment', name); drawProfile(); } })),
         h('div', { class: 'tscroll' }, h('table', { class: 't dom' },

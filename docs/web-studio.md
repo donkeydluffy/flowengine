@@ -112,6 +112,14 @@ in the browser, and at most 120 samples per node or edge are kept. The browser k
 | 权限与审计 | role matrix; for admins, tokens (create, shown once; revoke) and the audit log |
 | 引擎总览 | engine manager only: every engine with status, address, last poll, API version, role, last error, deployments and Runs (see [Several engines](#several-engines)) |
 
+**Drafts and run controls.** An editor opening a document the cached list lacks reads the list
+again first (another client may have created it). `documents.put` has no precondition, so 保存草稿
+reads the stored draft again and, when another client created or changed it after it was
+loaded, overwrites it only after a confirmation. The 运行 controls are enabled as the engine's
+run state machine accepts them (`engine.h`): 启动 when no run is active, 暂停 from Running,
+Draining or Drained, 恢复 from Pausing, Paused, Draining or Drained, 排空 from Running, Pausing
+or Paused, 停止 in every active state (in Stopping only Immediate or Abort, which escalate).
+
 **Large graphs.** The layout is layered (longest path, barycenter ordering). Node IDs that
 share a prefix before `-` (`cam1-undistort`, `cam1-detect`) form a group that collapses into
 one node; graphs over 150 nodes open collapsed. Only nodes and edges that intersect the
@@ -299,6 +307,9 @@ list (Packets are listed one by one only when their chip is on). Selecting an en
 or in the list shows its header and metadata, the channel it was recorded on and, through
 the recording's clock sync, its wall time; payloads are not shown. The source can also be the
 live event stream (the last 1000 events the browser holds), for a run that is not recorded.
+An active recording cannot be read until its first segment is written: while recording.status
+says it is active, a server error or a lost connection is retried after 250 ms, doubling to
+2 s (8 tries, about 12 s) before the error is shown.
 
 ## Debugger and version comparison (FR-WEB-062)
 
