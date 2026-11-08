@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "kind": "flowengine.graph",
+  "name": "inline_bad_ports",
+  "nodes": [{"id": "src", "type": "fe.ref.counter_source", "config": {"count": 3}}],
+  "edges": [{"from": "src.out", "to": "cam.in"}],
+  "subgraphs": [
+    {"schemaVersion": 1, "kind": "flowengine.subgraph", "name": "cam", "version": 1,
+     "nodes": [{"id": "fw", "type": "fe.ref.passthrough"}, {"id": "k", "type": "fe.ref.null_sink"}],
+     "edges": [{"from": "fw.out", "to": "k.in"}],
+     "inputs": [{"name": "in", "to": "fw.in"}, {"name": "t", "to": "nope.in"}],
+     "outputs": [{"name": "o", "from": "fw.out"}, {"name": "o", "from": "fw.out"}]}
+  ],
+  "instances": [{"id": "cam", "subgraph": "cam", "version": 1}]
+}

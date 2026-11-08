@@ -221,11 +221,20 @@ std::vector<TextIssue> subgraph_issues(const SubgraphSpec& subgraph, const NodeR
 // (GraphBuilder::check()'s matcher budget problems), as code "subgraph.resources".
 std::vector<TextIssue> subgraph_budget_issues(const SubgraphSpec& subgraph,
                                               const NodeRegistry& registry);
+// GraphBuilder::check()'s problems of the subgraph's external ports (its graph inputs and
+// outputs): what a subgraph defined in a graph needs checked beyond its expansion, which
+// only resolves the ports instances use.
+std::vector<GraphIssue> subgraph_port_issues(const SubgraphSpec& subgraph,
+                                             const NodeRegistry& registry);
 // Builds a graph spec: with instances, expanded, the revision carrying the canonical source
 // document (GraphData::document). Errors carry the path of the element concerned.
 Result<GraphRevision> build_source_graph(GraphSpec& source, const NodeRegistry& registry,
                                          const SubgraphResolver& resolve,
                                          const JsonParseOptions& json);
+// `graph` (built from the expansion of `source`, which has instances) carrying the canonical
+// source document and its device templates, as build_source_graph() returns it. Prunes the
+// subgraphs no instance uses from `source`.
+Result<GraphRevision> with_source_document(GraphSpec& source, const GraphRevision& graph);
 
 // A builder holding the spec's calls, in document order (GraphIssue indices then map to
 // spec.nodes / edges / inputs / outputs).

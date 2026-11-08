@@ -466,6 +466,12 @@ if(TARGET fe_cli)
                   "diff|template_graph.json|template_graph_more.json|${fe_subgraph}"
                   EXPECT "\\+ instance +instances\\[cams\\[dev2\\]\\]|1 difference"
                   REJECT "\\+ node")
+  # A Main deviceTemplate naming the graph's template validates, as the plan runs.
+  fe_add_cli_test(validate_device_template 0 "validate|device_template_plan.json"
+                  EXPECT "valid flowengine\\.runplan" REJECT "error ")
+  # Inline subgraphs get the external port checks of a subgraph document.
+  fe_add_cli_test(validate_inline_subgraph_ports 1 "validate|inline_subgraph_bad_ports.json"
+                  EXPECT "error graph\\.port-ref \\$\\.subgraphs\\[0\\]\\.inputs\\[1\\]|error graph\\.duplicate \\$\\.subgraphs\\[0\\]\\.outputs\\[1\\]|2 errors")
   fe_add_cli_test(usage_subgraph_version 2 "validate|template_graph.json|--subgraph|template_graph.json"
                   EXPECT "needs \"name\" and \"version\"")
   fe_add_cli_test(diff_identical 0 "diff|${fe_examples}/basic_graph.json|${fe_examples}/basic_graph.json"

@@ -1,0 +1,82 @@
+{
+ "schemaVersion": 1,
+ "kind": "flowengine.runplan",
+ "name": "pd",
+ "graphs": [
+  {
+   "schemaVersion": 1,
+   "kind": "flowengine.graph",
+   "name": "gd",
+   "nodes": [
+    {
+     "id": "src",
+     "type": "fe.ref.counter_source",
+     "config": {
+      "count": 3
+     }
+    }
+   ],
+   "edges": [
+    {
+     "from": "src.out",
+     "to": "cams[*].in"
+    }
+   ],
+   "subgraphs": [
+    {
+     "schemaVersion": 1,
+     "kind": "flowengine.subgraph",
+     "name": "cam",
+     "version": 1,
+     "nodes": [
+      {
+       "id": "fw",
+       "type": "fe.ref.passthrough"
+      },
+      {
+       "id": "k",
+       "type": "fe.ref.null_sink"
+      }
+     ],
+     "edges": [
+      {
+       "from": "fw.out",
+       "to": "k.in"
+      }
+     ],
+     "inputs": [
+      {
+       "name": "in",
+       "to": "fw.in"
+      }
+     ],
+     "outputs": []
+    }
+   ],
+   "instances": [
+    {
+     "id": "cams",
+     "subgraph": "cam",
+     "version": 1,
+     "items": [
+      {
+       "key": "dev0"
+      },
+      {
+       "key": "dev1"
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "phases": [
+  {
+   "kind": "Main",
+   "graph": "gd",
+   "options": {
+    "deviceTemplate": "cams"
+   }
+  }
+ ]
+}
