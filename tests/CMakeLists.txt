@@ -724,3 +724,14 @@ if(Python3_Interpreter_FOUND)
                    --source-dir ${PROJECT_SOURCE_DIR} --build-dir ${PROJECT_BINARY_DIR}
                    --output ${CMAKE_CURRENT_BINARY_DIR}/flowengine-manifest.json)
 endif()
+
+# CI runs ctest in parallel (CTEST_PARALLEL_LEVEL). The stress tests load every core on
+# purpose and their timing assumptions do not hold beside other tests, so they run alone.
+foreach(fe_stress_test refcount_stress_test async_stress_test input_group_stress_test
+                       stream_stress_test config_stress_test finalize_stress_test
+                       cpu_placement_stress_test plugin_stress_test recording_stress_test
+                       replay_stress_test)
+  if(TEST ${fe_stress_test})
+    set_tests_properties(${fe_stress_test} PROPERTIES RUN_SERIAL TRUE)
+  endif()
+endforeach()
