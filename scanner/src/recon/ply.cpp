@@ -1,4 +1,5 @@
 // Minimal PLY reader: ASCII and binary little-endian, vertex x/y/z and face index lists.
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -45,6 +46,9 @@ struct Element {
 
 // A sanity cap on the number of list entries of one face.
 constexpr double kMaxListLength = 1024;
+// Vertex storage reserved per remaining body byte is capped as if a vertex took this many
+// bytes (three binary floats); smaller vertices just grow the vector.
+constexpr std::size_t kReserveBytesPerVertex = 12;
 
 bool parse_type(std::string_view text, ScalarType& out) {
   struct Name {
@@ -123,6 +127,8 @@ class BodyReader {
   bool read(ScalarType type, double& out) {
     return ascii_ ? read_ascii(type, out) : read_binary(type, out);
   }
+  // Bytes not yet consumed (every item of an element with properties consumes at least one).
+  std::size_t remaining() const noexcept { return size_ - pos_; }
 
  private:
   bool read_ascii(ScalarType type, double& out) {
@@ -355,8 +361,8 @@ Status read_list(BodyReader& body, const Property& p, std::size_t vertex_count,
       return malformed("truncated list");
     }
     if (polygon != nullptr) {
-      if (value < 0 || value >= static_cast<double>(vertex_count)) {
-        return malformed("face index out of range");
+      if (value < 0 || value >= static_cast<double>(vertex_count) || value != std::floor(value)) {
+        return malformed("face index out of range or not an integer");
       }
       polygon->push_back(static_cast<std::uint32_t>(value));
     }
@@ -409,11 +415,14 @@ Result<TriangleMesh> parse_ply(const std::uint8_t* data, std::size_t size) {
   std::vector<std::uint32_t> polygon;
   for (const Element& element : header.elements) {
     FE_ASSIGN_OR_RETURN(const Layout layout, layout_of(element));
+    // Each item reads at least one byte, so a larger count cannot be satisfied (and an element
+    // without properties would loop without reading anything).
+    if (element.count > 0 && (element.properties.empty() || element.count > body.remaining())) {
+      return malformed("element '" + element.name + "' count exceeds the file size");
+    }
     if (layout.is_vertex) {
-      if (element.count > size) {
-        return malformed("vertex count exceeds the file size");
-      }
-      mesh.vertices.reserve(static_cast<std::size_t>(element.count));
+      mesh.vertices.reserve(std::min(static_cast<std::size_t>(element.count),
+                                     body.remaining() / kReserveBytesPerVertex));
       have_vertices = true;
     }
     for (std::uint64_t item = 0; item < element.count; ++item) {

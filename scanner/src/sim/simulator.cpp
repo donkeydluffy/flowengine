@@ -167,14 +167,32 @@ double segment_distance(Vec2 p, Vec2 a, Vec2 b) noexcept {
   return norm(p - (a + (ab * t)));
 }
 
+// The pixels [floor(lo), ceil(hi)] clipped to [0, size - 1]; false when none (or lo/hi are
+// NaN). Clipped in double: a point near the camera plane projects far beyond int range.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+bool clip_range(double lo, double hi, int size, int& first, int& last) noexcept {
+  const double f = std::max(0.0, std::floor(lo));
+  const double l = std::min(static_cast<double>(size - 1), std::ceil(hi));
+  if (!(lo <= hi) || !(f <= l)) {
+    return false;
+  }
+  first = static_cast<int>(f);
+  last = static_cast<int>(l);
+  return true;
+}
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 void draw_segment(std::vector<float>& laser, int width, int height, Vec2 a, Vec2 b, double sigma,
                   double peak) {
   const double extent = kStripeExtentSigma * sigma;
-  const int x0 = std::max(0, static_cast<int>(std::floor(std::min(a.x, b.x) - extent)));
-  const int x1 = std::min(width - 1, static_cast<int>(std::ceil(std::max(a.x, b.x) + extent)));
-  const int y0 = std::max(0, static_cast<int>(std::floor(std::min(a.y, b.y) - extent)));
-  const int y1 = std::min(height - 1, static_cast<int>(std::ceil(std::max(a.y, b.y) + extent)));
+  int x0 = 0;
+  int x1 = 0;
+  int y0 = 0;
+  int y1 = 0;
+  if (!clip_range(std::min(a.x, b.x) - extent, std::max(a.x, b.x) + extent, width, x0, x1) ||
+      !clip_range(std::min(a.y, b.y) - extent, std::max(a.y, b.y) + extent, height, y0, y1)) {
+    return;
+  }
   const double inv = -1.0 / (2.0 * sigma * sigma);
   for (int y = y0; y <= y1; ++y) {
     for (int x = x0; x <= x1; ++x) {
@@ -401,11 +419,15 @@ MarkerVisibility marker_visibility(const SceneView& view, std::size_t cam, const
 void draw_marker(std::vector<float>& coverage, const SceneView& view, std::size_t cam,
                  const EllipseImage& e, const Marker& m, bool partial) {
   const CameraIntrinsics& k = *view.cameras[cam].intrinsics;
-  const int x0 = std::max(0, static_cast<int>(std::floor(e.center.x - e.half_width - 1)));
-  const int x1 = std::min(k.width - 1, static_cast<int>(std::ceil(e.center.x + e.half_width + 1)));
-  const int y0 = std::max(0, static_cast<int>(std::floor(e.center.y - e.half_height - 1)));
-  const int y1 =
-      std::min(k.height - 1, static_cast<int>(std::ceil(e.center.y + e.half_height + 1)));
+  int x0 = 0;
+  int x1 = 0;
+  int y0 = 0;
+  int y1 = 0;
+  if (!clip_range(e.center.x - e.half_width - 1, e.center.x + e.half_width + 1, k.width, x0, x1) ||
+      !clip_range(e.center.y - e.half_height - 1, e.center.y + e.half_height + 1, k.height, y0,
+                  y1)) {
+    return;
+  }
   const Camera& camera = view.cameras[cam];
   const Vec3 n_cam = camera.from_world.apply_direction(m.normal);
   const Vec3 c_cam = camera.from_world.apply(m.center);

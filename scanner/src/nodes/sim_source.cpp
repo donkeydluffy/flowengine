@@ -28,6 +28,8 @@ namespace fe::scanner {
 namespace {
 
 constexpr double kNsPerSecond = 1e9;
+// Event times saturate here (about 285 years) instead of overflowing int64.
+constexpr double kMaxEventTimeNs = 9e18;
 // Payload buffers alive at once, per size class (see fe.ref.counter_source: every packet of
 // a run may be held downstream).
 constexpr std::uint64_t kMaxPayloadBlocks = 4096;
@@ -175,8 +177,8 @@ class SimSource final : public Node {
     FE_RETURN_IF_ERROR(simulator.render(index, frame_));
     Packet packet;
     packet.header().sequence = index;
-    packet.header().event_time_ns =
-        std::llround(static_cast<double>(index) * kNsPerSecond / config_.fps);
+    packet.header().event_time_ns = std::llround(
+        std::min(static_cast<double>(index) * kNsPerSecond / config_.fps, kMaxEventTimeNs));
     Metadata& metadata = packet.metadata();
     FE_RETURN_IF_ERROR(metadata.set_int(kWidthKey, config_.width));
     FE_RETURN_IF_ERROR(metadata.set_int(kHeightKey, config_.height));

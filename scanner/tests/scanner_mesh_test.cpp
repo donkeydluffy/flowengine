@@ -206,6 +206,37 @@ TEST_CASE("PLY reader: ASCII and binary little-endian round trips") {
                     "property float z\nelement face 1\nproperty list uchar int vertex_indices\n"
                     "end_header\n0 0 0\n3 0 0 1\n")
                   .ok());  // index out of range
+  // An element without properties and a huge count is rejected, not looped over.
+  CHECK_FALSE(parse("ply\nformat ascii 1.0\nelement junk 18446744073709551615\n"
+                    "element vertex 0\nproperty float x\nproperty float y\nproperty float z\n"
+                    "end_header\n")
+                  .ok());
+  // A count larger than the body is rejected before anything is reserved.
+  CHECK_FALSE(parse("ply\nformat ascii 1.0\nelement vertex 1000000000\nproperty float x\n"
+                    "property float y\nproperty float z\nend_header\n0 0 0\n")
+                  .ok());
+  // Binary face indices must be integers (2.5 is not truncated to 2).
+  {
+    std::string text =
+        "ply\nformat binary_little_endian 1.0\nelement vertex 3\n"
+        "property float x\nproperty float y\nproperty float z\nelement face 1\n"
+        "property list uchar float vertex_indices\nend_header\n";
+    std::vector<std::uint8_t> body(text.begin(), text.end());
+    const auto put_float = [&body](float f) {
+      const auto* b = reinterpret_cast<const std::uint8_t*>(&f);
+      body.insert(body.end(), b, b + sizeof(f));
+    };
+    for (int i = 0; i < 9; ++i) {
+      put_float(static_cast<float>(i));
+    }
+    body.push_back(3);
+    put_float(0.0F);
+    put_float(1.0F);
+    put_float(2.5F);
+    CHECK_FALSE(fe::scanner::parse_ply(body.data(), body.size()).ok());
+    body[body.size() - 2] = 0x00;  // 2.5F = 0x40200000 -> 0x40000000 = 2.0F
+    REQUIRE(fe::scanner::parse_ply(body.data(), body.size()).ok());
+  }
   CHECK_FALSE(bytes.empty());
   CHECK_FALSE(fe::scanner::parse_ply(bytes.data(), bytes.size() - 1).ok());  // truncated
   CHECK(fe::scanner::load_ply("does_not_exist.ply").status().code() == fe::StatusCode::Unavailable);
