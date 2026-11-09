@@ -296,6 +296,10 @@ class Checker {
     }
     for (const detail::SubgraphSpec& subgraph : source.subgraphs) {
       if (used.count({subgraph.name, subgraph.version}) != 0) {
+        for (const GraphIssue& issue : detail::subgraph_port_issues(subgraph, *registry_)) {
+          error(check_code(issue.check), detail::issue_path(subgraph.graph, issue),
+                issue.status.message());
+        }
         for (const detail::TextIssue& issue : detail::subgraph_issues(subgraph, registry_)) {
           error(issue.code, issue.path, issue.status.message());
         }
@@ -922,6 +926,18 @@ void validate_plan_document(Checker& checker, const JsonValue& document, detail:
     if (!graph.has_value()) {
       all_built = false;
       continue;
+    }
+    if (!entry.spec.instances.empty()) {
+      // As build_source_graph(): the revision carries the source document and its device
+      // templates, which the plan's phase options name.
+      GraphSpec source = entry.spec;
+      Result<GraphRevision> documented = detail::with_source_document(source, *graph);
+      if (!documented.ok()) {
+        all_built = false;
+        checker.error("graph.invalid", entry.spec.path, documented.status().message());
+        continue;
+      }
+      graph = std::move(documented).value();
     }
     if (!graphs.emplace(entry.spec.name, *graph).second) {
       all_built = false;

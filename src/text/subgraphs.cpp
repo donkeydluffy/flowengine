@@ -611,6 +611,17 @@ std::vector<TextIssue> subgraph_budget_issues(const SubgraphSpec& subgraph,
   return out;
 }
 
+std::vector<GraphIssue> subgraph_port_issues(const SubgraphSpec& subgraph,
+                                             const NodeRegistry& registry) {
+  std::vector<GraphIssue> out;
+  for (const GraphIssue& issue : make_builder(subgraph.graph, registry).check()) {
+    if (issue.element == GraphElement::Input || issue.element == GraphElement::Output) {
+      out.push_back(issue);
+    }
+  }
+  return out;
+}
+
 std::vector<TextIssue> expand_graph(GraphSpec& source, const NodeRegistry* registry,
                                     const SubgraphResolver& resolve, const JsonParseOptions& json,
                                     Expansion& out) {
@@ -648,6 +659,10 @@ Result<GraphRevision> build_source_graph(GraphSpec& source, const NodeRegistry& 
     return Status(issues.front().status.code(),
                   issues.front().path + ": " + issues.front().status.message());
   }
+  std::set<std::pair<std::string, std::uint64_t>> used;
+  for (const InstanceSpec& instance : source.instances) {
+    used.emplace(instance.subgraph, instance.version);
+  }
   for (const SubgraphSpec& subgraph : source.subgraphs) {
     std::vector<TextIssue> problems = subgraph_issues(subgraph, &registry);
     if (problems.empty()) {
@@ -657,8 +672,21 @@ Result<GraphRevision> build_source_graph(GraphSpec& source, const NodeRegistry& 
       return Status(problems.front().status.code(),
                     problems.front().path + ": " + problems.front().status.message());
     }
+    // As validation: only the definitions instances use (the others are pruned).
+    if (used.count({subgraph.name, subgraph.version}) == 0) {
+      continue;
+    }
+    const std::vector<GraphIssue> ports = subgraph_port_issues(subgraph, registry);
+    if (!ports.empty()) {
+      return Status(ports.front().status.code(), issue_path(subgraph.graph, ports.front()) + ": " +
+                                                     ports.front().status.message());
+    }
   }
   FE_ASSIGN_OR_RETURN(GraphRevision graph, build_graph(expansion.flat, registry));
+  return with_source_document(source, graph);
+}
+
+Result<GraphRevision> with_source_document(GraphSpec& source, const GraphRevision& graph) {
   prune_subgraphs(source);
   Decoder errors;
   JsonValue document = encode_graph(source, false, errors);

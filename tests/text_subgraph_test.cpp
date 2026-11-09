@@ -488,3 +488,74 @@ TEST_CASE("a subgraph's matcher budget bounds its own nodes wherever it is used"
   CHECK(loaded.status().code() == fe::StatusCode::ResourceExhausted);
   CHECK(loaded.status().message().rfind("$.subgraphs[0].resources.matcherBudget", 0) == 0);
 }
+
+TEST_CASE("a Main deviceTemplate validates as it loads: validation sees the graph's templates") {
+  std::string plan = R"({"schemaVersion": 1, "kind": "flowengine.runplan", "name": "p",
+    "graphs": [)" + camera_graph({"dev0", "dev1"}) +
+                     R"(], "phases": [{"kind": "Main", "graph": "rig",
+                                       "options": {"deviceTemplate": "cams"}}]})";
+  const auto loaded = fe::text::load_run_plan(plan, load_options());
+  REQUIRE_MESSAGE(loaded.ok(), loaded.status().message());
+  const fe::text::ValidationReport report = fe::text::validate_document(plan, validation_options());
+  INFO(fe::text::format_diagnostics(report));
+  CHECK(report.ok());
+  CHECK_FALSE(has(report, "plan.phase", "$.phases"));
+
+  // A name that is no device template is still refused by both.
+  plan.replace(plan.find(R"("deviceTemplate": "cams")"),
+               std::string(R"("deviceTemplate": "cams")").size(), R"("deviceTemplate": "nope")");
+  CHECK_FALSE(fe::text::load_run_plan(plan, load_options()).ok());
+  const fe::text::ValidationReport refused =
+      fe::text::validate_document(plan, validation_options());
+  INFO(fe::text::format_diagnostics(refused));
+  CHECK(has(refused, "plan.phase", "$.phases"));
+}
+
+TEST_CASE("an inline subgraph's external ports are checked as in a subgraph document") {
+  const std::string inputs = R"("inputs": [{"name": "trigger", "to": "capture.in"}])";
+  const std::string outputs = R"("outputs": [{"name": "frames", "from": "scale.out"}])";
+  // An external input no instance uses, naming an unknown port.
+  std::string unknown = camera_graph({"dev0"});
+  unknown.replace(unknown.find(inputs), inputs.size(),
+                  R"("inputs": [{"name": "trigger", "to": "capture.in"},
+                                {"name": "t", "to": "scale.zz"}])");
+  // Two external outputs with one name.
+  std::string duplicate = camera_graph({"dev0"});
+  duplicate.replace(duplicate.find(outputs), outputs.size(),
+                    R"("outputs": [{"name": "frames", "from": "scale.out"},
+                                   {"name": "frames", "from": "capture.out"}])");
+  struct Case {
+    const std::string* json;
+    const char* code;
+    const char* path;
+  };
+  for (const Case& c : {Case{&unknown, "graph.port-ref", "$.subgraphs[0].inputs[1]"},
+                        Case{&duplicate, "graph.duplicate", "$.subgraphs[0].outputs[1]"}}) {
+    const fe::text::ValidationReport report =
+        fe::text::validate_document(*c.json, validation_options());
+    INFO(fe::text::format_diagnostics(report));
+    CHECK(has(report, c.code, c.path));
+    // Loading (documents.publish, a Run) refuses it too.
+    const auto loaded = fe::text::load_graph(*c.json, load_options());
+    REQUIRE_FALSE(loaded.ok());
+    CHECK(loaded.status().message().rfind(c.path, 0) == 0);
+  }
+
+  // A definition no instance uses is only warned about, by both (loading prunes it).
+  std::string unused = unknown;
+  const std::string instance = R"("subgraph": "camera", "version": 2,)";
+  unused.replace(unused.find(instance), instance.size(), R"("subgraph": "camera", "version": 3,)");
+  fe::text::ValidationOptions options = validation_options();
+  options.resolve_subgraph = [](std::string_view, std::uint64_t) -> fe::Result<std::string> {
+    std::string text = camera_subgraph(false);
+    return text;
+  };
+  const fe::text::ValidationReport warned = fe::text::validate_document(unused, options);
+  INFO(fe::text::format_diagnostics(warned));
+  CHECK(warned.ok());
+  CHECK(has(warned, "subgraph.unused", "$.subgraphs[0]"));
+  fe::text::LoadOptions load = load_options();
+  load.resolve_subgraph = options.resolve_subgraph;
+  const auto loaded = fe::text::load_graph(unused, load);
+  CHECK_MESSAGE(loaded.ok(), loaded.status().message());
+}
