@@ -23,6 +23,38 @@
 //                      noise         Double sensor noise sigma in DN (2)
 //                    The calibration of the simulated rig is
 //                    Simulator::create(*sim_source_config(values))->calibration().
+//
+// The recognition and reconstruction nodes (design §2.2, §2.3) are InstanceSerial and
+// Stateless, with TrafficClass::Data ports; each output packet carries the sequence, event
+// time and stream key of the packet it was computed from and one payload, the encoding of
+// flowengine_scanner/payloads.h. A malformed input packet fails the run (InvalidArgument).
+//
+//   scan.laser_extract  input "frames" (kFramesDataType), output "stripes2d"
+//                       (kStripes2DDataType): extract_stripes() of one camera's image.
+//                       Parameters: camera Enum left | right (left; payload 0 / 1),
+//                       workers Int (3).
+//   scan.marker_detect  input "frames", output "markers2d" (kMarkers2DDataType):
+//                       detect_markers() of both images. Parameter: workers Int (3).
+//   scan.laser_recon    inputs "stripes_left", "stripes_right" (kStripes2DDataType) and
+//                       "markers" (kMarkers2DDataType) in Input Group "frame": ExactKey on
+//                       PacketField::sequence(), timeout 500 ms, MissingPolicy::DropIncomplete
+//                       (a frame missing an input is dropped; InputGroupMetrics::incomplete
+//                       counts it). Output "points3d" (kPoints3DDataType):
+//                       reconstruct_laser(). Parameter: calibration_path String ("").
+//   scan.marker_recon   input "markers", output "markers3d" (kMarkers3DDataType):
+//                       reconstruct_markers(). Parameters: calibration_path String (""),
+//                       marker_diameter_mm Double (6).
+//
+// workers: Thread Service threads (LifecycleContext::start_thread(), started in prepare())
+// that share an image's row bands with the activation's thread; results do not depend on it.
+//
+// Calibration (both reconstruction nodes, in prepare()): the artifact bound to the Run Plan
+// phase as "calibration" (memory content, or the file a file artifact names) when there is
+// one, otherwise the file calibration_path; decoded with decode_calibration() and checked
+// with validate_calibration() (scan.laser_recon needs at least one laser plane). Neither
+// available: FailedPrecondition; a bad file or value: the decoder's or validator's error,
+// prefixed with the source. An input whose image size differs from the calibration's fails
+// the run.
 #pragma once
 
 #include <cstddef>
@@ -37,6 +69,10 @@
 namespace fe::scanner {
 
 inline constexpr std::string_view kSimSourceType = "scan.sim_source";
+inline constexpr std::string_view kLaserExtractType = "scan.laser_extract";
+inline constexpr std::string_view kMarkerDetectType = "scan.marker_detect";
+inline constexpr std::string_view kLaserReconType = "scan.laser_recon";
+inline constexpr std::string_view kMarkerReconType = "scan.marker_recon";
 inline constexpr std::string_view kFramesDataType = "scan.frames";
 
 inline constexpr std::size_t kLeftImagePayload = 0;

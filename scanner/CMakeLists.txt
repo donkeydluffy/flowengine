@@ -3,14 +3,22 @@
 # code. fe_core never depends on it.
 
 add_library(fe_scanner STATIC
+  src/io/payloads.cpp
   src/io/serialization.cpp
   src/math/geometry.cpp
+  src/nodes/node_support.cpp
+  src/nodes/recognition.cpp
+  src/nodes/reconstruction.cpp
   src/nodes/sim_source.cpp
   src/recon/ply.cpp
   src/sim/mesh.cpp
   src/sim/scene.cpp
   src/sim/simulator.cpp
   src/vision/camera.cpp
+  src/vision/markers.cpp
+  src/vision/parallel.cpp
+  src/vision/recon.cpp
+  src/vision/stripes.cpp
 )
 add_library(flowengine::scanner ALIAS fe_scanner)
 target_include_directories(fe_scanner PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
@@ -33,6 +41,14 @@ if(FE_NO_EXCEPTIONS)
   fe_disable_exceptions(fe_scan_sim)
 endif()
 
+# fe_scan_bench: per-frame time of the recognition and reconstruction functions.
+add_executable(fe_scan_bench tools/fe_scan_bench.cpp)
+target_link_libraries(fe_scan_bench PRIVATE fe_scanner)
+fe_set_warnings(fe_scan_bench)
+if(FE_NO_EXCEPTIONS)
+  fe_disable_exceptions(fe_scan_bench)
+endif()
+
 if(FE_BUILD_TESTS)
   # Same doctest setup as tests/CMakeLists.txt (fe_doctest_main is defined there).
   function(fe_add_scanner_test name)
@@ -44,7 +60,24 @@ if(FE_BUILD_TESTS)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
       target_compile_options(${name} PRIVATE -Wno-free-nonheap-object)
     endif()
-    add_test(NAME ${name} COMMAND ${name})
+    if(NOT ARGN)
+      add_test(NAME ${name} COMMAND ${name})
+      return()
+    endif()
+    # ACCURACY: the file also has 1600x1200 accuracy cases (doctest test suite "accuracy");
+    # ACCURACY_ONLY: it has nothing else. They take about a minute each optimized and more
+    # than ten unoptimized, so they are a separate ctest entry registered only for optimized
+    # configurations.
+    if(ARGN STREQUAL "ACCURACY")
+      add_test(NAME ${name} COMMAND ${name} --test-suite-exclude=accuracy)
+    endif()
+    get_property(multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(multi_config)
+      add_test(NAME ${name}_accuracy COMMAND ${name} --test-suite=accuracy
+               CONFIGURATIONS Release RelWithDebInfo MinSizeRel)
+    elseif(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
+      add_test(NAME ${name}_accuracy COMMAND ${name} --test-suite=accuracy)
+    endif()
   endfunction()
 
   fe_add_scanner_test(scanner_math_test)
@@ -53,4 +86,9 @@ if(FE_BUILD_TESTS)
   fe_add_scanner_test(scanner_mesh_test)
   fe_add_scanner_test(scanner_simulator_test)
   fe_add_scanner_test(scanner_sim_source_test)
+  fe_add_scanner_test(scanner_stripes_test ACCURACY_ONLY)
+  fe_add_scanner_test(scanner_markers_test ACCURACY)
+  fe_add_scanner_test(scanner_recon_test ACCURACY)
+  fe_add_scanner_test(scanner_payloads_test)
+  fe_add_scanner_test(scanner_nodes_test)
 endif()

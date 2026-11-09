@@ -23,9 +23,14 @@
 #include "flowengine_scanner/nodes.h"
 #include "flowengine_scanner/scene.h"
 #include "flowengine_scanner/simulator.h"
+#include "node_support.h"
 
 namespace fe::scanner {
 namespace {
+
+using detail::double_param;
+using detail::int_param;
+using detail::value_or;
 
 constexpr double kNsPerSecond = 1e9;
 // Event times saturate here (about 285 years) instead of overflowing int64.
@@ -33,39 +38,6 @@ constexpr double kMaxEventTimeNs = 9e18;
 // Payload buffers alive at once, per size class (see fe.ref.counter_source: every packet of
 // a run may be held downstream).
 constexpr std::uint64_t kMaxPayloadBlocks = 4096;
-
-struct IntRange {
-  double min = 0;
-  double max = 0;
-};
-
-ParamSpec int_param(std::string id, std::int64_t default_value, IntRange range,
-                    ParamCategory category, std::string help) {
-  ParamSpec spec;
-  spec.id = std::move(id);
-  spec.type = ParamType::Int;
-  spec.default_value = default_value;
-  spec.min = range.min;
-  spec.max = range.max;
-  spec.update_mode = UpdateMode::Cold;
-  spec.category = category;
-  spec.help = std::move(help);
-  return spec;
-}
-
-ParamSpec double_param(std::string id, double default_value, IntRange range, ParamCategory category,
-                       std::string help) {
-  ParamSpec spec = int_param(std::move(id), 0, range, category, std::move(help));
-  spec.type = ParamType::Double;
-  spec.default_value = default_value;
-  return spec;
-}
-
-template <typename T>
-T value_or(const ParamSet& values, std::string_view id, const T& fallback) {
-  const T* value = values.get<T>(id);
-  return value != nullptr ? *value : fallback;
-}
 
 class SimSource final : public Node {
  public:
@@ -80,23 +52,12 @@ class SimSource final : public Node {
     d.state = StateKind::Stateless;
     d.source_recovery = SourceRecovery::Offset;
     d.outputs.push_back(PortDescriptor::of("frames", std::string(kFramesDataType)));
-    ParamSpec scene;
-    scene.id = "scene";
-    scene.type = ParamType::Enum;
-    scene.enum_values = {"plane", "sphere", "box", "test_part"};
-    scene.default_value = std::string("test_part");
-    scene.update_mode = UpdateMode::Cold;
-    scene.category = ParamCategory::Initialization;
-    scene.help = "Procedural scene (ignored when ply_path is set).";
-    d.params.push_back(std::move(scene));
-    ParamSpec ply;
-    ply.id = "ply_path";
-    ply.type = ParamType::String;
-    ply.default_value = std::string();
-    ply.update_mode = UpdateMode::Cold;
-    ply.category = ParamCategory::Initialization;
-    ply.help = "PLY mesh (mm) used instead of the preset scene; empty = preset.";
-    d.params.push_back(std::move(ply));
+    d.params.push_back(detail::enum_param("scene", {"plane", "sphere", "box", "test_part"},
+                                          "test_part", ParamCategory::Initialization,
+                                          "Procedural scene (ignored when ply_path is set)."));
+    d.params.push_back(
+        detail::string_param("ply_path", "", ParamCategory::Initialization,
+                             "PLY mesh (mm) used instead of the preset scene; empty = preset."));
     d.params.push_back(int_param("width", defaults.width, {16, 16384},
                                  ParamCategory::Initialization, "Image width (px)."));
     d.params.push_back(int_param("height", defaults.height, {16, 16384},
@@ -227,7 +188,9 @@ Result<SimulatorConfig> sim_source_config(const ParamSet& values) {
 }
 
 Status register_all(NodeRegistry& registry) {
-  return registry.register_node<SimSource>();
+  FE_RETURN_IF_ERROR(registry.register_node<SimSource>());
+  FE_RETURN_IF_ERROR(detail::register_recognition_nodes(registry));
+  return detail::register_reconstruction_nodes(registry);
 }
 
 }  // namespace fe::scanner

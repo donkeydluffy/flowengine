@@ -2,7 +2,10 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <optional>
+#include <string>
+#include <string_view>
 
 #include "flowengine/status.h"
 
@@ -13,6 +16,35 @@ namespace fe::scanner {
 namespace {
 
 constexpr int kMaxUndistortIterations = 50;
+constexpr int kMinImageSize = 16;
+constexpr int kMaxImageSize = 65536;
+constexpr double kUnitTolerance = 1e-6;
+
+bool finite(double v) noexcept {
+  return std::isfinite(v);
+}
+
+Status check_camera(const CameraIntrinsics& c, std::string_view name) {
+  const std::string prefix = "calibration: " + std::string(name) + " camera ";
+  if (c.width < kMinImageSize || c.width > kMaxImageSize || c.height < kMinImageSize ||
+      c.height > kMaxImageSize) {
+    return invalid_argument_error(prefix + "image size " + std::to_string(c.width) + "x" +
+                                  std::to_string(c.height) + " out of range");
+  }
+  const Distortion& d = c.distortion;
+  for (const double v : {c.fx, c.fy, c.cx, c.cy, d.k1, d.k2, d.p1, d.p2, d.k3}) {
+    if (!finite(v)) {
+      return invalid_argument_error(prefix + "has a non-finite parameter");
+    }
+  }
+  if (!(c.fx > 0) || !(c.fy > 0)) {
+    return invalid_argument_error(prefix + "focal length must be positive");
+  }
+  if (c.cx < -0.5 || c.cy < -0.5 || c.cx > c.width - 0.5 || c.cy > c.height - 0.5) {
+    return invalid_argument_error(prefix + "principal point outside the image");
+  }
+  return {};
+}
 
 }  // namespace
 
@@ -101,6 +133,47 @@ LaserPlane transform_plane(const RigidTransform& t, const LaserPlane& plane) noe
   // dot(R n, X') + d - dot(R n, t) = 0.
   const Vec3 n = t.apply_direction(plane.normal);
   return {n, plane.offset - dot(n, t.translation)};
+}
+
+Status validate_calibration(const StereoCalibration& calibration, std::size_t min_planes) {
+  FE_RETURN_IF_ERROR(check_camera(calibration.left, "left"));
+  FE_RETURN_IF_ERROR(check_camera(calibration.right, "right"));
+  const RigidTransform& t = calibration.right_from_left;
+  for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t j = 0; j < 3; ++j) {
+      if (!finite(t.rotation(i, j))) {
+        return invalid_argument_error("calibration: non-finite rotation");
+      }
+    }
+    if (!finite(t.translation[i])) {
+      return invalid_argument_error("calibration: non-finite translation");
+    }
+  }
+  const Mat3 gram = transpose(t.rotation) * t.rotation;
+  if (frobenius_norm(gram - Mat3::identity()) > kUnitTolerance ||
+      std::abs(determinant(t.rotation) - 1.0) > kUnitTolerance) {
+    return invalid_argument_error("calibration: right_from_left is not a rotation");
+  }
+  if (!(norm(t.translation) > 0)) {
+    return invalid_argument_error("calibration: zero stereo baseline");
+  }
+  if (calibration.laser_planes.size() < min_planes) {
+    return invalid_argument_error(
+        "calibration: " + std::to_string(calibration.laser_planes.size()) +
+        " laser planes, need at least " + std::to_string(min_planes));
+  }
+  for (std::size_t i = 0; i < calibration.laser_planes.size(); ++i) {
+    const LaserPlane& p = calibration.laser_planes[i];
+    if (!finite(p.normal.x) || !finite(p.normal.y) || !finite(p.normal.z) || !finite(p.offset)) {
+      return invalid_argument_error("calibration: laser plane " + std::to_string(i) +
+                                    " is not finite");
+    }
+    if (std::abs(norm(p.normal) - 1.0) > kUnitTolerance) {
+      return invalid_argument_error("calibration: laser plane " + std::to_string(i) +
+                                    " normal is not a unit vector");
+    }
+  }
+  return {};
 }
 
 }  // namespace fe::scanner
