@@ -377,13 +377,13 @@
         title: enabled ? null : `当前状态 ${p.state} 不可${label}`,
         on: async () => { await call(command, Object.assign({ id: d.id }, extra ? extra() : {}), label); toast(`${label}：#${d.id}`); App.refreshDeployment(d.id); },
       });
-      const active = ['Running', 'Starting', 'Paused', 'Pausing', 'Draining'].includes(p.state);
+      const ok = C.runControls(p.state, stopMode.value);
       return h('div', { class: 'runbar' }, mode,
-        act('启动', 'deployments.start', 'play', () => ({ mode: mode.value }), 'operate', !active),
-        act('暂停', 'deployments.pause', 'pause', null, 'operate', p.state === 'Running'),
-        act('恢复', 'deployments.resume', 'play', null, 'operate', p.state === 'Paused'),
-        act('排空', 'deployments.drain', 'drain', null, 'operate', p.state === 'Running' || p.state === 'Paused'),
-        stopMode, act('停止', 'deployments.stop', 'stop', () => ({ mode: stopMode.value }), 'operate', active),
+        act('启动', 'deployments.start', 'play', () => ({ mode: mode.value }), 'operate', ok.start),
+        act('暂停', 'deployments.pause', 'pause', null, 'operate', ok.pause),
+        act('恢复', 'deployments.resume', 'play', null, 'operate', ok.resume),
+        act('排空', 'deployments.drain', 'drain', null, 'operate', ok.drain),
+        stopMode, act('停止', 'deployments.stop', 'stop', () => ({ mode: stopMode.value }), 'operate', ok.stop),
         h('span', { class: 'grow' }),
         btn('在图上监控', { icon: 'graph', on: () => go('graph', d.graph, { dep: String(d.id) }) }),
         btn('调试', { icon: 'bug', title: '在图编辑器的调试模式中打开此部署（运行中的版本）', on: () => go('graph', d.graph, { mode: 'debug', dep: String(d.id), rev: String(d.graphRevision) }) }),

@@ -1008,12 +1008,52 @@
   const STALE_MS = 3000;
   const metricsStale = (at, now) => !at || now - at > STALE_MS;
 
+  // Which run controls of a deployment the engine acts on in RunState `state` (engine.h
+  // GraphInstance run control). start needs no active run; pause from Running, Draining or
+  // Drained; resume from Pausing, Paused, Draining or Drained; drain from Running, Pausing or
+  // Paused; stop in every active state (in Stopping only to escalate: Immediate or Abort). A
+  // request already in effect is a no-op, so its button stays off.
+  const ACTIVE_STATES = ['Starting', 'Running', 'Pausing', 'Paused', 'Draining', 'Drained', 'Stopping'];
+  function runControls(state, stopMode) {
+    const active = ACTIVE_STATES.includes(state);
+    return {
+      start: !active,
+      pause: ['Running', 'Draining', 'Drained'].includes(state),
+      resume: ['Pausing', 'Paused', 'Draining', 'Drained'].includes(state),
+      drain: ['Running', 'Pausing', 'Paused'].includes(state),
+      stop: active && (state !== 'Stopping' || (stopMode != null && stopMode !== 'Graceful')),
+    };
+  }
+
+  // A document as text with object keys sorted: two reads of one document compare equal
+  // whatever order the service or an editor wrote its keys in. Like JSON.stringify (what is
+  // sent), a member whose value is undefined is left out.
+  function canonicalJson(v) {
+    if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;
+    if (v && typeof v === 'object') return `{${Object.keys(v).filter(k => v[k] !== undefined).sort().map(k => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(',')}}`;
+    return JSON.stringify(v === undefined ? null : v);
+  }
+
+  // Milliseconds before the timeline reads recording `source` again after `err` (attempt 0 =
+  // the first retry), or null for no retry: an active recording cannot be read until its first
+  // segment is written, so a server-side failure (5xx) or a lost connection is retried with a
+  // doubling back-off (250 ms .. 2 s, about 10 s in all) while `rec` (recording.status) says
+  // that recording is active. A 4xx (no recording, no permission) is final.
+  const TL_RETRIES = 8;
+  function tlRetryDelay(err, attempt, rec, source) {
+    if (!err || attempt >= TL_RETRIES) return null;
+    const status = err.status || 0;
+    if (status >= 400 && status < 500) return null;
+    if (!rec || !rec.active || (source && source !== rec.name)) return null;
+    return Math.min(2000, 250 * 2 ** attempt);
+  }
+
   root.FECore = {
-    NODE_STATUS, EDGE_STATUS, nodeStatus, edgeStatus, statusOverview, NODE_FILTERS, OVERVIEW_BIG, defaultNodeFilter, filterNodes, filterEdges, isAlert, recentAlerts, PHASE_ORDER, runPhases, RERUN_PHASES, rerunGate, pickRun, pickDeployment, metricsSample, runMetricsTarget, phaseInstanceKey, STALE_MS, metricsStale,
+    NODE_STATUS, EDGE_STATUS, nodeStatus, edgeStatus, statusOverview, NODE_FILTERS, OVERVIEW_BIG, defaultNodeFilter, filterNodes, filterEdges, isAlert, recentAlerts, PHASE_ORDER, runPhases, RERUN_PHASES, rerunGate, pickRun, pickDeployment, metricsSample, runMetricsTarget, phaseInstanceKey, STALE_MS, metricsStale, ACTIVE_STATES, runControls, canonicalJson,
     LOCAL_ONLY, forwardable, engineArgs, engineFromSearch, engineSearch, enginesFrom, errorScope, ROLE_PERMS, effectivePerms, ENGINE_STATUS, engineSummary,
     warmupView, runningWarmups, SseParser, EventSync, recordingEvent, recordingKey, liveRefresh, planGraph, cutoverGate, cutoverView, cutoverDowngradable, membershipTemplates, deviceTemplateChoices, membershipArgs,
     PLACEMENTS, QOS, PLACEMENT_FAILURE, domainUpdateForm, domainUpdateArgs, splitRef, edgeKey, groupOf, groups, collapse, layout, cull, Rates, page, fmtNs, fmtRate, fmtBytes, fmtCount,
-    TL_KINDS, tlClassify, tlFromEvent, tlWanted, tlZoom, tlPan, tlClamp, tlTicks, tlWallMs, tlNearest, tlOffset,
+    TL_KINDS, tlClassify, tlFromEvent, tlWanted, tlZoom, tlPan, tlClamp, tlTicks, tlWallMs, tlNearest, tlOffset, TL_RETRIES, tlRetryDelay,
     hexPage, hexWords, parseHex, BREAK_KINDS, breakArgs, debugMarks, pickStop, stopGraph, runGraphQuery, intervalUtilization, sparkPath, debugGate, debugPacket, comparatorRule, compareArgs, fmtMetrics, fmtDelta,
   };
 })(typeof window !== 'undefined' ? window : globalThis);
