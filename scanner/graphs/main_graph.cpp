@@ -1,0 +1,59 @@
+#include "flowengine_scanner/main_graph.h"
+
+#include <string>
+
+#include "flowengine/config.h"
+#include "flowengine/graph.h"
+#include "flowengine/node_registry.h"
+#include "flowengine/status.h"
+
+#include "flowengine_scanner/nodes.h"
+
+namespace fe::scanner {
+
+Result<GraphRevision> build_main_graph(const NodeRegistry& registry,
+                                       const MainGraphOptions& options) {
+  if (options.edge_capacity < 1) {
+    return invalid_argument_error("main graph: edge_capacity must be at least 1");
+  }
+  const auto id = [](std::string_view s) { return std::string(s); };
+  NodeOptions source;
+  source.config = options.source_config;
+  NodeOptions left;
+  left.config.set("camera", std::string("left"));
+  left.config.set("workers", options.workers);
+  NodeOptions right;
+  right.config.set("camera", std::string("right"));
+  right.config.set("workers", options.workers);
+  NodeOptions detect;
+  detect.config.set("workers", options.workers);
+  NodeOptions recon;
+  recon.config.set("calibration_path", options.calibration_path);
+  NodeOptions tracking;
+  tracking.config = options.tracking_config;
+  const EdgeOptions block = EdgeOptions::with_policy(QueueFullPolicy::Block, options.edge_capacity);
+
+  GraphBuilder builder(options.name, registry);
+  builder.add_node(id(kMainSourceNode), options.source_type, source)
+      .add_node(id(kMainExtractLeftNode), id(kLaserExtractType), left)
+      .add_node(id(kMainExtractRightNode), id(kLaserExtractType), right)
+      .add_node(id(kMainDetectNode), id(kMarkerDetectType), detect)
+      .add_node(id(kMainLaserReconNode), id(kLaserReconType), recon)
+      .add_node(id(kMainMarkerReconNode), id(kMarkerReconType), recon)
+      .add_node(id(kMainTrackingNode), id(kTrackingType), tracking)
+      .connect({id(kMainSourceNode), "frames"}, {id(kMainExtractLeftNode), "frames"}, block)
+      .connect({id(kMainSourceNode), "frames"}, {id(kMainExtractRightNode), "frames"}, block)
+      .connect({id(kMainSourceNode), "frames"}, {id(kMainDetectNode), "frames"}, block)
+      .connect({id(kMainExtractLeftNode), "stripes2d"}, {id(kMainLaserReconNode), "stripes_left"},
+               block)
+      .connect({id(kMainExtractRightNode), "stripes2d"}, {id(kMainLaserReconNode), "stripes_right"},
+               block)
+      .connect({id(kMainDetectNode), "markers2d"}, {id(kMainLaserReconNode), "markers"}, block)
+      .connect({id(kMainDetectNode), "markers2d"}, {id(kMainMarkerReconNode), "markers"}, block)
+      .connect({id(kMainLaserReconNode), "points3d"}, {id(kMainTrackingNode), "points3d"}, block)
+      .connect({id(kMainMarkerReconNode), "markers3d"}, {id(kMainTrackingNode), "markers3d"}, block)
+      .add_output(id(kPosedFrameOutput), {id(kMainTrackingNode), "posed_frame"}, block);
+  return builder.build();
+}
+
+}  // namespace fe::scanner

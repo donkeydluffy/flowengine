@@ -2,11 +2,14 @@
 
 The 3D laser scanner pipeline built on FlowEngine. The design is in
 [docs/scanner-pipeline-design.md](../docs/scanner-pipeline-design.md); it lands in slices
-(§9 of the design). This directory holds slices **P1** and **P2**. P1: the math library, the
+(§9 of the design). This directory holds slices **P1**, **P2** and **P3**. P1: the math library, the
 data types, the camera model, a stereo laser scanner simulator with ground truth, and the
 `scan.sim_source` node that streams simulated frames into a graph. P2: laser stripe
 extraction, marker detection, stereo reconstruction of both, their payloads, and the four
 nodes `scan.laser_extract`, `scan.marker_detect`, `scan.laser_recon` and `scan.marker_recon`.
+P3: marker tracking (`MarkerTracker`, node `scan.tracking`), the `PosedFrame` payload, the
+real-time replay source `scan.frame_replay`, the Main graph up to tracking and the whole-graph
+throughput tool `fe_scan_graph`.
 
 Everything is portable C++17 with no third-party library. `fe_scanner` depends only on
 `fe_core` and builds with `FE_NO_EXCEPTIONS=ON`. Errors are `fe::Status` / `fe::Result`.
@@ -15,9 +18,8 @@ Everything is portable C++17 with no third-party library. `fe_scanner` depends o
 ## Build
 
 `FE_BUILD_SCANNER` (ON when FlowEngine is the top-level project) builds the `fe_scanner`
-static library (alias `flowengine::scanner`) and the `fe_scan_sim` and `fe_scan_bench`
-tools. With
-`FE_BUILD_TESTS`, the `scanner_*` tests are registered with ctest:
+static library (alias `flowengine::scanner`) and the `fe_scan_sim`, `fe_scan_bench` and
+`fe_scan_graph` tools. With `FE_BUILD_TESTS`, the `scanner_*` tests are registered with ctest:
 
 ```sh
 cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON
@@ -43,16 +45,20 @@ The 1600x1200 accuracy cases (doctest test suite `accuracy`, ctest entries
 | `include/flowengine_scanner/mesh.h` | triangle mesh, BVH, procedural shapes, PLY loader (ASCII and binary little-endian) |
 | `include/flowengine_scanner/scene.h` | scene presets, marker placement with a minimum spacing |
 | `include/flowengine_scanner/simulator.h` | the rig, the trajectory and the renderer |
-| `include/flowengine_scanner/payloads.h` | `Stripes2D`, `Markers2D`, `Points3D`, `Markers3D` and their versioned little-endian encodings |
+| `include/flowengine_scanner/payloads.h` | `Stripes2D`, `Markers2D`, `Points3D`, `Markers3D`, `PosedFrame` and their versioned little-endian encodings |
 | `include/flowengine_scanner/stripes.h` | Steger stripe extraction (`extract_stripes`) |
 | `include/flowengine_scanner/markers.h` | marker detection and ellipse fitting (`detect_markers`) |
 | `include/flowengine_scanner/recon.h` | laser and marker stereo reconstruction |
 | `include/flowengine_scanner/parallel.h` | `TaskPool`: row bands on Thread Service threads |
+| `include/flowengine_scanner/tracking.h` | `MarkerTracker`: pose from markers, relocalization, the marker map, keyframes |
 | `include/flowengine_scanner/nodes.h` | the node types and `register_all()` |
-| `src/` | `math/`, `vision/`, `io/`, `recon/`, `sim/`, `nodes/` |
+| `include/flowengine_scanner/main_graph.h` | `build_main_graph()` (implemented in `graphs/`) |
+| `src/` | `math/`, `vision/`, `io/`, `recon/`, `sim/`, `track/`, `nodes/` |
+| `graphs/main_graph.cpp` | the Main graph: source, recognition, reconstruction, tracking |
 | `tools/fe_scan_sim.cpp` | writes simulated frames to a directory |
-| `tools/fe_scan_bench.cpp` | times the P2 functions per frame |
-| `tests/` | doctest tests, including the simulator and the P2 accuracy checks |
+| `tools/fe_scan_bench.cpp` | times the P2 functions and tracking per frame |
+| `tools/fe_scan_graph.cpp` | whole-graph throughput and latency of the Main graph on replayed frames |
+| `tests/` | doctest tests, including the simulator, the P2 and P3 accuracy checks and the graph tests |
 
 ## Conventions
 
@@ -95,7 +101,9 @@ build/scanner/fe_scan_sim --out /tmp/scan --frames 3 --scene test_part
 ```
 
 It writes `calibration.bin`, and for each frame `left_NNNNNN.pgm`, `right_NNNNNN.pgm` and
-`truth_NNNNNN.bin`. It also prints the render time of each frame.
+`truth_NNNNNN.bin` (`frame_file_name()` in nodes.h). It also prints the render time of each
+frame. `--start N` renders from frame N, so several processes can render one sequence in
+parallel.
 
 ## Recognition and reconstruction nodes
 
@@ -119,6 +127,78 @@ is used when there is one. Otherwise the node reads the file named by `calibrati
 (the format `fe_scan_sim` writes). `prepare()` fails with `FailedPrecondition` when neither
 is available, and with the decoder's or `validate_calibration()`'s error when the content is
 bad.
+
+## Tracking
+
+`MarkerTracker` ([tracking.h](include/flowengine_scanner/tracking.h)) turns each frame's 3D
+markers (camera frame) into the camera pose in a world frame and grows a map of the markers.
+
+- **World frame.** The first frame with at least 6 usable markers defines it (identity pose);
+  its markers seed the map. `reset()` empties the map and increments the world epoch.
+- **Fast path.** When the previous frame was posed at most 3 frames earlier, its pose
+  predicts where the map markers are. A frame marker is matched when exactly one map marker
+  is within 6 mm, one to one.
+- **Relocalization.** Otherwise, or when the fast path fails: each map marker's signature is
+  its sorted distances to the other map markers within 400 mm. A frame marker's 8 nearest
+  distances vote for map markers (at least 2 votes, best 8 kept). Triangles of frame markers
+  with distance-consistent candidate triples give 3-point Kabsch hypotheses, scored by the
+  frame markers that land within 1 mm of exactly one map marker. The search enumerates, so it
+  is deterministic.
+- **Ambiguity.** Hypotheses that share 3 or more marker assignments and agree on every frame
+  marker within 6 mm are the same pose (the second condition separates a flip about a line of
+  collinear markers, which keeps the line's assignments). If a
+  different pose scores more than 0.6 of the best, the frame is lost. Symmetric layouts
+  (grids, rectangles) are therefore lost, never posed wrongly. A frame marker with more
+  equally voted candidates than are kept is not used.
+- **Refinement and loss.** Huber-weighted Kabsch on all matches (4 iterations). Fewer than 4
+  inliers within 0.5 mm, or an RMS residual over 0.15 mm, makes the frame lost.
+- **Map.** Matched markers update by weighted mean, at most once per frame number and only
+  from a newer frame (a repeated frame adds no observation). An unmatched marker is a further
+  observation of a candidate within 0.5 mm, or a new candidate when no marker is within 6 mm.
+  A marker within 6 mm of another marker of the same frame never starts a candidate (a
+  duplicate or ghost pair would block each other's matches). A candidate is confirmed after 2
+  observations. Keyframes are kept when the set of inlier
+  markers overlaps the last keyframe's by less than 0.7 (Jaccard).
+
+Every option is in `TrackingOptions`; `validate_tracking_options()` checks them.
+
+## `scan.tracking`
+
+InstanceSerial, RunScoped: the map is private state and every run starts empty. Inputs
+`points3d` and `markers3d` form Input Group `frame` (ExactKey on `sequence`, 500 ms timeout,
+`DropIncomplete`: a frame missing one input is dropped and counted in
+`input_group_metrics()`). The output `posed_frame` carries the pose, the status (ok,
+relocalized or lost), the world epoch, the residual, the inlier count, the keyframe flag, the
+map ID of each marker, and the frame's points and markers unchanged. Lost frames are emitted
+too, so downstream sees every frame. Parameters: `min_markers`, `max_residual_mm`. Operation
+`tracking.reset_map` empties the map and returns `markers` (the count cleared) and
+`world_epoch`. Exporting the map at Freeze is P5.
+
+## `scan.frame_replay`
+
+A source node (DedicatedThread, `NotRecoverable`) that replays an `fe_scan_sim` directory
+like a camera. `prepare()` loads the frames into a buffer pool. During the run a virtual
+camera captures frame k at t0 + k / `fps` into a ring of `ring` frames; when the ring is full
+the oldest waiting frame is overwritten and counted as dropped. The node emits one frame per
+activation, with `sequence` = k and event time = its capture time, so end-to-end latency
+includes queueing. Its out-edges are Block, so the ring is the only place it drops frames.
+Parameters: `directory` (required), `fps`, `frames`, `loops`, `ring`. Operation
+`frame_replay.stats` returns `captured`, `emitted` and `dropped`.
+
+## Main graph
+
+`build_main_graph()` ([main_graph.h](include/flowengine_scanner/main_graph.h)) builds
+source → `extract_left`, `extract_right`, `detect` → `laser_recon`, `marker_recon` →
+`tracking`, with the graph output `posed_frame`. Every edge is Block (capacity 2 by default).
+The source is `scan.frame_replay` by default. `workers` (default 2) goes to the three
+recognition nodes. Under load frames are dropped in the source's ring. Back-pressure bounds
+queue depth, not time: a branch that stalls for more than the 500 ms Input Group timeout of
+`laser_recon` or `tracking` also drops that frame there (counted in `input_group_metrics()`).
+
+Limits of the tracker: frames with more than 1024 markers are lost (`kMaxFrameMarkers`). The
+fast path has no ambiguity check; it assumes the motion between frames is well below the
+marker spacing (with a regular grid of spacing s, more than about s/2 can snap to the
+neighbours).
 
 ## Accuracy
 
@@ -155,6 +235,30 @@ Definitions and limits:
   ellipse centres: the ellipse centre of a tilted disc is biased (0.019 mm rms in 3D here
   without the correction).
 
+### Tracking
+
+`scanner_tracking_test` (suite `accuracy`) renders 240 frames of the `test_part` orbit at
+1600x1200, σ = 2, runs marker detection and reconstruction, and tracks. The estimated
+trajectory is compared with the truth after one rigid alignment (the world frame is frame 0's
+camera). Measured on an M1:
+
+| Quantity | Result | Checked |
+|---|---|---|
+| Frames posed / lost | 240 / 0 (18.0 markers per frame) | ≥ 90 % posed |
+| Translation error rms / max | 0.0184 / 0.0522 mm | rms < 0.05 mm, max < 0.2 mm |
+| Translation rms first / second half, drift slope | 0.0180 / 0.0188 mm, 2.2e-5 mm/frame | reported |
+| Rotation error rms / max | 0.00407° / 0.01017° | rms < 0.01° |
+| Map: confirmed markers, error rms / max | 43 of 45, 0.0270 / 0.136 mm | ≥ 30, rms < 0.05 mm, max < 0.5 mm |
+| Keyframes | 8 | reported |
+| Relocalization at frame 60 / 200 (map kept, no prediction) | 0.0133 mm, 0.0029° / 0.0196 mm, 0.0043° | posed, within the targets |
+| `track()` median / p95 / max | 0.021 / 0.026 / 0.042 ms | reported (budget 0.5 ms) |
+
+The synthetic cases in the same test check the two-observation rule, loss with fewer than 4
+markers, jumps and gaps, garbage input, repeated frames, crowded (ghost) markers, frames with
+too many markers, symmetric layouts (grid, rectangle, square, mirror about a marker line: lost,
+never a wrong pose) and `reset()`. `scanner_graph_test` checks frame order, the replay drop
+counter, the Input Group timeout and `tracking.reset_map` in graphs.
+
 ## Timing
 
 `fe_scan_bench` renders the frames into memory first, then times each node's computation per
@@ -167,9 +271,50 @@ frame. Measured on an M1, `test_part`, 1600x1200, σ = 2, 24 frames (RelWithDebI
 | `reconstruct_laser` | < 2 ms | 1.45 / 1.56 ms | (single thread) |
 | `reconstruct_markers` | — | 0.03 ms | — |
 
-These are per node, one at a time. In a graph the three recognition nodes run at once with
-3 helper threads each, 12 threads on the M1's 8 cores; that case is not measured yet.
+These are per node, one at a time. `tracking` (`MarkerTracker::track`) takes 0.025 ms median,
+0.027 ms p95 (budget 0.5 ms).
 
 ```sh
 build/scanner/fe_scan_bench --frames 24 --noise 2 --workers 3
+```
+
+### Whole graph
+
+`fe_scan_graph` runs the Main graph on replayed frames for each frame rate and `workers`
+value and prints the sustained rate, the drops, the end-to-end latency (output time minus
+capture time) and each node's time under concurrency. Measured on an M1 (8 cores) with 200
+frames (1600x1200, σ = 2, about 744 MB) replayed 3 times (600 frames), ring 4, edge
+capacity 2:
+
+| fps | workers | Sustained fps | Dropped at the source | Latency median / p95 / max |
+|---|---|---|---|---|
+| 120 | 0 | 119.3 | 0 | 25.5 / 43.3 / 44.3 ms |
+| 120 | 2 | 119.9 | 0 | 9.1 / 10.0 / 15.9 ms |
+| 120 | 3 | 119.9 | 0 | 8.7 / 10.2 / 27.3 ms |
+| 180 | 0 | 120.9 | 191 (31.8 %) | 46.0 / 48.9 / 57.0 ms |
+| 180 | 2 | 179.9 | 0 | 7.7 / 8.4 / 13.3 ms |
+| 180 | 3 | 179.9 | 0 | 7.3 / 11.2 / 16.1 ms |
+
+In every run, Input Group and edge drops are 0 and the output is in frame order (598 ok,
+2 relocalized where the replay jumps from frame 199 back to 0). Node times at 180 fps,
+median / p95 in ms (NodeMetrics buckets, within about 12.5 %):
+
+| Node | workers 0 | workers 2 | workers 3 |
+|---|---|---|---|
+| extract_left | 3.93 / 4.19 | 2.88 / 3.41 | 2.88 / 3.93 |
+| extract_right | 3.93 / 4.19 | 3.15 / 3.67 | 3.15 / 4.19 |
+| detect | 8.39 / 9.44 | 4.19 / 4.72 | 3.67 / 5.77 |
+| laser_recon | 1.84 / 1.97 | 1.70 / 1.97 | 1.70 / 3.41 |
+| marker_recon | 0.07 / 0.16 | 0.03 / 0.04 | 0.04 / 0.05 |
+| tracking | 0.05 / 0.05 | 0.05 / 0.12 | 0.05 / 0.15 |
+
+180 fps holds with 2 or 3 workers. With 0, `detect` (8.4 ms) limits the graph to 120 fps
+and the source drops a third of the frames. The Main graph defaults to 2 workers: the same
+rate as 3, a shorter latency tail, and 6 helper threads instead of 9 on 8 cores. The margin
+is small: `detect` p95 is 4.7 to 5.2 ms (two runs) against a 5.56 ms frame period. Latency
+tails vary by several ms between runs (an earlier run had the same rates and drops).
+
+```sh
+build/scanner/fe_scan_sim --out /tmp/frames --frames 200 --fps 120
+build/scanner/fe_scan_graph --dir /tmp/frames --fps 120,180 --workers 0,2,3 --loops 3
 ```

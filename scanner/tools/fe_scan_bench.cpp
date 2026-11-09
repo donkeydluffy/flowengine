@@ -1,4 +1,4 @@
-// fe_scan_bench: per-frame time of the P2 recognition and reconstruction functions.
+// fe_scan_bench: per-frame time of the recognition, reconstruction and tracking functions.
 //
 //   fe_scan_bench [--frames N] [--repeat R] [--workers W] [--width W] [--height H]
 //                 [--noise SIGMA] [--scene plane|sphere|box|test_part] [--seed S]
@@ -6,7 +6,8 @@
 // Renders N stereo frames into memory first (the simulator is never timed), then times, per
 // frame, what each node's process() computes: extract_stripes() of one camera
 // (scan.laser_extract), detect_markers() of both images (scan.marker_detect),
-// reconstruct_laser() (scan.laser_recon) and reconstruct_markers() (scan.marker_recon). The
+// reconstruct_laser() (scan.laser_recon), reconstruct_markers() (scan.marker_recon) and
+// MarkerTracker::track() over the frames in order (scan.tracking; once per frame). The
 // recognition functions run once without helper threads and once with W helper threads in a
 // TaskPool (the node's "workers" parameter). Every step runs R times per frame, each run one
 // sample. Prints median, p95 and max in milliseconds.
@@ -32,6 +33,7 @@
 #include "flowengine_scanner/scene.h"
 #include "flowengine_scanner/simulator.h"
 #include "flowengine_scanner/stripes.h"
+#include "flowengine_scanner/tracking.h"
 
 namespace {
 
@@ -236,8 +238,12 @@ int main(int argc, char** argv) {
 
   std::vector<double> laser_ms;
   std::vector<double> marker_ms;
+  std::vector<double> tracking_ms;
   fe::scanner::Points3D points;
   fe::scanner::Markers3D markers;
+  fe::scanner::MarkerTracker tracker;
+  fe::scanner::FramePose pose;
+  std::size_t lost = 0;
   std::size_t point_count = 0;
   std::size_t marker_count = 0;
   for (const Frame& f : frames) {
@@ -256,13 +262,22 @@ int main(int argc, char** argv) {
         },
         status);
     marker_count += markers.markers.size();
+    time_ms(
+        tracking_ms, 1,
+        [&] {
+          tracker.track(markers, pose);
+          return fe::Status{};
+        },
+        status);
+    lost += pose.status == fe::scanner::TrackingStatus::Lost ? 1 : 0;
   }
   if (!status.ok()) {
     return fail(status);
   }
   print_row("laser_recon", laser_ms);
   print_row("marker_recon", marker_ms);
+  print_row("tracking", tracking_ms);
   std::cout << "points per frame " << point_count / frames.size() << ", markers per frame "
-            << marker_count / frames.size() << "\n";
+            << marker_count / frames.size() << ", lost frames " << lost << "\n";
   return 0;
 }

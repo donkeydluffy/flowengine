@@ -105,17 +105,20 @@ cam_source ──frames(双目两张图,一个 Packet 两个 payload)──┬�
 
 无环：全局标记点地图是 tracking 的私有状态，不回流。
 
+P3 落地的是 tracking 之前的部分（`scanner/graphs/main_graph.cpp`，`build_main_graph()`）：节点 `source`、`extract_left`、`extract_right`、`detect`、`laser_recon`、`marker_recon`、`tracking`，图输出 `posed_frame`，所有边 Block、容量默认 2。源默认是 `scan.frame_replay`（回放 `fe_scan_sim` 预渲染的帧），也可换成 `scan.sim_source`；真机源在 P6。preview_fusion、fragment_fusion 在 P4、P5 接到 `posed_frame` 后面。
+
 ### 2.3 节点契约
 
 | 节点 | 输入 / Matcher | 输出 | 并发 | StateKind |
 |---|---|---|---|---|
 | `scan.camera_source` | — | `frames`：2 个 payload，`sequence` = 触发帧号 | DedicatedThread | Stateless，`NotRecoverable` |
 | `scan.sim_source` | — | 同上，另带真值位姿（metadata） | DedicatedThread | Stateless，`Offset` |
+| `scan.frame_replay`（P3） | — | 同上；按 `fps` 回放预渲染帧，`event_time` = 虚拟相机的采集时刻 | DedicatedThread | Stateless，`NotRecoverable` |
 | `scan.laser_extract`（L、R 各一个实例） | `frames`，取第 0 / 1 个 payload | `stripes2d`：条纹中心 + 法向 + 宽度 + 连通段编号 | InstanceSerial，节点内用 Thread Service 按图像条带并行 | Stateless |
 | `scan.marker_detect` | `frames` | `markers2d`：L/R 两组椭圆 | InstanceSerial，节点内并行 | Stateless |
 | `scan.laser_recon` | `stripes2d_L`、`stripes2d_R`、`markers2d`，ExactKey on `sequence` | `points3d`：相机系点 + 光平面编号 + 质量 | InstanceSerial | Stateless |
 | `scan.marker_recon` | `markers2d` | `markers3d`：相机系坐标 + 双目 2D 观测 | InstanceSerial | Stateless |
-| `scan.tracking` | `points3d`、`markers3d`，ExactKey on `sequence`，超时丢帧并计数 | `posed_frame`：点 + 标记点 + 位姿 + 状态(ok/lost) | InstanceSerial | Checkpointable：标记点地图、标记点观测流（Freeze 导出 `marker_map`、`marker_obs`） |
+| `scan.tracking` | `points3d`、`markers3d`，ExactKey on `sequence`，超时丢帧并计数 | `posed_frame`：点 + 标记点 + 位姿 + 状态(ok/lost) | InstanceSerial | Checkpointable：标记点地图、标记点观测流（Freeze 导出 `marker_map`、`marker_obs`）。P3 先用 RunScoped（每次 run 从空地图开始），Checkpointable 和 Freeze 导出在 P5 |
 | `scan.preview_fusion` | `posed_frame` | `preview_delta`：变化的体素块 | InstanceSerial | RunScoped |
 | `scan.fragment_fusion` | `posed_frame` | `fragment`：完成的分片（体素记录 + 分片期间可见标记点 ID） | InstanceSerial | RunScoped（当前分片）；扫描停止时在 `flush()` 中输出未完成的最后一个分片（排空发生在 Freeze 之前，它不是 Freeze 参与者） |
 | `scan.fragment_store` | `fragment` | — | InstanceSerial | Persistent：追加写文件，Freeze 发布 `fragment_store` 文件工件 |
@@ -156,6 +159,18 @@ P2 补充：（1）边缘点沿径向射线取亮度下降的质心；射线外�
 3. 用全部内点精化；公共点少于 4 个或残差超阈值 → 本帧标为 lost，不融合。
 4. 新标记点在世界系下被 ≥2 帧一致观测后加入地图；已有点加权平均更新。
 5. 选关键帧（可见标记点集合变化明显时）供 BA 使用。
+
+P3 实现时定下的规则（`scanner/src/track/tracking.cpp`，库函数 `MarkerTracker`，节点 `scan.tracking` 只是包装）：
+
+- **世界系**：地图为空时，第一个有 ≥ 6 个可用标记点（`min_bootstrap_markers`）的帧定义世界系（位姿取单位阵），它的标记点作为候选点进入地图。比 4 个多要求两个，是为了让开头就有足够的点做后续匹配。`tracking.reset_map` 清空地图、世界纪元（`world_epoch`）加 1，下一个合格帧重新定义世界系；`posed_frame` 带纪元号，下游据此区分。
+- **快路径**：只在上一帧成功定位且帧号间隔 ≤ 3 时用上一帧位姿预测；配对要求 6 mm 门限内恰好一个目标点，并且一对一（两个帧标记点抢同一个地图点则两者都不用）。快路径不做歧义检查，前提是帧间运动远小于标记点间距；规则网格（间距 s）上预测偏差超过约 s/2 时可能整体错位一格。180 fps 下 s = 20 mm 对应 1.8 m/s，手持扫描达不到，所以不加检查。
+- **重定位是确定性的**：不随机采样，而是枚举。签名 = 地图点到半径 400 mm 内其他目标点的距离（排序）；帧标记点取最近的 8 个距离去投票，至少 2 票的地图点作为候选，最多保留 8 个；如果并列第一的候选超过 8 个（重复排列），该帧标记点不用，因为任意截断可能只留下错误的候选。候选最少的 12 个帧标记点组成三角形（边长 ≥ 10 mm），候选三元组距离一致（容差 0.5 mm）时 Kabsch 得到假设，按“落在 1 mm 内恰好一个目标点的帧标记点个数”打分。同一输入总得到同一结果，测试可复现。
+- **歧义判定按对应关系，再核对位姿**：两个假设有 ≥ 3 个帧标记点指派到相同的地图点，并且两者把每个帧标记点变换到世界系后相差不超过 6 mm，才算同一个位姿；只比较位姿差（严格阈值）时，三点拟合受噪声影响，同一位姿会被当成两个，导致误判歧义。第二个条件是审查中补上的：共享的 3 个对应点共线时（如沿一条直线排列的标记点），绕这条线翻转 180° 的位姿保留这些对应、却把线外的点换到镜像位置，只看对应关系会把它们合并，漏判歧义。最优假设之外另有不同位姿的得分 > 最优的 0.6 倍时判为歧义，本帧 lost。对称排列（网格、矩形、正方形）因此给出 lost，不会给出错误位姿。
+- **精化**：4 次迭代，第一次门限 2 mm（4 × 内点门限），之后 0.5 mm；Huber 权重的拐点取 0.01 mm（原定 0.05 mm 时 σ = 2 的平移 RMS 为 0.0505 mm、旋转 RMS 0.011°，略超目标；0.01 mm 时噪声大的标记点权重更低）。内点 < 4 个或 RMS > 0.15 mm 则 lost。
+- **地图**：已确认点按 Huber 权重加权平均更新；未匹配的帧标记点若 0.5 mm 内有候选点就记为它的又一次观测，6 mm 内什么都没有就成为新候选；被观测 2 次的候选成为确认点。一个点只接受帧号比它上次观测更新的帧的观测（重复送来的同一帧不算第二次观测）。同一帧内与另一个标记点相距 ≤ 6 mm 的标记点不建候选（重复点或鬼影成对出现时，两者会互相挡住匹配，永远无法确认）。一帧超过 1024 个标记点直接 lost（重定位的距离表是 n × n）。确认点不足 4 个时候选点也参与匹配（开头几帧）。
+- **关键帧**：本帧内点集合与上一关键帧的 Jaccard 重叠 < 0.7 时记为关键帧，保存内点观测，供 P5 的 BA 使用。
+- **lost 帧**也输出 `posed_frame`（状态 lost、位姿无意义），下游自行跳过，这样帧序完整、丢帧可见。
+- **精度依赖分辨率**：位姿精度主要受标记点三维误差限制。640×480 时标记点三维残差约 0.07 mm，平移 RMS 约 0.25 mm，达不到 0.05 mm 的目标；所以精度测试用 1600×1200（§9 的数字）。真机分辨率确定后（§10 第 1 项）需要复核。
 
 **预览融合（S-6①）**：稀疏体素哈希，分辨率 max(0.5 mm, 输出点距)，每体素累积点和法向；每帧把改动的体素块标脏，输出脏块。预览只显示点云，用法向着色的点精灵渲染，视觉上接近面片。
 
@@ -215,6 +230,36 @@ P2 实测（M1，1600×1200，test_part 场景，σ = 2，24 帧，预渲染到�
 
 首要验证项：在 M1 上，节点内并行的识别节点能否稳定 < 5.5 ms。不满足时的顺序：(1) SIMD 优化；(2) 识别节点改用 Metal（引擎已有 Metal 后端和 GpuQueueBound 并发模型）；(3) 降到 120 fps。
 
+P3 整图实测（M1 8 核，`fe_scan_graph`，RelWithDebInfo）：200 帧 1600×1200、σ = 2 的预渲染帧（`fe_scan_sim --fps 120`，约 744 MB，测完删除）由 `scan.frame_replay` 按给定帧率回放 3 遍（600 帧），环形缓冲 4 帧，边容量 2，跑完整个 Main 图到 `posed_frame`。“源端丢帧”是环形缓冲溢出覆盖的帧（唯一的丢帧点）；Input Group 超时丢帧和边丢帧在所有组合下都是 0；输出全部按帧序，600 帧中 598 帧 ok、2 帧 relocalized（回放从第 199 帧跳回第 0 帧时），没有 lost。端到端延迟 = 图输出回调时刻 − 该帧的采集时刻。
+
+| fps | workers | 持续帧率 | 源端丢帧 | 端到端延迟 中位数 / p95 / 最大 |
+|---|---|---|---|---|
+| 120 | 0 | 119.3 | 0 | 25.5 / 43.3 / 44.3 ms |
+| 120 | 2 | 119.9 | 0 | 9.1 / 10.0 / 15.9 ms |
+| 120 | 3 | 119.9 | 0 | 8.7 / 10.2 / 27.3 ms |
+| 180 | 0 | 120.9 | 191 / 600（31.8 %） | 46.0 / 48.9 / 57.0 ms |
+| 180 | 2 | 179.9 | 0 | 7.7 / 8.4 / 13.3 ms |
+| 180 | 3 | 179.9 | 0 | 7.3 / 11.2 / 16.1 ms |
+
+并发运行时各节点单帧耗时（`NodeMetrics::latency`，桶精度约 12.5 %，中位数 / p95，ms）：
+
+| 节点 | 180 fps，workers 0 | 180 fps，workers 2 | 180 fps，workers 3 |
+|---|---|---|---|
+| extract_left | 3.93 / 4.19 | 2.88 / 3.41 | 2.88 / 3.93 |
+| extract_right | 3.93 / 4.19 | 3.15 / 3.67 | 3.15 / 4.19 |
+| detect | 8.39 / 9.44 | 4.19 / 4.72 | 3.67 / 5.77 |
+| laser_recon | 1.84 / 1.97 | 1.70 / 1.97 | 1.70 / 3.41 |
+| marker_recon | 0.07 / 0.16 | 0.03 / 0.04 | 0.04 / 0.05 |
+| tracking | 0.05 / 0.05 | 0.05 / 0.12 | 0.05 / 0.15 |
+
+上表是最终代码的一次运行。审查修改前的另一次运行结论相同（180 fps 下 workers = 2、3 都不丢帧，workers = 0 丢 32.3 %），但延迟有 1–15 ms 的波动（如 120 fps、workers = 0 的中位数 40.7 ms 对 25.5 ms），说明单次运行的尾部数字只能看量级。源节点的耗时包含它等待下一帧采集的睡眠，不是计算时间，表中未列。单独计时（`fe_scan_bench`，24 帧）tracking 中位数 0.025 ms、p95 0.027 ms，目标 < 0.5 ms。
+
+结论：
+
+- **180 fps 达到**（workers = 2 或 3），不需要 §5 的回退。余量不大：workers = 2 时 detect 的 p95 为 4.7–5.2 ms（两次运行），帧间隔 5.56 ms，只剩 6–15 %。P4 加入预览融合后若不够，按上面的顺序先做 marker_detect 的 SIMD。
+- **workers = 0 时 detect（约 8.4 ms）是瓶颈**，整图只有 120 fps，180 fps 下源端丢 32 % 的帧；队列被填满，延迟升到 40–50 ms。丢帧只发生在源端环形缓冲，下游没有丢帧，也没有 Input Group 超时，符合 §2.3 的设计。注意 Block 边限制的是队列深度，不是时间：某一路停顿超过 Input Group 的 500 ms 超时时，该帧也会在 `laser_recon` 或 `tracking` 的组里被丢弃并计数，这次测量中没有发生。
+- **Main 图默认 workers = 2**（`MainGraphOptions::workers`；节点参数本身的默认值仍是 3）。2 和 3 帧率相同，2 的尾部延迟更短（180 fps 时 p95 8.4 ms 对 11.2 ms、最大 13.3 ms 对 16.1 ms；120 fps 时最大 15.9 ms 对 27.3 ms；修改前的一次运行也是同样的排序），线程也更少（3 个识别节点共 6 个辅助线程，3 时是 9 个，超过 8 核）。2 和 3 的中位数差别在测量误差内。
+
 ## 6. 帧序
 
 tracking 必须按帧序处理；引擎不保证并发节点按输入顺序输出。所以所有流水线节点都是 InstanceSerial（每条链天然有序），吞吐靠两件事：节点间流水并行，节点内用 Thread Service（`LifecycleContext::start_thread()`）做数据并行。
@@ -255,7 +300,7 @@ scanner/
 |---|---|---|---|
 | P1 | `scanner/` 骨架、数据类型、自研数学库、仿真器（mesh + 轨迹 → 双目图像 + 真值）、`scan.sim_source` 节点。只定义 P1 自己用到的类型（图像、双目标定、位姿、每帧真值）；只有后续切片才消费的 Stripes2D、Points3D、Markers3D、PosedFrame、PreviewDelta、Fragment **不在 P1 定义**，由首个使用它们的切片引入 | 无硬件跑测试 | 仿真图像中条纹、标记点位置与真值一致 |
 | P2 | 识别与重建四个节点 | 单帧图像 → 相机系三维点/标记点 | 仿真上三维点、标记点误差低于阈值；M1 上单帧耗时报告。P2 采用的阈值（1600×1200，8 帧，σ = 0 和 2）：条纹中心召回（误差 ≤ 0.3 px）≥ 95 %、中位误差 < 0.1 px（实测 99.4 %、0.002–0.005 px）；未被激光或明暗交界接触的可检测标记点全部检出、中心误差最大 < 0.05 px（σ = 2 时 < 0.1 px），被接触的检出 ≥ 98 %，无误检；三维点内点（≤ 0.5 mm）RMS < 0.03 mm，离群点和错配光平面各 < 0.3 %（遮挡造成，见 §2.4）；未被接触的标记点三维 RMS < 0.02 mm、无错配。“可检测”指两幅图中短半轴 ≥ 3 px 且视线与法向夹角余弦 ≥ 0.35 |
-| P3 | tracking + Main 图（仿真源） | 输出每帧位姿和标记点地图 | 位姿误差、丢失与重定位用例 |
+| P3 | tracking + Main 图（仿真源） | 输出每帧位姿和标记点地图 | 位姿误差、丢失与重定位用例。P3 实测（M1，1600×1200，σ = 2，240 帧，test_part 环绕轨迹，世界系 = 第 0 帧相机系，与真值做一次刚体对齐后比较）：240 帧全部定位、0 帧 lost，每帧平均 18 个标记点；平移误差 RMS 0.0184 mm、最大 0.0522 mm（目标 RMS < 0.05 mm），前后半段 RMS 0.0180 / 0.0188 mm，漂移斜率 2.2e-5 mm/帧；旋转误差 RMS 0.00407°、最大 0.01017°（目标 < 0.01°）；地图 45 个点中 43 个确认，误差 RMS 0.027 mm、最大 0.136 mm（目标 RMS < 0.05 mm）；8 个关键帧；跳回第 60、200 帧重定位误差 0.013 / 0.020 mm、0.003° / 0.004°；`track()` 中位数 0.021 ms。合成用例覆盖：两次观测才入图、重复帧不算新观测、同帧相距过近（鬼影）的点不入图、超过 1024 个标记点 lost、少于 4 个标记点 lost、跳帧与间隔、垃圾输入、对称排列（网格、矩形、正方形、沿一行标记点的镜像）lost 而非错位、`reset()`。图测试覆盖帧序、回放丢帧计数、Input Group 超时丢帧、`tracking.reset_map`。整图吞吐见 §5 |
 | P4 | preview_fusion + 输出 + macOS 查看器 | 实时看到点云增长 | 180 fps 仿真流下不丢预览块、端到端延迟报告 |
 | P5 | fragment_fusion/store + Freeze + Finalize（BA、分片修正、合并、去噪、网格、报告） | 扫描结束得到最终点云和网格 | 对真值 mesh 的 Chamfer 距离；分片近似误差；`rerun_phase` 重跑 |
 | P6 | 真实相机节点 + Prepare（设备发现、标定加载）+ Cleanup | 接真机 | 扫标准件（球棒、平面）对比标称尺寸 |

@@ -3,17 +3,21 @@
 # code. fe_core never depends on it.
 
 add_library(fe_scanner STATIC
+  graphs/main_graph.cpp
   src/io/payloads.cpp
   src/io/serialization.cpp
   src/math/geometry.cpp
+  src/nodes/frame_replay.cpp
   src/nodes/node_support.cpp
   src/nodes/recognition.cpp
   src/nodes/reconstruction.cpp
   src/nodes/sim_source.cpp
+  src/nodes/tracking_node.cpp
   src/recon/ply.cpp
   src/sim/mesh.cpp
   src/sim/scene.cpp
   src/sim/simulator.cpp
+  src/track/tracking.cpp
   src/vision/camera.cpp
   src/vision/markers.cpp
   src/vision/parallel.cpp
@@ -41,12 +45,20 @@ if(FE_NO_EXCEPTIONS)
   fe_disable_exceptions(fe_scan_sim)
 endif()
 
-# fe_scan_bench: per-frame time of the recognition and reconstruction functions.
+# fe_scan_bench: per-frame time of the recognition, reconstruction and tracking functions.
 add_executable(fe_scan_bench tools/fe_scan_bench.cpp)
 target_link_libraries(fe_scan_bench PRIVATE fe_scanner)
 fe_set_warnings(fe_scan_bench)
 if(FE_NO_EXCEPTIONS)
   fe_disable_exceptions(fe_scan_bench)
+endif()
+
+# fe_scan_graph: throughput of the whole Main graph replaying fe_scan_sim frames.
+add_executable(fe_scan_graph tools/fe_scan_graph.cpp)
+target_link_libraries(fe_scan_graph PRIVATE fe_scanner)
+fe_set_warnings(fe_scan_graph)
+if(FE_NO_EXCEPTIONS)
+  fe_disable_exceptions(fe_scan_graph)
 endif()
 
 if(FE_BUILD_TESTS)
@@ -91,4 +103,6 @@ if(FE_BUILD_TESTS)
   fe_add_scanner_test(scanner_recon_test ACCURACY)
   fe_add_scanner_test(scanner_payloads_test)
   fe_add_scanner_test(scanner_nodes_test)
+  fe_add_scanner_test(scanner_tracking_test ACCURACY)
+  fe_add_scanner_test(scanner_graph_test)
 endif()

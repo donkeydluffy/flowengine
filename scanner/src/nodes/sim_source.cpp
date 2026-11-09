@@ -190,7 +190,19 @@ Result<SimulatorConfig> sim_source_config(const ParamSet& values) {
 Status register_all(NodeRegistry& registry) {
   FE_RETURN_IF_ERROR(registry.register_node<SimSource>());
   FE_RETURN_IF_ERROR(detail::register_recognition_nodes(registry));
-  return detail::register_reconstruction_nodes(registry);
+  FE_RETURN_IF_ERROR(detail::register_reconstruction_nodes(registry));
+  FE_RETURN_IF_ERROR(detail::register_tracking_node(registry));
+  return detail::register_frame_replay_node(registry);
+}
+
+std::string frame_file_name(const std::string& directory, std::string_view kind,
+                            std::uint64_t frame) {
+  constexpr std::size_t kDigits = 6;
+  std::string number = std::to_string(frame);
+  if (number.size() < kDigits) {
+    number.insert(0, kDigits - number.size(), '0');
+  }
+  return directory + "/" + std::string(kind) + "_" + number + (kind == "truth" ? ".bin" : ".pgm");
 }
 
 }  // namespace fe::scanner

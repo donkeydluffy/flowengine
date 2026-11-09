@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "flowengine/status.h"
@@ -26,6 +27,8 @@ constexpr std::string_view kStripesMagic = "FES2";
 constexpr std::string_view kMarkers2DMagic = "FEM2";
 constexpr std::string_view kPointsMagic = "FEP3";
 constexpr std::string_view kMarkers3DMagic = "FEM3";
+constexpr std::string_view kPosedMagic = "FEPF";
+constexpr std::uint32_t kKeyframeFlag = 1U;
 constexpr std::size_t kHeaderBytes = 8;
 constexpr std::size_t kStripePointBytes = (6 * kF64) + kU32;
 constexpr std::size_t kEllipseBytes = (6 * kF64) + kU32;
@@ -187,6 +190,16 @@ Result<Points3D> decode_points3d(const std::uint8_t* data, std::size_t size) {
   return p;
 }
 
+Status check_points3d(const std::uint8_t* data, std::size_t size) {
+  constexpr std::string_view kWhat = "points3d";
+  Reader r(data, size);
+  FE_RETURN_IF_ERROR(check_header(r, kPointsMagic, kPoints3DFormatVersion, kWhat));
+  (void)r.u64();
+  FE_ASSIGN_OR_RETURN(const std::uint32_t count, read_count(r, kPointBytes, kWhat));
+  (void)r.bytes(static_cast<std::size_t>(count) * kPointBytes);
+  return check_end(r, kWhat);
+}
+
 std::vector<std::uint8_t> encode_markers3d(const Markers3D& markers) {
   Writer w;
   w.reserve(kHeaderBytes + kU64 + kU32 + (markers.markers.size() * kMarker3DBytes));
@@ -219,6 +232,103 @@ Result<Markers3D> decode_markers3d(const std::uint8_t* data, std::size_t size) {
   }
   FE_RETURN_IF_ERROR(check_end(r, kWhat));
   return m;
+}
+
+std::vector<std::uint8_t> encode_posed_frame(const PosedFrame& frame) {
+  const std::vector<std::uint8_t> points = encode_points3d(frame.points);
+  const std::vector<std::uint8_t> markers = encode_markers3d(frame.markers);
+  return encode_posed_frame(frame.pose, points.data(), points.size(), markers.data(),
+                            markers.size());
+}
+
+std::vector<std::uint8_t> encode_posed_frame(const FramePose& pose, const std::uint8_t* points3d,
+                                             std::size_t points3d_size,
+                                             const std::uint8_t* markers3d,
+                                             std::size_t markers3d_size) {
+  Writer w;
+  w.reserve(kHeaderBytes + kU64 + (2 * kU32) + (13 * kF64) + (3 * kU32) +
+            (pose.marker_ids.size() * kU32) + (2 * kU32) + points3d_size + markers3d_size);
+  w.magic(kPosedMagic);
+  w.u32(kPosedFrameFormatVersion);
+  w.u64(pose.frame);
+  w.u32(static_cast<std::uint32_t>(pose.status));
+  w.u32(pose.world_epoch);
+  w.transform(pose.world_from_camera);
+  w.f64(pose.residual_mm);
+  w.u32(pose.inliers);
+  w.u32(pose.keyframe ? kKeyframeFlag : 0U);
+  w.u32(static_cast<std::uint32_t>(pose.marker_ids.size()));
+  for (const std::uint32_t id : pose.marker_ids) {
+    w.u32(id);
+  }
+  w.u32(static_cast<std::uint32_t>(points3d_size));
+  w.raw(points3d, points3d_size);
+  w.u32(static_cast<std::uint32_t>(markers3d_size));
+  w.raw(markers3d, markers3d_size);
+  return w.take();
+}
+
+namespace {
+
+// The fixed fields of a FramePose after the header (frame .. flags).
+Status read_pose_fields(Reader& r, FramePose& p) {
+  p.frame = r.u64();
+  const std::uint32_t status = r.u32();
+  p.world_epoch = r.u32();
+  p.world_from_camera = r.transform();
+  p.residual_mm = r.f64();
+  p.inliers = r.u32();
+  const std::uint32_t flags = r.u32();
+  if (r.ok() && status > static_cast<std::uint32_t>(TrackingStatus::Relocalized)) {
+    return invalid_argument_error("posed_frame: bad status " + std::to_string(status));
+  }
+  if (r.ok() && (flags & ~kKeyframeFlag) != 0) {
+    return invalid_argument_error("posed_frame: unknown flags " + std::to_string(flags));
+  }
+  p.status = static_cast<TrackingStatus>(status);
+  p.keyframe = (flags & kKeyframeFlag) != 0;
+  return {};
+}
+
+// A length-prefixed nested encoding, decoded with `decode`.
+template <typename T>
+Status read_nested(Reader& r, Result<T> (*decode)(const std::uint8_t*, std::size_t), T& out) {
+  FE_ASSIGN_OR_RETURN(const std::uint32_t bytes, read_count(r, 1, "posed_frame"));
+  const std::uint8_t* nested = r.bytes(bytes);
+  if (nested == nullptr) {
+    return invalid_argument_error("posed_frame: truncated data");
+  }
+  Result<T> decoded = decode(nested, bytes);
+  if (!decoded.ok()) {
+    return invalid_argument_error("posed_frame: " + std::string(decoded.status().message()));
+  }
+  out = std::move(decoded).value();
+  return {};
+}
+
+}  // namespace
+
+Result<PosedFrame> decode_posed_frame(const std::uint8_t* data, std::size_t size) {
+  constexpr std::string_view kWhat = "posed_frame";
+  Reader r(data, size);
+  FE_RETURN_IF_ERROR(check_header(r, kPosedMagic, kPosedFrameFormatVersion, kWhat));
+  PosedFrame f;
+  FramePose& p = f.pose;
+  FE_RETURN_IF_ERROR(read_pose_fields(r, p));
+  FE_ASSIGN_OR_RETURN(const std::uint32_t ids, read_count(r, kU32, kWhat));
+  p.marker_ids.resize(ids);
+  for (std::uint32_t& id : p.marker_ids) {
+    id = r.u32();
+  }
+  FE_RETURN_IF_ERROR(read_nested(r, decode_points3d, f.points));
+  FE_RETURN_IF_ERROR(read_nested(r, decode_markers3d, f.markers));
+  FE_RETURN_IF_ERROR(check_end(r, kWhat));
+  if (p.marker_ids.size() != f.markers.markers.size()) {
+    return invalid_argument_error("posed_frame: " + std::to_string(p.marker_ids.size()) +
+                                  " marker IDs for " + std::to_string(f.markers.markers.size()) +
+                                  " markers");
+  }
+  return f;
 }
 
 }  // namespace fe::scanner

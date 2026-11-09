@@ -2,11 +2,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "flowengine/status.h"
 
 #include "doctest/doctest.h"
+#include "flowengine_scanner/geometry.h"
 #include "flowengine_scanner/payloads.h"
 
 namespace {
@@ -176,4 +178,94 @@ TEST_CASE("markers3d round trip and rejections") {
   CHECK(same(d->markers[0].right, m.markers[0].right));
   CHECK(d->markers[0].epipolar_residual == m.markers[0].epipolar_residual);
   check_truncations_rejected<Markers3D>(bytes, fe::scanner::decode_markers3d);
+}
+
+TEST_CASE("check_points3d accepts exactly what decode_points3d accepts") {
+  const std::vector<std::uint8_t> bytes = fe::scanner::encode_points3d(sample_points());
+  CHECK(fe::scanner::check_points3d(bytes.data(), bytes.size()).ok());
+  for (std::size_t n = 0; n < bytes.size(); ++n) {
+    CHECK_FALSE(fe::scanner::check_points3d(bytes.data(), n).ok());
+  }
+  std::vector<std::uint8_t> longer = bytes;
+  longer.push_back(0);
+  CHECK_FALSE(fe::scanner::check_points3d(longer.data(), longer.size()).ok());
+  std::vector<std::uint8_t> newer = bytes;
+  newer[4] = 2;
+  CHECK_FALSE(fe::scanner::check_points3d(newer.data(), newer.size()).ok());
+  std::vector<std::uint8_t> huge = bytes;
+  huge[4 + 4 + 8 + 3] = 0x7F;
+  CHECK_FALSE(fe::scanner::check_points3d(huge.data(), huge.size()).ok());
+}
+
+TEST_CASE("posed_frame round trip and rejections") {
+  fe::scanner::PosedFrame f;
+  f.pose.frame = 0x0A0B0C0D0E0F1011ULL;
+  f.pose.status = fe::scanner::TrackingStatus::Relocalized;
+  f.pose.world_epoch = 3;
+  f.pose.world_from_camera.rotation = fe::scanner::so3_exp({0.1, -0.2, 0.3});
+  f.pose.world_from_camera.translation = {1.5, -2.25, 300.125};
+  f.pose.residual_mm = 0.0123;
+  f.pose.inliers = 17;
+  f.pose.keyframe = true;
+  f.points = sample_points();
+  f.markers = sample_markers3d();
+  f.markers.markers.push_back(f.markers.markers[0]);
+  f.pose.marker_ids = {42, fe::scanner::kNoMarkerId};
+  const std::vector<std::uint8_t> bytes = fe::scanner::encode_posed_frame(f);
+  CHECK(std::memcmp(bytes.data(), "FEPF", 4) == 0);
+  // The pre-encoded overload writes the same bytes.
+  const std::vector<std::uint8_t> points = fe::scanner::encode_points3d(f.points);
+  const std::vector<std::uint8_t> markers = fe::scanner::encode_markers3d(f.markers);
+  CHECK(fe::scanner::encode_posed_frame(f.pose, points.data(), points.size(), markers.data(),
+                                        markers.size()) == bytes);
+  const fe::Result<fe::scanner::PosedFrame> d =
+      fe::scanner::decode_posed_frame(bytes.data(), bytes.size());
+  REQUIRE(d.ok());
+  CHECK(d->pose.frame == f.pose.frame);
+  CHECK(d->pose.status == f.pose.status);
+  CHECK(d->pose.world_epoch == 3);
+  for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t j = 0; j < 3; ++j) {
+      CHECK(d->pose.world_from_camera.rotation(i, j) == f.pose.world_from_camera.rotation(i, j));
+    }
+  }
+  CHECK(d->pose.world_from_camera.translation.z == 300.125);
+  CHECK(d->pose.residual_mm == f.pose.residual_mm);
+  CHECK(d->pose.inliers == 17);
+  CHECK(d->pose.keyframe);
+  CHECK(d->pose.marker_ids == f.pose.marker_ids);
+  CHECK(fe::scanner::encode_points3d(d->points) == points);
+  CHECK(fe::scanner::encode_markers3d(d->markers) == markers);
+  check_truncations_rejected<fe::scanner::PosedFrame>(bytes, fe::scanner::decode_posed_frame);
+
+  // A lost frame without points or markers.
+  fe::scanner::PosedFrame lost;
+  const std::vector<std::uint8_t> empty = fe::scanner::encode_posed_frame(lost);
+  const fe::Result<fe::scanner::PosedFrame> e =
+      fe::scanner::decode_posed_frame(empty.data(), empty.size());
+  REQUIRE(e.ok());
+  CHECK(e->pose.status == fe::scanner::TrackingStatus::Lost);
+  CHECK_FALSE(e->pose.keyframe);
+
+  // Rejections: status, flags, ID count, nested encodings.
+  const std::size_t status_offset = 4 + 4 + 8;
+  const std::size_t flags_offset = status_offset + 4 + 4 + (12 * 8) + 8 + 4;
+  std::vector<std::uint8_t> bad = bytes;
+  bad[status_offset] = 3;
+  CHECK_FALSE(fe::scanner::decode_posed_frame(bad.data(), bad.size()).ok());
+  bad = bytes;
+  bad[flags_offset] = 2;
+  CHECK_FALSE(fe::scanner::decode_posed_frame(bad.data(), bad.size()).ok());
+  fe::scanner::PosedFrame mismatch = f;
+  mismatch.pose.marker_ids.pop_back();
+  const std::vector<std::uint8_t> m1 = fe::scanner::encode_posed_frame(mismatch);
+  CHECK_FALSE(fe::scanner::decode_posed_frame(m1.data(), m1.size()).ok());
+  std::vector<std::uint8_t> bad_points(points);
+  bad_points[0] ^= 0xFFU;
+  const std::vector<std::uint8_t> m2 = fe::scanner::encode_posed_frame(
+      f.pose, bad_points.data(), bad_points.size(), markers.data(), markers.size());
+  const fe::Result<fe::scanner::PosedFrame> r2 =
+      fe::scanner::decode_posed_frame(m2.data(), m2.size());
+  REQUIRE_FALSE(r2.ok());
+  CHECK(r2.status().to_string().find("points3d") != std::string::npos);
 }

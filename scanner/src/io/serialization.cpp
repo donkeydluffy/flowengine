@@ -1,3 +1,4 @@
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include "flowengine_scanner/camera.h"
 #include "flowengine_scanner/geometry.h"
 #include "flowengine_scanner/ground_truth.h"
+#include "flowengine_scanner/image.h"
 #include "flowengine_scanner/math.h"
 
 namespace fe::scanner {
@@ -33,6 +35,32 @@ constexpr std::size_t kGroundTruthHeaderBytes = 4 + 4 + 8 + 8 + kTransformBytes 
 constexpr std::size_t kReadChunk = 65536;
 // Caps on decoded counts, so a corrupt count cannot ask for a huge allocation.
 constexpr std::uint32_t kMaxPlanes = 4096;
+// Largest PGM side read_pgm accepts (the calibration's image size limit).
+constexpr long kMaxPgmSide = 65536;
+
+// Skips whitespace and '#' comments at `pos`, then reads a decimal number (at most
+// kMaxPgmSide) into `out`.
+bool pgm_number(long& out, const std::vector<std::uint8_t>& bytes, std::size_t& pos) {
+  for (;;) {
+    while (pos < bytes.size() && std::isspace(bytes[pos]) != 0) {
+      ++pos;
+    }
+    if (pos >= bytes.size() || bytes[pos] != '#') {
+      break;
+    }
+    while (pos < bytes.size() && bytes[pos] != '\n') {
+      ++pos;
+    }
+  }
+  long v = 0;
+  const std::size_t start = pos;
+  while (pos < bytes.size() && std::isdigit(bytes[pos]) != 0 && v <= kMaxPgmSide) {
+    v = (v * 10) + (bytes[pos] - '0');
+    ++pos;
+  }
+  out = v;
+  return pos > start && v <= kMaxPgmSide;
+}
 
 struct FileCloser {
   void operator()(std::FILE* file) const noexcept {
@@ -188,6 +216,47 @@ Result<std::vector<std::uint8_t>> read_file(const std::string& path) {
     return Status{StatusCode::Unavailable, "cannot read '" + path + "'"};
   }
   return bytes;
+}
+
+Status write_pgm(const std::string& path, const GrayImage& image) {
+  const std::string header =
+      "P5\n" + std::to_string(image.width()) + " " + std::to_string(image.height()) + "\n255\n";
+  std::vector<std::uint8_t> bytes(header.begin(), header.end());
+  bytes.insert(bytes.end(), image.pixels().begin(), image.pixels().end());
+  return write_file(path, bytes);
+}
+
+Result<GrayImage> read_pgm(const std::string& path) {
+  FE_ASSIGN_OR_RETURN(const std::vector<std::uint8_t> bytes, read_file(path));
+  const auto bad = [&path](const char* why) {
+    return invalid_argument_error("'" + path + "': " + why);
+  };
+  std::size_t pos = 0;
+  if (bytes.size() < 3 || bytes[0] != 'P' || bytes[1] != '5' || std::isspace(bytes[2]) == 0) {
+    return bad("not a binary PGM (P5)");
+  }
+  pos = 2;
+  long width = 0;
+  long height = 0;
+  long maxval = 0;
+  if (!pgm_number(width, bytes, pos) || !pgm_number(height, bytes, pos) ||
+      !pgm_number(maxval, bytes, pos) || width <= 0 || height <= 0) {
+    return bad("bad PGM header");
+  }
+  if (maxval != 255) {
+    return bad("only 8-bit PGM (maxval 255) is supported");
+  }
+  if (pos >= bytes.size() || std::isspace(bytes[pos]) == 0) {
+    return bad("bad PGM header");
+  }
+  ++pos;
+  const auto size = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+  if (bytes.size() - pos != size) {
+    return bad("PGM pixel data does not match its size");
+  }
+  GrayImage image(static_cast<int>(width), static_cast<int>(height));
+  std::memcpy(image.data(), bytes.data() + pos, size);
+  return image;
 }
 
 }  // namespace fe::scanner
