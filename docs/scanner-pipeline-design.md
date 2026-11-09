@@ -133,7 +133,7 @@ cam_source ──frames(双目两张图,一个 Packet 两个 payload)──┬�
 
 - ExactKey 的键用 `PacketField::sequence()`（`input_group.h:297`），帧号放在包头 `sequence`，不需要复制到 metadata。
 - 所有端口用 `TrafficClass::Data`（允许任意策略，`node.h:104`）；`Preview` 类默认 LatestOnly、只留一包，不适合增量。
-- 标定：Prepare 发布 `calibration` 工件，Run Plan 用 Artifact 绑定给 Main；节点在 `prepare()` 中通过 `LifecycleContext::phase().input_artifact("calibration")`（`node.h:548`、`phase_context.h:103`）读取并解析。
+- 标定：Prepare 发布 `calibration` 工件，Run Plan 用 Artifact 绑定给 Main；节点在 `prepare()` 中通过 `LifecycleContext::phase().input_artifact("calibration")`（`node.h:548`、`phase_context.h:103`）读取并解析。P2 定下的回退规则（`laser_recon`、`marker_recon` 相同）：有绑定的 `calibration` 工件就用它（内存工件读内容，文件工件读其 `uri`），否则读参数 `calibration_path` 指向的 `calibration.bin`（`encode_calibration` 格式，`fe_scan_sim` 写出；没有 Prepare 阶段的图和测试用这条路）；两者都没有时 `prepare()` 返回 `FailedPrecondition`。解码后用 `validate_calibration()` 检查（`laser_recon` 还要求至少一个光平面），错误信息带上来源，`prepare()` 失败。输入图像尺寸与标定不一致时 `process()` 返回 `InvalidArgument`，run 失败。
 
 Operation：`tracking.reset_map`（清空扫描）、`preview_fusion.export_snapshot`（导出当前点云）。
 
@@ -143,7 +143,11 @@ Operation：`tracking.reset_map`（清空扫描）、`preview_fusion.export_snap
 
 **双目多线匹配 + 重建（S-2）**：多条激光线的难点是左图一段条纹对应哪条光平面、右图哪段条纹。做法：对左图一个条纹段的每个点，依次与每个标定过的光平面求交得到候选三维点，投影到右图，检查附近是否有右图条纹点（极线约束）；以段为单位投票选出唯一一致的光平面编号，歧义段丢弃。最终点由双目三角化得到（比单目 + 光平面更准），光平面只用来消歧。落在标记点椭圆内的条纹点剔除。
 
+P2 实现时补充的约束（只靠“投影附近有右图条纹点”歧义太多）：一个光平面假设要通过三项检查才算一票：右图对应点取极线与右图条纹局部直线的交点，它离光平面预测点不超过 0.5 px；右图条纹方向与光平面预测的方向（光平面与“左相机中心 + 左图切线”平面的交线）相差不超过 10°；条纹与极线夹角不小于 10°。每段最多取 16 个均匀分布的点投票（控制耗时，实测不改变结果），得票最多的光平面需达到投票点的一半且次高票不超过它的 1/4，否则整段丢弃。仿真上剩下约 0.23 % 的错误点来自遮挡：左图看到近处表面上的光平面 j，右图在同一位置看到的却是后方表面上的光平面 k，两个假设都精确自洽（残差约 0.0002 mm），单帧几何无法区分；留给 tracking / 融合阶段按多帧一致性剔除。
+
 **标记点识别与重建（S-3、S-4）**：阈值 → 连通域 → 形状过滤（面积、圆度、长短轴比，排除细长的激光条纹）→ 边缘点亚像素化 → 椭圆最小二乘拟合取中心。双目按极线匹配后三角化。
+
+P2 补充：（1）边缘点沿径向射线取亮度下降的质心；射线外侧偏亮、不平或边缘过宽（附近有激光条纹或明暗交界）时该射线及其两侧 4 px 弧长内的射线不用，剩余覆盖不足 25 % 的标记点不输出。（2）同一极线上的两个标记点可能互相配错：要求两幅图按三角化深度推出的标记点半径都与已知直径（参数 `marker_diameter_mm`，默认 6 mm）相符（容差 10 %，偏离光轴时按 1/cosθ 放宽），仍有多个候选时只保留极线残差明显最小（领先 0.25 px）的一对。（3）倾斜圆盘的椭圆中心不是圆心的投影（20 px 半径时偏差可达约 0.1 px，三维误差约 0.02 mm）：由两幅图的二次曲线各求两个候选圆盘法向，取两相机一致的一对，用法向消失线对二次曲线的极点作为圆心像点再三角化。
 
 **拼接（S-5）**：
 
@@ -198,6 +202,17 @@ Finalize 失败后 Run 结果为 `MainSucceededFinalizeFailed`；`Engine::rerun_
 | tracking | < 0.5 ms | 快路径最近邻 |
 | preview_fusion / fragment_fusion | < 2 ms | 开放寻址哈希，块级脏标记 |
 
+P2 实测（M1，1600×1200，test_part 场景，σ = 2，24 帧，预渲染到内存后单独计时各节点的计算函数，`fe_scan_bench`，RelWithDebInfo）：
+
+| 节点 | 目标 | workers = 0 中位数 / p95 | workers = 3 中位数 / p95 |
+|---|---|---|---|
+| laser_extract（每路） | < 3 ms | 3.66 / 3.78 ms | 1.58 / 1.84 ms |
+| marker_detect（两幅图） | < 3 ms | 7.56 / 7.80 ms | 2.33 / 2.62 ms |
+| laser_recon | < 2 ms | 1.45 / 1.56 ms（单线程） | — |
+| marker_recon | — | 0.03 ms | — |
+
+识别节点的 `workers` 参数（Thread Service 线程数，默认 3）按图像条带并行，结果与线程数无关。三个识别节点在图中同时运行时共 9 个辅助线程加 3 个激活线程，超过 M1 的 8 核，上表是各节点单独运行的数字，并发时的耗时 P2 没有测。
+
 首要验证项：在 M1 上，节点内并行的识别节点能否稳定 < 5.5 ms。不满足时的顺序：(1) SIMD 优化；(2) 识别节点改用 Metal（引擎已有 Metal 后端和 GpuQueueBound 并发模型）；(3) 降到 120 fps。
 
 ## 6. 帧序
@@ -239,7 +254,7 @@ scanner/
 | 片 | 内容 | 合入后能做什么 | 验收 |
 |---|---|---|---|
 | P1 | `scanner/` 骨架、数据类型、自研数学库、仿真器（mesh + 轨迹 → 双目图像 + 真值）、`scan.sim_source` 节点。只定义 P1 自己用到的类型（图像、双目标定、位姿、每帧真值）；只有后续切片才消费的 Stripes2D、Points3D、Markers3D、PosedFrame、PreviewDelta、Fragment **不在 P1 定义**，由首个使用它们的切片引入 | 无硬件跑测试 | 仿真图像中条纹、标记点位置与真值一致 |
-| P2 | 识别与重建四个节点 | 单帧图像 → 相机系三维点/标记点 | 仿真上三维点、标记点误差低于阈值；M1 上单帧耗时报告 |
+| P2 | 识别与重建四个节点 | 单帧图像 → 相机系三维点/标记点 | 仿真上三维点、标记点误差低于阈值；M1 上单帧耗时报告。P2 采用的阈值（1600×1200，8 帧，σ = 0 和 2）：条纹中心召回（误差 ≤ 0.3 px）≥ 95 %、中位误差 < 0.1 px（实测 99.4 %、0.002–0.005 px）；未被激光或明暗交界接触的可检测标记点全部检出、中心误差最大 < 0.05 px（σ = 2 时 < 0.1 px），被接触的检出 ≥ 98 %，无误检；三维点内点（≤ 0.5 mm）RMS < 0.03 mm，离群点和错配光平面各 < 0.3 %（遮挡造成，见 §2.4）；未被接触的标记点三维 RMS < 0.02 mm、无错配。“可检测”指两幅图中短半轴 ≥ 3 px 且视线与法向夹角余弦 ≥ 0.35 |
 | P3 | tracking + Main 图（仿真源） | 输出每帧位姿和标记点地图 | 位姿误差、丢失与重定位用例 |
 | P4 | preview_fusion + 输出 + macOS 查看器 | 实时看到点云增长 | 180 fps 仿真流下不丢预览块、端到端延迟报告 |
 | P5 | fragment_fusion/store + Freeze + Finalize（BA、分片修正、合并、去噪、网格、报告） | 扫描结束得到最终点云和网格 | 对真值 mesh 的 Chamfer 距离；分片近似误差；`rerun_phase` 重跑 |

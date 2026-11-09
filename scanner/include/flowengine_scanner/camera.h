@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <optional>
 #include <vector>
 
@@ -75,5 +76,12 @@ struct StereoCalibration {
   RigidTransform right_from_left;
   std::vector<LaserPlane> laser_planes;
 };
+
+// Checks the values of a calibration (decode_calibration() checks only the structure):
+// every number finite; image sizes 16..65536 px; fx, fy > 0; the principal point inside the
+// image; right_from_left a rotation (orthonormal within 1e-6, determinant +1) with a non-zero
+// baseline; every laser plane normal of unit length within 1e-6. `min_planes` is the number
+// of laser planes the caller needs. InvalidArgument naming the first bad value.
+Status validate_calibration(const StereoCalibration& calibration, std::size_t min_planes = 0);
 
 }  // namespace fe::scanner
