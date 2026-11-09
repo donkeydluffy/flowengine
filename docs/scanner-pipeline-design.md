@@ -208,13 +208,13 @@ tracking 必须按帧序处理；引擎不保证并发节点按输入顺序输�
 
 ```text
 scanner/
-├── CMakeLists.txt          目标 fe_scanner_nodes（静态库），选项 FE_BUILD_SCANNER（顶层构建时默认 ON；无第三方依赖，五平台都能编）
+├── CMakeLists.txt          目标 fe_scanner（静态库，含节点；P1 起），选项 FE_BUILD_SCANNER（顶层构建时默认 ON；无第三方依赖，五平台都能编）
 ├── include/flowengine_scanner/   公共类型：帧、条纹、点、标记点、位姿、分片的 schema 与序列化
 ├── src/math/               自研：定长矩阵、3×3 SVD（Jacobi）、Cholesky、Kabsch、LM、PCG
 ├── src/vision/             自研：Steger、连通域、椭圆拟合、双目三角化、多线匹配
 ├── src/recon/              自研：体素哈希、分片、TSDF、Marching Cubes、PLY 读写
 ├── src/nodes/              引擎节点（第 2.3 节），register_all()
-├── sim/                    仿真器：mesh + 轨迹 + 标定 → 双目激光/标记点图像 + 真值
+├── src/sim/                仿真器：mesh + 轨迹 + 标定 → 双目激光/标记点图像 + 真值
 ├── graphs/                 Run Plan 与图 JSON
 ├── tools/viewer_macos/     最小 Metal 查看器（仅 macOS）
 └── tests/                  doctest；用仿真真值做精度回归
@@ -238,7 +238,7 @@ scanner/
 
 | 片 | 内容 | 合入后能做什么 | 验收 |
 |---|---|---|---|
-| P1 | `scanner/` 骨架、数据类型、自研数学库、仿真器（mesh + 轨迹 → 双目图像 + 真值） | 无硬件跑测试 | 仿真图像中条纹、标记点位置与真值一致 |
+| P1 | `scanner/` 骨架、数据类型、自研数学库、仿真器（mesh + 轨迹 → 双目图像 + 真值）、`scan.sim_source` 节点。只定义 P1 自己用到的类型（图像、双目标定、位姿、每帧真值）；只有后续切片才消费的 Stripes2D、Points3D、Markers3D、PosedFrame、PreviewDelta、Fragment **不在 P1 定义**，由首个使用它们的切片引入 | 无硬件跑测试 | 仿真图像中条纹、标记点位置与真值一致 |
 | P2 | 识别与重建四个节点 | 单帧图像 → 相机系三维点/标记点 | 仿真上三维点、标记点误差低于阈值；M1 上单帧耗时报告 |
 | P3 | tracking + Main 图（仿真源） | 输出每帧位姿和标记点地图 | 位姿误差、丢失与重定位用例 |
 | P4 | preview_fusion + 输出 + macOS 查看器 | 实时看到点云增长 | 180 fps 仿真流下不丢预览块、端到端延迟报告 |

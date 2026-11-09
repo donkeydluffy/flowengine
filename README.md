@@ -79,6 +79,7 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 | `include/flowengine/service/`, `src/service/`, `tools/service/` | `fe_service` and `flowengine-service`: HTTP/1.1 + SSE transport of the Control API |
 | `examples/basic_graph/` | per-platform minimal example (C++) and its JSON documents |
 | `examples/plugin/` | example dynamic plugin and a run plan that uses it |
+| `scanner/` | `fe_scanner`: the 3D laser scanner pipeline (math, camera model, simulator, `scan.sim_source` node) and `fe_scan_sim`; see [scanner/README.md](scanner/README.md) |
 | `tests/` | doctest unit tests and CLI tests |
 | `tools/ci/` | CI helper scripts (public header check, plugin ABI layout check, supply-chain manifest, emulator/simulator smoke runs) |
 
@@ -97,6 +98,7 @@ others as unsupported) and YAML. See [docs/plan-milestone-a.md](docs/plan-milest
 | `FE_WITH_RECORDING` | ON | optional `fe_recording` module (recorder, reader, replay) and the CLI's `run --record` (with `--record-capacity`), `recording`, `replay` and `repro`; `fe_core` never depends on it |
 | `FE_WITH_SERVICE` | ON on Windows, macOS, Linux (needs `FE_WITH_TEXT`); OFF on Android, iOS | optional `fe_service` module and `flowengine-service` ([docs/control-api.md](docs/control-api.md)); `fe_control` is built with it or the CLI; `fe_core` depends on neither |
 | `FE_BUILD_TOOLS` | ON when top level on Windows, macOS, Linux; OFF on Android, iOS | `flowengine-soak` and `flowengine-bench` (long-run stability and reference throughput, [docs/benchmarking.md](docs/benchmarking.md)); need only `fe_core` |
+| `FE_BUILD_SCANNER` | ON when top level | `scanner/`: the `fe_scanner` library, `fe_scan_sim` and, with `FE_BUILD_TESTS`, their tests ([docs/scanner-pipeline-design.md](docs/scanner-pipeline-design.md)); needs only `fe_core` |
 | `FE_SANITIZE` | empty | `address`, `undefined` or `thread` for all targets |
 | `FE_DEBUG_BUFFER_TRACKING` | OFF | buffer allocation/reference tracking and leak reports |
 | `FE_NO_EXCEPTIONS` | OFF | build the libraries with exceptions disabled |
