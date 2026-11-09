@@ -418,6 +418,7 @@ JsonValue edge_metrics_json(const EdgeMetrics& edge) {
   out.set("pushed", u64(edge.pushed));
   out.set("popped", u64(edge.popped));
   out.set("dropped", u64(edge.dropped));
+  out.set("coalesced", u64(edge.coalesced));
   out.set("spilled", u64(edge.spilled));
   out.set("maxWaitNs", u64(edge.max_wait_ns));
   out.set("backpressureNs", u64(edge.backpressure_ns));

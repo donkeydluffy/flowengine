@@ -426,7 +426,7 @@ prints this list from the binary.
 | `deployments.delete` | publish | `id` | `{}` |
 | `deployments.list` | read | — | deployments |
 | `deployments.get` | read | `id` | `{id, graph, graphRevision, profile, runConfig, progress, result, outputs, lastCutover}`; `progress.membershipEpoch` is the instance's Membership Epoch, `progress.firstOutputNs` / `lastOutputNs` when the run first and last handed a packet to a graph output (monotonic, 0 = none); `lastCutover` the last [cutover](#revision-cutover)'s report (null = none) |
-| `deployments.metrics` | read | `id` | `{nodes, edges}`; each node's `threads` (its Thread Service threads), `threadsStarted`, `warmup` (see [Warmup progress](#warmup-progress)) and `deadline` (see [Deadline Hint](#deadline-hint)); a node served by a process plugin or a remote host also has `transport` (see [Transport metrics](#transport-metrics)) |
+| `deployments.metrics` | read | `id` | `{nodes, edges}`; each node's `threads` (its Thread Service threads), `threadsStarted`, `warmup` (see [Warmup progress](#warmup-progress)) and `deadline` (see [Deadline Hint](#deadline-hint)); a node served by a process plugin or a remote host also has `transport` (see [Transport metrics](#transport-metrics)); each edge has `id`, `policy`, `maxPackets`, `depth`, `bytes`, `peakDepth`, `pushed`, `popped`, `dropped` (packets discarded by a drop policy, including the oldest packets a `Coalesce` edge evicts to stay within its byte bound), `coalesced` (`Coalesce`: arriving packets merged into the newest queued packet), `spilled`, `maxWaitNs` and `backpressureNs` (cumulative counters) |
 | `deployments.start` | operate | `id`, `mode` (`ContinuousStream`, `FiniteBatch`) | `{}` |
 | `deployments.pause` / `resume` / `drain` | operate | `id` | `{}` |
 | `deployments.stop` | operate | `id`, `mode` (`Graceful`, `Immediate`, `Abort`), `timeoutNs`, `escalateTo` | `{}` |
@@ -479,7 +479,7 @@ prints this list from the binary.
 | `tokens.list` | admin | — | `[{name, role}]` |
 | `tokens.create` | admin | `name`, `role` | `{name, role, token}` (the token is shown once) |
 | `tokens.revoke` | admin | `name` | `{}` |
-| `audit.list` | admin | `after`, `limit` | audit records |
+| `audit.list` | admin | `after` (a sequence, default 0), `limit` (default 100) | audit records with a sequence above `after`, oldest first; pass the last sequence as the next `after`. Records from before a restart are read back from `audit.jsonl` (see [Audit log](#audit-log)) |
 
 Notes:
 
@@ -908,7 +908,10 @@ mode, the capacity and the compression.
 
 `recording.timeline` reads a recording through `fe::recording::RecordingReader`
 (`include/flowengine/recording/reader.h`); the active recording can be read while it is
-written. With a recording root (the service) `recording` is a name, never a path.
+written, from the moment `recording.start` returns: until its first chunk is written the
+answer has the header and no entries (`complete` true), never an error. A segment the
+recorder has just rolled over to and not yet written counts as `truncated` with no entries.
+With a recording root (the service) `recording` is a name, never a path.
 
 - `recording`: the header — `name`, `active`, `format`, `truncated`, `segments`, `chunks`,
   `entries`, `packets`, `firstSequence`, `lastSequence`, `minTimeNs`, `maxTimeNs` (record

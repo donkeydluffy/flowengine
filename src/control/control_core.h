@@ -119,7 +119,8 @@ class Secrets {
   std::vector<std::string> values_;
 };
 
-// Audit records: appended to the file (if any) and kept in memory.
+// Audit records: appended to the file (if any) and the last `history` kept in memory; older
+// ones are read back from the file.
 class AuditLog {
  public:
   AuditLog() = default;

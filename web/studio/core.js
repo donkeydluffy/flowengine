@@ -870,14 +870,17 @@
   const EDGE_STATUS = {
     dropping: { rank: 0, zh: '丢弃', cls: 'crit', problem: true },
     backpressured: { rank: 1, zh: '背压', cls: 'warn', problem: true },
-    full: { rank: 2, zh: '队列将满', cls: 'warn', problem: true },
-    ok: { rank: 3, zh: '正常', cls: 'good', problem: false },
+    // Coalesce: arriving packets are merged into the newest queued one (`coalesced`).
+    coalescing: { rank: 2, zh: '合并', cls: 'warn', problem: true },
+    full: { rank: 3, zh: '队列将满', cls: 'warn', problem: true },
+    ok: { rank: 4, zh: '正常', cls: 'good', problem: false },
   };
   const FULL_QUEUE = 0.8;
   const BACKPRESSURE_MIN = 1e7;
   function edgeStatus(e) {
     if (e.droppedRate > 0) return 'dropping';
     if (e.backpressureRate >= BACKPRESSURE_MIN) return 'backpressured';
+    if (e.coalescedRate > 0) return 'coalescing';
     if (e.maxPackets > 0 && e.depth >= FULL_QUEUE * e.maxPackets) return 'full';
     return 'ok';
   }
@@ -982,7 +985,7 @@
   function metricsSample(m, rates, tMs) {
     const counters = {};
     for (const n of m.nodes) counters['n:' + n.id] = { activations: n.activations, errors: n.errors };
-    for (const e of m.edges) counters['e:' + e.id] = { pushed: e.pushed, dropped: e.dropped, backpressureNs: e.backpressureNs };
+    for (const e of m.edges) counters['e:' + e.id] = { pushed: e.pushed, dropped: e.dropped, coalesced: e.coalesced || 0, backpressureNs: e.backpressureNs };
     const r = rates.sample(tMs, counters);
     const out = { nodes: {}, edges: {} };
     for (const n of m.nodes) {
@@ -991,7 +994,7 @@
     }
     for (const e of m.edges) {
       const q = r['e:' + e.id];
-      out.edges[e.id] = Object.assign({}, e, { pushedRate: q.pushed, droppedRate: q.dropped, backpressureRate: q.backpressureNs });
+      out.edges[e.id] = Object.assign({}, e, { pushedRate: q.pushed, droppedRate: q.dropped, coalescedRate: q.coalesced, backpressureRate: q.backpressureNs });
     }
     return out;
   }

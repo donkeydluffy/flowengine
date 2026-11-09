@@ -396,6 +396,81 @@ TEST_CASE("Every audit event class lands in the audit log") {
   }
 }
 
+TEST_CASE("audit.list pages through records from before a restart and past the history") {
+  fe::NodeRegistry registry;
+  fe_test::register_control_types(registry);
+  TempDir dir("fe-control-audit-restart");
+  const auto options = [&] {
+    fe::control::ControlOptions out = fe_test::control_options(registry);
+    out.audit_log = dir.file("audit.jsonl");
+    out.audit_history = 2;  // most records live in the file only
+    return out;
+  };
+  const auto as_text = [](const std::vector<fe::control::AuditRecord>& records) {
+    std::vector<std::string> out;
+    for (const fe::control::AuditRecord& record : records) {
+      out.push_back(fe::text::write_json(fe::control::audit_record_to_json(record)));
+    }
+    return out;
+  };
+  // A gateway identity whose grants decide (its record's role reads "grants").
+  fe::control::Principal gateway_caller("carol", Role::ReadOnly);
+  gateway_caller.grants = {fe::control::Grant{{Permission::Read}, {}}};
+  gateway_caller.groups = {"ops"};
+  gateway_caller.gateway = "10.0.0.2:443";
+  std::vector<std::string> before;
+  {
+    auto plane = fe_test::make_control(options());
+    plane->audit_authentication_failure("127.0.0.1:5000", "bad token");
+    plane->audit_proxy(kAdmin, "deployments.start", "b",
+                       fe::Status(fe::StatusCode::Unavailable, "peer down"));
+    plane->audit_proxy(gateway_caller, "deployments.stop", "c", fe::Status());
+    call(*plane, kAdmin, "tokens.create", R"({"name": "alice", "role": "operate"})");
+    // In this lifetime too, records past the history are read back from the file.
+    const auto records = plane->audit(kAdmin, 0, 100);
+    REQUIRE(records.ok());
+    REQUIRE(records->size() == 4);
+    before = as_text(*records);
+  }
+  auto plane = fe_test::make_control(options());
+  plane->audit_authentication_failure("127.0.0.1:5001", "bad token");
+  plane->audit_proxy(kAdmin, "deployments.start", "b", fe::Status());
+  plane->audit_proxy(kAdmin, "deployments.stop", "b", fe::Status());
+
+  const auto all = plane->audit(kAdmin, 0, 100);
+  REQUIRE(all.ok());
+  REQUIRE(all->size() == 7);
+  for (std::size_t i = 0; i < all->size(); ++i) {
+    CHECK((*all)[i].sequence == i + 1);  // continuous across the restart
+  }
+  // Read back from the file exactly as they were written (every field).
+  const std::vector<std::string> after_restart = as_text(*all);
+  CHECK(std::vector<std::string>(after_restart.begin(), after_restart.begin() + 4) == before);
+  CHECK((*all)[1].outcome == fe::StatusCode::Unavailable);
+  CHECK((*all)[2].groups == std::vector<std::string>{"ops"});
+
+  // Pages of 2 by cursor visit every record once, file and memory alike.
+  std::vector<std::uint64_t> paged;
+  std::uint64_t after = 0;
+  for (int page = 0; page < 10; ++page) {
+    const JsonValue records = call(*plane, kAdmin, "audit.list",
+                                   R"({"limit": 2, "after": )" + std::to_string(after) + "}");
+    if (records.size() == 0) {
+      break;
+    }
+    CHECK(records.size() <= 2);
+    for (const JsonValue& record : records.items()) {
+      after = record.find("sequence")->as_uint();
+      paged.push_back(after);
+    }
+  }
+  CHECK(paged == std::vector<std::uint64_t>{1, 2, 3, 4, 5, 6, 7});
+  // Only the newest records once past the file part.
+  const auto tail = plane->audit(kAdmin, 5, 100);
+  REQUIRE(tail.ok());
+  CHECK(tail->size() == 2);
+}
+
 TEST_CASE("The diagnostic bundle carries every section and no secret in plain text") {
   fe::NodeRegistry registry;
   fe_test::register_control_types(registry);
@@ -1127,6 +1202,20 @@ TEST_CASE("Node metrics list Thread Service threads with their placement") {
   CHECK(item.find("cpu")->find("effectivePlacement")->as_string() == "Restrict");
   CHECK(item.find("cpu")->find("effective")->items()[0].as_int() == 2);
   CHECK(item.find("cpu")->find("effectiveQos")->as_string() == "Low");
+}
+
+TEST_CASE("Edge metrics report Coalesce merges apart from drops") {
+  fe::EdgeMetrics edge;
+  edge.id = "p.out->slow.in";
+  edge.policy = fe::QueueFullPolicy::Coalesce;
+  edge.pushed = 201;
+  edge.popped = 3;
+  edge.coalesced = 196;
+  edge.dropped = 2;
+  const JsonValue json = fe::control::detail::edge_metrics_json(edge);
+  CHECK(json.find("policy")->as_string() == "Coalesce");
+  CHECK(json.find("coalesced")->as_uint() == 196);
+  CHECK(json.find("dropped")->as_uint() == 2);
 }
 
 TEST_CASE("Redaction replaces every value under a credential key but SecretRefs") {
@@ -2203,6 +2292,13 @@ TEST_CASE("The timeline of a recording is paged by cursor and filtered by kind")
     return;
   }
   REQUIRE(started.ok());
+  // Readable at once, before its first chunk is written: the segment header is on disk.
+  const JsonValue fresh = call(*plane, kAdmin, "recording.timeline", R"({"limit": 5})");
+  CHECK(fresh.find("recording")->find("active")->as_bool());
+  CHECK(fresh.find("recording")->find("format")->as_string() == "1.6");
+  // Usually no entries yet; a chunk due after chunk_interval_ns may already hold a few.
+  CHECK(fresh.find("entries")->size() <= 5);
+  CHECK(fresh.find("complete")->as_bool());
   // A deployment created after the recording started: packets, run states, a config
   // commit at a frame barrier (a Barrier control packet) and an Operation.
   const std::uint64_t id =

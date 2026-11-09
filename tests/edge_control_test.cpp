@@ -238,3 +238,40 @@ TEST_CASE("watermarks around dropped data never pile up") {
     CHECK(last == 1000);  // the latest watermark survives
   }
 }
+
+TEST_CASE("Coalesce counts merges as coalesced and byte-bound evictions as dropped") {
+  const fe::BufferPool pool = restore_pool();
+  const auto sized = [&pool](std::uint64_t id, std::size_t bytes) {
+    fe::Packet packet;
+    packet.header().sequence = id;
+    fe::Result<fe::WritableLease> lease = pool.acquire(bytes);
+    REQUIRE(lease.ok());
+    REQUIRE(packet.add_payload(fe::BufferView(std::move(lease).value().publish())).ok());
+    return std::make_shared<const fe::Packet>(std::move(packet));
+  };
+  fe::EdgeOptions options = fe::EdgeOptions::with_policy(QueueFullPolicy::Coalesce, 3);
+  options.max_bytes = 100;
+  // The merge keeps both payloads, so the merged packet outgrows the byte bound.
+  options.coalesce = [](const fe::Packet& queued,
+                        const fe::Packet& incoming) -> fe::Result<fe::Packet> {
+    fe::Packet merged = incoming;
+    FE_RETURN_IF_ERROR(merged.add_payload(queued.payload(0)));
+    return merged;
+  };
+  std::uint64_t arrivals = 0;
+  fe::detail::EdgeQueue edge(
+      "e", options, fe::detail::SpillEnvironment{"unused", restore_pool(), nullptr, {}}, arrivals);
+  REQUIRE(edge.push(sized(0, 40), 0).ok());
+  REQUIRE(edge.push(sized(1, 40), 0).ok());
+  // 40 more bytes do not fit: merged into packet 1 (80 bytes), then packet 0 is evicted.
+  REQUIRE(edge.push(sized(2, 40), 0).ok());
+  const fe::EdgeMetrics metrics = edge.metrics(0);
+  CHECK(metrics.pushed == 3);
+  CHECK(metrics.coalesced == 1);
+  CHECK(metrics.dropped == 1);
+  CHECK(metrics.depth == 1);
+  CHECK(metrics.bytes == 80);
+  fe::Result<fe::PacketRef> packet = edge.take(0, 0);
+  REQUIRE(packet.ok());
+  CHECK((*packet)->header().sequence == 2);
+}

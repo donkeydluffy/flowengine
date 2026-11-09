@@ -209,6 +209,7 @@ TEST_CASE("queue-full policies at capacity 1") {
     REQUIRE(outcome.status.ok());
     CHECK(received_sequences(outcome) == Seq{0, 4});
     CHECK(outcome.edge.coalesced == 3);
+    CHECK(outcome.edge.dropped == 0);  // merges are not drops: `coalesced` accounts for them
   }
   SUBCASE("Coalesce merges with the given function") {
     fe::EdgeOptions options = policy(QueueFullPolicy::Coalesce, 1);

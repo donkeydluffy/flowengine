@@ -90,7 +90,12 @@ Status SegmentWriter::open_segment() {
   bytes.insert(bytes.end(), headers.begin(), headers.end());
   append_record(bytes, Op::ClockSync, encode_clock(clock_sync()));
   last_sync_ns_ = fe::detail::monotonic_ns();
-  const Status status = write(bytes);
+  Status status = write(bytes);
+  // On disk at once: a reader of the active recording (recording.timeline right after
+  // recording.start) finds the header, not an empty file, before the first chunk is written.
+  if (status.ok()) {
+    status = file_->flush();
+  }
   if (!status.ok()) {
     abandon_segment();
   }
