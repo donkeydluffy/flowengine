@@ -726,7 +726,7 @@ if(Python3_Interpreter_FOUND)
 endif()
 
 # CI runs ctest in parallel (CTEST_PARALLEL_LEVEL). The stress tests load every core on
-# purpose and their timing assumptions do not hold beside other tests, so they run alone.
+# purpose, so they run alone instead of competing with other tests for the CPU.
 foreach(fe_stress_test refcount_stress_test async_stress_test input_group_stress_test
                        stream_stress_test config_stress_test finalize_stress_test
                        cpu_placement_stress_test plugin_stress_test recording_stress_test
