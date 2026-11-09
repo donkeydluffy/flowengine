@@ -419,6 +419,8 @@ TEST_CASE("A host that does not echo the Ping's call field leaves the round trip
     bad_host_mode(mode);
     fe::ProcessPluginOptions options = fe_test::process_options();
     options.host_executable = FE_BAD_HOST_PATH;
+    // A sandbox build would sandbox the untrusted plugin, which this host cannot (D13).
+    options.sandbox.on_unsupported = fe::SandboxFailurePolicy::Degrade;
     fe::NodeRegistry registry;
     fe::ProcessPluginLoader loader(registry);
     auto loaded = loader.load(FE_TEST_PLUGIN_PATH, options);

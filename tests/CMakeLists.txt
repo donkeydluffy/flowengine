@@ -23,6 +23,11 @@ function(fe_add_test name)
   target_link_libraries(${name} PRIVATE ${libraries})
   target_compile_definitions(${name} PRIVATE DOCTEST_CONFIG_USE_STD_HEADERS)
   fe_set_warnings(${name})
+  # GCC 15 reports -Wfree-nonheap-object when an inlined temporary std::vector<std::string>
+  # built from a braced list is freed (a false positive); tests pass such lists everywhere.
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(${name} PRIVATE -Wno-free-nonheap-object)
+  endif()
   add_test(NAME ${name} COMMAND ${name})
 endfunction()
 

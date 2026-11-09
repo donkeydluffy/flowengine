@@ -71,8 +71,10 @@ class KernelSha256 final : public Sha256 {
   }
 
   Result<Sha256Digest> finish() override {
-    // An empty send without MSG_MORE finalizes the hash.
-    while (::send(operation_.get(), nullptr, 0, 0) < 0) {
+    // An empty send without MSG_MORE finalizes the hash. Bionic declares send()'s buffer
+    // nonnull, so pass a valid pointer even though no byte is read.
+    const char none = 0;
+    while (::send(operation_.get(), &none, 0, 0) < 0) {
       if (errno != EINTR) {
         return internal_error("AF_ALG send failed: " + errno_text(errno));
       }
