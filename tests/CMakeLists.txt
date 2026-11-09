@@ -709,7 +709,8 @@ if(TARGET fe_perf)
            COMMAND ${CMAKE_COMMAND} -DCLI=$<TARGET_FILE:fe_soak> "-DARGS=--duration|0"
                    -DEXPECT_CODE=2 "-DEXPECT_OUTPUT=--duration must be a number"
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
-  set_tests_properties(perf_soak_smoke perf_bench_smoke PROPERTIES LABELS perf TIMEOUT 180)
+  set_tests_properties(perf_soak_smoke perf_bench_smoke PROPERTIES LABELS perf TIMEOUT 180
+                       RUN_SERIAL TRUE)
 endif()
 
 # Release engineering scripts (tools/ci, E9): the plugin C ABI layout against its committed
