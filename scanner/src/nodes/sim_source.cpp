@@ -52,7 +52,7 @@ class SimSource final : public Node {
     d.state = StateKind::Stateless;
     d.source_recovery = SourceRecovery::Offset;
     d.outputs.push_back(PortDescriptor::of("frames", std::string(kFramesDataType)));
-    d.params.push_back(detail::enum_param("scene", {"plane", "sphere", "box", "test_part"},
+    d.params.push_back(detail::enum_param("scene", {"plane", "sphere", "box", "test_part", "strip"},
                                           "test_part", ParamCategory::Initialization,
                                           "Procedural scene (ignored when ply_path is set)."));
     d.params.push_back(

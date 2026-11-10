@@ -13,7 +13,7 @@
 //                    then ends its stream. Reports position offset = frames emitted, total =
 //                    frames; a restored run resumes at the recorded offset (frames are a pure
 //                    function of the configuration and the index). Parameters (all Cold):
-//                      scene         Enum plane | sphere | box | test_part (test_part)
+//                      scene         Enum plane | sphere | box | test_part | strip (test_part)
 //                      ply_path      String: mesh file used instead of the preset ("")
 //                      width, height Int image size (1600 x 1200)
 //                      laser_planes  Int (7)

@@ -98,8 +98,9 @@ away. The laser emitter sits at the rig centre and projects 7 planes in two cros
 (±30°, 20 mm apart at the working distance, 70° fan). Images are 1600x1200. Stripes have a
 Gaussian profile (σ = 1.2 px). Retro-reflective markers are near-saturated anti-aliased
 ellipses in the same exposure. Sensor noise is additive Gaussian (σ = 2 DN by default). The
-trajectory is a smooth orbit around the scene. `Simulator::calibration()` returns the exact
-calibration that the images are rendered with.
+trajectory is a smooth orbit around the scene; `TrajectoryKind::Loop` instead sweeps a
+racetrack over a long object (the `strip` scene, see [Slow drift](#slow-drift)).
+`Simulator::calibration()` returns the exact calibration that the images are rendered with.
 
 ## `scan.sim_source`
 
@@ -122,7 +123,8 @@ build/scanner/fe_scan_sim --out /tmp/scan --frames 3 --scene test_part
 It writes `calibration.bin`, and for each frame `left_NNNNNN.pgm`, `right_NNNNNN.pgm` and
 `truth_NNNNNN.bin` (`frame_file_name()` in nodes.h). It also prints the render time of each
 frame. `--start N` renders from frame N, so several processes can render one sequence in
-parallel.
+parallel. `--trajectory loop`, `--loop-period S` and `--marker-spacing MM` select the loop
+trajectory, its period and the minimum marker spacing.
 
 ## Recognition and reconstruction nodes
 
@@ -460,6 +462,8 @@ build/scanner/fe_scan_run finalize --out /tmp/scan --tile-voxels 20000 --tile-po
 build/scanner/fe_scan_run synth --out /tmp/syn --points 50000000 --voxel 0.1
 build/scanner/fe_scan_run finalize --out /tmp/syn --solver identity --outputs 0
 build/scanner/fe_scan_run evaluate --dir /tmp/frames --out /tmp/scan --prefix ba_ --solver lm
+build/scanner/fe_scan_run run --dir /tmp/loop --out /tmp/l0 --fragment-ms 1000 --fragment-overlap 0.3
+build/scanner/fe_scan_run evaluate --dir /tmp/loop --out /tmp/l0 --scene strip --marker-spacing 40
 ```
 
 `run` executes the plan with the frames replayed at `--fps`, copies the artifacts and the
@@ -467,18 +471,22 @@ calibration to OUT, reruns Finalize N times and compares the SHA-256 of each art
 prints report.json and the peak RSS. `--marker-noise PX` sets `scan.marker_recon`'s
 diagnostic `test_noise_px`: seeded Gaussian noise on the ellipse centres before
 triangulation, which the tracker turns into map and pose error (the bundle adjustment sees
-the same noisy observations). `finalize` runs the Finalize graph alone on the copied Main
+the same noisy observations). `--fragment-ms` and `--fragment-overlap` set
+`scan.fragment_fusion`'s `max_duration_ms` and `min_marker_overlap`. `finalize` runs the Finalize graph alone on the copied Main
 artifacts with `--solver`, writes its outputs as OUT/P* and reports the time, the peak RSS
 and each node's busy time; its scratch files go to OUT. `--tile-voxels` and `--tile-points` set
 the tile budgets, `--outputs 0` writes no PLY file (the sizes are still reported). `synth` writes
 a deterministic Finalize input of about N voxels for scale tests (empty marker files; use
 `--solver identity`).
-`evaluate` aligns the world frame with the truth on the keyframe poses of
+`evaluate` (`--scene` and `--marker-spacing` as the frames were rendered) prints the drift (the
+keyframe positions after aligning on the keyframes of the first 2 s only, the largest error
+per tenth of the frames), aligns the world frame with the truth on the keyframe poses of
 P`keyframes_final.bin` and prints the keyframe pose error, the map error of
 P`marker_map_final.bin`, the reprojection RMS of the true poses and markers on the
 observations, the fragment approximation error (each fragment's markers moved by its
 correction against the truth, and the corrected tracking poses of the keyframes inside a
-fragment against the adjusted and the true ones), then compares P`final_cloud.ply` and the
+fragment against the adjusted and the true ones; the frames each fragment spans, its markers
+and the frames lost inside it), then compares P`final_cloud.ply` and the
 mesh vertices with the scene mesh.
 
 ## Accuracy
@@ -669,7 +677,7 @@ the fragment markers improve from 0.068 to 0.057 mm and the cloud follows them. 
 residual of the corrections is 0.042 mm rms (no noise) and 0.052 mm rms (noise), maximum
 0.39 / 0.35 mm on single markers that one fragment saw in only a few frames; their weight is
 their observation count, so they move a correction little. The added noise is per-frame jitter,
-not slow drift; a slow drift, which the per-fragment correction can follow, should gain more.
+not slow drift; [Slow drift](#slow-drift) measures drift that accumulates along a scan.
 
 `scanner_ba_test` checks: exact recovery of a perturbed problem from noise-free observations
 (60 markers, 30 poses; 9.8 px → 1e-11 px, markers and poses within 1e-6), Huber against least
@@ -680,6 +688,122 @@ collinear and near-collinear layouts give the identity), the problem built from 
 export with the map format unchanged, and a Finalize whose final epoch has no fragment
 (success, `store.final_epoch_empty`, empty cloud and mesh). `scanner_plan_test` checks that
 the plan's `marker_map_final` keeps the IDs, flags and counts and that the solver converged.
+
+### Slow drift
+
+On the `test_part` orbit every frame sees most of the markers, so the map cannot drift. A
+hand-held scan of a long object does: each frame sees only the markers near it, new markers
+enter the map with the pose of the moment, and the error accumulates along the sweep until the
+scan comes back over markers it saw at the start. The `strip` scene and the `loop` trajectory
+reproduce that ([simulator.h](include/flowengine_scanner/simulator.h)): a 960 x 440 mm wavy
+plate (z = 10 sin(2πx/150) sin(2πy/110) mm, so in-plane drift shows as a distance to the
+surface), markers at least 40 mm apart (192, about 15 per frame), and a 1.83 m racetrack (two
+600 mm rows 200 mm apart, which share no marker, joined by half circles) at 61 mm/s, looking
+down with a ±12° tilt. 480 frames at 15 fps: one lap (450 frames) and 2 s back over the start.
+
+```sh
+build/scanner/fe_scan_sim --out /tmp/loop --frames 480 --fps 15 --scene strip \
+    --trajectory loop --marker-spacing 40
+build/scanner/fe_scan_run run --dir /tmp/loop --out /tmp/l0 --voxel 0.5 --reruns 0 \
+    [--marker-noise 0.1] [--fragment-ms 2000] [--fragment-overlap 0.5]
+build/scanner/fe_scan_run finalize --out /tmp/l0 --solver identity --prefix id_
+build/scanner/fe_scan_run evaluate --dir /tmp/loop --out /tmp/l0 --scene strip \
+    --marker-spacing 40 --prefix id_ --solver identity
+```
+
+The drift is real, not injected: with no added noise the tracker's own error (rendered
+images, σ = 2 DN) drifts the map. `--marker-noise` (the per-frame jitter of
+[Bundle adjustment](#bundle-adjustment)) makes it larger, because the jitter of each frame
+that adds markers to the map stays in it. *Drift* is the keyframe position error after
+aligning on the keyframes of the first 2 s only (the world frame is the first frame); the other
+rows align each solver's keyframes as a whole, as before. Main once per column, Finalize with
+both solvers on the same artifacts (0.5 mm, default fragments), measured on an M1:
+
+| Quantity | none: identity | none: lm | 0.1 px: identity | 0.1 px: lm | 0.2 px: identity | 0.2 px: lm |
+|---|---|---|---|---|---|---|
+| Drift max (keyframes, start-aligned) | 0.263 mm | 0.092 mm | 0.939 mm | 0.287 mm | 1.224 mm | 0.438 mm |
+| Keyframe position rms / max | 0.090 / 0.214 mm | 0.037 / 0.065 mm | 0.282 / 0.760 mm | 0.091 / 0.166 mm | 0.392 / 0.904 mm | 0.157 / 0.324 mm |
+| Keyframe rotation max | 0.034° | 0.011° | 0.133° | 0.028° | 0.136° | 0.052° |
+| Map error rms / max (154 markers) | 0.075 / 0.254 mm | 0.021 / 0.098 mm | 0.212 / 0.429 mm | 0.041 / 0.089 mm | 0.279 / 0.436 mm | 0.075 / 0.233 mm |
+| Fragment markers vs truth rms | 0.073 mm | 0.029 mm | 0.208 mm | 0.047 mm | 0.277 mm | 0.075 mm |
+| Keyframes inside fragments, corrected pose rms | 0.090 mm | 0.040 mm | 0.282 mm | 0.114 mm | 0.392 mm | 0.186 mm |
+| Cloud rms / p95 | 0.0344 / 0.0650 mm | **0.0142 / 0.0266 mm** | 0.0995 / 0.1861 mm | **0.0265 / 0.0527 mm** | 0.1365 / 0.2549 mm | **0.0473 / 0.0891 mm** |
+| Cloud points beyond 0.5 mm | 0 | 0 | 0 | 0 | 0 | 0 |
+| Mesh vertex rms / p95 | 0.035 / 0.066 mm | 0.015 / 0.028 mm | 0.101 / 0.189 mm | 0.030 / 0.056 mm | 0.140 / 0.261 mm | 0.052 / 0.092 mm |
+| Mesh vertices beyond 0.5 mm (of 1.9 M) | 5 | 3 | 125 | 75 | 2106 | 361 |
+| Coverage | 97.95 % | 97.92 % | 97.91 % | 97.89 % | 95.70 % | 95.76 % |
+| Frames fused (of 480) / fragments | 476 / 26 | | 476 / 26 | | 448 / 25 | |
+| LM iterations, reprojection rms | | 8, 0.057 → 0.031 px | | 8, 0.166 → 0.127 px | | 9, 0.312 → 0.247 px |
+| Max correction, Kabsch residual rms | | 0.155, 0.021 mm | | 0.587, 0.032 mm | | 0.616, 0.047 mm |
+
+BA with one rigid correction per fragment removes most of the drift: the cloud rms falls by
+59 %, 73 % and 65 %, the map error by 72 %, 81 % and 73 %, and every fragment is fitted (no
+identity fallback: at least 17 markers per fragment). The rigid correction follows slow drift
+where it could not follow jitter: at no noise the corrected keyframes inside fragments are
+0.017 mm rms (0.073 max) from the BA keyframes. Without noise the BA keyframes are better here
+(0.090 → 0.037 mm), unlike on the orbit, because the drift is larger than the observation
+model's bias.
+
+**How much drift is left inside a fragment.** The rendered run has no per-frame poses, so
+`scanner_ba_test` measures it on the same scene and trajectory without images (exact surface
+points on a 16 x 12 pixel grid per frame, Gaussian noise on the projected marker centres before
+triangulation, the real `MarkerTracker`, `FragmentFusion`, `bundle_adjust()` and
+`fit_fragment_correction()`). *Per frame* fits each frame's own markers to the adjusted map:
+what a correction inside fragments (interpolation, per-frame corrections) reaches with the same
+data (a proxy, not a strict bound: each frame's fit has its own noise). Pose error at a point 300 mm in front of the camera (the surface), 2 s fragments:
+
+| Noise | Drift max | Cloud rms identity / per fragment / per frame | Pose rms identity / per fragment / per frame |
+|---|---|---|---|
+| 0.1 px | 0.226 mm | 0.0635 / 0.0313 / 0.0305 mm | 0.125 / 0.027 / 0.027 mm |
+| 0.15 px | 0.377 mm | 0.1108 / 0.0474 / 0.0457 mm | 0.223 / 0.041 / 0.041 mm |
+| 0.2 px | 0.540 mm | 0.1637 / 0.0625 / 0.0601 mm | 0.332 / 0.054 / 0.054 mm |
+
+The per-fragment correction is within 3 to 4 % of the per-frame correction: what is left is the
+error of the adjusted map, not the fragment approximation. A correction inside fragments is not
+worth building for drift of this kind.
+
+**Fragment length.** On this sweep the Jaccard rule closes most fragments before 2 s (mean 18.5
+frames, 1.2 s; the longest 24 frames), so 4 s gives the same store (same SHA-256). Main rerun per
+setting on the same frames (storage from the no-noise runs; the 0.1 px runs differ by < 0.1 %):
+
+| Setting | Fragments (mean frames) | Records | Store | d | Records per voxel | lm cloud rms / p95, none | lm cloud rms / p95, 0.1 px | Mesh beyond 0.5 mm, 0.1 px |
+|---|---|---|---|---|---|---|---|---|
+| 0.5 s | 60 (8.0) | 1 645 927 | 20.4 MB | 2.18 | 1.60 | 0.0141 / 0.0265 mm | 0.0257 / 0.0507 mm | 28 |
+| 1 s | 31 (15.5) | 1 519 579 | 18.6 MB | 2.36 | 1.49 | 0.0141 / 0.0265 mm | 0.0260 / 0.0518 mm | 64 |
+| **2 s** (default) | 26 (18.5) | 1 475 317 | 18.1 MB | 2.43 | 1.45 | 0.0142 / 0.0266 mm | 0.0265 / 0.0527 mm | 75 |
+| 4 s | 26 (18.5) | 1 475 317 | 18.1 MB | 2.43 | 1.45 | 0.0142 / 0.0266 mm | 0.0265 / 0.0527 mm | 75 |
+| 2 s, Jaccard 0.3 | 17 (28.2) | 1 385 262 | 16.9 MB | 2.59 | 1.37 | 0.0142 / 0.0264 mm | 0.0276 / 0.0551 mm | 76 |
+| 2 s, Jaccard 0.7 | 47 (10.2) | 1 600 173 | 19.7 MB | 2.24 | 1.56 | 0.0141 / 0.0266 mm | | |
+
+Shorter fragments buy at most 3 % of cloud rms (0.5 s: 0.0257 against 0.0265 mm at 0.1 px)
+for 12 % more records; a looser Jaccard (0.3) saves 6 % of the records and costs 4 %. The
+synthetic test agrees (0.2 px: 0.0618 mm at 0.5 s, 0.0625 mm at 2 s, for 2.3 times the
+fragments). The defaults (2 s, Jaccard 0.5) stay.
+
+**Failure mode: loop closure beyond the tracker's gates.** When the scan comes back over its
+start, the frame sees old markers and recent ones whose map positions disagree by the
+accumulated drift. With no noise and with 0.1 px (drift up to 0.94 mm) the fit absorbs it and
+no frame is lost there. At 0.2 px the disagreement plus the frame's own jitter takes the inlier
+RMS over `max_residual_mm` (0.15): the frame is lost. In the synthetic run (instrumented) the
+fast path fails, relocalization finds the right pose (19 inliers against 3 for the next
+hypothesis) and rejects it for the same residual (path `RelocalizationFailed`); 33 frames from
+frame 394 are lost, with single frames in between passing as Relocalized. The rendered run lost
+28 frames between frames 385 and 436 (coverage 97.9 → 95.7 %; not instrumented, the same place
+in the loop). Tracking never resets the map and nothing is posed wrongly, and lm still lowers
+the cloud rms by 65 %; the cost is the lost frames' data. Not seen: an identity fallback
+(every fragment had at least 17 markers), a map reset, BA not converging. The 4 frames lost in
+every run in the first turn (frames 162 to 195) were not investigated. The follow-up worth
+doing is at the gate, not in the fragments: accept a relocalized pose with many inliers and no
+ambiguity whose residual is somewhat above `max_residual_mm` (for the pose only, without
+updating the map), which should recover the 6 % of frames lost at 0.2 px; it needs a
+synthetic check first that no wrong pose gets through.
+
+`scanner_ba_test` keeps the finding at small scale (480 frames without images, about 1.3 s
+each, RelWithDebInfo): at 0.15 px no frame is lost, the drift exceeds 0.25 mm, the identity
+cloud rms exceeds 0.08 mm, the lm cloud rms stays below 0.06 mm and half the identity's, the
+corrected poses below 0.06 mm rms and 0.15 mm max, and the per-fragment cloud within 10 % of
+the per-frame one; at 0.2 px fewer than 10 % of the frames are lost and the cloud stays
+corrected (below 0.08 mm).
 
 ## Timing
 
