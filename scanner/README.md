@@ -227,7 +227,7 @@ the DropOldest edge in front of it).
 `build_main_graph()` ([main_graph.h](include/flowengine_scanner/main_graph.h)) builds
 source → `extract_left`, `extract_right`, `detect` → `laser_recon`, `marker_recon` →
 `tracking`, with the graph output `posed_frame`. Every edge is Block (capacity 2 by default).
-The source is `scan.frame_replay` by default. `workers` (default 2) goes to the three
+The source is `scan.frame_replay` by default. `workers` (default 3) goes to the three
 recognition nodes. Under load frames are dropped in the source's ring. Back-pressure bounds
 queue depth, not time: a branch that stalls for more than the 500 ms Input Group timeout of
 `laser_recon` or `tracking` also drops that frame there (counted in `input_group_metrics()`).
@@ -391,8 +391,8 @@ median / p95 in ms (NodeMetrics buckets, within about 12.5 %):
 | tracking | 0.05 / 0.05 | 0.05 / 0.12 | 0.05 / 0.15 |
 
 180 fps holds with 2 or 3 workers. With 0, `detect` (8.4 ms) limits the graph to 120 fps
-and the source drops a third of the frames. The Main graph defaults to 2 workers: the same
-rate as 3, a shorter latency tail, and 6 helper threads instead of 9 on 8 cores. The margin
+and the source drops a third of the frames. P3 chose 2 workers as the default (same rate as
+3, a shorter tail, 6 helper threads instead of 9); P4 changed it to 3, see below. The margin
 is small: `detect` p95 is 4.7 to 5.2 ms (two runs) against a 5.56 ms frame period. Latency
 tails vary by several ms between runs (an earlier run had the same rates and drops).
 
@@ -411,11 +411,25 @@ Every run delivered 600 deltas with no gap, and the consumer's mirror (67812 vox
 the producer's snapshot. Node times at 180 fps with 2 workers (median / p95, ms):
 extract_left 3.41 / 4.19, extract_right 3.67 / 4.72, detect 4.72 / 5.77, laser_recon
 1.84 / 3.15, tracking 0.05 / 0.16, preview_fusion 0.66 / 1.44. 180 fps still holds with no
-source drop at the default 2 workers, without SIMD in `marker_detect`, but the margin is
-thinner: `detect` p95 is now 5.2 to 6.3 ms against the 5.56 ms period, absorbed by the
-pipeline and the 4-frame ring. A run before the fusion was optimized, on a loaded machine
-(fusion p95 2.88 ms), dropped 8 (2 workers) and 6 (3 workers) frames at the source at 180 fps;
-another such run dropped none.
+source drop in this run, without SIMD in `marker_detect`, but the margin is thinner:
+`detect` p95 is now 5.2 to 6.3 ms against the 5.56 ms period, absorbed by the pipeline and the
+4-frame ring. A run before the fusion was optimized, on a loaded machine (fusion p95 2.88 ms),
+dropped 8 (2 workers) and 6 (3 workers) frames at the source at 180 fps; another such run
+dropped none.
+
+Re-runs of the final code at 180 fps, on the same M1 with ordinary background load (600 frames
+each, source drops):
+
+| Run | 2 workers | 3 workers |
+|---|---|---|
+| 1 | 11 (1.83 %) | 2 (0.33 %) |
+| 2 | 15 (2.50 %) | 0 |
+| 3 | 3 (0.50 %) | 0 |
+
+`detect` p95 was 5.2 to 7.3 ms with 2 workers and 5.2 to 5.8 ms with 3. The Main graph
+(`MainGraphOptions::workers`) and the viewer therefore default to 3 workers: 9 helper
+threads on 8 cores, but the only setting that held 180 fps without drops. The next step for
+headroom is SIMD in `marker_detect` (§5 of the design).
 
 ```sh
 build/scanner/fe_scan_sim --out /tmp/frames --frames 200 --fps 120

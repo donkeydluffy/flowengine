@@ -51,7 +51,7 @@ namespace {
 struct Options {
   std::string dir;
   double fps = 120;
-  long long workers = 2;
+  long long workers = 3;
   long long loops = 1;
   long long frames = 0;
   long long min_frames = 1;
