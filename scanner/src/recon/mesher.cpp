@@ -428,6 +428,10 @@ class CubeMarcher {
     const double t = va / (va - vb);
     const Vec3 a = corner_point(origin, pa);
     const Vec3 c = corner_point(origin, pb);
+    // PLY face indices are signed 32-bit.
+    if (stats_->vertices >= std::uint64_t{0x7FFFFFFF} && status_.ok()) {
+      status_ = out_of_range_error("mesh: more than 2^31 - 1 vertices");
+    }
     const auto index = static_cast<std::uint32_t>(stats_->vertices++);
     if (status_.ok()) {
       status_ = out_->vertex(a + ((c - a) * t));
@@ -693,9 +697,19 @@ Status mesh_cloud(CloudSource& cloud, const MeshOptions& options, MeshSink& out,
 }
 
 TriangleMesh mesh_cloud(const Cloud& cloud, const MeshOptions& options, MeshStats& stats) {
-  CloudView view(cloud);
+  const auto key = [](const PreviewBlock& b) { return detail::order_key(b.coord); };
+  const bool sorted = std::is_sorted(
+      cloud.blocks.begin(), cloud.blocks.end(),
+      [&key](const PreviewBlock& a, const PreviewBlock& b) { return key(a) < key(b); });
+  Cloud copy;
+  if (!sorted) {
+    copy = cloud;
+    std::sort(copy.blocks.begin(), copy.blocks.end(),
+              [&key](const PreviewBlock& a, const PreviewBlock& b) { return key(a) < key(b); });
+  }
+  CloudView view(sorted ? cloud : copy);
   MeshCollector out;
-  // In-memory source and sink: meshing cannot fail.
+  // In-memory source and sink, blocks in order: meshing cannot fail.
   const Status status = mesh_cloud(view, options, out, stats);
   (void)status;
   return std::move(out.mesh);

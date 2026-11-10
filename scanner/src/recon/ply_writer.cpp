@@ -103,6 +103,7 @@ Status CloudPlyWriter::add_block(const PreviewBlock& block) {
   }
   for (const auto& out : files_->outs) {
     out->write(bytes.data(), bytes.size());
+    FE_RETURN_IF_ERROR(out->status());
   }
   return {};
 }
@@ -196,7 +197,7 @@ Status MeshPlyWriter::vertex(const Vec3& v) {
     files_->vertex_file.write(bytes.data(), bytes.size());
     bytes.clear();
   }
-  return {};
+  return files_->vertex_file.status();
 }
 
 Status MeshPlyWriter::triangle(const std::array<std::uint32_t, 3>& t) {
@@ -213,7 +214,7 @@ Status MeshPlyWriter::triangle(const std::array<std::uint32_t, 3>& t) {
     files_->face_file.write(bytes.data(), bytes.size());
     bytes.clear();
   }
-  return {};
+  return files_->face_file.status();
 }
 
 std::uint64_t MeshPlyWriter::bytes() const noexcept {

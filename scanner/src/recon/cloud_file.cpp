@@ -240,7 +240,7 @@ Status CloudFileWriter::add_block(const PreviewBlock& block) {
   file_->out.write(bytes.data(), bytes.size());
   ++blocks_;
   voxels_ += block.voxels.size();
-  return {};
+  return file_->out.status();
 }
 
 Status CloudFileWriter::finish() {

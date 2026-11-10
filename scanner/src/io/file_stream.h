@@ -47,6 +47,9 @@ class OutFile {
   Status close();
 
   bool is_open() const noexcept { return file_ != nullptr; }
+  // The first error so far (OK when none): writers return it so that a full disk stops a
+  // stage at once.
+  const Status& status() const noexcept { return status_; }
   std::uint64_t bytes() const noexcept { return bytes_; }
   const std::string& path() const noexcept { return path_; }
 

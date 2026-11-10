@@ -801,23 +801,29 @@ class FragmentMergeNode final : public Node {
     const std::uint64_t bytes = cloud_file_bytes(merge.block_count(), merge.voxel_count());
     FE_RETURN_IF_ERROR(
         detail::check_free_disk(cloud_.path(), bytes, "fragment_merge: the merged cloud"));
+    Result<CloudFileRef> ref = merge_into(cloud_.path(), phase, merge);
+    if (!ref.ok()) {
+      // The writer is closed: the file can be removed on every platform.
+      cloud_.reset();
+      return node_status(ref.status(), kFragmentMergeType);
+    }
+    ref->scratch_prefix = *prefix;
+    return ref;
+  }
+
+  // Merges tile by tile into the cloud file `path`.
+  Result<CloudFileRef> merge_into(const std::string& path, const PhaseContext& phase,
+                                  TiledMerge& merge) {
     CloudFileWriter writer;
-    FE_RETURN_IF_ERROR(prefixed(writer.open(cloud_.path(), merge.voxel_mm()), "fragment_merge"));
+    FE_RETURN_IF_ERROR(writer.open(path, merge.voxel_mm()));
     const CancelCheck cancel = [this, phase] {
       return cancelled_.load() || (phase.valid() && phase.cancelled());
     };
-    Status status = merge.run([this](std::size_t i) { return read_fragment(entries_[i]); },
-                              options_, writer, cancel);
-    if (status.ok()) {
-      status = writer.finish();
-    }
-    if (!status.ok()) {
-      cloud_.reset();
-      return node_status(status, kFragmentMergeType);
-    }
+    FE_RETURN_IF_ERROR(merge.run([this](std::size_t i) { return read_fragment(entries_[i]); },
+                                 options_, writer, cancel));
+    FE_RETURN_IF_ERROR(writer.finish());
     CloudFileRef ref;
-    ref.path = cloud_.path();
-    ref.scratch_prefix = *prefix;
+    ref.path = path;
     ref.voxel_mm = merge.voxel_mm();
     ref.blocks = writer.blocks();
     ref.voxels = writer.voxels();
@@ -846,7 +852,7 @@ class FragmentMergeNode final : public Node {
   std::optional<FragmentStoreReader> reader_;
   std::optional<TiledMerge> merge_;
   std::vector<FragmentCorrection> entries_;
-  // Until the outlier filter has read it (it removes it) or the node goes.
+  // Until the mesher has read it (it removes it) or the node goes.
   ScratchFile cloud_;
   std::atomic<bool> cancelled_{false};
 };
@@ -916,9 +922,10 @@ class OutlierFilterNode final : public Node {
     FE_RETURN_IF_ERROR(node_status(filter.count(reader, cancel), kOutlierFilterType));
     FE_ASSIGN_OR_RETURN(const OutputTargets targets,
                         output_targets(phase, kFinalCloudArtifact, path_));
-    CloudPlyWriter ply;
+    std::uint64_t ply_bytes = 0;
     std::vector<std::uint64_t> keep;
-    const Status status = write_outputs(filter, reader, ref, phase, cancel, targets, ply, keep);
+    const Status status =
+        write_outputs(filter, reader, ref, phase, cancel, targets, ply_bytes, keep);
     if (!status.ok()) {
       keep_.reset();
       remove_targets(targets);
@@ -938,7 +945,7 @@ class OutlierFilterNode final : public Node {
                      {"outliers.largest_removed_component", stats.largest_removed_component},
                      {"outliers.cells", stats.cells},
                      {"outliers.scratch_bytes", keep.size() * sizeof(std::uint64_t)},
-                     {"cloud.ply_bytes", ply.bytes()}}));
+                     {"cloud.ply_bytes", ply_bytes}}));
     CloudFileRef out = ref;
     out.keep_path = keep_.path();
     FE_ASSIGN_OR_RETURN(Packet cloud, exact_packet("scan.filtered_cloud", encode_cloud_ref(out)));
@@ -949,14 +956,19 @@ class OutlierFilterNode final : public Node {
   void on_cancel() noexcept override { cancelled_.store(true); }
 
  private:
-  // The second pass: the kept voxels into the PLY targets and the keep mask file.
+  // The second pass: the kept voxels into the PLY targets (closed on return, so that a
+  // failed output can be removed) and the keep mask file.
   Status write_outputs(OutlierFilter& filter, CloudFileReader& reader, const CloudFileRef& ref,
                        const PhaseContext& phase, const CancelCheck& cancel,
-                       const OutputTargets& targets, CloudPlyWriter& ply,
+                       const OutputTargets& targets, std::uint64_t& ply_bytes,
                        std::vector<std::uint64_t>& keep) {
-    FE_RETURN_IF_ERROR(ply.open(targets.paths, filter.kept()));
-    FE_RETURN_IF_ERROR(filter.filter(reader, ply, cancel, &keep));
-    FE_RETURN_IF_ERROR(ply.finish());
+    {
+      CloudPlyWriter ply;
+      FE_RETURN_IF_ERROR(ply.open(targets.paths, filter.kept()));
+      FE_RETURN_IF_ERROR(filter.filter(reader, ply, cancel, &keep));
+      FE_RETURN_IF_ERROR(ply.finish());
+      ply_bytes = ply.bytes();
+    }
     keep_.reset(ref.scratch_prefix + "-keep.tmp");
     FE_RETURN_IF_ERROR(remove_on_rollback(phase, keep_.path()));
     return write_keep_mask(keep_.path(), keep);
@@ -1048,10 +1060,9 @@ class MesherNode final : public Node {
     };
     FE_ASSIGN_OR_RETURN(const OutputTargets targets,
                         output_targets(phase, kFinalMeshArtifact, path_));
-    MeshPlyWriter ply;
     MeshStats stats;
-    std::uint64_t scratch = 0;
-    const Status status = write_mesh(cloud, ref, targets, cancel, ply, stats, scratch);
+    WrittenBytes written;
+    const Status status = write_mesh(cloud, ref, targets, cancel, stats, written);
     if (!status.ok()) {
       remove_targets(targets);
       return node_status(status, kMesherType);
@@ -1070,22 +1081,31 @@ class MesherNode final : public Node {
                      {"mesh.tiles", stats.tiles},
                      {"mesh.max_tile_points", stats.max_tile_points},
                      {"mesh.max_carried_edges", stats.max_carried_edges},
-                     {"mesh.scratch_bytes", scratch},
-                     {"mesh.ply_bytes", ply.bytes()}}));
+                     {"mesh.scratch_bytes", written.scratch},
+                     {"mesh.ply_bytes", written.ply}}));
     return ctx.emit(0, std::move(info));
   }
 
   void on_cancel() noexcept override { cancelled_.store(true); }
 
  private:
-  // Meshes `cloud` into the PLY targets; `scratch`: the bytes staged in scratch files.
+  struct WrittenBytes {
+    std::uint64_t ply = 0;
+    // Staged in scratch files.
+    std::uint64_t scratch = 0;
+  };
+
+  // Meshes `cloud` into the PLY targets (closed on return, so that a failed output can be
+  // removed).
   Status write_mesh(CloudSource& cloud, const CloudFileRef& ref, const OutputTargets& targets,
-                    const CancelCheck& cancel, MeshPlyWriter& ply, MeshStats& stats,
-                    std::uint64_t& scratch) const {
+                    const CancelCheck& cancel, MeshStats& stats, WrittenBytes& written) const {
+    MeshPlyWriter ply;
     FE_RETURN_IF_ERROR(ply.open(targets.paths, ref.scratch_prefix + "-mesh"));
     FE_RETURN_IF_ERROR(mesh_cloud(cloud, options_, ply, stats, cancel));
-    scratch = ply.scratch_bytes();
-    return ply.finish();
+    written.scratch = ply.scratch_bytes();
+    FE_RETURN_IF_ERROR(ply.finish());
+    written.ply = ply.bytes();
+    return {};
   }
 
   MeshOptions options_;

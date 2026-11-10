@@ -191,6 +191,10 @@ InFile::~InFile() {
 }
 
 Status InFile::open(const std::string& path) {
+  if (file_ != nullptr) {
+    static_cast<void>(std::fclose(file_));
+    file_ = nullptr;
+  }
   path_ = path;
   errno = 0;
   file_ = std::fopen(path.c_str(), "rb");
