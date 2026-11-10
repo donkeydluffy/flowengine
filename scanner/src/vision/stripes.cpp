@@ -9,6 +9,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
+
 #include "flowengine/status.h"
 
 #include "flowengine_scanner/image.h"
@@ -117,6 +121,8 @@ struct Context {
   Kernels kernels;
   // Seeds and windows stay this far from the border.
   int margin = 0;
+  // false forces the scalar seed scan (tests compare the two).
+  bool simd = true;
 };
 
 // The stripe point of a Steger response whose centre lies in pixel (x, y): centre offset t
@@ -188,6 +194,25 @@ bool refine(const Context& c, int x, int y, Candidate& out) {
   return false;
 }
 
+// The first x in [x, end) whose pixel may reach `level`: with `simd`, runs of 16 pixels all
+// below it are skipped (most of the image); else x itself.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): from x to end.
+int skip_dark(const std::uint8_t* row, int x, int end, std::uint8_t level, bool simd) {
+#ifdef __ARM_NEON
+  if (simd) {
+    while (x + 16 <= end && vmaxvq_u8(vld1q_u8(row + x)) < level) {
+      x += 16;
+    }
+  }
+#else
+  (void)row;
+  (void)end;
+  (void)level;
+  (void)simd;
+#endif
+  return x;
+}
+
 // Seeds and Steger points of rows [y0, y1).
 void extract_band(const Context& c, int y0, int y1, std::vector<Candidate>& out) {
   const GrayImageView& image = *c.image;
@@ -201,7 +226,9 @@ void extract_band(const Context& c, int y0, int y1, std::vector<Candidate>& out)
     const std::uint8_t* down = image.row(y + 1);
     const std::uint8_t* far_up = image.row(y - p);
     const std::uint8_t* far_down = image.row(y + p);
-    for (int x = c.margin; x < image.width - c.margin; ++x) {
+    const int end = image.width - c.margin;
+    for (int x = skip_dark(row, c.margin, end, level, c.simd); x < end;
+         x = skip_dark(row, x + 1, end, level, c.simd)) {
       const std::uint8_t v = row[x];
       if (v < level) {
         continue;
@@ -480,8 +507,10 @@ void emit_segments(const std::vector<Candidate>& points,
 
 }  // namespace
 
+namespace detail {
+
 Status extract_stripes(const GrayImageView& image, const StripeExtractorOptions& options,
-                       Stripes2D& out, TaskPool* pool) {
+                       Stripes2D& out, TaskPool* pool, bool simd) {
   FE_RETURN_IF_ERROR(validate_stripe_options(options));
   if (image.empty()) {
     return invalid_argument_error("stripes: empty image");
@@ -496,6 +525,7 @@ Status extract_stripes(const GrayImageView& image, const StripeExtractorOptions&
   c.options = &options;
   c.kernels = make_kernels(options.sigma);
   c.margin = std::max(c.kernels.radius, options.probe) + 1;
+  c.simd = simd;
   if (image.width <= 2 * c.margin || image.height <= 2 * c.margin) {
     return {};
   }
@@ -510,6 +540,13 @@ Status extract_stripes(const GrayImageView& image, const StripeExtractorOptions&
   drop_crossings(points, grid, options, pool, keep);
   emit_segments(points, final_segments(points, keep, grid, options), out);
   return {};
+}
+
+}  // namespace detail
+
+Status extract_stripes(const GrayImageView& image, const StripeExtractorOptions& options,
+                       Stripes2D& out, TaskPool* pool) {
+  return detail::extract_stripes(image, options, out, pool, true);
 }
 
 }  // namespace fe::scanner

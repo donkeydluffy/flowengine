@@ -2,11 +2,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
 #include <vector>
+
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #include "flowengine/status.h"
 
@@ -167,11 +172,37 @@ struct Component {
   int max_y = 0;
 };
 
-// Cell (x, y) is set when every pixel of its block reaches the threshold.
+#ifdef __ARM_NEON
+// The minima of 16 consecutive groups of `block` bytes (a power of two up to 16) at `p`, in
+// order: log2(block) rounds of pairwise minima.
+uint8x16_t group_min16(const std::uint8_t* p, int block) {
+  std::array<uint8x16_t, kMaxBlock> v{};
+  for (int i = 0; i < block; ++i) {
+    v[static_cast<std::size_t>(i)] = vld1q_u8(p + (static_cast<std::ptrdiff_t>(i) * 16));
+  }
+  for (int n = block; n > 1; n /= 2) {
+    for (int i = 0; i < n / 2; ++i) {
+      const auto j = static_cast<std::size_t>(i);
+      v[j] = vpminq_u8(v[2 * j], v[(2 * j) + 1]);
+    }
+  }
+  return v[0];
+}
+#endif
+
+// Cell (x, y) is set when every pixel of its block reaches the threshold. `simd` false
+// forces the scalar path; both give the same cells.
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): block, threshold, columns, row range.
 void downsample_rows(const GrayImageView& image, int block, std::uint8_t threshold, int columns,
-                     int cy0, int cy1, std::vector<std::uint8_t>& cells) {
+                     int cy0, int cy1, std::vector<std::uint8_t>& cells, bool simd) {
   std::vector<std::uint8_t> column_min(static_cast<std::size_t>(columns * block));
+  const auto ublock = static_cast<std::size_t>(block);
+#ifdef __ARM_NEON
+  // Groups of 16 cells take 16 * block bytes of column minima.
+  const bool pairwise = simd && (block & (block - 1)) == 0;
+#else
+  (void)simd;
+#endif
   for (int cy = cy0; cy < cy1; ++cy) {
     std::fill(column_min.begin(), column_min.end(), std::uint8_t{255});
     for (int r = 0; r < block; ++r) {
@@ -180,15 +211,26 @@ void downsample_rows(const GrayImageView& image, int block, std::uint8_t thresho
         column_min[x] = std::min(column_min[x], row[x]);
       }
     }
-    for (int cx = 0; cx < columns; ++cx) {
-      std::uint8_t m = 255;
-      for (int i = 0; i < block; ++i) {
-        m = std::min(m,
-                     column_min[(static_cast<std::size_t>(cx) * static_cast<std::size_t>(block)) +
-                                static_cast<std::size_t>(i)]);
+    std::uint8_t* out =
+        cells.data() + (static_cast<std::size_t>(cy) * static_cast<std::size_t>(columns));
+    int cx = 0;
+#ifdef __ARM_NEON
+    if (pairwise) {
+      const uint8x16_t t = vdupq_n_u8(threshold);
+      const uint8x16_t one = vdupq_n_u8(1);
+      for (; cx + 16 <= columns; cx += 16) {
+        const uint8x16_t m =
+            group_min16(column_min.data() + (static_cast<std::size_t>(cx) * ublock), block);
+        vst1q_u8(out + cx, vandq_u8(vcgeq_u8(m, t), one));
       }
-      cells[(static_cast<std::size_t>(cy) * static_cast<std::size_t>(columns)) +
-            static_cast<std::size_t>(cx)] = m >= threshold ? 1 : 0;
+    }
+#endif
+    for (; cx < columns; ++cx) {
+      std::uint8_t m = 255;
+      for (std::size_t i = 0; i < ublock; ++i) {
+        m = std::min(m, column_min[(static_cast<std::size_t>(cx) * ublock) + i]);
+      }
+      out[cx] = m >= threshold ? 1 : 0;
     }
   }
 }
@@ -263,49 +305,86 @@ bool inside(const GrayImageView& image, Vec2 p) noexcept {
   return p.x >= 0 && p.y >= 0 && p.x <= image.width - 1 && p.y <= image.height - 1;
 }
 
+// Samples taken per batch of sample_ray() calls.
+constexpr std::size_t kBatch = 16;
+
+// The first sample of the walk from r_start to r_end (kWalkStep steps) below `threshold`;
+// -1 when there is none or the walk leaves the image first. It samples kWalkBatch steps
+// ahead (positions outside the image clamp) and checks them in order.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters): walk from r_start to r_end.
-RayProbe probe_ray(const GrayImageView& image, const MarkerDetectorOptions& o, Vec2 c, Vec2 u,
-                   double r_start, double r_end) {
+double first_dark(const GrayImageView& image, double threshold, Vec2 c, Vec2 u, double r_start,
+                  double r_end, bool simd) {
   // NOLINTEND(bugprone-easily-swappable-parameters)
-  const auto at = [&](double r) { return detail::sample_bilinear(image, c + (u * r)); };
-  RayProbe p;
-  p.direction = u;
-  const double threshold = o.threshold;
-  double r0 = -1;
-  for (int step = 0;; ++step) {
-    const double r = r_start + (step * kWalkStep);
-    if (r > r_end) {
-      break;
+  constexpr std::size_t kWalkBatch = 4;
+  std::array<double, kWalkBatch> rs{};
+  std::array<double, kWalkBatch> vs{};
+  for (int step = 0;; step += static_cast<int>(kWalkBatch)) {
+    std::size_t n = 0;
+    for (; n < kWalkBatch; ++n) {
+      const double r = r_start + ((step + static_cast<int>(n)) * kWalkStep);
+      if (r > r_end) {
+        break;
+      }
+      rs[n] = r;
     }
-    if (!inside(image, c + (u * r))) {
-      return p;
+    detail::sample_ray(image, c, u, rs.data(), n, vs.data(), simd);
+    for (std::size_t i = 0; i < n; ++i) {
+      if (!inside(image, c + (u * rs[i]))) {
+        return -1;
+      }
+      if (vs[i] < threshold) {
+        return rs[i];
+      }
     }
-    if (at(r) < threshold) {
-      r0 = r;
-      break;
+    if (n < kWalkBatch) {
+      return -1;
     }
   }
+}
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): walk from r_start to r_end.
+RayProbe probe_ray(const GrayImageView& image, const MarkerDetectorOptions& o, Vec2 c, Vec2 u,
+                   double r_start, double r_end, bool simd) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  RayProbe p;
+  p.direction = u;
+  const double r0 = first_dark(image, o.threshold, c, u, r_start, r_end, simd);
   const double outer_end = r0 + kOuterStart + o.clear_distance;
   if (r0 < kInnerOffset + (2 * kClearStep) || !inside(image, c + (u * outer_end))) {
     return p;
   }
   p.r0 = r0;
-  p.inner = (at(r0 - kInnerOffset) + at(r0 - kInnerOffset - kClearStep) +
-             at(r0 - kInnerOffset - (2 * kClearStep))) /
-            3.0;
+  std::array<double, kBatch> rs{};
+  std::array<double, kBatch> vs{};
+  rs[0] = r0 - kInnerOffset;
+  rs[1] = r0 - kInnerOffset - kClearStep;
+  rs[2] = r0 - kInnerOffset - (2 * kClearStep);
+  detail::sample_ray(image, c, u, rs.data(), 3, vs.data(), simd);
+  p.inner = (vs[0] + vs[1] + vs[2]) / 3.0;
   double sum = 0;
   int n = 0;
   p.outer_min = 255;
-  for (int step = 0;; ++step) {
-    const double r = r0 + kOuterStart + (step * kClearStep);
-    if (r > outer_end) {
+  for (int step = 0;;) {
+    std::size_t count = 0;
+    for (; count < kBatch; ++count) {
+      const double r = r0 + kOuterStart + ((step + static_cast<int>(count)) * kClearStep);
+      if (r > outer_end) {
+        break;
+      }
+      rs[count] = r;
+    }
+    detail::sample_ray(image, c, u, rs.data(), count, vs.data(), simd);
+    for (std::size_t i = 0; i < count; ++i) {
+      const double v = vs[i];
+      sum += v;
+      p.outer_min = std::min(p.outer_min, v);
+      p.outer_max = std::max(p.outer_max, v);
+      ++n;
+    }
+    if (count < kBatch) {
       break;
     }
-    const double v = at(r);
-    sum += v;
-    p.outer_min = std::min(p.outer_min, v);
-    p.outer_max = std::max(p.outer_max, v);
-    ++n;
+    step += static_cast<int>(count);
   }
   p.outer = sum / n;
   p.valid = true;
@@ -325,25 +404,32 @@ struct EdgeSample {
   double spread = 0;
 };
 
-EdgeSample refine_edge(const GrayImageView& image, Vec2 c, const RayProbe& p) {
-  const auto at = [&](double r) { return detail::sample_bilinear(image, c + (p.direction * r)); };
+constexpr std::size_t kRefineSteps = 24;
+static_assert(static_cast<double>(kRefineSteps) * kRefineStep == 2.0 * kEdgeHalfWindow);
+
+EdgeSample refine_edge(const GrayImageView& image, Vec2 c, const RayProbe& p, bool simd) {
   EdgeSample e;
   double center = p.r0 - (0.5 * kWalkStep);
-  const auto steps = static_cast<int>(std::lround((2.0 * kEdgeHalfWindow) / kRefineStep));
+  std::array<double, kRefineSteps + 1> rs{};
+  std::array<double, kRefineSteps + 1> vs{};
   for (int iteration = 0; iteration < kEdgeIterations; ++iteration) {
     const double a = center - kEdgeHalfWindow;
-    double previous = at(a);
+    rs[0] = a;
+    for (std::size_t i = 1; i <= kRefineSteps; ++i) {
+      rs[i] = a + (static_cast<int>(i) * kRefineStep);
+    }
+    detail::sample_ray(image, c, p.direction, rs.data(), rs.size(), vs.data(), simd);
+    double previous = vs[0];
     double sum_w = 0;
     double sum_wr = 0;
     double sum_wrr = 0;
-    for (int i = 1; i <= steps; ++i) {
-      const double r = a + (i * kRefineStep) - (0.5 * kRefineStep);
-      const double v = at(a + (i * kRefineStep));
-      const double drop = previous - v;
+    for (std::size_t i = 1; i <= kRefineSteps; ++i) {
+      const double r = a + (static_cast<int>(i) * kRefineStep) - (0.5 * kRefineStep);
+      const double drop = previous - vs[i];
       sum_w += drop;
       sum_wr += drop * r;
       sum_wrr += drop * r * r;
-      previous = v;
+      previous = vs[i];
     }
     if (!(sum_w > 0)) {
       return e;
@@ -400,12 +486,11 @@ double median_of(std::vector<double>& v) {
 // too wide or too weak, and the rays within reject_spread px of rim of them (light next to the
 // rim reaches the edges of the neighbouring rays too, a stripe's flank).
 // NOLINTBEGIN(bugprone-easily-swappable-parameters): levels (DN), then lengths (px).
-std::vector<std::uint8_t> rejected_rays(const std::vector<RayProbe>& probes,
-                                        const std::vector<EdgeSample>& samples,
-                                        const MarkerDetectorOptions& o, double background,
-                                        double height, double spread_limit, double perimeter) {
+std::vector<std::uint8_t> rejected_rays(const RayProbe* probes, const EdgeSample* samples,
+                                        std::size_t rays, const MarkerDetectorOptions& o,
+                                        double background, double height, double spread_limit,
+                                        double perimeter) {
   // NOLINTEND(bugprone-easily-swappable-parameters)
-  const std::size_t rays = probes.size();
   const double bright_limit = background + (o.background_tolerance * height);
   const auto spread = static_cast<std::size_t>(
       std::ceil(o.reject_spread / (perimeter / static_cast<double>(rays))));
@@ -458,31 +543,52 @@ std::size_t reweight(const std::vector<Vec2>& q, double scale, const Conic& coni
   return used;
 }
 
-// Fits the marker of one component; false when it is rejected.
-bool fit_component(const GrayImageView& image, const MarkerDetectorOptions& o, int columns,
-                   const Component& comp, Ellipse2D& out) {
-  const int b = o.block;
-  const ComponentLevel cl = component_level(image, b, columns, comp);
-  const Vec2 center = cl.center;
+// A candidate component's rays: their origin (the centre of its cells), how far they walk,
+// how many there are and where they start in the frame's ray arrays.
+struct RaySet {
+  ComponentLevel level;
+  double r_start = 0;
+  double r_end = 0;
+  double perimeter = 0;
+  std::size_t first = 0;
+  std::size_t rays = 0;
+};
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): block size, then grid columns.
+RaySet ray_set(const GrayImageView& image, int block, int columns, const Component& comp) {
+  const int b = block;
+  RaySet s;
+  s.level = component_level(image, b, columns, comp);
   const auto n = static_cast<double>(comp.cells.size());
   // Search radius: the component's bounding box plus a block, and the clearance check.
   const double extent_x = (comp.max_x - comp.min_x + 1) * b;
   const double extent_y = (comp.max_y - comp.min_y + 1) * b;
-  const double r_end = (0.5 * std::hypot(extent_x, extent_y)) + b + kOuterStart;
+  s.r_end = (0.5 * std::hypot(extent_x, extent_y)) + b + kOuterStart;
   // Start the walk inside the eroded core (half the radius of a disc of the cells' area).
-  const double r_start = 0.5 * std::sqrt(n * b * b / kPi);
-  const double perimeter = kPi * (extent_x + extent_y);
-  const std::size_t rays =
-      std::clamp(static_cast<std::size_t>(std::ceil(perimeter)), kMinRays, kMaxRays);
-  std::vector<RayProbe> probes;
-  probes.reserve(rays);
+  s.r_start = 0.5 * std::sqrt(n * b * b / kPi);
+  s.perimeter = kPi * (extent_x + extent_y);
+  s.rays = std::clamp(static_cast<std::size_t>(std::ceil(s.perimeter)), kMinRays, kMaxRays);
+  return s;
+}
+
+// Ray k of a set: its probe, and its edge when the probe is valid.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): ray index, then outputs.
+void trace_ray(const GrayImageView& image, const MarkerDetectorOptions& o, const RaySet& s,
+               std::size_t k, RayProbe& probe, EdgeSample& sample, bool simd) {
+  const double a = 2.0 * kPi * static_cast<double>(k) / static_cast<double>(s.rays);
+  probe = probe_ray(image, o, s.level.center, {std::cos(a), std::sin(a)}, s.r_start, s.r_end, simd);
+  sample = probe.valid ? refine_edge(image, s.level.center, probe, simd) : EdgeSample{};
+}
+
+// Fits the marker of a traced ray set; false when it is rejected.
+bool fit_rays(const MarkerDetectorOptions& o, const RaySet& s, const RayProbe* probes,
+              const EdgeSample* samples, Ellipse2D& out) {
+  const std::size_t rays = s.rays;
   std::vector<double> outers;
   outers.reserve(rays);
   for (std::size_t k = 0; k < rays; ++k) {
-    const double a = 2.0 * kPi * static_cast<double>(k) / static_cast<double>(rays);
-    probes.push_back(probe_ray(image, o, center, {std::cos(a), std::sin(a)}, r_start, r_end));
-    if (probes.back().valid) {
-      outers.push_back(probes.back().outer);
+    if (probes[k].valid) {
+      outers.push_back(probes[k].outer);
     }
   }
   if (outers.size() < kMinEdgePoints) {
@@ -491,19 +597,15 @@ bool fit_component(const GrayImageView& image, const MarkerDetectorOptions& o, i
   // The marker's background: the median outer level. A ray whose outside is brighter than it
   // by more than the tolerance has a stripe or another bright structure next to the rim.
   const double background = median_of(outers);
-  const double height = cl.level - background;
+  const double height = s.level.level - background;
   if (!(height > 0)) {
     return false;
   }
-  std::vector<EdgeSample> samples(rays);
   std::vector<double> spreads;
   spreads.reserve(rays);
   for (std::size_t k = 0; k < rays; ++k) {
-    if (probes[k].valid) {
-      samples[k] = refine_edge(image, center, probes[k]);
-      if (samples[k].valid) {
-        spreads.push_back(samples[k].spread);
-      }
+    if (samples[k].valid) {
+      spreads.push_back(samples[k].spread);
     }
   }
   if (spreads.size() < kMinEdgePoints) {
@@ -511,7 +613,7 @@ bool fit_component(const GrayImageView& image, const MarkerDetectorOptions& o, i
   }
   const double spread_limit = o.max_spread_ratio * median_of(spreads);
   const std::vector<std::uint8_t> rejected =
-      rejected_rays(probes, samples, o, background, height, spread_limit, perimeter);
+      rejected_rays(probes, samples, rays, o, background, height, spread_limit, s.perimeter);
   std::vector<Vec2> edges;
   edges.reserve(rays);
   for (std::size_t k = 0; k < rays; ++k) {
@@ -528,12 +630,16 @@ bool fit_component(const GrayImageView& image, const MarkerDetectorOptions& o, i
     return false;
   }
   if (e.semi_minor < o.min_semi_minor || e.semi_minor < o.min_axis_ratio * e.semi_major ||
-      e.residual > o.max_residual || norm(e.center - center) > r_end) {
+      e.residual > o.max_residual || norm(e.center - s.level.center) > s.r_end) {
     return false;
   }
   out = e;
   return true;
 }
+
+// Rays per task of the tracing phase: small tasks keep the threads balanced when one marker
+// has many more rays than the others.
+constexpr std::size_t kRaysPerTask = 48;
 
 }  // namespace
 
@@ -632,8 +738,10 @@ Status validate_marker_options(const MarkerDetectorOptions& o) {
   return {};
 }
 
+namespace detail {
+
 Status detect_markers(const GrayImageView& image, const MarkerDetectorOptions& options,
-                      std::vector<Ellipse2D>& out, TaskPool* pool) {
+                      std::vector<Ellipse2D>& out, TaskPool* pool, bool simd) {
   FE_RETURN_IF_ERROR(validate_marker_options(options));
   if (image.empty()) {
     return invalid_argument_error("markers: empty image");
@@ -652,7 +760,7 @@ Status detect_markers(const GrayImageView& image, const MarkerDetectorOptions& o
   run_tasks(pool, bands, [&](std::size_t band) {
     const auto r = static_cast<std::size_t>(rows);
     downsample_rows(image, b, threshold, columns, static_cast<int>((r * band) / bands),
-                    static_cast<int>((r * (band + 1)) / bands), cells);
+                    static_cast<int>((r * (band + 1)) / bands), cells, simd);
   });
 
   std::vector<Component> candidates;
@@ -664,10 +772,37 @@ Status detect_markers(const GrayImageView& image, const MarkerDetectorOptions& o
       candidates.push_back(std::move(c));
     }
   }
+  // One task per kRaysPerTask rays of a candidate; the task that finishes a candidate's last
+  // rays fits it (the fetch_sub orders the other tasks' rays before the fit).
+  std::vector<RaySet> sets(candidates.size());
+  std::vector<std::pair<std::size_t, std::size_t>> tasks;  // (candidate, first ray)
+  std::size_t total_rays = 0;
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    sets[i] = ray_set(image, b, columns, candidates[i]);
+    sets[i].first = total_rays;
+    total_rays += sets[i].rays;
+    for (std::size_t k = 0; k < sets[i].rays; k += kRaysPerTask) {
+      tasks.emplace_back(i, k);
+    }
+  }
+  std::vector<RayProbe> probes(total_rays);
+  std::vector<EdgeSample> samples(total_rays);
+  std::vector<std::atomic<std::size_t>> pending(candidates.size());
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    pending[i].store((sets[i].rays + kRaysPerTask - 1) / kRaysPerTask, std::memory_order_relaxed);
+  }
   std::vector<Ellipse2D> fitted(candidates.size());
   std::vector<std::uint8_t> ok(candidates.size(), 0);
-  run_tasks(pool, candidates.size(), [&](std::size_t i) {
-    ok[i] = fit_component(image, options, columns, candidates[i], fitted[i]) ? 1 : 0;
+  run_tasks(pool, tasks.size(), [&](std::size_t t) {
+    const auto [i, first] = tasks[t];
+    const RaySet& s = sets[i];
+    const std::size_t last = std::min(s.rays, first + kRaysPerTask);
+    for (std::size_t k = first; k < last; ++k) {
+      trace_ray(image, options, s, k, probes[s.first + k], samples[s.first + k], simd);
+    }
+    if (pending[i].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      ok[i] = fit_rays(options, s, &probes[s.first], &samples[s.first], fitted[i]) ? 1 : 0;
+    }
   });
   for (std::size_t i = 0; i < candidates.size(); ++i) {
     if (ok[i] != 0) {
@@ -675,6 +810,13 @@ Status detect_markers(const GrayImageView& image, const MarkerDetectorOptions& o
     }
   }
   return {};
+}
+
+}  // namespace detail
+
+Status detect_markers(const GrayImageView& image, const MarkerDetectorOptions& options,
+                      std::vector<Ellipse2D>& out, TaskPool* pool) {
+  return detail::detect_markers(image, options, out, pool, true);
 }
 
 }  // namespace fe::scanner

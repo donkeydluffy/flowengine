@@ -72,4 +72,11 @@ Status validate_stripe_options(const StripeExtractorOptions& options);
 Status extract_stripes(const GrayImageView& image, const StripeExtractorOptions& options,
                        Stripes2D& out, TaskPool* pool = nullptr);
 
+namespace detail {
+// extract_stripes() with the SIMD seed scan off (`simd` false: the portable scalar code) or on
+// where the target has it (tests: both give the same stripes).
+Status extract_stripes(const GrayImageView& image, const StripeExtractorOptions& options,
+                       Stripes2D& out, TaskPool* pool, bool simd);
+}  // namespace detail
+
 }  // namespace fe::scanner
