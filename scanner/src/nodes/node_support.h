@@ -78,5 +78,8 @@ Result<StereoCalibration> load_calibration(const LifecycleContext& ctx, const st
 // and scan.marker_recon (reconstruction.cpp).
 Status register_recognition_nodes(NodeRegistry& registry);
 Status register_reconstruction_nodes(NodeRegistry& registry);
+// scan.tracking (tracking_node.cpp) and scan.frame_replay (frame_replay.cpp).
+Status register_tracking_node(NodeRegistry& registry);
+Status register_frame_replay_node(NodeRegistry& registry);
 
 }  // namespace fe::scanner::detail

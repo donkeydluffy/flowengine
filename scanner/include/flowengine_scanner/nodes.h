@@ -45,6 +45,42 @@
 //                       reconstruct_markers(). Parameters: calibration_path String (""),
 //                       marker_diameter_mm Double (6).
 //
+//   scan.tracking       inputs "points3d" (kPoints3DDataType) and "markers3d"
+//                       (kMarkers3DDataType) in Input Group "frame": ExactKey on
+//                       PacketField::sequence(), timeout 500 ms, DropIncomplete (a frame
+//                       whose other half does not arrive in time is dropped and counted in
+//                       InputGroupMetrics::incomplete / timeouts). Output "posed_frame"
+//                       (kPosedFrameDataType): one packet per matched frame, lost frames
+//                       included, with the input's points3d and markers3d bytes unchanged and
+//                       the MarkerTracker result (flowengine_scanner/tracking.h; the frame is
+//                       the packet's sequence). StateKind::RunScoped: the marker map, the
+//                       candidates and the keyframe observations are private state, emptied
+//                       when a run starts (Checkpointable state and the Freeze export of
+//                       marker_map / marker_obs come with P5). Parameters: min_markers Int (4),
+//                       max_residual_mm Double (0.15). Operation kResetMapOperation (Sync,
+//                       no permission): empties the map and starts a new world epoch before
+//                       the next frame; results "markers" (map markers and candidates
+//                       cleared) and "world_epoch".
+//
+// scan.frame_replay: a source (DedicatedThread, Stateless, NotRecoverable, may block) that
+// replays pre-rendered frames as a camera would deliver them. prepare() loads
+// frame_file_name(directory, "left" / "right" / "truth", i) for i = 0, 1, ... until a left
+// image is missing (or `frames` are loaded) into memory. A virtual camera captures frame k at
+// t0 + k / fps (t0: the first activation); captured frames wait in a ring of `ring` frames,
+// and when a frame is captured into a full ring the oldest one is overwritten and counted as
+// dropped. Each activation emits the oldest waiting frame; a back-pressured source is not
+// activated, so the ring is the only place where this node drops frames (design §2.3: the
+// out-edges are Block). Packets carry the scan.frames layout of scan.sim_source with
+// sequence = k (strictly increasing, gaps = drops), payloads 0 / 1 / 2 = left / right / truth
+// of loaded frame k mod n (shared, not copied; payload 2 only when every truth file exists),
+// and event_time_ns = the capture time on the steady clock (std::chrono::steady_clock, ns
+// since its epoch), unlike scan.sim_source's index / fps: end-to-end latency is the arrival
+// time minus event_time_ns. It ends after loops x n frames are captured and emitted or
+// dropped. Parameters: directory String (required), fps Double (120), frames Int (0 = all),
+// loops Int (1), ring Int (4). Operation kReplayStatsOperation (Sync, idempotent): results
+// "captured", "emitted", "dropped" (this run, or the last one; read separately, so during a
+// run they are approximate: captured = emitted + dropped holds once the run has ended).
+//
 // workers: Thread Service threads (LifecycleContext::start_thread(), started in prepare())
 // that share an image's row bands with the activation's thread; results do not depend on it.
 //
@@ -58,6 +94,8 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <string>
 #include <string_view>
 
 #include "flowengine/config.h"
@@ -73,7 +111,12 @@ inline constexpr std::string_view kLaserExtractType = "scan.laser_extract";
 inline constexpr std::string_view kMarkerDetectType = "scan.marker_detect";
 inline constexpr std::string_view kLaserReconType = "scan.laser_recon";
 inline constexpr std::string_view kMarkerReconType = "scan.marker_recon";
+inline constexpr std::string_view kTrackingType = "scan.tracking";
+inline constexpr std::string_view kFrameReplayType = "scan.frame_replay";
 inline constexpr std::string_view kFramesDataType = "scan.frames";
+
+inline constexpr std::string_view kResetMapOperation = "tracking.reset_map";
+inline constexpr std::string_view kReplayStatsOperation = "frame_replay.stats";
 
 inline constexpr std::size_t kLeftImagePayload = 0;
 inline constexpr std::size_t kRightImagePayload = 1;
@@ -86,6 +129,12 @@ inline constexpr std::string_view kStrideKey = "scan.stride";
 // The simulator configuration of a scan.sim_source instance with the resolved parameter
 // `values` (missing parameters take their defaults). InvalidArgument for a bad scene name.
 Result<SimulatorConfig> sim_source_config(const ParamSet& values);
+
+// The file of frame `frame` in a frame directory (fe_scan_sim, scan.frame_replay):
+// `directory`/`kind`_NNNNNN.pgm for kind "left" and "right", .bin for "truth" (at least six
+// digits, zero-padded).
+std::string frame_file_name(const std::string& directory, std::string_view kind,
+                            std::uint64_t frame);
 
 // Registers every scanner node type in `registry`; AlreadyExists when one is already
 // registered.

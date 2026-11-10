@@ -19,6 +19,7 @@
 #include "flowengine_scanner/image.h"
 #include "flowengine_scanner/math.h"
 #include "flowengine_scanner/payloads.h"
+#include "flowengine_scanner/random.h"
 #include "flowengine_scanner/scene.h"
 #include "flowengine_scanner/simulator.h"
 
@@ -457,6 +458,43 @@ inline void print_marker_metrics(const char* label, const MarkerMetrics& m) {
       m.clean, m.found_clean, m.errors.median(), m.errors.rms(), m.errors.max(), m.touched,
       m.touched_by_stripe, m.touched_by_edge, m.found_touched, m.touched_errors.median(),
       m.touched_errors.rms(), m.touched_errors.max(), m.detections, m.false_detections);
+}
+
+// A frame's markers built from the truth: every scene marker in front of both cameras, inside
+// both images and facing the left camera (cos >= 0.35), in the left camera frame with Gaussian
+// noise `sigma` (mm) per axis. `ids` receives the scene marker IDs.
+inline fe::scanner::Markers3D synthetic_markers(const fe::scanner::Simulator& sim,
+                                                std::uint64_t trajectory_frame,
+                                                std::uint64_t sequence, double sigma,
+                                                std::vector<std::uint32_t>* ids) {
+  const fe::scanner::StereoCalibration& cal = sim.calibration();
+  const fe::scanner::RigidTransform left_from_world = sim.rig_pose(trajectory_frame).inverse();
+  fe::scanner::Rng rng(fe::scanner::mix_seed(17, trajectory_frame, sequence));
+  fe::scanner::Markers3D out;
+  out.frame = sequence;
+  if (ids != nullptr) {
+    ids->clear();
+  }
+  for (const fe::scanner::Marker& m : sim.markers()) {
+    const Vec3 p = left_from_world.apply(m.center);
+    const Vec3 n = left_from_world.apply_direction(m.normal);
+    if (p.z < 50 || -dot(n, fe::scanner::normalized(p)) < 0.35) {
+      continue;
+    }
+    const std::optional<fe::scanner::Vec2> l = fe::scanner::project(cal.left, p);
+    const std::optional<fe::scanner::Vec2> r =
+        fe::scanner::project(cal.right, cal.right_from_left.apply(p));
+    if (!l || !r || !fe::scanner::in_image(cal.left, *l) || !fe::scanner::in_image(cal.right, *r)) {
+      continue;
+    }
+    fe::scanner::Marker3D marker;
+    marker.center = p + Vec3{sigma * rng.normal(), sigma * rng.normal(), sigma * rng.normal()};
+    out.markers.push_back(marker);
+    if (ids != nullptr) {
+      ids->push_back(m.id);
+    }
+  }
+  return out;
 }
 
 }  // namespace scan_eval

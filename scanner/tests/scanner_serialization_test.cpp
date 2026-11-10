@@ -9,6 +9,7 @@
 #include "flowengine_scanner/camera.h"
 #include "flowengine_scanner/geometry.h"
 #include "flowengine_scanner/ground_truth.h"
+#include "flowengine_scanner/image.h"
 #include "flowengine_scanner/math.h"
 
 namespace {
@@ -155,4 +156,42 @@ TEST_CASE("files round trip") {
   CHECK(*read == bytes);
   std::remove(path.c_str());
   CHECK(fe::scanner::read_file(path).status().code() == fe::StatusCode::Unavailable);
+}
+
+TEST_CASE("PGM files round trip") {
+  const std::string path = "scanner_serialization_test.pgm";
+  fe::scanner::GrayImage image(5, 3);
+  for (int y = 0; y < 3; ++y) {
+    for (int x = 0; x < 5; ++x) {
+      image.at(x, y) = static_cast<std::uint8_t>((y * 5) + x + 10);
+    }
+  }
+  REQUIRE(fe::scanner::write_pgm(path, image).ok());
+  const fe::Result<fe::scanner::GrayImage> read = fe::scanner::read_pgm(path);
+  REQUIRE(read.ok());
+  CHECK(read->width() == 5);
+  CHECK(read->height() == 3);
+  CHECK(read->pixels() == image.pixels());
+  // A header comment is accepted.
+  const std::string header = "P5\n# comment\n5 3\n255\n";
+  std::vector<std::uint8_t> bytes(header.begin(), header.end());
+  bytes.insert(bytes.end(), image.pixels().begin(), image.pixels().end());
+  REQUIRE(fe::scanner::write_file(path, bytes).ok());
+  CHECK(fe::scanner::read_pgm(path).ok());
+  // Rejected: short or long pixel data, another format, 16-bit, a missing or huge size.
+  const auto rejected = [&](const std::string& text, std::size_t pixels) {
+    std::vector<std::uint8_t> b(text.begin(), text.end());
+    b.insert(b.end(), pixels, 7);
+    REQUIRE(fe::scanner::write_file(path, b).ok());
+    return fe::scanner::read_pgm(path).status().code() == fe::StatusCode::InvalidArgument;
+  };
+  CHECK(rejected("P5\n5 3\n255\n", 14));
+  CHECK(rejected("P5\n5 3\n255\n", 16));
+  CHECK(rejected("P2\n5 3\n255\n", 15));
+  CHECK(rejected("P5\n5 3\n65535\n", 30));
+  CHECK(rejected("P5\n5\n", 15));
+  CHECK(rejected("P51 1 255\n", 1));  // no whitespace after the magic
+  CHECK(rejected("P5\n99999999999 3\n255\n", 15));
+  std::remove(path.c_str());
+  CHECK(fe::scanner::read_pgm(path).status().code() == fe::StatusCode::Unavailable);
 }

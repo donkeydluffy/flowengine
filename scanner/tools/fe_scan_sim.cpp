@@ -22,6 +22,7 @@
 
 #include "flowengine_scanner/ground_truth.h"
 #include "flowengine_scanner/image.h"
+#include "flowengine_scanner/nodes.h"
 #include "flowengine_scanner/scene.h"
 #include "flowengine_scanner/simulator.h"
 
@@ -126,23 +127,6 @@ bool parse_args(const std::vector<std::string_view>& args, Options& o) {
   return args.size() % 2 == 0 && !o.out_dir.empty();
 }
 
-std::vector<std::uint8_t> pgm(const fe::scanner::GrayImage& image) {
-  const std::string header =
-      "P5\n" + std::to_string(image.width()) + " " + std::to_string(image.height()) + "\n255\n";
-  std::vector<std::uint8_t> bytes(header.begin(), header.end());
-  bytes.insert(bytes.end(), image.pixels().begin(), image.pixels().end());
-  return bytes;
-}
-
-std::string frame_name(const std::string& dir, std::string_view prefix, std::uint64_t frame,
-                       std::string_view extension) {
-  std::string number = std::to_string(frame);
-  if (number.size() < 6) {
-    number.insert(0, 6 - number.size(), '0');
-  }
-  return dir + "/" + std::string(prefix) + "_" + number + std::string(extension);
-}
-
 int fail(const fe::Status& status) {
   std::cerr << "fe_scan_sim: " << status.to_string() << "\n";
   return 1;
@@ -150,11 +134,10 @@ int fail(const fe::Status& status) {
 
 fe::Status write_frame(const std::string& dir, std::uint64_t index,
                        const fe::scanner::StereoFrame& frame) {
-  FE_RETURN_IF_ERROR(
-      fe::scanner::write_file(frame_name(dir, "left", index, ".pgm"), pgm(frame.left)));
-  FE_RETURN_IF_ERROR(
-      fe::scanner::write_file(frame_name(dir, "right", index, ".pgm"), pgm(frame.right)));
-  return fe::scanner::write_file(frame_name(dir, "truth", index, ".bin"),
+  using fe::scanner::frame_file_name;
+  FE_RETURN_IF_ERROR(fe::scanner::write_pgm(frame_file_name(dir, "left", index), frame.left));
+  FE_RETURN_IF_ERROR(fe::scanner::write_pgm(frame_file_name(dir, "right", index), frame.right));
+  return fe::scanner::write_file(frame_file_name(dir, "truth", index),
                                  fe::scanner::encode_ground_truth(frame.truth));
 }
 

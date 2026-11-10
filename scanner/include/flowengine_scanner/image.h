@@ -7,7 +7,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
+
+#include "flowengine/status.h"
 
 namespace fe::scanner {
 
@@ -62,5 +65,11 @@ class GrayImage {
   int height_ = 0;
   std::vector<std::uint8_t> pixels_;
 };
+
+// Binary 8-bit PGM ("P5", maxval 255) files, as fe_scan_sim writes them. read_pgm accepts
+// comments in the header; InvalidArgument for another format, Unavailable when the file cannot
+// be read or written.
+Status write_pgm(const std::string& path, const GrayImage& image);
+Result<GrayImage> read_pgm(const std::string& path);
 
 }  // namespace fe::scanner

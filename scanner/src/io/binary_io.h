@@ -75,6 +75,11 @@ class Writer {
     f64(c.distortion.p2);
     f64(c.distortion.k3);
   }
+  void raw(const std::uint8_t* data, std::size_t size) {
+    if (size > 0) {
+      bytes_.insert(bytes_.end(), data, data + size);
+    }
+  }
   std::vector<std::uint8_t> take() { return std::move(bytes_); }
   void reserve(std::size_t n) { bytes_.reserve(n); }
 
@@ -106,6 +111,13 @@ class Reader {
     return v;
   }
   std::int32_t i32() { return static_cast<std::int32_t>(u32()); }
+  // The next `n` bytes in place (nullptr, and the reader fails, when fewer remain).
+  const std::uint8_t* bytes(std::size_t n) {
+    if (!take(n)) {
+      return nullptr;
+    }
+    return data_ + pos_ - n;
+  }
   std::uint64_t u64() {
     if (!take(8)) {
       return 0;
