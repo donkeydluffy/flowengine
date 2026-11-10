@@ -1,7 +1,9 @@
 // Bundle adjustment (bundle_adjust.h): LM + Schur + PCG on synthetic problems with a known
 // solution (exact, noisy with outliers), cancellation inside an iteration, determinism, the
 // fragment corrections (Kabsch and its degenerate cases), the problem built from a tracker
-// export, and Finalize with a final world epoch that has no fragment (P5a finding 5).
+// export, Finalize with a final world epoch that has no fragment (P5a finding 5), and slow
+// drift along a loop over the Strip scene without images (BA and the fragment corrections
+// against the identity and a per-frame correction).
 #include <atomic>
 #include <chrono>
 #include <cmath>

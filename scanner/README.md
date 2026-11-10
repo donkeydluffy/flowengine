@@ -749,8 +749,8 @@ model's bias.
 points on a 16 x 12 pixel grid per frame, Gaussian noise on the projected marker centres before
 triangulation, the real `MarkerTracker`, `FragmentFusion`, `bundle_adjust()` and
 `fit_fragment_correction()`). *Per frame* fits each frame's own markers to the adjusted map:
-the bound that any correction inside fragments (interpolation, per-frame corrections) could
-reach. Pose error at a point 300 mm in front of the camera (the surface), 2 s fragments:
+what a correction inside fragments (interpolation, per-frame corrections) reaches with the same
+data (a proxy, not a strict bound: each frame's fit has its own noise). Pose error at a point 300 mm in front of the camera (the surface), 2 s fragments:
 
 | Noise | Drift max | Cloud rms identity / per fragment / per frame | Pose rms identity / per fragment / per frame |
 |---|---|---|---|
@@ -758,7 +758,7 @@ reach. Pose error at a point 300 mm in front of the camera (the surface), 2 s fr
 | 0.15 px | 0.377 mm | 0.1108 / 0.0474 / 0.0457 mm | 0.223 / 0.041 / 0.041 mm |
 | 0.2 px | 0.540 mm | 0.1637 / 0.0625 / 0.0601 mm | 0.332 / 0.054 / 0.054 mm |
 
-The per-fragment correction is within 3 to 4 % of the per-frame bound: what is left is the
+The per-fragment correction is within 3 to 4 % of the per-frame correction: what is left is the
 error of the adjusted map, not the fragment approximation. A correction inside fragments is not
 worth building for drift of this kind.
 
@@ -766,7 +766,7 @@ worth building for drift of this kind.
 frames, 1.2 s; the longest 24 frames), so 4 s gives the same store (same SHA-256). Main rerun per
 setting on the same frames (storage from the no-noise runs; the 0.1 px runs differ by < 0.1 %):
 
-| Fragments | Fragments (mean frames) | Records | Store | d | Records per voxel | lm cloud rms / p95, none | lm cloud rms / p95, 0.1 px | Mesh beyond 0.5 mm, 0.1 px |
+| Setting | Fragments (mean frames) | Records | Store | d | Records per voxel | lm cloud rms / p95, none | lm cloud rms / p95, 0.1 px | Mesh beyond 0.5 mm, 0.1 px |
 |---|---|---|---|---|---|---|---|---|
 | 0.5 s | 60 (8.0) | 1 645 927 | 20.4 MB | 2.18 | 1.60 | 0.0141 / 0.0265 mm | 0.0257 / 0.0507 mm | 28 |
 | 1 s | 31 (15.5) | 1 519 579 | 18.6 MB | 2.36 | 1.49 | 0.0141 / 0.0265 mm | 0.0260 / 0.0518 mm | 64 |
@@ -802,7 +802,7 @@ synthetic check first that no wrong pose gets through.
 each, RelWithDebInfo): at 0.15 px no frame is lost, the drift exceeds 0.25 mm, the identity
 cloud rms exceeds 0.08 mm, the lm cloud rms stays below 0.06 mm and half the identity's, the
 corrected poses below 0.06 mm rms and 0.15 mm max, and the per-fragment cloud within 10 % of
-the per-frame bound; at 0.2 px fewer than 10 % of the frames are lost and the cloud stays
+the per-frame one; at 0.2 px fewer than 10 % of the frames are lost and the cloud stays
 corrected (below 0.08 mm).
 
 ## Timing
