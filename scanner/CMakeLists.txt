@@ -5,15 +5,18 @@
 add_library(fe_scanner STATIC
   graphs/main_graph.cpp
   src/io/payloads.cpp
+  src/io/preview_payload.cpp
   src/io/serialization.cpp
   src/math/geometry.cpp
   src/nodes/frame_replay.cpp
   src/nodes/node_support.cpp
+  src/nodes/preview_fusion_node.cpp
   src/nodes/recognition.cpp
   src/nodes/reconstruction.cpp
   src/nodes/sim_source.cpp
   src/nodes/tracking_node.cpp
   src/recon/ply.cpp
+  src/recon/preview_fusion.cpp
   src/sim/mesh.cpp
   src/sim/scene.cpp
   src/sim/simulator.cpp
@@ -61,6 +64,22 @@ if(FE_NO_EXCEPTIONS)
   fe_disable_exceptions(fe_scan_graph)
 endif()
 
+# fe_scan_viewer: minimal macOS viewer of the live preview (Objective-C++, Metal; system
+# frameworks only). Opt-in, not part of fe_scanner or of the tests.
+option(FE_SCANNER_VIEWER "Build the macOS preview viewer (scanner/tools/viewer_macos)" OFF)
+if(FE_SCANNER_VIEWER)
+  if(NOT APPLE)
+    message(FATAL_ERROR "FE_SCANNER_VIEWER needs macOS (Cocoa, Metal, MetalKit)")
+  endif()
+  enable_language(OBJCXX)
+  add_executable(fe_scan_viewer tools/viewer_macos/fe_scan_viewer.mm)
+  target_link_libraries(fe_scan_viewer PRIVATE fe_scanner "-framework Cocoa" "-framework Metal"
+                        "-framework MetalKit" "-framework QuartzCore" "-framework ImageIO"
+                        "-framework CoreGraphics")
+  target_compile_options(fe_scan_viewer PRIVATE -fobjc-arc)
+  fe_set_warnings(fe_scan_viewer)
+endif()
+
 if(FE_BUILD_TESTS)
   # Same doctest setup as tests/CMakeLists.txt (fe_doctest_main is defined there).
   function(fe_add_scanner_test name)
@@ -105,4 +124,5 @@ if(FE_BUILD_TESTS)
   fe_add_scanner_test(scanner_nodes_test)
   fe_add_scanner_test(scanner_tracking_test ACCURACY)
   fe_add_scanner_test(scanner_graph_test)
+  fe_add_scanner_test(scanner_preview_test ACCURACY)
 endif()

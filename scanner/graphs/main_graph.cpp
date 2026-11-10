@@ -31,7 +31,13 @@ Result<GraphRevision> build_main_graph(const NodeRegistry& registry,
   recon.config.set("calibration_path", options.calibration_path);
   NodeOptions tracking;
   tracking.config = options.tracking_config;
+  NodeOptions preview;
+  preview.config = options.preview_config;
   const EdgeOptions block = EdgeOptions::with_policy(QueueFullPolicy::Block, options.edge_capacity);
+  const EdgeOptions drop_oldest =
+      EdgeOptions::with_policy(QueueFullPolicy::DropOldest, options.edge_capacity);
+  EdgeOptions coalesce = EdgeOptions::with_policy(QueueFullPolicy::Coalesce, 1);
+  FE_ASSIGN_OR_RETURN(coalesce.coalesce, preview_delta_coalesce());
 
   GraphBuilder builder(options.name, registry);
   builder.add_node(id(kMainSourceNode), options.source_type, source)
@@ -41,6 +47,7 @@ Result<GraphRevision> build_main_graph(const NodeRegistry& registry,
       .add_node(id(kMainLaserReconNode), id(kLaserReconType), recon)
       .add_node(id(kMainMarkerReconNode), id(kMarkerReconType), recon)
       .add_node(id(kMainTrackingNode), id(kTrackingType), tracking)
+      .add_node(id(kMainPreviewFusionNode), id(kPreviewFusionType), preview)
       .connect({id(kMainSourceNode), "frames"}, {id(kMainExtractLeftNode), "frames"}, block)
       .connect({id(kMainSourceNode), "frames"}, {id(kMainExtractRightNode), "frames"}, block)
       .connect({id(kMainSourceNode), "frames"}, {id(kMainDetectNode), "frames"}, block)
@@ -52,7 +59,10 @@ Result<GraphRevision> build_main_graph(const NodeRegistry& registry,
       .connect({id(kMainDetectNode), "markers2d"}, {id(kMainMarkerReconNode), "markers"}, block)
       .connect({id(kMainLaserReconNode), "points3d"}, {id(kMainTrackingNode), "points3d"}, block)
       .connect({id(kMainMarkerReconNode), "markers3d"}, {id(kMainTrackingNode), "markers3d"}, block)
-      .add_output(id(kPosedFrameOutput), {id(kMainTrackingNode), "posed_frame"}, block);
+      .connect({id(kMainTrackingNode), "posed_frame"}, {id(kMainPreviewFusionNode), "posed_frame"},
+               drop_oldest)
+      .add_output(id(kPosedFrameOutput), {id(kMainTrackingNode), "posed_frame"}, block)
+      .add_output(id(kPreviewOutput), {id(kMainPreviewFusionNode), "preview_delta"}, coalesce);
   return builder.build();
 }
 

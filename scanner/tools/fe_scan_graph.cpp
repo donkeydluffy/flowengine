@@ -9,7 +9,11 @@
 // and the last, frames dropped in the source's ring and in the Input Groups, tracking status
 // counts, end-to-end latency (graph output arrival minus the frame's capture time) and each
 // node's execution time under concurrency (NodeMetrics::latency: median and p95, bucketed to
-// within 12.5 %).
+// within 12.5 %). For the "preview" output: deltas received (applied to a PreviewMirror, as a
+// renderer would), frames dropped on preview_fusion's DropOldest input, deltas merged by the
+// Coalesce output, gaps in the delta numbering, the latency from the capture of a delta's
+// newest frame to its arrival, and whether the mirror equals the producer's final state
+// (preview_fusion.export_snapshot digest).
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -35,6 +39,7 @@
 #include "flowengine_scanner/main_graph.h"
 #include "flowengine_scanner/nodes.h"
 #include "flowengine_scanner/payloads.h"
+#include "flowengine_scanner/preview.h"
 
 namespace {
 
@@ -190,6 +195,39 @@ void record(Arrivals& a, const fe::PacketRef& packet) {
   }
 }
 
+// What the "preview" output callback records.
+struct PreviewArrivals {
+  std::mutex mutex;
+  fe::scanner::PreviewMirror mirror;
+  std::vector<double> latency_ms;
+  std::size_t deltas = 0;
+  std::size_t merged = 0;
+  std::size_t gaps = 0;
+  std::size_t bad = 0;
+};
+
+void record_preview(PreviewArrivals& a, const fe::PacketRef& packet) {
+  const std::int64_t now = steady_now_ns();
+  const fe::Packet& p = *packet;
+  const std::scoped_lock lock(a.mutex);
+  if (p.payload_count() != 1) {
+    ++a.bad;
+    return;
+  }
+  const auto* data = reinterpret_cast<const std::uint8_t*>(  // NOLINT(*-reinterpret-cast)
+      p.payload(0).data());
+  const fe::Result<fe::scanner::PreviewDelta> d =
+      fe::scanner::decode_preview_delta(data, p.payload(0).length());
+  if (!d.ok()) {
+    ++a.bad;
+    return;
+  }
+  ++a.deltas;
+  a.merged += d->last_delta - d->first_delta;
+  a.gaps += a.mirror.apply(*d).ok() ? 0 : 1;
+  a.latency_ms.push_back(static_cast<double>(now - p.header().event_time_ns) / kNsPerMs);
+}
+
 std::int64_t result_int(const fe::OperationRecord& record, std::string_view id) {
   const auto* v = record.result.get<std::int64_t>(id);
   return v != nullptr ? *v : -1;
@@ -210,10 +248,16 @@ fe::Status run_cell(fe::Engine& engine, const fe::NodeRegistry& registry, const 
                       fe::scanner::build_main_graph(registry, options));
   FE_ASSIGN_OR_RETURN(std::unique_ptr<fe::GraphInstance> instance, engine.instantiate(graph));
   Arrivals arrivals;
+  PreviewArrivals preview;
   fe::RunOptions run_options;
   run_options.mode = fe::RunMode::FiniteBatch;
-  run_options.on_output = [&arrivals](std::string_view /*output*/, const fe::PacketRef& packet) {
-    record(arrivals, packet);
+  run_options.on_output = [&arrivals, &preview](std::string_view output,
+                                                const fe::PacketRef& packet) {
+    if (output == fe::scanner::kPreviewOutput) {
+      record_preview(preview, packet);
+    } else {
+      record(arrivals, packet);
+    }
   };
   FE_ASSIGN_OR_RETURN(const fe::RunResult run, instance->run_finite_batch(std::move(run_options)));
   FE_RETURN_IF_ERROR(run.status);
@@ -223,6 +267,22 @@ fe::Status run_cell(fe::Engine& engine, const fe::NodeRegistry& registry, const 
   request.operation = std::string(fe::scanner::kReplayStatsOperation);
   request.caller = "fe_scan_graph";
   FE_ASSIGN_OR_RETURN(const fe::OperationRecord stats, instance->invoke_operation(request));
+  fe::OperationRequest snapshot_request;
+  snapshot_request.node = std::string(fe::scanner::kMainPreviewFusionNode);
+  snapshot_request.operation = std::string(fe::scanner::kExportSnapshotOperation);
+  snapshot_request.caller = "fe_scan_graph";
+  FE_ASSIGN_OR_RETURN(const fe::OperationRecord snapshot,
+                      instance->invoke_operation(snapshot_request));
+  std::uint64_t preview_dropped = 0;
+  std::uint64_t preview_coalesced = 0;
+  for (const fe::EdgeMetrics& e : instance->edge_metrics()) {
+    if (e.policy == fe::QueueFullPolicy::DropOldest) {
+      preview_dropped += e.dropped;
+    } else if (e.policy == fe::QueueFullPolicy::Coalesce) {
+      preview_coalesced += e.coalesced;
+      preview_dropped += e.dropped;  // 0 unless max_bytes trimmed (it cannot with 1 packet)
+    }
+  }
   // Per group: a frame dropped in laser_recon's group also times out in tracking's, so the
   // counts are not summed.
   std::string group_drops;
@@ -230,7 +290,7 @@ fe::Status run_cell(fe::Engine& engine, const fe::NodeRegistry& registry, const 
     group_drops += (group_drops.empty() ? "" : ", ") + m.node + " " + std::to_string(m.incomplete);
   }
 
-  const std::scoped_lock lock(arrivals.mutex);
+  const std::scoped_lock lock(arrivals.mutex, preview.mutex);
   const std::size_t n = arrivals.arrival_ns.size();
   const double span_s =
       n > 1 ? static_cast<double>(arrivals.arrival_ns.back() - arrivals.arrival_ns.front()) / 1e9
@@ -248,6 +308,22 @@ fe::Status run_cell(fe::Engine& engine, const fe::NodeRegistry& registry, const 
             << " fps\n"
             << "end-to-end latency ms: median " << quantile(arrivals.latency_ms, 0.5) << ", p95 "
             << quantile(arrivals.latency_ms, kP95) << ", max " << quantile(arrivals.latency_ms, 1.0)
+            << "\n"
+            << "preview: deltas " << preview.deltas << " (merged away " << preview.merged
+            << ", coalesced on the output " << preview_coalesced << "), frames dropped before "
+            << "the fusion " << preview_dropped << ", lost frames skipped "
+            << result_int(snapshot, "frames_lost") << ", delta gaps " << preview.gaps
+            << ", undecodable " << preview.bad << "; " << result_int(snapshot, "voxels")
+            << " voxels; mirror "
+            << (preview.mirror.digest() ==
+                            static_cast<std::uint64_t>(result_int(snapshot, "digest")) &&
+                        preview.mirror.voxel_count() ==
+                            static_cast<std::size_t>(result_int(snapshot, "voxels"))
+                    ? "equals"
+                    : "DIFFERS FROM")
+            << " the producer\n"
+            << "preview latency ms: median " << quantile(preview.latency_ms, 0.5) << ", p95 "
+            << quantile(preview.latency_ms, kP95) << ", max " << quantile(preview.latency_ms, 1.0)
             << "\n"
             << std::left << std::setw(16) << "node" << std::right << std::setw(10) << "median"
             << std::setw(10) << "p95" << std::setw(10) << "max" << std::setw(12) << "activations"

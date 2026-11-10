@@ -1,15 +1,26 @@
-// The Main graph of the scan (design §2.2), as far as P3 builds it:
+// The Main graph of the scan (design §2.2), as far as P4 builds it:
 //
 //   source ──frames──┬─► extract_left ──┐
 //                    ├─► extract_right ─┼─► laser_recon ──points3d──┐
-//                    └─► detect ────────┴─► marker_recon ─markers3d─┴─► tracking ─► "posed_frame"
+//                    └─► detect ────────┴─► marker_recon ─markers3d─┴─► tracking ─┬─► "posed_frame"
+//                                                                                └─► preview_fusion
+//                                                                                ─► "preview"
 //
-// Every edge is Block with MainGraphOptions::edge_capacity packets: frames are never dropped on
-// an edge. Under load they are dropped in the source (scan.frame_replay's ring; a camera
-// node's ring later). Back-pressure bounds queue depth, not time, so a branch that stalls for
-// longer than an Input Group timeout (500 ms in laser_recon and tracking) also drops that
-// frame there; input_group_metrics() counts it.
-// Preview and fragment fusion (P4, P5) are not part of it yet.
+// Every edge up to tracking, and the "posed_frame" output, is Block with
+// MainGraphOptions::edge_capacity packets: frames are never dropped on those edges. Under load
+// they are dropped in the source (scan.frame_replay's ring; a camera node's ring later).
+// Back-pressure bounds queue depth, not time, so a branch that stalls for longer than an
+// Input Group timeout (500 ms in laser_recon and tracking) also drops that frame there;
+// input_group_metrics() counts it.
+//
+// The preview branch may degrade (design §2.3): tracking -> preview_fusion is DropOldest with
+// edge_capacity packets (EdgeMetrics::dropped counts the frames it skips), and the "preview"
+// output is Coalesce with one packet and preview_delta_coalesce(): while the consumer
+// (RunOptions::on_output) is busy, new deltas merge into the queued one, so no block is lost.
+// One packet, because a Coalesce queue holding two packets drops the older one when the
+// merged one would exceed max_bytes. A control packet queued behind a delta (a watermark or a
+// barrier; the scanner nodes emit neither) would also make the next delta drop the older one.
+// Fragment fusion (P5) is not part of it yet.
 #pragma once
 
 #include <cstddef>
@@ -34,7 +45,9 @@ inline constexpr std::string_view kMainDetectNode = "detect";
 inline constexpr std::string_view kMainLaserReconNode = "laser_recon";
 inline constexpr std::string_view kMainMarkerReconNode = "marker_recon";
 inline constexpr std::string_view kMainTrackingNode = "tracking";
+inline constexpr std::string_view kMainPreviewFusionNode = "preview_fusion";
 inline constexpr std::string_view kPosedFrameOutput = "posed_frame";
+inline constexpr std::string_view kPreviewOutput = "preview";
 
 struct MainGraphOptions {
   std::string name = "scan_main";
@@ -50,7 +63,10 @@ struct MainGraphOptions {
   std::string calibration_path;
   // Parameters of scan.tracking.
   ParamSet tracking_config;
-  // Capacity of every edge and of the graph output binding (packets, >= 1).
+  // Parameters of scan.preview_fusion (voxel_mm: max(0.5, output point spacing)).
+  ParamSet preview_config;
+  // Capacity of every edge and of the "posed_frame" output binding (packets, >= 1); the
+  // "preview" output always holds one (merged) packet.
   std::size_t edge_capacity = 2;
 };
 
