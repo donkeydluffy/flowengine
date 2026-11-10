@@ -14,8 +14,10 @@
 #include "flowengine/node.h"
 #include "flowengine/operation.h"
 #include "flowengine/packet.h"
+#include "flowengine/state.h"
 #include "flowengine/status.h"
 
+#include "flowengine_scanner/ground_truth.h"
 #include "flowengine_scanner/nodes.h"
 #include "flowengine_scanner/payloads.h"
 #include "flowengine_scanner/tracking.h"
@@ -29,6 +31,8 @@ constexpr std::size_t kMarkersPort = 1;
 constexpr std::int64_t kNsPerMs = 1'000'000;
 // Wall-clock time an incomplete frame waits in the "frame" group before it is dropped.
 constexpr std::int64_t kDefaultTimeoutMs = 500;
+constexpr std::string_view kMapRecord = "marker_map";
+constexpr std::string_view kObsRecord = "marker_obs";
 
 // The single payload of an input packet.
 Result<const BufferView*> single_payload(const Packet& packet, const char* what) {
@@ -50,9 +54,9 @@ class Tracking final : public Node {
     d.type_id = std::string(kTrackingType);
     d.display_name = "Marker tracking";
     d.version = {1, 0, 0};
-    d.implementation_version = "scanner-p3";
+    d.implementation_version = "scanner-p5";
     d.concurrency = Concurrency::instance_serial();
-    d.state = StateKind::RunScoped;
+    d.state = StateKind::Checkpointable;
     d.inputs.push_back(PortDescriptor::of("points3d", std::string(kPoints3DDataType)));
     d.inputs.push_back(PortDescriptor::of("markers3d", std::string(kMarkers3DDataType)));
     d.outputs.push_back(PortDescriptor::of("posed_frame", std::string(kPosedFrameDataType)));
@@ -95,11 +99,69 @@ class Tracking final : public Node {
     return {};
   }
 
-  // RunScoped: every run starts with an empty map (world epoch 0).
-  Status start(LifecycleContext& /*ctx*/) override {
+  // A restored checkpoint (marker_map / marker_obs records) seeds the map of the first run.
+  Status initialize_state(InitializeStateContext& ctx) override {
+    const StateBlob* map = ctx.record(kMapRecord);
+    const StateBlob* obs = ctx.record(kObsRecord);
+    if (map == nullptr || obs == nullptr) {
+      return {};
+    }
+    FE_ASSIGN_OR_RETURN(MarkerMapExport m, decode_marker_map(map->data(), map->size()));
+    FE_ASSIGN_OR_RETURN(MarkerObsExport o, decode_marker_obs(obs->data(), obs->size()));
+    if (m.world_epoch != o.world_epoch) {
+      return {StatusCode::DataLoss, "tracking: restored marker_map and marker_obs epochs differ"};
+    }
     const std::scoped_lock lock(mutex_);
     tracker_ = MarkerTracker(options_);
+    FE_RETURN_IF_ERROR(
+        tracker_.restore(m.world_epoch, std::move(m.markers), std::move(o.keyframes)));
+    restored_ = true;
     return {};
+  }
+
+  // Every run starts with an empty map (world epoch 0), except the first after a restore.
+  Status start(LifecycleContext& /*ctx*/) override {
+    const std::scoped_lock lock(mutex_);
+    if (!restored_) {
+      tracker_ = MarkerTracker(options_);
+    }
+    restored_ = false;
+    frozen_ = false;
+    return {};
+  }
+
+  // Freeze, phase 1: the state is encoded once, so that the snapshot and the exported
+  // artifacts hold the same map even if tracking.reset_map runs between the freeze calls.
+  Status prepare_freeze(FreezeContext& /*ctx*/) override {
+    encode_state(frozen_map_, frozen_obs_);
+    frozen_ = true;
+    return {};
+  }
+
+  // Checkpoints and the Finalize freeze: the map and the keyframe observations (the bytes
+  // prepare_freeze() encoded during a freeze).
+  Status snapshot(SnapshotContext& ctx) override {
+    std::vector<std::uint8_t> map;
+    std::vector<std::uint8_t> obs;
+    if (frozen_) {
+      map = frozen_map_;
+      obs = frozen_obs_;
+    } else {
+      encode_state(map, obs);
+    }
+    FE_RETURN_IF_ERROR(ctx.write_state(kMapRecord, map));
+    return ctx.write_state(kObsRecord, obs);
+  }
+
+  // The Freeze exports: the file artifacts "marker_map" and "marker_obs" (each skipped when
+  // the phase does not declare it), from the bytes prepare_freeze() encoded.
+  Status export_artifact(ArtifactContext& ctx) override {
+    if (!frozen_) {
+      encode_state(frozen_map_, frozen_obs_);
+    }
+    PhaseContext phase = ctx.phase();
+    FE_RETURN_IF_ERROR(publish_file(phase, kMarkerMapArtifact, frozen_map_));
+    return publish_file(phase, kMarkerObsArtifact, frozen_obs_);
   }
 
   Status process(ProcessContext& ctx) override {
@@ -136,11 +198,37 @@ class Tracking final : public Node {
   }
 
  private:
+  static Status publish_file(PhaseContext& phase, std::string_view name,
+                             const std::vector<std::uint8_t>& bytes) {
+    if (!phase.valid()) {
+      return {};
+    }
+    Result<std::string> path = phase.create_file_artifact(name);
+    if (!path.ok()) {
+      return path.status().code() == StatusCode::NotFound ? Status() : path.status();
+    }
+    FE_RETURN_IF_ERROR(write_file(*path, bytes));
+    return phase.publish_file_artifact(name);
+  }
+
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): outputs map, then observations.
+  void encode_state(std::vector<std::uint8_t>& map, std::vector<std::uint8_t>& obs) {
+    const std::scoped_lock lock(mutex_);
+    map = encode_marker_map({tracker_.world_epoch(), tracker_.markers()});
+    obs = encode_marker_obs({tracker_.world_epoch(), tracker_.keyframes()});
+  }
+
   TrackingOptions options_;
   BufferPool payloads_;
   // Guards tracker_: invoke() runs concurrently with process() and between runs.
   std::mutex mutex_;
   MarkerTracker tracker_;
+  bool restored_ = false;
+  // The state encoded by prepare_freeze(); used by snapshot() and export_artifact() until the
+  // next start().
+  bool frozen_ = false;
+  std::vector<std::uint8_t> frozen_map_;
+  std::vector<std::uint8_t> frozen_obs_;
   FramePose pose_;
 };
 

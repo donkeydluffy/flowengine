@@ -23,6 +23,9 @@
 #include "flowengine/status.h"
 
 #include "doctest/doctest.h"
+#include "flowengine_scanner/evaluation.h"
+#include "flowengine_scanner/finalize.h"
+#include "flowengine_scanner/fragments.h"
 #include "flowengine_scanner/geometry.h"
 #include "flowengine_scanner/markers.h"
 #include "flowengine_scanner/math.h"
@@ -494,122 +497,7 @@ TEST_CASE("scan.preview_fusion emits a delta per fused frame") {
 
 namespace {
 
-// Closest points on a triangle mesh through a uniform grid of triangle bounding boxes.
-class MeshDistance {
- public:
-  explicit MeshDistance(const fe::scanner::TriangleMesh& mesh, double cell = 4.0)
-      : mesh_(mesh), cell_(cell) {
-    for (std::uint32_t t = 0; t < mesh.triangles.size(); ++t) {
-      Vec3 lo{1e300, 1e300, 1e300};
-      Vec3 hi{-1e300, -1e300, -1e300};
-      for (const std::uint32_t v : mesh.triangles[t]) {
-        const Vec3 p = mesh.vertices[v];
-        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
-        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
-      }
-      const std::array<long, 3> a = cell_of(lo);
-      const std::array<long, 3> b = cell_of(hi);
-      for (long z = a[2]; z <= b[2]; ++z) {
-        for (long y = a[1]; y <= b[1]; ++y) {
-          for (long x = a[0]; x <= b[0]; ++x) {
-            grid_[key({x, y, z})].push_back(t);
-          }
-        }
-      }
-    }
-  }
-
-  // Distance from p to the mesh and the outward normal of the closest triangle (searches up to
-  // `max_rings` cells away; distance 1e300 when nothing is that close).
-  double distance(Vec3 p, Vec3& normal, int max_rings = 3) const {
-    const std::array<long, 3> c = cell_of(p);
-    double best = 1e300;
-    for (int ring = 0; ring <= max_rings; ++ring) {
-      for (long z = c[2] - ring; z <= c[2] + ring; ++z) {
-        for (long y = c[1] - ring; y <= c[1] + ring; ++y) {
-          for (long x = c[0] - ring; x <= c[0] + ring; ++x) {
-            if (std::max({std::labs(x - c[0]), std::labs(y - c[1]), std::labs(z - c[2])}) != ring) {
-              continue;
-            }
-            const auto found = grid_.find(key({x, y, z}));
-            if (found == grid_.end()) {
-              continue;
-            }
-            for (const std::uint32_t t : found->second) {
-              const auto& tri = mesh_.triangles[t];
-              const Vec3 a = mesh_.vertices[tri[0]];
-              const Vec3 b = mesh_.vertices[tri[1]];
-              const Vec3 cc = mesh_.vertices[tri[2]];
-              const double d = norm(p - closest_on_triangle(p, a, b, cc));
-              if (d < best) {
-                best = d;
-                normal = fe::scanner::normalized(cross(b - a, cc - a));
-              }
-            }
-          }
-        }
-      }
-      // Every triangle within ring * cell has been seen.
-      if (best <= static_cast<double>(ring) * cell_) {
-        break;
-      }
-    }
-    return best;
-  }
-
- private:
-  std::array<long, 3> cell_of(Vec3 p) const {
-    return {static_cast<long>(std::floor(p.x / cell_)), static_cast<long>(std::floor(p.y / cell_)),
-            static_cast<long>(std::floor(p.z / cell_))};
-  }
-  static std::uint64_t key(const std::array<long, 3>& c) {
-    constexpr long kBias = 1 << 20;
-    return static_cast<std::uint64_t>(c[0] + kBias) |
-           (static_cast<std::uint64_t>(c[1] + kBias) << 21U) |
-           (static_cast<std::uint64_t>(c[2] + kBias) << 42U);
-  }
-  // Ericson, Real-Time Collision Detection, 5.1.5.
-  static Vec3 closest_on_triangle(Vec3 p, Vec3 a, Vec3 b, Vec3 c) {
-    const Vec3 ab = b - a;
-    const Vec3 ac = c - a;
-    const Vec3 ap = p - a;
-    const double d1 = dot(ab, ap);
-    const double d2 = dot(ac, ap);
-    if (d1 <= 0 && d2 <= 0) {
-      return a;
-    }
-    const Vec3 bp = p - b;
-    const double d3 = dot(ab, bp);
-    const double d4 = dot(ac, bp);
-    if (d3 >= 0 && d4 <= d3) {
-      return b;
-    }
-    const double vc = (d1 * d4) - (d3 * d2);
-    if (vc <= 0 && d1 >= 0 && d3 <= 0) {
-      return a + (ab * (d1 / (d1 - d3)));
-    }
-    const Vec3 cp = p - c;
-    const double d5 = dot(ab, cp);
-    const double d6 = dot(ac, cp);
-    if (d6 >= 0 && d5 <= d6) {
-      return c;
-    }
-    const double vb = (d5 * d2) - (d1 * d6);
-    if (vb <= 0 && d2 >= 0 && d6 <= 0) {
-      return a + (ac * (d2 / (d2 - d6)));
-    }
-    const double va = (d3 * d6) - (d5 * d4);
-    if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
-      return b + ((c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6))));
-    }
-    const double denom = 1.0 / (va + vb + vc);
-    return a + (ab * (vb * denom)) + (ac * (vc * denom));
-  }
-
-  const fe::scanner::TriangleMesh& mesh_;
-  double cell_;
-  std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> grid_;
-};
+using fe::scanner::MeshDistance;
 
 // One frame through the P2 functions: laser points and markers in the left camera frame, the
 // truth pose and the truth laser points (left camera frame).
@@ -678,21 +566,10 @@ std::vector<PipelineFrame> pipeline_frames(const fe::scanner::Simulator& sim, st
   return frames;
 }
 
-// The rigid transform that best maps the estimated camera poses onto the truth (as in
-// scanner_tracking_test): Kabsch over each camera centre and three points 100 mm along its axes.
-RigidTransform align_trajectory(const std::vector<RigidTransform>& estimates,
-                                const std::vector<RigidTransform>& truths) {
-  std::vector<Vec3> source;
-  std::vector<Vec3> target;
-  const std::array<Vec3, 4> axes = {Vec3{0, 0, 0}, Vec3{100, 0, 0}, Vec3{0, 100, 0},
-                                    Vec3{0, 0, 100}};
-  for (std::size_t i = 0; i < estimates.size(); ++i) {
-    for (const Vec3& a : axes) {
-      source.push_back(estimates[i].apply(a));
-      target.push_back(truths[i].apply(a));
-    }
-  }
-  const fe::Result<RigidTransform> t = fe::scanner::kabsch(source, target);
+// The rigid transform that best maps the estimated camera poses onto the truth.
+RigidTransform truth_from_world_of(const std::vector<RigidTransform>& estimates,
+                                   const std::vector<RigidTransform>& truths) {
+  const fe::Result<RigidTransform> t = fe::scanner::align_trajectory(estimates, truths);
   REQUIRE(t.ok());
   return *t;
 }
@@ -829,6 +706,87 @@ void print_accuracy(const char* label, const PreviewAccuracy& a) {
       a.fuse_ms_median, a.fuse_ms_p95);
 }
 
+// The P5a path without the engine: fragments (0.5 mm), identity corrections, merge, outlier
+// filter, mesher; the final cloud and mesh against the truth.
+struct FinalAccuracy {
+  std::size_t fragments = 0;
+  std::size_t points = 0;
+  scan_eval::Distribution distance;
+  std::size_t beyond = 0;
+  double coverage = 0;
+  scan_eval::Distribution mesh_distance;
+  std::size_t non_manifold = 0;
+};
+
+FinalAccuracy evaluate_final(const std::vector<PipelineFrame>& frames,
+                             const std::vector<FramePose>& poses,
+                             const RigidTransform& truth_from_world, const MeshDistance& mesh) {
+  fe::scanner::FragmentFusion fusion;
+  fe::scanner::CloudMerger merger(0.5);
+  FinalAccuracy a;
+  fe::scanner::Fragment fragment;
+  const auto drain = [&] {
+    while (fusion.finish_step(static_cast<std::size_t>(-1), fragment)) {
+      merger.add(fragment, RigidTransform{});
+      ++a.fragments;
+    }
+  };
+  for (std::size_t i = 0; i < frames.size(); ++i) {
+    fe::scanner::PosedFrame f;
+    f.pose = poses[i];
+    f.points = frames[i].points;
+    f.markers = frames[i].markers;
+    fusion.add(f, static_cast<std::int64_t>(i) * 33'333'333);
+    drain();
+  }
+  fusion.close();
+  drain();
+  fe::scanner::OutlierStats outliers;
+  const fe::scanner::Cloud cloud = fe::scanner::filter_outliers(merger.finish(), {}, outliers);
+  fe::scanner::PointLookup lookup(kInlierMm);
+  for (const PreviewBlock& b : cloud.blocks) {
+    for (const PreviewVoxel& v : b.voxels) {
+      const Vec3 p = truth_from_world.apply(Vec3{v.position[0], v.position[1], v.position[2]});
+      Vec3 normal;
+      const double d = std::min(mesh.distance(p, normal, 12), kFar);
+      ++a.points;
+      a.distance.add(d);
+      a.beyond += d > kInlierMm ? 1 : 0;
+      lookup.add(p);
+    }
+  }
+  std::size_t samples = 0;
+  std::size_t covered = 0;
+  for (std::size_t i = 0; i < frames.size(); ++i) {
+    if (poses[i].status == TrackingStatus::Lost) {
+      continue;
+    }
+    for (std::size_t k = 0; k < frames[i].truth_points.size(); k += 4) {
+      ++samples;
+      covered += lookup.near(frames[i].truth.apply(frames[i].truth_points[k])) ? 1 : 0;
+    }
+  }
+  a.coverage = samples > 0 ? static_cast<double>(covered) / static_cast<double>(samples) : 0;
+  fe::scanner::MeshStats mesh_stats;
+  const fe::scanner::TriangleMesh m = fe::scanner::mesh_cloud(cloud, {}, mesh_stats);
+  for (const Vec3& v : m.vertices) {
+    Vec3 normal;
+    a.mesh_distance.add(std::min(mesh.distance(truth_from_world.apply(v), normal, 12), kFar));
+  }
+  std::unordered_map<std::uint64_t, int> edges;
+  for (const auto& t : m.triangles) {
+    for (std::size_t e = 0; e < 3; ++e) {
+      const std::uint64_t x = t[e];
+      const std::uint64_t y = t[(e + 1) % 3];
+      ++edges[(std::min(x, y) << 32U) | std::max(x, y)];
+    }
+  }
+  for (const auto& [key, n] : edges) {
+    a.non_manifold += n > 2 ? 1 : 0;
+  }
+  return a;
+}
+
 }  // namespace
 
 TEST_CASE("preview accuracy through the image pipeline" * doctest::test_suite("accuracy")) {
@@ -857,7 +815,7 @@ TEST_CASE("preview accuracy through the image pipeline" * doctest::test_suite("a
     }
   }
   REQUIRE(estimates.size() >= kFrames * 9 / 10);
-  const RigidTransform truth_from_world = align_trajectory(estimates, truths);
+  const RigidTransform truth_from_world = truth_from_world_of(estimates, truths);
   const MeshDistance mesh(sim->mesh());
   std::printf(
       "preview accuracy (test_part, 1600x1200, sigma 2, %zu frames, %zu posed, %zu points "
@@ -881,4 +839,21 @@ TEST_CASE("preview accuracy through the image pipeline" * doctest::test_suite("a
   CHECK(r1.normal_deg.median() < 2.0);
   CHECK(r1.normal_deg.quantile(0.95) < 10.0);
   CHECK(r1.coverage > 0.9);
+
+  // The final cloud and mesh of the same frames (P5a, no bundle adjustment). Measured
+  // (scanner/README.md): 5 fragments, no point beyond 0.5 mm, rms 0.0080 mm; coverage 92.6 %; mesh
+  // vertices p95 0.039 mm (max 1.1 mm), no non-manifold edge.
+  FinalAccuracy f = evaluate_final(frames, poses, truth_from_world, mesh);
+  std::printf(
+      "final cloud: %zu fragments, %zu points, rms %.4f p95 %.4f mm, beyond 0.5 mm %zu "
+      "(%.3f %%), coverage %.2f %%; mesh vertices p95 %.4f max %.3f mm, %zu non-manifold edges\n",
+      f.fragments, f.points, f.distance.rms(), f.distance.quantile(0.95), f.beyond,
+      100.0 * static_cast<double>(f.beyond) /
+          static_cast<double>(std::max<std::size_t>(1, f.points)),
+      100.0 * f.coverage, f.mesh_distance.quantile(0.95), f.mesh_distance.max(), f.non_manifold);
+  CHECK(f.beyond * 1000 < f.points);  // < 0.1 %
+  CHECK(f.distance.rms() < 0.03);
+  CHECK(f.coverage > 0.9);
+  CHECK(f.mesh_distance.quantile(0.95) < 0.1);
+  CHECK(f.non_manifold == 0);
 }

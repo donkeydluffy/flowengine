@@ -193,7 +193,9 @@ Status register_all(NodeRegistry& registry) {
   FE_RETURN_IF_ERROR(detail::register_reconstruction_nodes(registry));
   FE_RETURN_IF_ERROR(detail::register_tracking_node(registry));
   FE_RETURN_IF_ERROR(detail::register_frame_replay_node(registry));
-  return detail::register_preview_fusion_node(registry);
+  FE_RETURN_IF_ERROR(detail::register_preview_fusion_node(registry));
+  FE_RETURN_IF_ERROR(detail::register_fragment_nodes(registry));
+  return detail::register_finalize_nodes(registry);
 }
 
 std::string frame_file_name(const std::string& directory, std::string_view kind,

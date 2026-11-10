@@ -51,6 +51,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -166,6 +167,13 @@ class MarkerTracker {
   // new world epoch.
   void reset();
 
+  // Replaces the state with an exported one (a checkpoint restore): the map, the candidates
+  // and the keyframes of `epoch`; the previous pose is forgotten (the next frame
+  // relocalizes). InvalidArgument when marker IDs are not 0, 1, 2, ... in order or a keyframe
+  // names an unknown marker.
+  Status restore(std::uint32_t epoch, std::vector<MapMarker> markers,
+                 std::vector<Keyframe> keyframes);
+
   std::uint32_t world_epoch() const noexcept { return epoch_; }
   // Every map marker and candidate, in ID order.
   const std::vector<MapMarker>& markers() const noexcept { return markers_; }
@@ -248,5 +256,36 @@ class MarkerTracker {
   std::size_t signature_size_ = 0;
   std::size_t signature_confirmed_ = 0;
 };
+
+// The tracker state exported at the Finalize freeze (design §2.3) and written to checkpoints:
+//   marker_map  "FEMM" u32 version (1), u32 world epoch, u32 count, markers (u32 id, f64 x y z,
+//               f64 weight, u32 observations, u32 flags (bit 0 confirmed), u64 first frame,
+//               u64 last frame), in ID order
+//   marker_obs  "FEMO" u32 version (1), u32 world epoch, u32 keyframe count, keyframes (u64
+//               frame, transform world_from_camera (9 f64 rotation row-major, 3 f64
+//               translation), u32 count, marker IDs (u32), u32 byte count + a markers3d
+//               encoding of the observations: 3D centres in the camera frame and both 2D
+//               ellipses)
+// Decoders reject another magic, a newer version, truncated input, trailing bytes, unknown
+// flags, IDs out of order and an ID count other than the observation count.
+inline constexpr std::string_view kMarkerMapDataType = "scan.marker_map";
+inline constexpr std::string_view kMarkerObsDataType = "scan.marker_obs";
+inline constexpr std::uint32_t kMarkerMapFormatVersion = 1;
+inline constexpr std::uint32_t kMarkerObsFormatVersion = 1;
+
+struct MarkerMapExport {
+  std::uint32_t world_epoch = 0;
+  std::vector<MapMarker> markers;
+};
+
+struct MarkerObsExport {
+  std::uint32_t world_epoch = 0;
+  std::vector<Keyframe> keyframes;
+};
+
+std::vector<std::uint8_t> encode_marker_map(const MarkerMapExport& map);
+Result<MarkerMapExport> decode_marker_map(const std::uint8_t* data, std::size_t size);
+std::vector<std::uint8_t> encode_marker_obs(const MarkerObsExport& obs);
+Result<MarkerObsExport> decode_marker_obs(const std::uint8_t* data, std::size_t size);
 
 }  // namespace fe::scanner

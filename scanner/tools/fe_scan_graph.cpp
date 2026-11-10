@@ -2,7 +2,7 @@
 // pre-rendered frames (fe_scan_sim output) through scan.frame_replay.
 //
 //   fe_scan_graph --dir DIR [--fps 120,180] [--workers 0,2,3] [--loops N] [--ring R]
-//                 [--frames N] [--capacity C]
+//                 [--frames N] [--capacity C] [--fragments MM --store PATH]
 //
 // For every (fps, workers) pair it builds a fresh graph instance and runs it to the end
 // (FiniteBatch), then prints: posed frames delivered and the sustained rate between the first
@@ -13,11 +13,14 @@
 // renderer would), frames dropped on preview_fusion's DropOldest input, deltas merged by the
 // Coalesce output, gaps in the delta numbering, the latency from the capture of a delta's
 // newest frame to its arrival, and whether the mirror equals the producer's final state
-// (preview_fusion.export_snapshot digest).
+// (preview_fusion.export_snapshot digest). With --fragments, the graph also has
+// fragment_fusion (voxel_mm MM) and fragment_store writing PATH (deleted afterwards): fragments,
+// records and bytes written, and the disk write rate over the run.
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
@@ -49,7 +52,8 @@ constexpr double kP95 = 0.95;
 
 void usage() {
   std::cerr << "usage: fe_scan_graph --dir DIR [--fps 120,180] [--workers 0,2,3] [--loops N]\n"
-               "                     [--ring R] [--frames N] [--capacity C]\n";
+               "                     [--ring R] [--frames N] [--capacity C]\n"
+               "                     [--fragments MM --store PATH]\n";
 }
 
 struct Options {
@@ -60,6 +64,8 @@ struct Options {
   long long ring = 4;
   long long frames = 0;
   long long capacity = 2;
+  double fragments = 0;
+  std::string store;
 };
 
 bool parse_int(const std::string& text, long long min, long long max, long long& out) {
@@ -116,6 +122,15 @@ bool apply_option(std::string_view flag, const std::string& value, Options& o) {
   if (flag == "--capacity") {
     return parse_int(value, 1, 4096, o.capacity);
   }
+  if (flag == "--fragments") {
+    char* end = nullptr;
+    o.fragments = std::strtod(value.c_str(), &end);
+    return end != value.c_str() && *end == '\0' && o.fragments > 0;
+  }
+  if (flag == "--store") {
+    o.store = value;
+    return true;
+  }
   return false;
 }
 
@@ -126,7 +141,7 @@ bool parse_args(const std::vector<std::string_view>& args, Options& o) {
       return false;
     }
   }
-  return args.size() % 2 == 0 && !o.dir.empty();
+  return args.size() % 2 == 0 && !o.dir.empty() && (o.fragments == 0 || !o.store.empty());
 }
 
 int fail(const fe::Status& status) {
@@ -233,6 +248,60 @@ std::int64_t result_int(const fe::OperationRecord& record, std::string_view id) 
   return v != nullptr ? *v : -1;
 }
 
+// The fragment store's statistics after a run, as one line; deletes the store file.
+fe::Result<std::string> fragment_summary(fe::GraphInstance& instance, const fe::RunResult& run,
+                                         const Options& o) {
+  fe::OperationRequest store_request;
+  store_request.node = std::string(fe::scanner::kMainFragmentStoreNode);
+  store_request.operation = std::string(fe::scanner::kFragmentStoreStatsOperation);
+  store_request.caller = "fe_scan_graph";
+  FE_ASSIGN_OR_RETURN(const fe::OperationRecord store, instance.invoke_operation(store_request));
+  const double run_s = static_cast<double>(run.stats.duration_ns) / 1e9;
+  std::ostringstream line;
+  line << std::fixed << std::setprecision(2) << "fragments (" << o.fragments
+       << " mm): " << result_int(store, "fragments") << " fragments, "
+       << result_int(store, "records") << " records, " << result_int(store, "bytes")
+       << " bytes, written at "
+       << (run_s > 0 ? static_cast<double>(result_int(store, "bytes")) / run_s / 1e6 : 0.0)
+       << " MB/s over the " << run_s << " s run\n";
+  std::remove(o.store.c_str());
+  return line.str();
+}
+
+struct PreviewEdgeCounts {
+  std::uint64_t dropped = 0;
+  std::uint64_t coalesced = 0;
+};
+
+// Frames dropped on the DropOldest edge in front of preview_fusion and deltas coalesced on
+// the preview output.
+PreviewEdgeCounts preview_edge_counts(const fe::GraphInstance& instance) {
+  PreviewEdgeCounts counts;
+  for (const fe::EdgeMetrics& e : instance.edge_metrics()) {
+    if (e.policy == fe::QueueFullPolicy::DropOldest) {
+      counts.dropped += e.dropped;
+    } else if (e.policy == fe::QueueFullPolicy::Coalesce) {
+      counts.coalesced += e.coalesced;
+      counts.dropped += e.dropped;  // 0 unless max_bytes trimmed (it cannot with 1 packet)
+    }
+  }
+  return counts;
+}
+
+// Median, p95 and max activation time (ms) and activations of every node.
+void print_node_times(const fe::GraphInstance& instance) {
+  std::cout << std::left << std::setw(16) << "node" << std::right << std::setw(10) << "median"
+            << std::setw(10) << "p95" << std::setw(10) << "max" << std::setw(12) << "activations"
+            << "\n";
+  for (const fe::NodeMetrics& m : instance.node_metrics()) {
+    std::cout << std::left << std::setw(16) << m.id << std::right << std::setprecision(3)
+              << std::setw(10) << static_cast<double>(m.latency.p50_ns) / kNsPerMs << std::setw(10)
+              << static_cast<double>(m.latency.p95_ns) / kNsPerMs << std::setw(10)
+              << static_cast<double>(m.latency.max_ns) / kNsPerMs << std::setw(12) << m.activations
+              << "\n";
+  }
+}
+
 fe::Status run_cell(fe::Engine& engine, const fe::NodeRegistry& registry, const Options& o,
                     double fps, long long workers) {
   fe::scanner::MainGraphOptions options;
@@ -244,6 +313,9 @@ fe::Status run_cell(fe::Engine& engine, const fe::NodeRegistry& registry, const 
   options.workers = workers;
   options.calibration_path = o.dir + "/calibration.bin";
   options.edge_capacity = static_cast<std::size_t>(o.capacity);
+  options.fragments = o.fragments > 0;
+  options.fragment_config.set("voxel_mm", o.fragments);
+  options.store_config.set("path", o.store);
   FE_ASSIGN_OR_RETURN(const fe::GraphRevision graph,
                       fe::scanner::build_main_graph(registry, options));
   FE_ASSIGN_OR_RETURN(std::unique_ptr<fe::GraphInstance> instance, engine.instantiate(graph));
@@ -273,16 +345,13 @@ fe::Status run_cell(fe::Engine& engine, const fe::NodeRegistry& registry, const 
   snapshot_request.caller = "fe_scan_graph";
   FE_ASSIGN_OR_RETURN(const fe::OperationRecord snapshot,
                       instance->invoke_operation(snapshot_request));
-  std::uint64_t preview_dropped = 0;
-  std::uint64_t preview_coalesced = 0;
-  for (const fe::EdgeMetrics& e : instance->edge_metrics()) {
-    if (e.policy == fe::QueueFullPolicy::DropOldest) {
-      preview_dropped += e.dropped;
-    } else if (e.policy == fe::QueueFullPolicy::Coalesce) {
-      preview_coalesced += e.coalesced;
-      preview_dropped += e.dropped;  // 0 unless max_bytes trimmed (it cannot with 1 packet)
-    }
+  std::string fragment_line;
+  if (options.fragments) {
+    FE_ASSIGN_OR_RETURN(fragment_line, fragment_summary(*instance, run, o));
   }
+  const PreviewEdgeCounts edges = preview_edge_counts(*instance);
+  const std::uint64_t preview_dropped = edges.dropped;
+  const std::uint64_t preview_coalesced = edges.coalesced;
   // Per group: a frame dropped in laser_recon's group also times out in tracking's, so the
   // counts are not summed.
   std::string group_drops;
@@ -322,19 +391,10 @@ fe::Status run_cell(fe::Engine& engine, const fe::NodeRegistry& registry, const 
                     ? "equals"
                     : "DIFFERS FROM")
             << " the producer\n"
-            << "preview latency ms: median " << quantile(preview.latency_ms, 0.5) << ", p95 "
-            << quantile(preview.latency_ms, kP95) << ", max " << quantile(preview.latency_ms, 1.0)
-            << "\n"
-            << std::left << std::setw(16) << "node" << std::right << std::setw(10) << "median"
-            << std::setw(10) << "p95" << std::setw(10) << "max" << std::setw(12) << "activations"
-            << "\n";
-  for (const fe::NodeMetrics& m : instance->node_metrics()) {
-    std::cout << std::left << std::setw(16) << m.id << std::right << std::setprecision(3)
-              << std::setw(10) << static_cast<double>(m.latency.p50_ns) / kNsPerMs << std::setw(10)
-              << static_cast<double>(m.latency.p95_ns) / kNsPerMs << std::setw(10)
-              << static_cast<double>(m.latency.max_ns) / kNsPerMs << std::setw(12) << m.activations
-              << "\n";
-  }
+            << fragment_line << "preview latency ms: median " << quantile(preview.latency_ms, 0.5)
+            << ", p95 " << quantile(preview.latency_ms, kP95) << ", max "
+            << quantile(preview.latency_ms, 1.0) << "\n";
+  print_node_times(*instance);
   return {};
 }
 

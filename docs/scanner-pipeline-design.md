@@ -78,6 +78,25 @@ d≈4 时：约 11 MB/s，约 39 GB/小时；3 小时满速连续扫描约 120 G
 
 d 需要在 P5 用仿真轨迹实测。5000 万点的最终规模与"3 小时满速"差了约 800 倍冗余，说明实际扫描大部分时间在重复扫同一区域或暂停，此时按标记点集合切分会让 d 远大于 4。磁盘预算超限时的退路：把可见标记点集合重合度很高的相邻分片提前合并（它们的修正变换几乎相同）。
 
+P5a 实测（M1，test_part 环绕轨迹 400 帧，σ = 2，仿真每帧约 3036 个激光点，不是上面假设的 2 万点）：
+
+| 量 | 0.5 mm | 0.2 mm |
+|---|---|---|
+| 分片 / 记录 / 融合的点 | 16 / 448126 / 1214302 | 16 / 965544 / 1214302 |
+| d（点数 ÷ 记录数） | 2.71 | 1.26 |
+| 每个最终体素的记录数（分片重叠） | 2.65 | 1.68 |
+| 每条记录字节（含块头、标记点、索引） | 12.25 B | 12.48 B |
+| 存储（400 帧） | 5.49 MB | 12.05 MB |
+| 180 fps 写入速率（1200 帧，3 次） | 2.28–2.31 MB/s | 5.14–5.25 MB/s |
+
+- d 比假设的 4 小：0.5 mm 时 2.71，0.2 mm 时只有 1.26（体素小，一帧的条纹很少落进同一体素）。这条轨迹是一圈环绕，几乎不重复扫同一区域；来回扫时 d 会变大，P5a 没有测。
+- 记录精度：16 位块内偏移的往返误差最大 0.105 µm（0.5 mm 体素，含 float 舍入），八面体视线方向最大误差 0.0035°，远小于点的噪声。
+- 外推（按 180 fps 满速连续扫描）：
+  - 按实测写入速率（每帧约 3036 点）：0.5 mm 约 8.3 GB/小时、3 小时 25 GB；0.2 mm 约 18.7 GB/小时、3 小时 56 GB。
+  - 按每帧 2 万点线性放大（d 不变，偏保守，点更密时 d 会变大）：0.5 mm 约 15 MB/s、55 GB/小时、3 小时 165 GB；0.2 mm 约 34 MB/s、123 GB/小时。这比 §2.1 的 39 GB/小时更大，原因是 d 小于 4。
+  - 按扫描轨迹的实际速度（400 帧在仿真中是 26.7 s 的运动）：0.5 mm 约 205 kB/s（0.74 GB/小时），0.2 mm 约 450 kB/s（1.6 GB/小时）。这是“同样的运动速度、相机只拍 15 fps”的数字，说明存储量主要取决于帧率乘每帧点数除以 d，而不是扫描面积。
+- 结论：3 小时满速、每帧 2 万点、0.2 mm 时存储会超过 100 GB。§10 的扫描占空比仍是决定因素；超预算的退路（合并重合度高的相邻分片）P5a 没有实现。
+
 否决的方案：
 
 - 保存原始点：470 GB。
@@ -109,6 +128,8 @@ P3 落地的是 tracking 之前的部分（`scanner/graphs/main_graph.cpp`，`bu
 
 P4 接上了 `preview_fusion`（节点名 `preview_fusion`）：tracking → preview_fusion 是 DropOldest 边（容量同其他边），图输出 `preview` 与 `posed_frame` 并列。`preview` 输出用 Coalesce、容量 1，合并函数是 `preview_delta_coalesce()`。容量取 1 的原因（引擎 `edge_queue.cpp` 的语义）：没有合并函数时 Coalesce 会用新包替换最新的包，会丢块，所以必须提供合并函数；容量 > 1 时字节数超过 `max_bytes` 会裁掉最旧的包，同样丢块；容量 1 时队列里最多一个增量，新增量到达就和它合并，不会丢。一个例外：增量后面排着控制包（watermark 或 barrier）时，新到的增量会挤掉较旧的那个，这时渲染端通过增量编号看到缺口（`PreviewMirror::apply()` 返回 `FailedPrecondition`）；扫描节点不发这两种控制包，所以目前不会出现。合并结果放在 1–256 MiB 的缓冲池里；渲染端长时间停顿使合并结果超过 256 MiB 时，单独分配一块正好大小的缓冲，而不是让 run 失败（审查发现，有回归测试）。每次合并都复制整个并集，渲染端持续跟不上时合并开销随积压增长。`posed_frame` 输出仍是 Block。
 
+P5a 接上了分片分支（`MainGraphOptions::fragments`）：tracking → `fragment_fusion` → `fragment_store`，两条边都是 Block（分片是最终结果的输入，不能丢帧；落后时背压传到源端）。Run Plan 里的 Main 图用 `outputs = false` 构建，不带 `posed_frame` 和 `preview` 图输出，原因见 §3 和 §9 P5a 的引擎缺口。
+
 ### 2.3 节点契约
 
 | 节点 | 输入 / Matcher | 输出 | 并发 | StateKind |
@@ -120,9 +141,9 @@ P4 接上了 `preview_fusion`（节点名 `preview_fusion`）：tracking → pre
 | `scan.marker_detect` | `frames` | `markers2d`：L/R 两组椭圆 | InstanceSerial，节点内并行 | Stateless |
 | `scan.laser_recon` | `stripes2d_L`、`stripes2d_R`、`markers2d`，ExactKey on `sequence` | `points3d`：相机系点 + 光平面编号 + 质量 | InstanceSerial | Stateless |
 | `scan.marker_recon` | `markers2d` | `markers3d`：相机系坐标 + 双目 2D 观测 | InstanceSerial | Stateless |
-| `scan.tracking` | `points3d`、`markers3d`，ExactKey on `sequence`，超时丢帧并计数 | `posed_frame`：点 + 标记点 + 位姿 + 状态(ok/lost) | InstanceSerial | Checkpointable：标记点地图、标记点观测流（Freeze 导出 `marker_map`、`marker_obs`）。P3 先用 RunScoped（每次 run 从空地图开始），Checkpointable 和 Freeze 导出在 P5 |
+| `scan.tracking` | `points3d`、`markers3d`，ExactKey on `sequence`，超时丢帧并计数 | `posed_frame`：点 + 标记点 + 位姿 + 状态(ok/lost) | InstanceSerial | Checkpointable：标记点地图、标记点观测流（Freeze 导出 `marker_map`、`marker_obs`）。P3、P4 用 RunScoped（每次 run 从空地图开始），P5a 起为 Checkpointable：状态记录 `marker_map`、`marker_obs`，恢复后的 run 沿用地图 |
 | `scan.preview_fusion` | `posed_frame`（lost 帧不融合；世界纪元变化时清空状态） | `preview_delta`：变化的体素块，每块带全部体素，带增量编号；首个增量和纪元变化后的首个增量带 reset | InstanceSerial | RunScoped（每次 run 从空网格开始） |
-| `scan.fragment_fusion` | `posed_frame` | `fragment`：完成的分片（体素记录 + 分片期间可见标记点 ID） | InstanceSerial | RunScoped（当前分片）；扫描停止时在 `flush()` 中输出未完成的最后一个分片（排空发生在 Freeze 之前，它不是 Freeze 参与者） |
+| `scan.fragment_fusion` | `posed_frame` | `fragment`：完成的分片（体素记录 + 分片期间可见标记点 ID 及其平均世界坐标） | InstanceSerial | RunScoped（当前分片）；扫描停止时在 `flush()` 中输出未完成的最后一个分片（排空发生在 Freeze 之前，它不是 Freeze 参与者）。P5a：关闭的分片分摊到之后的输入帧编码，每帧 `blocks_per_frame`（256）个块，避免一次激活编码整个分片 |
 | `scan.fragment_store` | `fragment` | — | InstanceSerial | Persistent：追加写文件，Freeze 发布 `fragment_store` 文件工件 |
 
 边策略：
@@ -212,6 +233,19 @@ BA 选 PCG 而不是稀疏 Cholesky：自研稀疏 Cholesky 需要填充优化�
 
 Finalize 失败后 Run 结果为 `MainSucceededFinalizeFailed`；`Engine::rerun_phase`（`run_plan.h:112`）可以只重跑 Finalize，不需要重新扫描。
 
+P5a 的实现决定（与上图不同之处）：
+
+- **BA 拆成 P5a / P5b。** P5a 的 `scan.bundle_adjust` 只是“恒等”求解器：读入并校验 marker_map、marker_obs 和分片存储索引（错误信息带工件名），把 marker_map 原样发布为 marker_map_final，每个最终世界纪元的分片输出一个恒等修正。节点契约（端口、报告字段、取消、超时）已经定好，P5b 只替换内部。`activation_timeout_ns` 显式设置，P5a 默认 600 s（`FinalizeGraphOptions::bundle_adjust_timeout_ns`），超时策略 FailRun；P5b 按实测的 BA 时间重新定默认值（上文写的是 30 分钟）。取消在激活之间检查（`on_cancel()` 置位，下一次激活返回 Canceled）；P5b 的迭代循环里也要检查。
+- **去离群点改用连通域。** 统计离群点（邻域距离）去不掉错配光平面的点：它们在多帧中重复出现，自成一片稠密的小面。P5a 把体素按 1 mm 的格子分组，在 26 邻域上求连通域，删掉小于 max(50 个体素, 最大连通域的 5 %) 的连通域。0.2 mm 时条纹之间有空隙，直接在体素上求连通域会把真表面切成上千块（实测丢掉 4.4 % 的内点），所以用 1 mm 的粗格子。实测删掉的点恰好是所有距真表面 > 0.5 mm 的点，内点一个没丢；被删的最大连通域是最大连通域的 0.94 %（0.5 mm）和 0.55 %（0.2 mm），5 % 留有余量。局限：真实工件上与主体分离、小于主体 5 % 的部分也会被删；遇到这种工件需要调 `min_component_fraction`。
+- **法向在 Finalize 中拟合。** 分片记录存的是视线方向，不是法向（单个分片在 0.1–0.2 mm 时条纹太稀，邻域近似一条线，拟合不出法向）；合并后在全局网格上拟合，用合并后的视线方向定朝向。
+- **网格。** 窄带 TSDF（每侧 2 个体素）+ 按 8³ 块做 Marching Cubes，块边界顶点通过全局边键共享，所以没有裂缝。查找表由面规则生成；有歧义的立方体在三角化时不连同一个面上的两条边，随机场测试中没有非流形边。0.5 mm 时网格会把尖棱和开放边界磨圆，最多约一个窄带宽度（1 mm）。
+- **报告确定性。** report.json 的键排序，不含时间、Run ID 和路径；所有节点的输出只取决于输入工件，所以 `rerun_phase` 逐字节相同（实测 0.5 mm 和 0.2 mm 各 5 次重跑，SHA-256 全部一致）。
+- **Main 图不带输出。** Run Plan 的阶段没有 `on_output` 回调，图输出会被填满而卡住运行，所以 `build_scan_plan()` 用 `outputs = false` 构建 Main 图（没有 `posed_frame` 和 `preview` 两个图输出）。这是引擎的缺口，见 §9 P5a。
+
+P5a 的 Finalize 实测（单独运行 `fe_scan_run finalize`，400 帧的工件）：0.5 mm 时 16.9 万体素，0.33–0.35 s，峰值 RSS 124 MiB；0.2 mm 时 57.5 万体素，1.34–1.36 s，峰值 RSS 380 MiB，其中网格化 1.1 s。在 Run Plan 中 Finalize 分别为 0.40–0.44 s 和 1.49–1.52 s。
+
+外推到 5000 万体素（按体素数线性，每体素约 2.0–2.35 µs、约 0.7 KiB）：约 100–120 s，**峰值内存约 33–35 GiB，超过 16 GB**。原因是 P5a 的合并、去噪和网格化都把整个网格放在内存里（网格化按块计算，但 TSDF 和网格整体常驻）。§1.3 要求的“网格化按块流式处理”P5a 没有做，需要在 P5b 或单独的切片里做：按块的空间顺序流式合并、去噪（连通域需要分块后合并边界）和网格化，网格直接流式写 PLY。
+
 ## 4. 渲染
 
 引擎不画图。`preview` 是图输出，应用通过 `RunOptions::on_output` 收到脏块，在渲染线程上传 GPU。第一版在 `scanner/` 下做一个 macOS 最小查看器（Metal 点精灵，按块管理顶点缓冲），只用于演示和验收；产品 UI 由应用自己做。
@@ -287,6 +321,19 @@ P4 整图实测（同一套 200 帧、回放 3 遍、环形缓冲 4、边容量 
 - **复测后 Main 图默认 workers 改为 3**：在同一台 M1、有普通后台负载时，最终代码 180 fps 各跑 600 帧三次，源端丢帧 workers = 2 为 11 / 15 / 3 帧（1.83 % / 2.50 % / 0.50 %），workers = 3 为 2 / 0 / 0 帧；detect 的 p95 在 workers = 2 时 5.2–7.3 ms，workers = 3 时 5.2–5.8 ms。所以 `MainGraphOptions::workers` 和查看器默认都改为 3（9 个辅助线程跑在 8 核上，但只有它在重复运行中稳定保持 180 fps）。要拿回余量，下一步是 marker_detect 的 SIMD（§5）。
 - **慢消费者**：图测试用 4 ms 一个增量的消费者、每 300 µs 一帧的源（160 点的补丁），典型一次约 71 帧在融合前被 DropOldest 丢弃、约 63 个增量在输出处被合并，渲染端仍逐字节重建出与 `export_snapshot` 写出的 PLY 相同的点云。
 
+P5a 整图实测（Main 图加上分片分支；400 帧回放 3 遍，共 1200 帧，180 fps，workers = 3，同一台 M1，有普通后台负载，load average 2.5–4）。源端丢帧（目标 0）：
+
+| 轮次 | 0.5 mm | 0.2 mm | 不带分片（对照） |
+|---|---|---|---|
+| 1 | 2（0.17 %） | 25（2.08 %） | 0 |
+| 2 | 20（1.67 %） | 29（2.42 %） | 48（4.00 %） |
+| 3 | 19（1.58 %） | 0 | 0 |
+
+- **目标没有达到**：0.5 mm 三轮都丢帧（最多 1.67 %），0.2 mm 三轮中两轮丢帧（最多 2.42 %）。
+- 不带分片的对照也有一轮丢 4 %，说明丢帧主要跟随机器负载，叠加在 detect 本来就很薄的余量上（p95 5.2–5.8 ms，帧间隔 5.56 ms），而不是分片节点本身慢：fragment_fusion 中位数 / p95 在 0.5 mm 时 0.23 / 0.79–0.92 ms、0.2 mm 时 0.43–0.46 / 1.31–1.44 ms；fragment_store 每个分片 p95 2.9–6.4 ms，每秒约 6 个分片。所有运行的 Input Group 和边丢帧都是 0。
+- 但分片分支确实在 8 个已经很忙的核上多了约一个线程的工作。要稳定拿到 180 fps，下一步仍是 marker_detect 的 SIMD。
+- 分片分支的边是 Block（分片是最终结果的输入，不能丢）；落后时背压一直传到源端，丢帧只发生在源端环形缓冲里。
+
 ## 6. 帧序
 
 tracking 必须按帧序处理；引擎不保证并发节点按输入顺序输出。所以所有流水线节点都是 InstanceSerial（每条链天然有序），吞吐靠两件事：节点间流水并行，节点内用 Thread Service（`LifecycleContext::start_thread()`）做数据并行。
@@ -329,7 +376,46 @@ scanner/
 | P2 | 识别与重建四个节点 | 单帧图像 → 相机系三维点/标记点 | 仿真上三维点、标记点误差低于阈值；M1 上单帧耗时报告。P2 采用的阈值（1600×1200，8 帧，σ = 0 和 2）：条纹中心召回（误差 ≤ 0.3 px）≥ 95 %、中位误差 < 0.1 px（实测 99.4 %、0.002–0.005 px）；未被激光或明暗交界接触的可检测标记点全部检出、中心误差最大 < 0.05 px（σ = 2 时 < 0.1 px），被接触的检出 ≥ 98 %，无误检；三维点内点（≤ 0.5 mm）RMS < 0.03 mm，离群点和错配光平面各 < 0.3 %（遮挡造成，见 §2.4）；未被接触的标记点三维 RMS < 0.02 mm、无错配。“可检测”指两幅图中短半轴 ≥ 3 px 且视线与法向夹角余弦 ≥ 0.35 |
 | P3 | tracking + Main 图（仿真源） | 输出每帧位姿和标记点地图 | 位姿误差、丢失与重定位用例。P3 实测（M1，1600×1200，σ = 2，240 帧，test_part 环绕轨迹，世界系 = 第 0 帧相机系，与真值做一次刚体对齐后比较）：240 帧全部定位、0 帧 lost，每帧平均 18 个标记点；平移误差 RMS 0.0184 mm、最大 0.0522 mm（目标 RMS < 0.05 mm），前后半段 RMS 0.0180 / 0.0188 mm，漂移斜率 2.2e-5 mm/帧；旋转误差 RMS 0.00407°、最大 0.01017°（目标 < 0.01°）；地图 45 个点中 43 个确认，误差 RMS 0.027 mm、最大 0.136 mm（目标 RMS < 0.05 mm）；8 个关键帧；跳回第 60、200 帧重定位误差 0.013 / 0.020 mm、0.003° / 0.004°；`track()` 中位数 0.021 ms。合成用例覆盖：两次观测才入图、重复帧不算新观测、同帧相距过近（鬼影）的点不入图、超过 1024 个标记点 lost、少于 4 个标记点 lost、跳帧与间隔、垃圾输入、对称排列（网格、矩形、正方形、沿一行标记点的镜像）lost 而非错位、`reset()`。图测试覆盖帧序、回放丢帧计数、Input Group 超时丢帧、`tracking.reset_map`。整图吞吐见 §5 |
 | P4 | preview_fusion + 输出 + macOS 查看器 | 实时看到点云增长 | 180 fps 仿真流下不丢预览块、端到端延迟报告。P4 实测（M1，1600×1200，σ = 2，240 帧经 P2 识别重建和 P3 跟踪，轨迹与真值做一次刚体对齐，体素位置与 test_part 真值 mesh 比较，`normal_radius` = 1）：114006 个体素；内点（距表面 ≤ 0.5 mm）RMS 0.0081 mm、中位数 0.0036 mm、p95 0.0113 mm、最大 0.373 mm；离群点 1920 个（1.68 %），最近的离表面 17.05 mm，全部来自错配光平面（§2.4），在 ≥ 3 帧见过的体素中占 0.79 %；把离群点算进去（每个上限 50 mm）的 RMS 是 5.41 mm。原定目标“RMS ≲ 0.1 mm”只对内点成立，所以测试分别检查：内点 RMS < 0.03 mm、p95 < 0.05 mm，离群点 < 2.5 % 且都离表面 > 5 mm（不会被误认为细节）。法向：93.9 % 的内点有法向，与真值夹角中位数 0.26°、p95 1.96°、0.57 % 超过 30°（目标中位数 < 10°；测试阈值：有法向 ≥ 90 %、中位数 < 2°、p95 < 10°）。覆盖率（已定位帧的真值激光点每 4 个取 1 个，0.5 mm 内有内点体素的比例）92.77 %（阈值 > 0.9）。图测试覆盖：增量按帧序到达、慢消费者下 DropOldest 和 Coalesce 都触发且重建结果与快照逐字节一致、世界纪元变化时 reset、lost 帧不融合。整图吞吐见 §5 |
-| P5 | fragment_fusion/store + Freeze + Finalize（BA、分片修正、合并、去噪、网格、报告） | 扫描结束得到最终点云和网格 | 对真值 mesh 的 Chamfer 距离；分片近似误差；`rerun_phase` 重跑 |
+| P5a | fragment_fusion/store + tracking 的 Freeze 导出 + Run Plan `laser_scan` + Finalize 图（恒等 BA、合并、去噪、网格、报告）+ `fe_scan_run` | 扫描结束得到最终点云和网格（没有 BA 修正） | 见下 |
+| P5b | 真正的 BA（LM + Schur + PCG）和每个分片的 Kabsch 修正 | BA 修正作用到最终点云 | 分片近似误差；BA 前后 RMS；带漂移的仿真轨迹上精度提高 |
+
+**P5a 实测**（M1，test_part，1600×1200，σ = 2，400 帧以 15 fps 回放，不丢帧；与真值做一次刚体对齐（27 个关键帧），与 test_part mesh 比较；覆盖率 = 0.5 mm 内有最终点的真值激光点比例；Chamfer 每个距离上限 1 mm）：
+
+| 量 | 0.5 mm | 0.2 mm |
+|---|---|---|
+| 去噪前 / 后体素 | 169397 / 165345 | 575381 / 567957 |
+| 去噪删掉 | 4052（2.39 %），全部离表面 > 0.5 mm | 7424（1.29 %），全部离表面 > 0.5 mm |
+| 点云 RMS / p95 / 最大 | 0.0090 / 0.0136 / 0.471 mm | 0.0084 / 0.0143 / 0.471 mm |
+| 点云离表面 > 0.5 mm（目标 < 0.1 %） | 0 | 0 |
+| 覆盖率 | 94.77 % | 95.14 % |
+| Chamfer 点云→真值 / 真值→点云 / 对称 | 0.0062 / 0.2034 / 0.1048 mm | 0.0063 / 0.1216 / 0.0640 mm |
+| 网格顶点 / 三角形 | 233542 / 455638 | 1318591 / 2530547 |
+| 网格顶点 RMS / p95 / 最大 | 0.064 / 0.043 / 1.17 mm | 0.0157 / 0.0138 / 0.694 mm |
+| 网格顶点离表面 > 0.5 mm | 1130（0.48 %） | 10（0.001 %） |
+| 非流形边 | 0 | 0 |
+| `rerun_phase` | 5 次逐字节相同 | 5 次逐字节相同 |
+
+- 真值→点云的 Chamfer 项反映的是覆盖缺口（轨迹没有照到的表面，按 1 mm 计），不是点的误差。
+- 0.5 mm 网格离表面 > 0.5 mm 的顶点集中在尖棱和开放边界（0.5–1 mm 1109 个，1–5 mm 21 个），是窄带 TSDF 的磨圆，不是点云的离群点。
+- 因为 BA 是恒等的，这些数字衡量的是分片融合、合并、去噪和网格化，不是 BA；也没有“分片近似误差”可测（P5b）。
+- 测试阈值：`scanner_preview_test`（240 帧，0.5 mm）检查点云离表面 > 0.5 mm < 0.1 %（实测 0）、点云 RMS < 0.03 mm（0.0080）、覆盖率 > 90 %（92.59 %）、网格顶点 p95 < 0.1 mm（0.0385）、0 条非流形边。`scanner_finalize_test` 检查记录精度、编码、分片切分、存储恢复与损坏、tracker 导出与恢复、合并、去噪、Marching Cubes 查找表（随机场覆盖全部 256 种情况）、闭合球面（欧拉示性数 2、无边界边）、跨块平面（无裂缝）。`scanner_plan_test` 覆盖端到端与逐字节重跑、Finalize 失败（`MainSucceededFinalizeFailed`）后用修好的计划重跑成功、存储损坏与缺 marker_map（错误带工件名）、Finalize 中取消（`Canceled`，不发布 Finalize 工件）。
+- 吞吐见 §5，存储见 §2.1，Finalize 时间和内存见 §3。
+
+P5a 发现的引擎缺口（没有改 `fe_core`）：
+
+- Run Plan 的阶段没有 `on_output`，带图输出的 Main 图会卡住，只能去掉输出；扫描时就没法同时看预览。
+- `rerun_phase` 不重新校验文件工件是否存在和摘要是否一致；工件被删或被改只能由节点自己发现（P5a 的节点会报带工件名的错）。
+- 工件目录跨进程复用时（Run ID 从头开始），冲突在 Main 提交时才报 AlreadyExists（扫描了 29 s 之后），而不是在开始时。`fe_scan_run` 每次先清空工件目录来绕开。
+- FR-FINAL-005 没有实现。
+
+**P5b 的契约**（只替换 `scan.bundle_adjust` 的内部，图和其他节点不变）：
+
+- 输入：marker_map（FEMM）、marker_obs（FEMO：关键帧位姿、每个关键帧的标记点 3D 观测和双目 2D 椭圆中心）、分片存储索引；标定通过 `calibration` 工件或参数提供（P5a 还没有这个输入，P5b 加）。
+- 求解：标记点三维坐标 + 关键帧位姿，残差为双目 2D 重投影误差（Huber），LM + Schur 消去位姿 + PCG（块 Jacobi 预条件）。
+- 输出：优化后的 marker_map_final（FEMM 格式不变）；每个最终世界纪元的分片一个 FragmentCorrection（FEFC：分片序号、ID、纪元、`corrected_from_world`），由分片头里 FragmentMarker 的旧坐标和新地图坐标做 Kabsch 求得，标记点不足时用恒等并计数。
+- 报告：填写 `ba.rms_before_mm`、`ba.rms_after_mm`、`ba.max_correction_mm`、`ba.iterations`（P5a 为 null / 0），`ba.solver` 改为实际求解器名。
+- 迭代循环中检查取消标志；按实测时间重新设定 `bundle_adjust_timeout_ns`；输出保持确定性（`rerun_phase` 逐字节相同）。
+- 验收：带漂移或标记点噪声的仿真轨迹上，BA 后点云 RMS 和网格误差优于恒等修正；分片近似误差（分片内修正不一致）用真值量化，再定默认分片长度。
 | P6 | 真实相机节点 + Prepare（设备发现、标定加载）+ Cleanup | 接真机 | 扫标准件（球棒、平面）对比标称尺寸 |
 
 ## 10. 仍需确认
