@@ -12,6 +12,7 @@
 #include "flowengine/status.h"
 
 #include "flowengine_scanner/preview.h"
+#include "flowengine_scanner/voxel_grid.h"
 
 namespace fe::scanner {
 namespace {
@@ -249,13 +250,7 @@ Result<DeltaIndex> index_delta(const std::uint8_t* data, std::size_t size) {
 }  // namespace
 
 std::uint64_t preview_block_key(const std::array<std::int32_t, 3>& coord) noexcept {
-  constexpr std::uint64_t kBias = std::uint64_t{1} << 20U;
-  constexpr std::uint64_t kMask = (std::uint64_t{1} << 21U) - 1;
-  constexpr unsigned kBits = 21;
-  const auto pack = [](std::int32_t c) {
-    return (static_cast<std::uint64_t>(static_cast<std::int64_t>(c)) + kBias) & kMask;
-  };
-  return pack(coord[0]) | (pack(coord[1]) << kBits) | (pack(coord[2]) << (2 * kBits));
+  return grid_block_key(coord);
 }
 
 std::vector<std::uint8_t> encode_preview_delta(const PreviewDelta& delta) {

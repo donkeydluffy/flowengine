@@ -4,10 +4,15 @@
 
 add_library(fe_scanner STATIC
   graphs/main_graph.cpp
+  graphs/scan_plan.cpp
+  src/io/fragment_io.cpp
   src/io/payloads.cpp
   src/io/preview_payload.cpp
   src/io/serialization.cpp
+  src/io/tracking_io.cpp
   src/math/geometry.cpp
+  src/nodes/finalize_nodes.cpp
+  src/nodes/fragment_nodes.cpp
   src/nodes/frame_replay.cpp
   src/nodes/node_support.cpp
   src/nodes/preview_fusion_node.cpp
@@ -15,8 +20,13 @@ add_library(fe_scanner STATIC
   src/nodes/reconstruction.cpp
   src/nodes/sim_source.cpp
   src/nodes/tracking_node.cpp
+  src/recon/fragment_fusion.cpp
+  src/recon/merge.cpp
+  src/recon/mesher.cpp
   src/recon/ply.cpp
   src/recon/preview_fusion.cpp
+  src/recon/voxel_grid.cpp
+  src/sim/evaluation.cpp
   src/sim/mesh.cpp
   src/sim/scene.cpp
   src/sim/simulator.cpp
@@ -62,6 +72,14 @@ target_link_libraries(fe_scan_graph PRIVATE fe_scanner)
 fe_set_warnings(fe_scan_graph)
 if(FE_NO_EXCEPTIONS)
   fe_disable_exceptions(fe_scan_graph)
+endif()
+
+# fe_scan_run: a whole scan through the laser_scan Run Plan, Finalize alone, and its accuracy.
+add_executable(fe_scan_run tools/fe_scan_run.cpp)
+target_link_libraries(fe_scan_run PRIVATE fe_scanner)
+fe_set_warnings(fe_scan_run)
+if(FE_NO_EXCEPTIONS)
+  fe_disable_exceptions(fe_scan_run)
 endif()
 
 # fe_scan_viewer: minimal macOS viewer of the live preview (Objective-C++, Metal; system
@@ -125,4 +143,6 @@ if(FE_BUILD_TESTS)
   fe_add_scanner_test(scanner_tracking_test ACCURACY)
   fe_add_scanner_test(scanner_graph_test)
   fe_add_scanner_test(scanner_preview_test ACCURACY)
+  fe_add_scanner_test(scanner_finalize_test)
+  fe_add_scanner_test(scanner_plan_test)
 endif()

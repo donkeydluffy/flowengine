@@ -2,7 +2,7 @@
 
 The 3D laser scanner pipeline built on FlowEngine. The design is in
 [docs/scanner-pipeline-design.md](../docs/scanner-pipeline-design.md); it lands in slices
-(§9 of the design). This directory holds slices **P1** to **P4**. P1: the math library, the
+(§9 of the design). This directory holds slices **P1** to **P5a**. P1: the math library, the
 data types, the camera model, a stereo laser scanner simulator with ground truth, and the
 `scan.sim_source` node that streams simulated frames into a graph. P2: laser stripe
 extraction, marker detection, stereo reconstruction of both, their payloads, and the four
@@ -11,7 +11,12 @@ P3: marker tracking (`MarkerTracker`, node `scan.tracking`), the `PosedFrame` pa
 real-time replay source `scan.frame_replay`, the Main graph up to tracking and the whole-graph
 throughput tool `fe_scan_graph`. P4: preview fusion (`PreviewFusion`, node
 `scan.preview_fusion`), the `PreviewDelta` payload and its Coalesce function, the `preview`
-output of the Main graph, and a minimal macOS Metal viewer.
+output of the Main graph, and a minimal macOS Metal viewer. P5a: fragment fusion and the
+on-disk fragment store (`scan.fragment_fusion`, `scan.fragment_store`), the Freeze export of
+the tracker (marker_map, marker_obs), the Run Plan `laser_scan` (Main with freeze, then
+Finalize) and the Finalize graph: `scan.bundle_adjust` (identity corrections for now; the
+real solver is P5b), `scan.fragment_merge`, `scan.outlier_filter`, `scan.mesher` (TSDF and
+Marching Cubes) and `scan.quality` (report.json), with the tool `fe_scan_run`.
 
 Everything is portable C++17 with no third-party library. `fe_scanner` depends only on
 `fe_core` and builds with `FE_NO_EXCEPTIONS=ON`. Errors are `fe::Status` / `fe::Result`.
@@ -20,8 +25,8 @@ Everything is portable C++17 with no third-party library. `fe_scanner` depends o
 ## Build
 
 `FE_BUILD_SCANNER` (ON when FlowEngine is the top-level project) builds the `fe_scanner`
-static library (alias `flowengine::scanner`) and the `fe_scan_sim`, `fe_scan_bench` and
-`fe_scan_graph` tools. With `FE_BUILD_TESTS`, the `scanner_*` tests are registered with ctest:
+static library (alias `flowengine::scanner`) and the `fe_scan_sim`, `fe_scan_bench`,
+`fe_scan_graph` and `fe_scan_run` tools. With `FE_BUILD_TESTS`, the `scanner_*` tests are registered with ctest:
 
 ```sh
 cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON
@@ -53,16 +58,23 @@ The 1600x1200 accuracy cases (doctest test suite `accuracy`, ctest entries
 | `include/flowengine_scanner/recon.h` | laser and marker stereo reconstruction |
 | `include/flowengine_scanner/parallel.h` | `TaskPool`: row bands on Thread Service threads |
 | `include/flowengine_scanner/tracking.h` | `MarkerTracker`: pose from markers, relocalization, the marker map, keyframes |
+| `include/flowengine_scanner/voxel_grid.h` | `BlockGrid` (sparse 8³ blocks in an open-addressing hash), voxel moments and the normal fit shared by preview, fragments and Finalize |
 | `include/flowengine_scanner/preview.h` | `PreviewFusion` (voxel grid, normals), `PreviewDelta` encoding and merging, `PreviewMirror`, the PLY writer |
+| `include/flowengine_scanner/fragments.h` | `FragmentFusion`, the fragment encoding (12-byte records), `FragmentStoreWriter` / `FragmentStoreReader` |
+| `include/flowengine_scanner/finalize.h` | `FragmentCorrection`, `CloudMerger`, `filter_outliers()`, the TSDF mesher, `Cloud` and the PLY writers |
+| `include/flowengine_scanner/evaluation.h` | ground-truth comparison used by the tests and `fe_scan_run evaluate` |
 | `include/flowengine_scanner/nodes.h` | the node types, `register_all()` and `preview_delta_coalesce()` |
 | `include/flowengine_scanner/main_graph.h` | `build_main_graph()` (implemented in `graphs/`) |
+| `include/flowengine_scanner/scan_plan.h` | `build_finalize_graph()`, `build_scan_plan()` (Run Plan `laser_scan`) |
 | `src/` | `math/`, `vision/`, `io/`, `recon/`, `sim/`, `track/`, `nodes/` |
-| `graphs/main_graph.cpp` | the Main graph: source, recognition, reconstruction, tracking, preview fusion |
+| `graphs/main_graph.cpp` | the Main graph: source, recognition, reconstruction, tracking, preview fusion, fragments |
+| `graphs/scan_plan.cpp` | the Finalize graph and the Run Plan |
 | `tools/fe_scan_sim.cpp` | writes simulated frames to a directory |
 | `tools/fe_scan_bench.cpp` | times the P2 functions, tracking and preview fusion per frame |
 | `tools/fe_scan_graph.cpp` | whole-graph throughput and latency of the Main graph on replayed frames |
+| `tools/fe_scan_run.cpp` | runs the `laser_scan` plan on replayed frames, reruns Finalize, evaluates against the truth |
 | `tools/viewer_macos/` | `fe_scan_viewer`, a Metal point viewer of the `preview` output (macOS, opt-in) |
-| `tests/` | doctest tests, including the simulator, the P2, P3 and P4 accuracy checks and the graph tests |
+| `tests/` | doctest tests, including the simulator, the P2 to P5a accuracy checks, the graph and the plan tests |
 
 ## Conventions
 
@@ -168,7 +180,8 @@ Every option is in `TrackingOptions`; `validate_tracking_options()` checks them.
 
 ## `scan.tracking`
 
-InstanceSerial, RunScoped: the map is private state and every run starts empty. Inputs
+InstanceSerial, Checkpointable: the map is private state and every run starts empty unless
+a checkpoint restored it (records `marker_map` and `marker_obs`). Inputs
 `points3d` and `markers3d` form Input Group `frame` (ExactKey on `sequence`, 500 ms timeout,
 `DropIncomplete`: a frame missing one input is dropped and counted in
 `input_group_metrics()`). The output `posed_frame` carries the pose, the status (ok,
@@ -176,7 +189,8 @@ relocalized or lost), the world epoch, the residual, the inlier count, the keyfr
 map ID of each marker, and the frame's points and markers unchanged. Lost frames are emitted
 too, so downstream sees every frame. Parameters: `min_markers`, `max_residual_mm`. Operation
 `tracking.reset_map` empties the map and returns `markers` (the count cleared) and
-`world_epoch`. Exporting the map at Freeze is P5.
+`world_epoch`. At Freeze, `export_artifact()` publishes the map (`marker_map`, "FEMM") and the
+keyframe observations (`marker_obs`, "FEMO") as File artifacts when the phase declares them.
 
 ## `scan.frame_replay`
 
@@ -246,6 +260,107 @@ Limits of the tracker: frames with more than 1024 markers are lost (`kMaxFrameMa
 fast path has no ambiguity check; it assumes the motion between frames is well below the
 marker spacing (with a regular grid of spacing s, more than about s/2 can snap to the
 neighbours).
+
+The fragment branch (`MainGraphOptions::fragments`): `tracking` → `fragment_fusion` →
+`fragment_store`, both edges Block. Unlike the preview, the fragments feed the final result,
+so this branch may not drop frames: when it falls behind, back-pressure reaches the source.
+`build_scan_plan()` builds the Main graph with `outputs = false` (no `posed_frame` and
+`preview` graph outputs): a Run Plan phase has no `on_output` callback, so graph outputs would
+fill up and stall the run.
+
+## Fragments
+
+`FragmentFusion` ([fragments.h](include/flowengine_scanner/fragments.h)) fuses runs of posed
+frames that see about the same markers into fragments, at the output resolution (0.5, 0.2 or
+0.1 mm). A fragment closes when a frame's inlier markers overlap the fragment's first frame's
+by less than `min_marker_overlap` (Jaccard, 0.5), after `max_duration_ms` (2 s), at
+`max_voxels` (2^20) or on a world epoch change. Each voxel keeps the mean point, the mean view
+direction and the weight. A fragment also keeps every marker its frames saw, with the mean
+world position over those frames: the "old" coordinates of the P5b Kabsch correction.
+
+A record is 12 bytes: a 16-bit position in its 16³-voxel block (at most 0.06 µm off for
+0.5 mm voxels; the test measures 0.105 µm round-trip with float rounding), an octahedral
+view direction (0.0035° max error) and a 16-bit weight. Records keep the view direction, not
+a normal: within one fragment the stripes are too sparse at 0.1 to 0.2 mm to fit normals,
+so Finalize fits them on the merged grid. The store file ("FEFS") appends each fragment with
+its own checksum and flushes it; `finish()` writes an index and a footer and syncs. A reader
+trusts only a finished file; `recover()` keeps every complete fragment of an unfinished one.
+
+## `scan.fragment_fusion` and `scan.fragment_store`
+
+`scan.fragment_fusion`: input `posed_frame`, output `fragment`, InstanceSerial, RunScoped.
+A closed fragment is encoded over the next input frames, `blocks_per_frame` (256) blocks per
+frame, so that no activation pays for a whole fragment; `flush()` emits the rest.
+
+`scan.fragment_store`: input `fragment`, Persistent, not repeatable. It writes to the temporary
+file of the phase's `fragment_store` File artifact, or to the file `path` outside a plan.
+Freeze: `prepare_freeze()` finishes the file, `snapshot()` records its fragment count, size
+and last checksum, `export_artifact()` publishes it. Restoring a checkpoint fails: the file
+belongs to the run that wrote it. Operation `fragment_store.stats` returns `fragments`,
+`records` and `bytes`.
+
+## Run Plan `laser_scan`
+
+`build_scan_plan()` ([scan_plan.h](include/flowengine_scanner/scan_plan.h)) builds two phases:
+
+- **Main**: ContinuousStream with freeze, not repeatable. It ends when the source ends; the
+  freeze exports `marker_map`, `marker_obs` and `fragment_store` (File artifacts, required),
+  which are bound to Finalize under the same names.
+- **Finalize**: FiniteBatch. It declares `marker_map_final`, `final_cloud` (PLY),
+  `final_mesh` (PLY) and `report` (JSON). The engine publishes them atomically when the
+  phase commits.
+
+```text
+bundle_adjust ──correction──► fragment_merge ──cloud──► outlier_filter ──cloud──► mesher
+      │                                                       │                     │
+      └──────────────report──────────► quality ◄────stats─────┴──────stats──────────┘
+```
+
+Every Finalize edge is Block. Every output is deterministic, so `Engine::rerun_phase` of
+Finalize gives byte-identical artifacts. A failed Finalize ends the run as
+`MainSucceededFinalizeFailed`, and a rerun can complete it without scanning again.
+
+## Finalize
+
+- **`scan.bundle_adjust`** (source). `prepare()` reads and validates `marker_map`,
+  `marker_obs` and the store index; errors name the artifact. The first activation publishes
+  `marker_map_final` and a report (markers, keyframes, observations, fragments). Each later
+  activation emits one `FragmentCorrection` for a fragment of the final world epoch. **P5a
+  solver "identity"**: the map is copied and every correction is the identity. The node sets
+  an explicit `activation_timeout_ns` (600 s by default, `FinalizeGraphOptions`) and checks
+  `on_cancel()` between activations.
+- **`scan.fragment_merge`** reads each corrected fragment from the store into a `CloudMerger`
+  (weighted means of position and view direction per output voxel). The normals are fitted on
+  the merged grid and oriented towards the merged view direction.
+- **`scan.outlier_filter`** groups the voxels into 1 mm cells, finds connected components
+  (26-neighbourhood) and removes the components smaller than
+  max(`min_component_voxels` (50), `min_component_fraction` (0.05) × the largest). The
+  wrong-plane points of [Accuracy](#accuracy) form small separate islands, so they go. The
+  limit: a real separate piece smaller than 5 % of the largest is removed too. The coarse
+  cells keep a 0.2 mm cloud connected where its stripes leave gaps.
+- **`scan.mesher`** builds a narrow-band TSDF (2 voxels each side) from the points with a
+  normal, and runs Marching Cubes per 8³ block. Vertices on block boundaries are shared through
+  a global edge key, so the mesh has no cracks. Ambiguous cube cases are triangulated so that no
+  diagonal joins two edges of one face; the result has no non-manifold edge.
+- **`scan.quality`** writes report.json with sorted keys and no times or paths. It holds the
+  merge counts, the dedup factor d (points per record), the overlap factor (records per voxel),
+  the outlier counts, the mesh counts and the store size. The BA residual fields are null until
+  P5b.
+
+## `fe_scan_run`
+
+```sh
+build/scanner/fe_scan_sim --out /tmp/frames --frames 400 --fps 15
+build/scanner/fe_scan_run run --dir /tmp/frames --out /tmp/scan --voxel 0.5 --reruns 2
+build/scanner/fe_scan_run evaluate --dir /tmp/frames --out /tmp/scan
+build/scanner/fe_scan_run finalize --out /tmp/scan
+```
+
+`run` executes the plan with the frames replayed at `--fps`, copies the artifacts to OUT,
+reruns Finalize N times and compares the SHA-256 of each artifact, then prints report.json and
+the peak RSS. `evaluate` aligns the trajectory with the truth on the keyframes of `marker_obs`
+and compares the final cloud and the mesh vertices with the scene mesh. `finalize` runs the
+Finalize graph alone on the copied Main artifacts and reports its time and peak RSS.
 
 ## Accuracy
 
@@ -338,6 +453,47 @@ frames and epoch resets. `scanner_graph_test` checks that deltas reach a prompt 
 frame order, and that a slow consumer (4 ms per delta, a frame every 300 µs) rebuilds exactly
 the PLY that `export_snapshot` writes while both DropOldest (about 71 frames) and Coalesce
 (about 63 deltas) trigger, across an epoch change and lost frames.
+
+### Final cloud and mesh
+
+`fe_scan_run` on 400 frames (`test_part`, 1600x1200, σ = 2, replayed at 15 fps so that no
+frame is dropped), measured on an M1. Distances are to the `test_part` mesh after aligning
+the trajectory with the truth on the 27 keyframes. Coverage: true laser samples with a final
+point within 0.5 mm. Chamfer: mean distances, each capped at 1 mm.
+
+| Quantity | 0.5 mm | 0.2 mm |
+|---|---|---|
+| Fragments / records / fused points | 16 / 448126 / 1214302 | 16 / 965544 / 1214302 |
+| d (points per record) / records per voxel | 2.71 / 2.65 | 1.26 / 1.68 |
+| Voxels before / after the outlier filter | 169397 / 165345 | 575381 / 567957 |
+| Removed by the filter | 4052 (2.39 %), all of them > 0.5 mm off | 7424 (1.29 %), all of them > 0.5 mm off |
+| Cloud rms / p95 / max | 0.0090 / 0.0136 / 0.471 mm | 0.0084 / 0.0143 / 0.471 mm |
+| Cloud points beyond 0.5 mm | 0 (target < 0.1 %) | 0 (target < 0.1 %) |
+| Coverage | 94.77 % | 95.14 % |
+| Chamfer cloud→truth / truth→cloud / symmetric | 0.0062 / 0.2034 / 0.1048 mm | 0.0063 / 0.1216 / 0.0640 mm |
+| Mesh vertices / triangles | 233542 / 455638 | 1318591 / 2530547 |
+| Mesh vertex rms / p95 / max | 0.064 / 0.043 / 1.17 mm | 0.0157 / 0.0138 / 0.694 mm |
+| Mesh vertices beyond 0.5 mm | 1130 (0.48 %) | 10 (0.001 %) |
+| Non-manifold edges | 0 | 0 |
+
+The truth→cloud Chamfer term is the coverage gap (surface the trajectory never lit, capped at
+1 mm), not an error of the points. At 0.5 mm the mesh rounds sharp edges and open borders by
+up to about one band width (1 mm); the 0.2 mm mesh has a narrower band. The cloud's largest
+removed component was 0.94 % (0.5 mm) and 0.55 % (0.2 mm) of the largest kept one, which is
+why the fraction is 0.05. The identity corrections mean this measures fusion, merge, filter
+and mesher, not bundle adjustment.
+
+`scanner_preview_test` (240 frames, 0.5 mm) also runs the fragments, the merge, the filter and
+the mesher and checks: cloud points beyond 0.5 mm < 0.1 % (measured 0), cloud rms < 0.03 mm
+(0.0080), coverage > 90 % (92.59 %), mesh vertex p95 < 0.1 mm (0.0385), no non-manifold edge.
+`scanner_finalize_test` checks the record precision, the encodings, fragment splitting, store
+recovery and corruption, the tracker export and restore, the merge, the filter, the Marching
+Cubes table on random fields (every one of the 256 cases, no non-manifold edge), a closed
+sphere (Euler characteristic 2, no boundary edge) and a plane across block boundaries (no
+crack). `scanner_plan_test` runs the plan end to end with a byte-identical rerun, a Finalize
+failure (`MainSucceededFinalizeFailed`) followed by a successful rerun, a corrupt store and a
+missing marker_map (the error names the artifact), and a cancel during Finalize (`Canceled`,
+no Finalize artifact published).
 
 ## Timing
 
@@ -435,6 +591,36 @@ headroom is SIMD in `marker_detect` (§5 of the design).
 build/scanner/fe_scan_sim --out /tmp/frames --frames 200 --fps 120
 build/scanner/fe_scan_graph --dir /tmp/frames --fps 120,180 --workers 0,2,3 --loops 3
 ```
+
+### Fragments and Finalize
+
+`fe_scan_graph --fragments MM --store PATH` adds the fragment branch to the Main graph. Three
+rounds at 180 fps, 3 workers, 400 frames replayed 3 times (1200 frames), on the same M1 with
+ordinary background load (load average 2.5 to 4). Source drops; the target is 0:
+
+| Round | 0.5 mm | 0.2 mm | No fragments (baseline) |
+|---|---|---|---|
+| 1 | 2 (0.17 %) | 25 (2.08 %) | 0 |
+| 2 | 20 (1.67 %) | 29 (2.42 %) | 48 (4.00 %) |
+| 3 | 19 (1.58 %) | 0 | 0 |
+
+**The target is not met**: the 0.5 mm cell dropped in 3 of 3 rounds (up to 1.67 %), the 0.2 mm
+cell in 2 of 3 (up to 2.42 %). The baseline without fragments also dropped 4 % in one round,
+so the drops follow the machine load on top of the thin `detect` margin (p95 5.2 to 5.8 ms
+against a 5.56 ms period) rather than the fragment nodes themselves: `fragment_fusion` takes
+0.23 / 0.79 to 0.92 ms (median / p95) at 0.5 mm and 0.43 to 0.46 / 1.31 to 1.44 ms at 0.2 mm,
+and `fragment_store` p95 2.9 to 6.4 ms per fragment, about 6 fragments a second. Input Group and edge
+drops were 0 in every run. The branch still adds a thread's worth of work on 8 busy cores; SIMD
+in `marker_detect` remains the next step for headroom.
+
+Store size and write rate (37 fragments per 1200 frames): 15.2 to 15.4 MB at 2.28 to 2.31 MB/s
+(0.5 mm), 34.3 to 35.1 MB at 5.14 to 5.25 MB/s (0.2 mm), 12.25 to 12.48 bytes per record.
+
+Finalize alone (`fe_scan_run finalize`, the 400-frame artifacts): 0.33 to 0.35 s and 124 MiB
+peak RSS at 0.5 mm; 1.34 to 1.36 s and 380 MiB at 0.2 mm, of which the mesher takes 1.1 s.
+In the plan, Finalize takes 0.40 to 0.44 s (0.5 mm) and 1.49 to 1.52 s (0.2 mm); each rerun
+0.36 s and 1.45 to 1.66 s. The plan's peak RSS (2.7 to 3.2 GB) is the replay source holding the
+frames in memory.
 
 ## Viewer (macOS)
 

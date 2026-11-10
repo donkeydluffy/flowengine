@@ -53,10 +53,14 @@
 //                       (kPosedFrameDataType): one packet per matched frame, lost frames
 //                       included, with the input's points3d and markers3d bytes unchanged and
 //                       the MarkerTracker result (flowengine_scanner/tracking.h; the frame is
-//                       the packet's sequence). StateKind::RunScoped: the marker map, the
-//                       candidates and the keyframe observations are private state, emptied
-//                       when a run starts (Checkpointable state and the Freeze export of
-//                       marker_map / marker_obs come with P5). Parameters: min_markers Int (4),
+//                       the packet's sequence). StateKind::Checkpointable: the marker map,
+//                       the candidates and the keyframe observations are emptied when a run
+//                       starts, unless initialize_state() restored them from the records
+//                       "marker_map" / "marker_obs" (encode_marker_map() /
+//                       encode_marker_obs(), flowengine_scanner/tracking.h) that snapshot()
+//                       writes. Freeze: export_artifact() publishes the same encodings as the
+//                       File artifacts kMarkerMapArtifact / kMarkerObsArtifact when the phase
+//                       declares them (otherwise it does nothing). Parameters: min_markers Int (4),
 //                       max_residual_mm Double (0.15). Operation kResetMapOperation (Sync,
 //                       no permission): empties the map and starts a new world epoch before
 //                       the next frame; results "markers" (map markers and candidates
@@ -105,6 +109,61 @@
 // available: FailedPrecondition; a bad file or value: the decoder's or validator's error,
 // prefixed with the source. An input whose image size differs from the calibration's fails
 // the run.
+//
+// Fragments (design §2.4, flowengine_scanner/fragments.h):
+//
+// scan.fragment_fusion: input "posed_frame", output "fragment" (kFragmentDataType,
+// encode_fragment()). InstanceSerial, StateKind::RunScoped: a FragmentFusion that fuses the
+// posed frames into the open fragment and closes it on low marker overlap, duration, voxel
+// count or a world epoch change. A closed fragment is encoded over the following inputs,
+// blocks_per_frame grid blocks per input, so that no activation pays for a whole fragment;
+// flush() closes the open fragment and emits everything left. Output packets carry the
+// sequence, event time and stream key of the last input frame. Parameters: voxel_mm Double
+// (0.5), min_marker_overlap Double (0.5), max_duration_ms Int, max_voxels Int,
+// blocks_per_frame Int (256).
+//
+// scan.fragment_store: input "fragment", no output. InstanceSerial, StateKind::Persistent, not
+// repeatable. start() opens a FragmentStoreWriter on the temporary file of the phase's
+// kFragmentStoreArtifact file artifact, else on the file `path` (neither: FailedPrecondition).
+// Each fragment is appended and flushed. Freeze: prepare_freeze() writes the index and footer
+// and syncs the file; snapshot() writes the record "store" (fragments, bytes, last checksum);
+// export_artifact() publishes the artifact. A stop without a freeze abandons an artifact store and
+// finishes a `path` store. Restoring a checkpoint fails (a store file belongs to the run that wrote
+// it). Operation kFragmentStoreStatsOperation (Sync, idempotent): results "fragments", "records",
+// "bytes".
+//
+// Finalize (design §2.5, flowengine_scanner/finalize.h, graph in flowengine_scanner/
+// scan_plan.h). Every input file is the artifact bound to the phase under the name below when
+// there is one, else the node's *_path parameter; errors are prefixed with that source. Every
+// output file is published as the phase's file artifact when it declares it, and also written
+// to the optional `path` parameter. All are InstanceSerial and deterministic: a rerun on the
+// same inputs gives byte-identical files.
+//
+//   scan.bundle_adjust  source, StateKind::Stateless. prepare() reads and validates
+//                       kMarkerMapArtifact, kMarkerObsArtifact and kFragmentStoreArtifact
+//                       (index only). The first activation publishes kMarkerMapFinalArtifact
+//                       and emits on "report" (kBundleReportDataType) the metadata ba.solver,
+//                       ba.markers, ba.keyframes, ba.observations, ba.world_epoch,
+//                       store.fragments, store.fragments_merged, store.fragments_other_epochs;
+//                       each later activation emits on "correction"
+//                       (kFragmentCorrectionDataType) one FragmentCorrection for a fragment of
+//                       the final world epoch, in store order. P5a solver "identity": the map
+//                       is copied and every correction is the identity (P5b: real bundle
+//                       adjustment). on_cancel() is honoured between activations.
+//   scan.fragment_merge input "correction", output "cloud" (kCloudDataType). RunScoped.
+//                       Reads each corrected fragment from the store and adds it to a
+//                       CloudMerger; flush() emits the merged cloud with merge.* metadata.
+//   scan.outlier_filter input "cloud", outputs "cloud" and "stats" (kStageStatsDataType).
+//                       filter_outliers() (connected components of cell_mm cells; components
+//                       below max(min_component_voxels, min_component_fraction x largest) are
+//                       removed); publishes kFinalCloudArtifact (binary PLY). Parameters:
+//                       cell_mm Double (1), min_component_fraction Double (0.05),
+//                       min_component_voxels Int (50), path String.
+//   scan.mesher         input "cloud", output "stats". TSDF + Marching Cubes (mesh_cloud());
+//                       publishes kFinalMeshArtifact (binary PLY). Parameters: mesh_voxel_mm,
+//                       band_voxels, min_weight, max_point_weight, path.
+//   scan.quality        inputs "ba_report", "cloud_stats", "mesh_stats"; flush() publishes
+//                       kReportArtifact: report.json with sorted keys and fixed number format.
 #pragma once
 
 #include <cstddef>
@@ -129,11 +188,32 @@ inline constexpr std::string_view kMarkerReconType = "scan.marker_recon";
 inline constexpr std::string_view kTrackingType = "scan.tracking";
 inline constexpr std::string_view kFrameReplayType = "scan.frame_replay";
 inline constexpr std::string_view kPreviewFusionType = "scan.preview_fusion";
+inline constexpr std::string_view kFragmentFusionType = "scan.fragment_fusion";
+inline constexpr std::string_view kFragmentStoreType = "scan.fragment_store";
+inline constexpr std::string_view kBundleAdjustType = "scan.bundle_adjust";
+inline constexpr std::string_view kFragmentMergeType = "scan.fragment_merge";
+inline constexpr std::string_view kOutlierFilterType = "scan.outlier_filter";
+inline constexpr std::string_view kMesherType = "scan.mesher";
+inline constexpr std::string_view kQualityType = "scan.quality";
 inline constexpr std::string_view kFramesDataType = "scan.frames";
+// Data types of the Finalize statistics packets (one per run, flowengine/metadata.h values
+// in the packet's metadata, no payload).
+inline constexpr std::string_view kBundleReportDataType = "scan.ba_report";
+inline constexpr std::string_view kStageStatsDataType = "scan.stage_stats";
+
+// Artifact names (declared by the laser_scan plan, flowengine_scanner/scan_plan.h).
+inline constexpr std::string_view kMarkerMapArtifact = "marker_map";
+inline constexpr std::string_view kMarkerObsArtifact = "marker_obs";
+inline constexpr std::string_view kFragmentStoreArtifact = "fragment_store";
+inline constexpr std::string_view kMarkerMapFinalArtifact = "marker_map_final";
+inline constexpr std::string_view kFinalCloudArtifact = "final_cloud";
+inline constexpr std::string_view kFinalMeshArtifact = "final_mesh";
+inline constexpr std::string_view kReportArtifact = "report";
 
 inline constexpr std::string_view kResetMapOperation = "tracking.reset_map";
 inline constexpr std::string_view kReplayStatsOperation = "frame_replay.stats";
 inline constexpr std::string_view kExportSnapshotOperation = "preview_fusion.export_snapshot";
+inline constexpr std::string_view kFragmentStoreStatsOperation = "fragment_store.stats";
 
 inline constexpr std::size_t kLeftImagePayload = 0;
 inline constexpr std::size_t kRightImagePayload = 1;

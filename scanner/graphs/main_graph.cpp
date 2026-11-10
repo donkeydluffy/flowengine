@@ -60,9 +60,23 @@ Result<GraphRevision> build_main_graph(const NodeRegistry& registry,
       .connect({id(kMainLaserReconNode), "points3d"}, {id(kMainTrackingNode), "points3d"}, block)
       .connect({id(kMainMarkerReconNode), "markers3d"}, {id(kMainTrackingNode), "markers3d"}, block)
       .connect({id(kMainTrackingNode), "posed_frame"}, {id(kMainPreviewFusionNode), "posed_frame"},
-               drop_oldest)
-      .add_output(id(kPosedFrameOutput), {id(kMainTrackingNode), "posed_frame"}, block)
-      .add_output(id(kPreviewOutput), {id(kMainPreviewFusionNode), "preview_delta"}, coalesce);
+               drop_oldest);
+  if (options.fragments) {
+    NodeOptions fusion;
+    fusion.config = options.fragment_config;
+    NodeOptions store;
+    store.config = options.store_config;
+    builder.add_node(id(kMainFragmentFusionNode), id(kFragmentFusionType), fusion)
+        .add_node(id(kMainFragmentStoreNode), id(kFragmentStoreType), store)
+        .connect({id(kMainTrackingNode), "posed_frame"},
+                 {id(kMainFragmentFusionNode), "posed_frame"}, block)
+        .connect({id(kMainFragmentFusionNode), "fragment"},
+                 {id(kMainFragmentStoreNode), "fragment"}, block);
+  }
+  if (options.outputs) {
+    builder.add_output(id(kPosedFrameOutput), {id(kMainTrackingNode), "posed_frame"}, block)
+        .add_output(id(kPreviewOutput), {id(kMainPreviewFusionNode), "preview_delta"}, coalesce);
+  }
   return builder.build();
 }
 

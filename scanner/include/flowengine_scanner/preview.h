@@ -50,6 +50,7 @@
 
 #include "flowengine_scanner/math.h"
 #include "flowengine_scanner/payloads.h"
+#include "flowengine_scanner/voxel_grid.h"
 
 namespace fe::scanner {
 
@@ -172,8 +173,8 @@ class PreviewFusion {
   void snapshot(std::vector<PreviewBlock>& out) const;
 
   std::uint32_t world_epoch() const noexcept { return epoch_; }
-  std::size_t block_count() const noexcept { return blocks_.size(); }
-  std::size_t voxel_count() const noexcept { return voxels_.size(); }
+  std::size_t block_count() const noexcept { return grid_.block_count(); }
+  std::size_t voxel_count() const noexcept { return grid_.voxel_count(); }
   const PreviewFusionStats& stats() const noexcept { return stats_; }
 
  private:
@@ -190,28 +191,15 @@ class PreviewFusion {
     std::uint32_t last_frame = 0;
     std::uint16_t frames = 0;
   };
-  // One bit per voxel of a block.
-  using VoxelMask = std::array<std::uint64_t, kPreviewBlockVoxels / 64>;
-  struct Block {
-    std::array<std::int32_t, 3> coord{};
+  // Per block of grid_ (same index).
+  struct BlockState {
     bool dirty = false;
-    // Voxels that exist, and voxels that received points since the last delta.
-    VoxelMask occupied{};
+    // Voxels that received points since the last delta.
     VoxelMask touched{};
   };
-  struct Slot {
-    std::uint64_t key = 0;
-    std::uint32_t block = 0;
-  };
 
-  static constexpr std::uint32_t kNone = 0xFFFFFFFFU;
-
-  // Block index of a block coordinate, or kNone.
-  std::uint32_t find_block(const std::array<std::int32_t, 3>& coord) const;
-  std::uint32_t find_or_add_block(const std::array<std::int32_t, 3>& coord);
-  void grow_table();
   // A block and its 26 neighbours (x fastest, -1 .. 1 per axis; the block itself is
-  // kCentre): block index, kNone when absent, kUnknown until looked up.
+  // kCentre): block index, kNoIndex when absent, kUnknown until looked up.
   using Neighbours = std::array<std::uint32_t, 27>;
   static constexpr std::uint32_t kUnknown = 0xFFFFFFFEU;
   static constexpr std::size_t kCentre = 13;
@@ -226,12 +214,8 @@ class PreviewFusion {
   bool pending_reset_ = true;
   std::uint64_t next_delta_ = 1;
   std::uint64_t last_frame_ = 0;
-  std::vector<Slot> table_;
-  std::size_t table_mask_ = 0;
-  std::vector<Block> blocks_;
-  // kPreviewBlockVoxels voxel indices (kNone when empty) per block.
-  std::vector<std::uint32_t> voxel_index_;
-  std::vector<Voxel> voxels_;
+  BlockGrid<Voxel> grid_;
+  std::vector<BlockState> state_;
   std::vector<std::uint32_t> dirty_;
   PreviewFusionStats stats_;
 };

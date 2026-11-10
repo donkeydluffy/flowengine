@@ -83,5 +83,9 @@ Status register_tracking_node(NodeRegistry& registry);
 Status register_frame_replay_node(NodeRegistry& registry);
 // scan.preview_fusion (preview_fusion_node.cpp).
 Status register_preview_fusion_node(NodeRegistry& registry);
+// scan.fragment_fusion and scan.fragment_store (fragment_nodes.cpp); scan.bundle_adjust,
+// scan.fragment_merge, scan.outlier_filter, scan.mesher and scan.quality (finalize_nodes.cpp).
+Status register_fragment_nodes(NodeRegistry& registry);
+Status register_finalize_nodes(NodeRegistry& registry);
 
 }  // namespace fe::scanner::detail
