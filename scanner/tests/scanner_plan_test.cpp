@@ -480,3 +480,93 @@ TEST_CASE("a cancel during Finalize ends the Run Canceled without Finalize artif
     CHECK(info.phase == PhaseKind::Main);
   }
 }
+
+namespace {
+
+// The scan plan with small Finalize tiles, scratch files in `work_dir` and the mesh also
+// written to `mesh_path`.
+fe::RunPlan tiled_plan(const std::string& work_dir, const std::string& mesh_path,
+                       std::int64_t tile) {
+  fe::scanner::FinalizeGraphOptions options;
+  options.bundle_adjust_config.set("calibration_path", calibration_path());
+  options.merge_config.set("work_dir", work_dir);
+  options.merge_config.set("tile_voxels", tile);
+  options.mesher_config.set("tile_points", tile);
+  options.mesher_config.set("path", mesh_path);
+  fe::Result<fe::GraphRevision> finalize = fe::scanner::build_finalize_graph(registry(), options);
+  REQUIRE_MESSAGE(finalize.ok(), finalize.status().to_string());
+  return plan_with(std::move(finalize).value());
+}
+
+// The Finalize scratch files (*.tmp) under `dir`.
+std::size_t scratch_files(const std::string& dir) {
+  std::size_t n = 0;
+  std::error_code error;
+  for (auto it = std::filesystem::recursive_directory_iterator(dir, error);
+       !error && it != std::filesystem::recursive_directory_iterator(); it.increment(error)) {
+    n += it->path().extension() == ".tmp" ? 1 : 0;
+  }
+  return n;
+}
+
+}  // namespace
+
+TEST_CASE("Finalize removes its scratch files after a success, a failure and a cancel") {
+  const ScratchDir dir;
+  const std::string work = dir.path() + "/work";
+  std::filesystem::create_directory(work);
+  const std::unique_ptr<fe::Engine> engine = make_engine(dir);
+
+  // Success with many tiles: the same mesh as one tile, no scratch file left.
+  fe::Result<std::unique_ptr<fe::Run>> run =
+      engine->start_run(tiled_plan(work, work + "/mesh.ply", 2000), {});
+  REQUIRE(run.ok());
+  fe::Result<fe::PlanRunResult> result = (*run)->wait();
+  REQUIRE(result.ok());
+  REQUIRE_MESSAGE(result->outcome == fe::RunOutcome::Succeeded, result->status.to_string());
+  const fe::PhaseResult& finalize = *result->phase(PhaseKind::Finalize);
+  CHECK(finalize.artifacts.size() == 4);
+  const std::vector<std::uint8_t> report = artifact_bytes(finalize, fe::scanner::kReportArtifact);
+  const std::string text(report.begin(), report.end());
+  CHECK(text.find("\"tiles\": 1,") == std::string::npos);
+  CHECK(scratch_files(dir.path()) == 0);
+  fe::RerunOptions one_tile;
+  one_tile.plan = tiled_plan(work, work + "/mesh1.ply", 0);
+  fe::Result<std::unique_ptr<fe::Run>> rerun =
+      engine->rerun_phase(**run, PhaseKind::Finalize, std::move(one_tile));
+  REQUIRE(rerun.ok());
+  fe::Result<fe::PlanRunResult> again = (*rerun)->wait();
+  REQUIRE(again.ok());
+  REQUIRE(again->outcome == fe::RunOutcome::Succeeded);
+  CHECK(artifact_bytes(*again->phase(PhaseKind::Finalize), fe::scanner::kFinalMeshArtifact) ==
+        artifact_bytes(finalize, fe::scanner::kFinalMeshArtifact));
+  CHECK(artifact_bytes(*again->phase(PhaseKind::Finalize), fe::scanner::kFinalCloudArtifact) ==
+        artifact_bytes(finalize, fe::scanner::kFinalCloudArtifact));
+
+  // The mesh cannot be written (no such directory): the error names the mesher, the merged
+  // cloud and its mask are removed.
+  fe::RerunOptions failing;
+  failing.plan = tiled_plan(work, dir.path() + "/missing/mesh.ply", 2000);
+  const fe::Status failed = rerun_status(*engine, **run, std::move(failing));
+  CHECK_FALSE(failed.ok());
+  MESSAGE("unwritable mesh: " << failed.to_string());
+  CHECK_MESSAGE(failed.message().find("mesher") != std::string_view::npos, failed.to_string());
+  CHECK(scratch_files(dir.path()) == 0);
+
+  // A cancel while the merge writes its scratch file (tiles of 20 voxels: thousands of tiles).
+  fe::RerunOptions slow;
+  slow.plan = tiled_plan(work, work + "/mesh2.ply", 20);
+  fe::Result<std::unique_ptr<fe::Run>> cancelled =
+      engine->rerun_phase(**run, PhaseKind::Finalize, std::move(slow));
+  REQUIRE(cancelled.ok());
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  while (scratch_files(work) == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  (*cancelled)->cancel();
+  fe::Result<fe::PlanRunResult> stopped = (*cancelled)->wait();
+  REQUIRE(stopped.ok());
+  WARN_MESSAGE(stopped->outcome == fe::RunOutcome::Canceled,
+               "Finalize ended before the cancel: " << stopped->status.to_string());
+  CHECK(scratch_files(dir.path()) == 0);
+}

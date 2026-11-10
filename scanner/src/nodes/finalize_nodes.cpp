@@ -2,10 +2,12 @@
 // scan.outlier_filter, scan.mesher and scan.quality.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <iomanip>
 #include <locale>
@@ -14,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -28,6 +31,7 @@
 #include "flowengine/phase_context.h"
 #include "flowengine/status.h"
 
+#include "../io/file_stream.h"
 #include "flowengine_scanner/bundle_adjust.h"
 #include "flowengine_scanner/camera.h"
 #include "flowengine_scanner/finalize.h"
@@ -43,6 +47,12 @@ namespace {
 
 const std::uint8_t* bytes_of(const BufferView& view) {
   return reinterpret_cast<const std::uint8_t*>(view.data());  // NOLINT(*-reinterpret-cast)
+}
+
+std::uint64_t steady_ns() {
+  return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now().time_since_epoch())
+                                        .count());
 }
 
 Status cancelled_status(std::string_view node) {
@@ -458,27 +468,237 @@ class BundleAdjustNode final : public Node {
   std::atomic<bool> cancelled_{false};
 };
 
+// ---- Scratch files and streamed outputs of the merge, the filter and the mesher ----
+
+// A scratch file removed when the holder is reset or destroyed.
+class ScratchFile {
+ public:
+  ScratchFile() = default;
+  ScratchFile(const ScratchFile&) = delete;
+  ScratchFile& operator=(const ScratchFile&) = delete;
+  ScratchFile(ScratchFile&&) = delete;
+  ScratchFile& operator=(ScratchFile&&) = delete;
+  ~ScratchFile() { detail::remove_quietly(path_); }
+
+  void reset(std::string path = {}) {
+    detail::remove_quietly(path_);
+    path_ = std::move(path);
+  }
+  const std::string& path() const noexcept { return path_; }
+
+ private:
+  std::string path_;
+};
+
+// Removes `path` when the phase attempt fails or is canceled (a node destroyed early has
+// removed it already).
+Status remove_on_rollback(const PhaseContext& phase, const std::string& path) {
+  if (!phase.valid()) {
+    return {};
+  }
+  PhaseContext copy = phase;
+  // NOLINTNEXTLINE(bugprone-exception-escape): only removes a file (std::remove, no throw).
+  return copy.register_rollback("remove scratch file " + path, [path] {
+    detail::remove_quietly(path);
+    return Status{};
+  });
+}
+
+// The prefix of the Finalize scratch files: `work_dir` when set, else the phase's staging
+// directory (the temporary path of the undeclared-content artifact kFinalizeWorkArtifact,
+// which the engine deletes when the attempt ends), else the system's temporary directory.
+Result<std::string> scratch_prefix(PhaseContext phase, const std::string& work_dir) {
+  static std::atomic<std::uint64_t> counter{0};
+  const auto unique = [](const std::string& dir) {
+    return (std::filesystem::path(dir) /
+            ("fe-finalize-" + std::to_string(steady_ns()) + "-" + std::to_string(counter++)))
+        .string();
+  };
+  if (!work_dir.empty()) {
+    return unique(work_dir);
+  }
+  if (phase.valid()) {
+    Result<std::string> temp = phase.create_file_artifact(kFinalizeWorkArtifact);
+    if (temp.ok()) {
+      std::string prefix = std::move(temp).value();
+      constexpr std::string_view kSuffix = ".tmp";
+      if (prefix.size() > kSuffix.size() &&
+          prefix.compare(prefix.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0) {
+        prefix.resize(prefix.size() - kSuffix.size());
+      }
+      return prefix;
+    }
+    if (temp.status().code() != StatusCode::NotFound) {
+      return temp.status();
+    }
+  }
+  std::error_code error;
+  const std::filesystem::path temp = std::filesystem::temp_directory_path(error);
+  if (error) {
+    return failed_precondition_error("no directory for the Finalize scratch files: set work_dir");
+  }
+  return unique(temp.string());
+}
+
+// Where a streamed output goes: the temporary file of declared artifact `name` (when the
+// phase declares it) and `path` (when set).
+struct OutputTargets {
+  std::vector<std::string> paths;
+  bool artifact = false;
+};
+
+Result<OutputTargets> output_targets(PhaseContext phase, std::string_view name,
+                                     const std::string& path) {
+  OutputTargets out;
+  if (phase.valid()) {
+    Result<std::string> temp = phase.create_file_artifact(name);
+    if (temp.ok()) {
+      out.paths.push_back(std::move(temp).value());
+      out.artifact = true;
+    } else if (temp.status().code() != StatusCode::NotFound) {
+      return temp.status();
+    }
+  }
+  if (!path.empty()) {
+    out.paths.push_back(path);
+  }
+  return out;
+}
+
+Status publish_targets(PhaseContext phase, std::string_view name, const OutputTargets& targets) {
+  return targets.artifact ? phase.publish_file_artifact(name) : Status{};
+}
+
+// Removes partly written outputs.
+void remove_targets(const OutputTargets& targets) {
+  for (const std::string& path : targets.paths) {
+    detail::remove_quietly(path);
+  }
+}
+
+// The cloud reference of a "scan.cloud" packet.
+Result<CloudFileRef> cloud_ref_of(const Packet& packet) {
+  if (packet.payload_count() != 1) {
+    return invalid_argument_error("cloud packet must have one payload");
+  }
+  const BufferView& view = packet.payload(0);
+  return decode_cloud_ref(bytes_of(view), view.length());
+}
+
+// A library status of node `node`: Cancelled becomes the node's cancel status, other errors
+// get the node's prefix.
+Status node_status(const Status& status, std::string_view node) {
+  if (status.code() == StatusCode::Cancelled) {
+    return cancelled_status(node);
+  }
+  return prefixed(status, std::string(node.substr(node.find('.') + 1)));
+}
+
+std::string_view cloud_ref_mismatch() {
+  return "the cloud file does not match its reference";
+}
+
+// Opens the cloud file of `ref` and checks it against the reference; errors name `type`.
+Status open_cloud(CloudFileReader& reader, const CloudFileRef& ref, std::string_view type) {
+  FE_RETURN_IF_ERROR(node_status(reader.open(ref.path), type));
+  if (reader.voxel_count() != ref.voxels) {
+    return node_status({StatusCode::DataLoss, std::string(cloud_ref_mismatch())}, type);
+  }
+  return {};
+}
+
+// The keep mask of a cloud reference: u64 little-endian words.
+Status write_keep_mask(const std::string& path, const std::vector<std::uint64_t>& keep) {
+  detail::OutFile out;
+  FE_RETURN_IF_ERROR(out.open(path));
+  std::vector<std::uint8_t> bytes;
+  bytes.reserve(keep.size() * sizeof(std::uint64_t));
+  for (const std::uint64_t word : keep) {
+    for (unsigned i = 0; i < 8; ++i) {
+      bytes.push_back(static_cast<std::uint8_t>((word >> (8U * i)) & 0xFFU));
+    }
+  }
+  out.write(bytes.data(), bytes.size());
+  return out.close();
+}
+
+Result<std::vector<std::uint64_t>> read_keep_mask(const std::string& path, std::uint64_t voxels) {
+  FE_ASSIGN_OR_RETURN(const std::vector<std::uint8_t> bytes, read_file(path));
+  const std::uint64_t words = (voxels + 63) / 64;
+  if (bytes.size() != words * sizeof(std::uint64_t)) {
+    return Status{StatusCode::DataLoss, "keep mask '" + path + "' does not match its cloud"};
+  }
+  std::vector<std::uint64_t> keep(words, 0);
+  for (std::size_t i = 0; i < bytes.size(); ++i) {
+    keep[i / 8] |= static_cast<std::uint64_t>(bytes[i]) << (8U * (i % 8));
+  }
+  return keep;
+}
+
+// The voxels of `in` whose bit is set in `keep` (bit i: the i-th voxel in order).
+class KeptCloud final : public CloudSource {
+ public:
+  KeptCloud(CloudFileReader& in, std::vector<std::uint64_t> keep)
+      : in_(&in), keep_(std::move(keep)), first_(in.block_count() + 1, 0) {
+    for (std::size_t i = 0; i < in.block_count(); ++i) {
+      first_[i + 1] = first_[i] + in.block_voxels(i);
+    }
+  }
+
+  double voxel_mm() const override { return in_->voxel_mm(); }
+  std::size_t block_count() const override { return in_->block_count(); }
+  BlockCoord block_coord(std::size_t i) const override { return in_->block_coord(i); }
+  Status read_block(std::size_t i, PreviewBlock& out) override {
+    FE_RETURN_IF_ERROR(in_->read_block(i, out));
+    std::uint64_t n = first_[i];
+    std::size_t kept = 0;
+    for (const PreviewVoxel& v : out.voxels) {
+      if (((keep_[n / 64] >> (n % 64)) & 1U) != 0) {
+        out.voxels[kept++] = v;
+      }
+      ++n;
+    }
+    out.voxels.resize(kept);
+    return {};
+  }
+
+ private:
+  CloudFileReader* in_;
+  std::vector<std::uint64_t> keep_;
+  std::vector<std::uint64_t> first_;
+};
+
 // ---- scan.fragment_merge ----
 
 class FragmentMergeNode final : public Node {
  public:
   static NodeDescriptor descriptor() {
+    const MergeOptions defaults;
     NodeDescriptor d;
     d.type_id = std::string(kFragmentMergeType);
     d.display_name = "Fragment merge";
-    d.version = {1, 0, 0};
-    d.implementation_version = "scanner-p5";
+    d.version = {1, 1, 0};
+    d.implementation_version = "scanner-p5c";
     d.concurrency = Concurrency::instance_serial();
     d.state = StateKind::RunScoped;
     d.inputs.push_back(PortDescriptor::of("correction", std::string(kFragmentCorrectionDataType)));
     d.outputs.push_back(PortDescriptor::of("cloud", std::string(kCloudDataType)));
     d.params.push_back(string_param("store_path", "", ParamCategory::Run,
                                     "Fragment store used when no artifact is bound."));
+    d.params.push_back(string_param("work_dir", "", ParamCategory::Run,
+                                    "Directory of the Finalize scratch files (default: the "
+                                    "phase's staging directory, else the system's)."));
+    d.params.push_back(int_param("tile_voxels", static_cast<std::int64_t>(defaults.tile_voxels),
+                                 {0, std::int64_t{1} << 40}, ParamCategory::Run,
+                                 "Voxels merged per tile (0: one tile)."));
     return d;
   }
 
   Status configure(const NodeConfig& config) override {
     store_path_ = value_or<std::string>(config.values, "store_path", "");
+    work_dir_ = value_or<std::string>(config.values, "work_dir", "");
+    options_.tile_voxels = static_cast<std::uint64_t>(value_or<std::int64_t>(
+        config.values, "tile_voxels", static_cast<std::int64_t>(MergeOptions{}.tile_voxels)));
     return {};
   }
 
@@ -494,10 +714,13 @@ class FragmentMergeNode final : public Node {
 
   Status start(LifecycleContext& /*ctx*/) override {
     cancelled_.store(false);
-    merger_.reset();
+    merge_.reset();
+    entries_.clear();
+    cloud_.reset();
     return {};
   }
 
+  // Reads the corrected fragment and counts its voxels (the census of the tiled merge).
   Status process(ProcessContext& ctx) override {
     if (cancelled_.load()) {
       return cancelled_status(kFragmentMergeType);
@@ -520,22 +743,18 @@ class FragmentMergeNode final : public Node {
                                     std::to_string(c.index) + " of " +
                                     std::to_string(reader_->index().size()));
     }
-    Result<Fragment> fragment = reader_->fragment(c.index);
-    FE_RETURN_IF_ERROR(prefixed(fragment.status(), "fragment_merge: " + source_));
-    if (fragment->id != c.fragment_id || fragment->world_epoch != c.world_epoch) {
-      return invalid_argument_error("fragment_merge: correction does not match store entry " +
-                                    std::to_string(c.index));
-    }
-    if (!merger_.has_value()) {
-      merger_.emplace(fragment->voxel_mm);
-      voxel_mm_ = fragment->voxel_mm;
-    } else if (fragment->voxel_mm != voxel_mm_) {
+    FE_ASSIGN_OR_RETURN(const Fragment fragment, read_fragment(c));
+    if (!merge_.has_value()) {
+      merge_.emplace(fragment.voxel_mm);
+    } else if (fragment.voxel_mm != merge_->voxel_mm()) {
       return invalid_argument_error("fragment_merge: fragments of different voxel sizes");
     }
-    merger_->add(*fragment, c.corrected_from_world);
+    merge_->add(fragment, c.corrected_from_world);
+    entries_.push_back(c);
     return {};
   }
 
+  // Merges tile by tile into a scratch cloud file and emits its reference.
   Status flush(ProcessContext& ctx) override {
     if (cancelled_.load()) {
       return cancelled_status(kFragmentMergeType);
@@ -543,44 +762,94 @@ class FragmentMergeNode final : public Node {
     if (!reader_.has_value()) {
       return failed_precondition_error("fragment_merge: no store (prepare failed)");
     }
-    if (!merger_.has_value()) {
+    const std::uint64_t store_bytes = reader_->file_size();
+    if (!merge_.has_value()) {
       // No fragment in the final world epoch (a map reset near the end): an empty cloud at the
       // default spacing; bundle_adjust reports store.final_epoch_empty.
-      merger_.emplace(FragmentOptions{}.voxel_mm);
+      merge_.emplace(FragmentOptions{}.voxel_mm);
     }
-    const Cloud cloud = merger_->finish();
-    const MergeStats stats = merger_->stats();
-    merger_.reset();
-    FE_ASSIGN_OR_RETURN(Packet packet, exact_packet("scan.merged_cloud", encode_cloud(cloud)));
+    TiledMerge& merge = *merge_;
+    FE_ASSIGN_OR_RETURN(const CloudFileRef ref, write_cloud(ctx.phase(), merge));
+    const MergeStats stats = merge.stats();
+    merge_.reset();
+    entries_.clear();
+    FE_ASSIGN_OR_RETURN(Packet packet, exact_packet("scan.merged_cloud", encode_cloud_ref(ref)));
     Metadata& m = packet.metadata();
-    FE_RETURN_IF_ERROR(m.set_double("cloud.voxel_mm", cloud.voxel_mm));
+    FE_RETURN_IF_ERROR(m.set_double("cloud.voxel_mm", ref.voxel_mm));
     FE_RETURN_IF_ERROR(m.set_double("merge.points", stats.points));
     FE_RETURN_IF_ERROR(set_ints(m, {{"merge.fragments", stats.fragments},
                                     {"merge.records", stats.records},
                                     {"merge.voxels", stats.voxels},
                                     {"merge.with_normal", stats.with_normal},
-                                    {"store.bytes", reader_->file_size()}}));
+                                    {"merge.tiles", stats.tiles},
+                                    {"merge.fragment_reads", stats.fragment_reads},
+                                    {"merge.max_tile_voxels", stats.max_tile_voxels},
+                                    {"merge.scratch_bytes", ref.bytes},
+                                    {"store.bytes", store_bytes}}));
     return ctx.emit(0, std::move(packet));
   }
 
   void on_cancel() noexcept override { cancelled_.store(true); }
 
  private:
+  // Merges into the scratch cloud file (removed on failure) and returns its reference.
+  Result<CloudFileRef> write_cloud(const PhaseContext& phase, TiledMerge& merge) {
+    Result<std::string> prefix = scratch_prefix(phase, work_dir_);
+    FE_RETURN_IF_ERROR(prefixed(prefix.status(), "fragment_merge"));
+    cloud_.reset(*prefix + "-merged-cloud.tmp");
+    FE_RETURN_IF_ERROR(remove_on_rollback(phase, cloud_.path()));
+    const std::uint64_t bytes = cloud_file_bytes(merge.block_count(), merge.voxel_count());
+    FE_RETURN_IF_ERROR(
+        detail::check_free_disk(cloud_.path(), bytes, "fragment_merge: the merged cloud"));
+    CloudFileWriter writer;
+    FE_RETURN_IF_ERROR(prefixed(writer.open(cloud_.path(), merge.voxel_mm()), "fragment_merge"));
+    const CancelCheck cancel = [this, phase] {
+      return cancelled_.load() || (phase.valid() && phase.cancelled());
+    };
+    Status status = merge.run([this](std::size_t i) { return read_fragment(entries_[i]); },
+                              options_, writer, cancel);
+    if (status.ok()) {
+      status = writer.finish();
+    }
+    if (!status.ok()) {
+      cloud_.reset();
+      return node_status(status, kFragmentMergeType);
+    }
+    CloudFileRef ref;
+    ref.path = cloud_.path();
+    ref.scratch_prefix = *prefix;
+    ref.voxel_mm = merge.voxel_mm();
+    ref.blocks = writer.blocks();
+    ref.voxels = writer.voxels();
+    ref.bytes = writer.bytes();
+    return ref;
+  }
+
+  // The fragment of correction `c`, checked against it.
+  Result<Fragment> read_fragment(const FragmentCorrection& c) const {
+    if (!reader_.has_value()) {
+      return failed_precondition_error("fragment_merge: no store (prepare failed)");
+    }
+    Result<Fragment> fragment = reader_->fragment(c.index);
+    FE_RETURN_IF_ERROR(prefixed(fragment.status(), "fragment_merge: " + source_));
+    if (fragment->id != c.fragment_id || fragment->world_epoch != c.world_epoch) {
+      return invalid_argument_error("fragment_merge: correction does not match store entry " +
+                                    std::to_string(c.index));
+    }
+    return fragment;
+  }
+
   std::string store_path_;
+  std::string work_dir_;
   std::string source_;
+  MergeOptions options_;
   std::optional<FragmentStoreReader> reader_;
-  std::optional<CloudMerger> merger_;
-  double voxel_mm_ = 0;
+  std::optional<TiledMerge> merge_;
+  std::vector<FragmentCorrection> entries_;
+  // Until the outlier filter has read it (it removes it) or the node goes.
+  ScratchFile cloud_;
   std::atomic<bool> cancelled_{false};
 };
-
-Result<Cloud> cloud_of(const Packet& packet) {
-  if (packet.payload_count() != 1) {
-    return invalid_argument_error("cloud packet must have one payload");
-  }
-  const BufferView& view = packet.payload(0);
-  return decode_cloud(bytes_of(view), view.length());
-}
 
 // ---- scan.outlier_filter ----
 
@@ -591,8 +860,8 @@ class OutlierFilterNode final : public Node {
     NodeDescriptor d;
     d.type_id = std::string(kOutlierFilterType);
     d.display_name = "Outlier filter";
-    d.version = {1, 0, 0};
-    d.implementation_version = "scanner-p5";
+    d.version = {1, 1, 0};
+    d.implementation_version = "scanner-p5c";
     d.concurrency = Concurrency::instance_serial();
     d.state = StateKind::Stateless;
     d.inputs.push_back(PortDescriptor::of("cloud", std::string(kCloudDataType)));
@@ -623,17 +892,40 @@ class OutlierFilterNode final : public Node {
     return validate_outlier_options(options_);
   }
 
+  Status start(LifecycleContext& /*ctx*/) override {
+    cancelled_.store(false);
+    keep_.reset();
+    return {};
+  }
+
+  // Reads the merged cloud twice: the components, then the kept voxels into the PLY files and
+  // a keep mask; the mesher gets the merged cloud with the mask.
   Status process(ProcessContext& ctx) override {
     const Packet* packet = ctx.input(0);
     if (packet == nullptr) {
       return {};
     }
-    FE_ASSIGN_OR_RETURN(const Cloud in, cloud_of(*packet));
-    OutlierStats stats;
-    const Cloud out = filter_outliers(in, options_, stats);
-    FE_RETURN_IF_ERROR(publish_with(
-        ctx.phase(), kFinalCloudArtifact, path_,
-        [&out](const std::string& file) { return write_preview_ply(file, out.blocks); }));
+    FE_ASSIGN_OR_RETURN(const CloudFileRef ref, cloud_ref_of(*packet));
+    CloudFileReader reader;
+    FE_RETURN_IF_ERROR(open_cloud(reader, ref, kOutlierFilterType));
+    const PhaseContext phase = ctx.phase();
+    const CancelCheck cancel = [this, phase] {
+      return cancelled_.load() || (phase.valid() && phase.cancelled());
+    };
+    OutlierFilter filter(options_);
+    FE_RETURN_IF_ERROR(node_status(filter.count(reader, cancel), kOutlierFilterType));
+    FE_ASSIGN_OR_RETURN(const OutputTargets targets,
+                        output_targets(phase, kFinalCloudArtifact, path_));
+    CloudPlyWriter ply;
+    std::vector<std::uint64_t> keep;
+    const Status status = write_outputs(filter, reader, ref, phase, cancel, targets, ply, keep);
+    if (!status.ok()) {
+      keep_.reset();
+      remove_targets(targets);
+      return node_status(status, kOutlierFilterType);
+    }
+    FE_RETURN_IF_ERROR(publish_targets(phase, kFinalCloudArtifact, targets));
+    const OutlierStats& stats = filter.stats();
     Packet info;
     Metadata& m = info.metadata();
     FE_RETURN_IF_ERROR(copy_metadata(packet->metadata(), m));
@@ -643,15 +935,38 @@ class OutlierFilterNode final : public Node {
                      {"outliers.removed", stats.removed},
                      {"outliers.components", stats.components},
                      {"outliers.largest_component", stats.largest_component},
-                     {"outliers.largest_removed_component", stats.largest_removed_component}}));
-    FE_ASSIGN_OR_RETURN(Packet cloud, exact_packet("scan.filtered_cloud", encode_cloud(out)));
+                     {"outliers.largest_removed_component", stats.largest_removed_component},
+                     {"outliers.cells", stats.cells},
+                     {"outliers.scratch_bytes", keep.size() * sizeof(std::uint64_t)},
+                     {"cloud.ply_bytes", ply.bytes()}}));
+    CloudFileRef out = ref;
+    out.keep_path = keep_.path();
+    FE_ASSIGN_OR_RETURN(Packet cloud, exact_packet("scan.filtered_cloud", encode_cloud_ref(out)));
     FE_RETURN_IF_ERROR(ctx.emit(0, std::move(cloud)));
     return ctx.emit(1, std::move(info));
   }
 
+  void on_cancel() noexcept override { cancelled_.store(true); }
+
  private:
+  // The second pass: the kept voxels into the PLY targets and the keep mask file.
+  Status write_outputs(OutlierFilter& filter, CloudFileReader& reader, const CloudFileRef& ref,
+                       const PhaseContext& phase, const CancelCheck& cancel,
+                       const OutputTargets& targets, CloudPlyWriter& ply,
+                       std::vector<std::uint64_t>& keep) {
+    FE_RETURN_IF_ERROR(ply.open(targets.paths, filter.kept()));
+    FE_RETURN_IF_ERROR(filter.filter(reader, ply, cancel, &keep));
+    FE_RETURN_IF_ERROR(ply.finish());
+    keep_.reset(ref.scratch_prefix + "-keep.tmp");
+    FE_RETURN_IF_ERROR(remove_on_rollback(phase, keep_.path()));
+    return write_keep_mask(keep_.path(), keep);
+  }
+
   OutlierOptions options_;
   std::string path_;
+  // Until the mesher has read it (it removes it) or the node goes.
+  ScratchFile keep_;
+  std::atomic<bool> cancelled_{false};
 };
 
 // ---- scan.mesher ----
@@ -663,8 +978,8 @@ class MesherNode final : public Node {
     NodeDescriptor d;
     d.type_id = std::string(kMesherType);
     d.display_name = "Mesher";
-    d.version = {1, 0, 0};
-    d.implementation_version = "scanner-p5";
+    d.version = {1, 1, 0};
+    d.implementation_version = "scanner-p5c";
     d.concurrency = Concurrency::instance_serial();
     d.state = StateKind::Stateless;
     d.inputs.push_back(PortDescriptor::of("cloud", std::string(kCloudDataType)));
@@ -679,6 +994,9 @@ class MesherNode final : public Node {
                                     "TSDF weight every corner of a meshed cell needs."));
     d.params.push_back(double_param("max_point_weight", defaults.max_point_weight, {1e-6, 1e6},
                                     ParamCategory::Run, "Cap on a point's TSDF weight."));
+    d.params.push_back(int_param("tile_points", static_cast<std::int64_t>(defaults.tile_points),
+                                 {0, std::int64_t{1} << 40}, ParamCategory::Run,
+                                 "Points meshed per tile (0: one tile)."));
     d.params.push_back(
         string_param("path", "", ParamCategory::Run, "Also write the mesh (PLY) here (optional)."));
     return d;
@@ -692,21 +1010,53 @@ class MesherNode final : public Node {
     options_.min_weight = value_or<double>(config.values, "min_weight", options_.min_weight);
     options_.max_point_weight =
         value_or<double>(config.values, "max_point_weight", options_.max_point_weight);
+    options_.tile_points = static_cast<std::uint64_t>(value_or<std::int64_t>(
+        config.values, "tile_points", static_cast<std::int64_t>(options_.tile_points)));
     path_ = value_or<std::string>(config.values, "path", "");
     return validate_mesh_options(options_);
   }
 
+  Status start(LifecycleContext& /*ctx*/) override {
+    cancelled_.store(false);
+    return {};
+  }
+
+  // Meshes the kept voxels of the merged cloud tile by tile into the PLY files and removes the
+  // cloud and its mask.
   Status process(ProcessContext& ctx) override {
     const Packet* packet = ctx.input(0);
     if (packet == nullptr) {
       return {};
     }
-    FE_ASSIGN_OR_RETURN(const Cloud cloud, cloud_of(*packet));
+    FE_ASSIGN_OR_RETURN(const CloudFileRef ref, cloud_ref_of(*packet));
+    ScratchFile input;
+    input.reset(ref.path);
+    ScratchFile mask;
+    mask.reset(ref.keep_path);
+    CloudFileReader reader;
+    FE_RETURN_IF_ERROR(open_cloud(reader, ref, kMesherType));
+    std::optional<KeptCloud> kept;
+    if (!ref.keep_path.empty()) {
+      Result<std::vector<std::uint64_t>> keep = read_keep_mask(ref.keep_path, ref.voxels);
+      FE_RETURN_IF_ERROR(node_status(keep.status(), kMesherType));
+      kept.emplace(reader, std::move(keep).value());
+    }
+    CloudSource& cloud = kept.has_value() ? static_cast<CloudSource&>(*kept) : reader;
+    const PhaseContext phase = ctx.phase();
+    const CancelCheck cancel = [this, phase] {
+      return cancelled_.load() || (phase.valid() && phase.cancelled());
+    };
+    FE_ASSIGN_OR_RETURN(const OutputTargets targets,
+                        output_targets(phase, kFinalMeshArtifact, path_));
+    MeshPlyWriter ply;
     MeshStats stats;
-    const TriangleMesh mesh = mesh_cloud(cloud, options_, stats);
-    FE_RETURN_IF_ERROR(
-        publish_with(ctx.phase(), kFinalMeshArtifact, path_,
-                     [&mesh](const std::string& file) { return write_mesh_ply(file, mesh); }));
+    std::uint64_t scratch = 0;
+    const Status status = write_mesh(cloud, ref, targets, cancel, ply, stats, scratch);
+    if (!status.ok()) {
+      remove_targets(targets);
+      return node_status(status, kMesherType);
+    }
+    FE_RETURN_IF_ERROR(publish_targets(phase, kFinalMeshArtifact, targets));
     Packet info;
     Metadata& m = info.metadata();
     FE_RETURN_IF_ERROR(
@@ -716,13 +1066,31 @@ class MesherNode final : public Node {
                      {"mesh.cells", stats.cells},
                      {"mesh.vertices", stats.vertices},
                      {"mesh.triangles", stats.triangles},
-                     {"mesh.shared_boundary_vertices", stats.shared_boundary_vertices}}));
+                     {"mesh.shared_boundary_vertices", stats.shared_boundary_vertices},
+                     {"mesh.tiles", stats.tiles},
+                     {"mesh.max_tile_points", stats.max_tile_points},
+                     {"mesh.max_carried_edges", stats.max_carried_edges},
+                     {"mesh.scratch_bytes", scratch},
+                     {"mesh.ply_bytes", ply.bytes()}}));
     return ctx.emit(0, std::move(info));
   }
 
+  void on_cancel() noexcept override { cancelled_.store(true); }
+
  private:
+  // Meshes `cloud` into the PLY targets; `scratch`: the bytes staged in scratch files.
+  Status write_mesh(CloudSource& cloud, const CloudFileRef& ref, const OutputTargets& targets,
+                    const CancelCheck& cancel, MeshPlyWriter& ply, MeshStats& stats,
+                    std::uint64_t& scratch) const {
+    FE_RETURN_IF_ERROR(ply.open(targets.paths, ref.scratch_prefix + "-mesh"));
+    FE_RETURN_IF_ERROR(mesh_cloud(cloud, options_, ply, stats, cancel));
+    scratch = ply.scratch_bytes();
+    return ply.finish();
+  }
+
   MeshOptions options_;
   std::string path_;
+  std::atomic<bool> cancelled_{false};
 };
 
 // ---- scan.quality ----

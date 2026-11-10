@@ -21,6 +21,7 @@
 #include "flowengine/status.h"
 
 #include "binary_io.h"
+#include "file_stream.h"
 #include "flowengine_scanner/fragments.h"
 #include "flowengine_scanner/voxel_grid.h"
 
@@ -33,6 +34,8 @@ using detail::kF64;
 using detail::kU32;
 using detail::kU64;
 using detail::Reader;
+using detail::seek64;
+using detail::tell64;
 using detail::Writer;
 
 constexpr std::string_view kFragmentMagic = "FEFR";
@@ -102,23 +105,6 @@ FragmentIndexEntry read_index_entry(Reader& r) {
   e.markers = r.u32();
   e.checksum = r.u64();
   return e;
-}
-
-// 64-bit seek and tell (stores outgrow a 32-bit long on Windows).
-int seek64(std::FILE* file, std::uint64_t offset, int whence) {
-#ifdef _WIN32
-  return _fseeki64(file, static_cast<__int64>(offset), whence);
-#else
-  return fseeko(file, static_cast<off_t>(offset), whence);
-#endif
-}
-
-std::int64_t tell64(std::FILE* file) {
-#ifdef _WIN32
-  return _ftelli64(file);
-#else
-  return static_cast<std::int64_t>(ftello(file));
-#endif
 }
 
 // Reads `size` bytes at `offset` of `file`.

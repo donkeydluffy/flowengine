@@ -176,17 +176,30 @@
 //                       max_iterations Int (50), huber_px Double (0.5), min_spread_mm Double
 //                       (5).
 //   scan.fragment_merge input "correction", output "cloud" (kCloudDataType). RunScoped.
-//                       Reads each corrected fragment from the store and adds it to a
-//                       CloudMerger; flush() emits the merged cloud with merge.* metadata.
+//                       Reads each corrected fragment from the store and counts its voxels
+//                       (TiledMerge::add); flush() merges tile by tile (fragments read again
+//                       per tile they meet) into a scratch file (FECL layout) in the Finalize
+//                       work directory, and emits a CloudFileRef to it with merge.*
+//                       metadata. Scratch files are named <work>/fe-finalize-*-<part>.tmp,
+//                       where <work> is work_dir or the staging directory of the optional
+//                       kFinalizeWorkArtifact; they are removed on success, failure and
+//                       cancel. The free disk is checked before writing. Parameters:
+//                       store_path, work_dir String; tile_voxels Int (4000000; 0: one tile).
 //   scan.outlier_filter input "cloud", outputs "cloud" and "stats" (kStageStatsDataType).
-//                       filter_outliers() (connected components of cell_mm cells; components
-//                       below max(min_component_voxels, min_component_fraction x largest) are
-//                       removed); publishes kFinalCloudArtifact (binary PLY). Parameters:
-//                       cell_mm Double (1), min_component_fraction Double (0.05),
-//                       min_component_voxels Int (50), path String.
-//   scan.mesher         input "cloud", output "stats". TSDF + Marching Cubes (mesh_cloud());
-//                       publishes kFinalMeshArtifact (binary PLY). Parameters: mesh_voxel_mm,
-//                       band_voxels, min_weight, max_point_weight, path.
+//                       OutlierFilter over the merged cloud file, read twice (connected
+//                       components of cell_mm cells over the whole cloud; components below
+//                       max(min_component_voxels, min_component_fraction x largest) are
+//                       removed); streams kFinalCloudArtifact (binary PLY) and writes the
+//                       keep mask (one bit per voxel) beside the cloud file; emits the
+//                       reference with the mask. Parameters: cell_mm Double (1),
+//                       min_component_fraction Double (0.05), min_component_voxels Int (50),
+//                       path String.
+//   scan.mesher         input "cloud", output "stats". TSDF + Marching Cubes (mesh_cloud())
+//                       tile by tile over the kept voxels; streams kFinalMeshArtifact (binary
+//                       PLY; vertices and faces staged in scratch files) and removes the
+//                       cloud file and its mask. Parameters: mesh_voxel_mm, band_voxels,
+//                       min_weight, max_point_weight, path, tile_points Int (2000000; 0: one
+//                       tile).
 //   scan.quality        inputs "ba_report", "cloud_stats", "mesh_stats"; flush() publishes
 //                       kReportArtifact: report.json with sorted keys and fixed number format.
 #pragma once
@@ -234,6 +247,9 @@ inline constexpr std::string_view kMarkerMapFinalArtifact = "marker_map_final";
 inline constexpr std::string_view kFinalCloudArtifact = "final_cloud";
 inline constexpr std::string_view kFinalMeshArtifact = "final_mesh";
 inline constexpr std::string_view kReportArtifact = "report";
+// Optional and never published: its temporary path in the phase's staging directory names the
+// Finalize scratch files (scan.fragment_merge "work_dir").
+inline constexpr std::string_view kFinalizeWorkArtifact = "finalize_work";
 
 inline constexpr std::string_view kResetMapOperation = "tracking.reset_map";
 inline constexpr std::string_view kReplayStatsOperation = "frame_replay.stats";
