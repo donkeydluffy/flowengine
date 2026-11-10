@@ -664,6 +664,13 @@ Result<Simulator> Simulator::create(SimulatorConfig config) {
         "simulator: fps, baseline, working distance, focal scale, marker diameter and truth "
         "spacing must be > 0, noise >= 0, stripe sigma >= 0.3 px, laser fan in (0, 170) deg");
   }
+  if (config.trajectory.kind == TrajectoryKind::Loop &&
+      (!(config.trajectory.loop_period_s > 0) || !(config.trajectory.loop_length_mm >= 0) ||
+       !(config.trajectory.loop_radius_mm > 0))) {
+    return invalid_argument_error(
+        "simulator: a loop trajectory needs loop_period_s > 0, loop_length_mm >= 0 and "
+        "loop_radius_mm > 0");
+  }
   Simulator sim;
   if (config.ply_path.empty()) {
     sim.mesh_ = make_preset_mesh(config.scene);
@@ -727,6 +734,9 @@ Result<Simulator> Simulator::create(SimulatorConfig config) {
 RigidTransform Simulator::rig_pose(std::uint64_t frame) const noexcept {
   const TrajectoryOptions& t = config_.trajectory;
   const double time = static_cast<double>(frame) / config_.fps;
+  if (t.kind == TrajectoryKind::Loop) {
+    return loop_pose(time);
+  }
   const double azimuth = t.orbit_period_s > 0 ? 2.0 * kPi * time / t.orbit_period_s : 0.0;
   const double elevation =
       (t.elevation_deg +
@@ -744,6 +754,37 @@ RigidTransform Simulator::rig_pose(std::uint64_t frame) const noexcept {
   const Vec3 y = cross(z, x);
   const RigidTransform world_from_center{Mat3::from_columns(x, y, z), position};
   return world_from_center * center_from_left_;
+}
+
+RigidTransform Simulator::loop_pose(double time) const noexcept {
+  const TrajectoryOptions& t = config_.trajectory;
+  const double straight = t.loop_length_mm;
+  const double radius = t.loop_radius_mm;
+  const double turn = kPi * radius;
+  const double perimeter = (2.0 * straight) + (2.0 * turn);
+  const double phase = time / t.loop_period_s;
+  double s = (phase - std::floor(phase)) * perimeter;
+  Vec3 ground;
+  if (s < straight) {
+    ground = {s - (0.5 * straight), -radius, 0};
+  } else if ((s -= straight) < turn) {
+    const double a = (s / radius) - (0.5 * kPi);
+    ground = {(0.5 * straight) + (radius * std::cos(a)), radius * std::sin(a), 0};
+  } else if ((s -= turn) < straight) {
+    ground = {(0.5 * straight) - s, radius, 0};
+  } else {
+    const double a = ((s - straight) / radius) + (0.5 * kPi);
+    ground = {(-0.5 * straight) + (radius * std::cos(a)), radius * std::sin(a), 0};
+  }
+  const double tilt = t.elevation_period_s > 0 ? t.elevation_amplitude_deg * kDegree *
+                                                     std::sin(2.0 * kPi * time / t.elevation_period_s)
+                                               : 0.0;
+  // Looking down: x along +x, y along -y, z along -z; then tilted about x.
+  const Mat3 down = Mat3::from_columns({1, 0, 0}, {0, -1, 0}, {0, 0, -1});
+  const Mat3 rotation = so3_exp({tilt, 0, 0}) * down;
+  const Vec3 position =
+      look_at_ + ground - ((rotation * Vec3{0, 0, 1}) * config_.rig.working_distance_mm);
+  return RigidTransform{rotation, position} * center_from_left_;
 }
 
 std::size_t Simulator::max_ground_truth_bytes() const noexcept {

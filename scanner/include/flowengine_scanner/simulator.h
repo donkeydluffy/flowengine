@@ -59,15 +59,34 @@ struct RigOptions {
   double laser_fan_deg = 70.0;
 };
 
-// Smooth orbit of the rig centre around the scene's look-at point: azimuth advances one turn
-// every orbit_period_s, elevation oscillates around elevation_deg, and the look-at point
-// wanders over the part; the rig always faces the look-at point from working_distance_mm.
+enum class TrajectoryKind : std::uint8_t {
+  // Smooth orbit of the rig centre around the scene's look-at point: azimuth advances one
+  // turn every orbit_period_s, elevation oscillates around elevation_deg, and the look-at
+  // point wanders over the part; the rig always faces the look-at point from
+  // working_distance_mm.
+  Orbit = 0,
+  // A closed sweep over a long object (the Strip preset): the point under the rig runs once
+  // every loop_period_s around a racetrack centred on the look-at point, two straight rows of
+  // loop_length_mm along x at y = -loop_radius_mm (towards +x) and +loop_radius_mm (back)
+  // joined by half circles, from the start of the first row; frames beyond one period go
+  // round again (back over the start: the loop closes). The rig looks down -z from
+  // working_distance_mm above the look-at point, its x axis along +x, tilted about x by
+  // elevation_amplitude_deg sin(2 pi t / elevation_period_s). Each frame sees only the
+  // markers near the rig, so the map grows as the sweep goes and the start is seen again
+  // only when the loop closes.
+  Loop = 1,
+};
+
 struct TrajectoryOptions {
+  TrajectoryKind kind = TrajectoryKind::Orbit;
   double orbit_period_s = 20.0;
   double elevation_deg = 50.0;
   double elevation_amplitude_deg = 12.0;
   double elevation_period_s = 7.0;
   double wander_mm = 25.0;
+  double loop_period_s = 30.0;
+  double loop_length_mm = 600.0;
+  double loop_radius_mm = 100.0;
 };
 
 struct SimulatorConfig {
@@ -142,6 +161,8 @@ class Simulator {
 
  private:
   Simulator() = default;
+  // rig_pose() of the Loop trajectory at `time` seconds.
+  RigidTransform loop_pose(double time) const noexcept;
 
   SimulatorConfig config_;
   TriangleMesh mesh_;

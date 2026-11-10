@@ -49,6 +49,10 @@ enum class ScenePreset : std::uint8_t {
   Box = 2,
   // make_test_part().
   TestPart = 3,
+  // A 960 x 440 mm wavy plate, z = 10 sin(2 pi x / 150) sin(2 pi y / 110) mm: a long object
+  // for the loop trajectory (TrajectoryKind::Loop); the waves make in-plane drift visible as a
+  // distance to the surface.
+  Strip = 4,
 };
 
 std::string_view scene_preset_name(ScenePreset preset) noexcept;

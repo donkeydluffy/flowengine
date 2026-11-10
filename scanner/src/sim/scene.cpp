@@ -31,10 +31,11 @@ struct PresetName {
   std::string_view name;
   ScenePreset preset;
 };
-constexpr std::array<PresetName, 4> kPresetNames{{{"plane", ScenePreset::Plane},
+constexpr std::array<PresetName, 5> kPresetNames{{{"plane", ScenePreset::Plane},
                                                   {"sphere", ScenePreset::Sphere},
                                                   {"box", ScenePreset::Box},
-                                                  {"test_part", ScenePreset::TestPart}}};
+                                                  {"test_part", ScenePreset::TestPart},
+                                                  {"strip", ScenePreset::Strip}}};
 
 // Whether a disc of `radius` at `center` facing `normal` lies on the surface: eight rim
 // points are within kRimTolerance of it, on faces close to the disc's orientation.
@@ -56,6 +57,18 @@ bool rests_on_surface(const Bvh& bvh, Vec3 center, Vec3 normal, double radius) {
   return true;
 }
 
+// The Strip preset: a plane displaced by two crossed sine waves (2 x 0.92 mm quads).
+TriangleMesh make_strip() {
+  constexpr double kSizeX = 960;
+  constexpr double kSizeY = 440;
+  constexpr double kAmplitude = 10;
+  TriangleMesh mesh = make_plane(kSizeX, kSizeY, 480);
+  for (Vec3& v : mesh.vertices) {
+    v.z = kAmplitude * std::sin(2.0 * kPi * v.x / 150.0) * std::sin(2.0 * kPi * v.y / 110.0);
+  }
+  return mesh;
+}
+
 }  // namespace
 
 std::string_view scene_preset_name(ScenePreset preset) noexcept {
@@ -74,7 +87,7 @@ Result<ScenePreset> parse_scene_preset(std::string_view name) {
     }
   }
   return invalid_argument_error("unknown scene preset '" + std::string(name) +
-                                "' (plane, sphere, box, test_part)");
+                                "' (plane, sphere, box, test_part, strip)");
 }
 
 TriangleMesh make_preset_mesh(ScenePreset preset) {
@@ -87,6 +100,8 @@ TriangleMesh make_preset_mesh(ScenePreset preset) {
       return make_box({-60, -45, 0}, {60, 45, 60});
     case ScenePreset::TestPart:
       return make_test_part();
+    case ScenePreset::Strip:
+      return make_strip();
   }
   return make_test_part();
 }

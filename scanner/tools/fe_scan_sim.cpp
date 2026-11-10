@@ -1,8 +1,13 @@
 // fe_scan_sim: renders simulator frames to a directory for inspection.
 //
 //   fe_scan_sim --out DIR [--frames N] [--width W] [--height H] [--planes P] [--fps F]
-//               [--seed S] [--noise SIGMA] [--scene plane|sphere|box|test_part] [--ply FILE]
-//               [--start FRAME]
+//               [--seed S] [--noise SIGMA] [--scene plane|sphere|box|test_part|strip]
+//               [--ply FILE] [--start FRAME] [--trajectory orbit|loop] [--loop-period S]
+//               [--marker-spacing MM]
+//
+// --trajectory loop sweeps a racetrack over the scene (TrajectoryKind::Loop, for --scene
+// strip), once every --loop-period seconds (default 30). --marker-spacing sets the minimum
+// distance between markers (default 20 mm).
 //
 // Writes DIR/calibration.bin (encode_calibration), and per frame DIR/left_NNNNNN.pgm,
 // DIR/right_NNNNNN.pgm (binary PGM) and DIR/truth_NNNNNN.bin (encode_ground_truth), and
@@ -33,7 +38,9 @@ constexpr int kUsageError = 2;
 void usage() {
   std::cerr << "usage: fe_scan_sim --out DIR [--frames N] [--width W] [--height H] [--planes P]\n"
                "                   [--fps F] [--seed S] [--noise SIGMA] [--start FRAME]\n"
-               "                   [--scene plane|sphere|box|test_part] [--ply FILE]\n";
+               "                   [--scene plane|sphere|box|test_part|strip] [--ply FILE]\n"
+               "                   [--trajectory orbit|loop] [--loop-period S] "
+               "[--marker-spacing MM]\n";
 }
 
 bool parse_int(const std::string& text, long long min, long long max, long long& out) {
@@ -109,6 +116,14 @@ bool apply_option(std::string_view flag, const std::string& value, Options& o) {
     }
   } else if (flag == "--ply") {
     o.config.ply_path = value;
+  } else if (flag == "--trajectory") {
+    ok = value == "orbit" || value == "loop";
+    o.config.trajectory.kind =
+        value == "loop" ? fe::scanner::TrajectoryKind::Loop : fe::scanner::TrajectoryKind::Orbit;
+  } else if (flag == "--loop-period") {
+    ok = parse_double(value, o.config.trajectory.loop_period_s);
+  } else if (flag == "--marker-spacing") {
+    ok = parse_double(value, o.config.markers.min_spacing_mm);
   } else {
     ok = false;
   }

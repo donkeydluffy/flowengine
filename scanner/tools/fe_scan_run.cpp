@@ -2,7 +2,8 @@
 // (fe_scan_sim output), its Finalize alone, and the accuracy of the result.
 //
 //   fe_scan_run run --dir DIR --out OUT [--fps F] [--voxel MM] [--workers N] [--reruns N]
-//                   [--marker-noise PX] [--solver lm|identity]
+//                   [--marker-noise PX] [--solver lm|identity] [--fragment-ms MS]
+//                   [--fragment-overlap J]
 //       Main (scan.frame_replay at F fps, default 15) with the freeze, then Finalize; then N
 //       reruns of Finalize (Engine::rerun_phase, default 1) whose artifacts are compared with
 //       the first Finalize's by SHA-256. Prints phase times, artifact sizes and digests,
@@ -11,6 +12,8 @@
 //       final_cloud.ply, final_mesh.ply, report.json; bundle_adjust also writes
 //       keyframes_final.bin). Engine artifacts live in OUT/artifacts. --marker-noise sets
 //       scan.marker_recon's diagnostic test_noise_px (tracking drift on simulated frames).
+//       --fragment-ms / --fragment-overlap set scan.fragment_fusion's max_duration_ms and
+//       min_marker_overlap.
 //   fe_scan_run finalize --out OUT [--solver lm|identity] [--prefix P] [--filter 0|1]
 //                        [--tile-voxels N] [--tile-points N] [--outputs 0|1]
 //       The Finalize graph alone (no engine Run Plan) on the copies in OUT: wall time and peak
@@ -24,9 +27,13 @@
 //       sin(2 pi y / 90) mm over a square), in fragments of 512 x 512 voxels that overlap their
 //       neighbours by 64 voxels, viewed from +z; empty OUT/marker_map.bin and marker_obs.bin
 //       (run finalize with --solver identity). Deterministic.
-//   fe_scan_run evaluate --dir DIR --out OUT [--scene test_part] [--prefix P] [--solver S]
+//   fe_scan_run evaluate --dir DIR --out OUT [--scene test_part] [--marker-spacing MM]
+//                        [--prefix P] [--solver S]
+//       DIR must have been rendered with the same --scene and --marker-spacing (default 20).
 //       Aligns the world frame with the truth through the keyframe poses of P keyframes_final.bin
-//       (marker_obs.bin when missing) and the truth files; reports the keyframe pose error, the
+//       (marker_obs.bin when missing) and the truth files; reports the drift (the keyframe
+//       position error after aligning on the keyframes of the first 2 s only, per tenth of
+//       the frames), the keyframe pose error, the
 //       error of the map P marker_map_final.bin against the true markers, the fragment
 //       approximation error (each fragment's markers moved by its correction, recomputed for
 //       solver S, against the truth), then measures P final_cloud.ply and P final_mesh.ply
@@ -86,12 +93,13 @@ constexpr double kChamferCapMm = 1.0;
 void usage() {
   std::cerr << "usage: fe_scan_run run --dir DIR --out OUT [--fps F] [--voxel MM] [--workers N]\n"
                "                        [--reruns N] [--marker-noise PX] [--solver lm|identity]\n"
+               "                        [--fragment-ms MS] [--fragment-overlap J]\n"
                "       fe_scan_run finalize --out OUT [--solver lm|identity] [--prefix P] "
                "[--filter 0|1]\n"
                "                        [--tile-voxels N] [--tile-points N] [--outputs 0|1]\n"
                "       fe_scan_run synth --out OUT --points N [--voxel MM]\n"
                "       fe_scan_run evaluate --dir DIR --out OUT [--scene test_part] [--prefix P]\n"
-               "                        [--solver lm|identity]\n";
+               "                        [--solver lm|identity] [--marker-spacing MM]\n";
 }
 
 struct Options {
@@ -113,6 +121,11 @@ struct Options {
   // synth: voxels of the synthetic surface.
   long long points = 0;
   double marker_noise = 0;
+  // run: scan.fragment_fusion's max_duration_ms and min_marker_overlap (< 0: the defaults).
+  long long fragment_ms = -1;
+  double fragment_overlap = -1;
+  // evaluate: the simulator's minimum marker spacing the frames were rendered with.
+  double marker_spacing = 20;
   std::string solver = "lm";
   // finalize: prefix of the files written (default standalone_); evaluate: of the files read.
   std::string prefix;
@@ -124,14 +137,19 @@ bool parse_flag(std::string_view flag, const std::string& value, Options& o) {
   const std::map<std::string_view, std::string*> strings = {
       {"--dir", &o.dir}, {"--out", &o.out}, {"--scene", &o.scene}, {"--solver", &o.solver}};
   const std::map<std::string_view, double*> reals = {
-      {"--fps", &o.fps}, {"--voxel", &o.voxel}, {"--marker-noise", &o.marker_noise}};
+      {"--fps", &o.fps},
+      {"--voxel", &o.voxel},
+      {"--marker-noise", &o.marker_noise},
+      {"--fragment-overlap", &o.fragment_overlap},
+      {"--marker-spacing", &o.marker_spacing}};
   const std::map<std::string_view, long long*> ints = {{"--workers", &o.workers},
                                                        {"--reruns", &o.reruns},
                                                        {"--filter", &o.filter},
                                                        {"--tile-voxels", &o.tile_voxels},
                                                        {"--tile-points", &o.tile_points},
                                                        {"--outputs", &o.outputs},
-                                                       {"--points", &o.points}};
+                                                       {"--points", &o.points},
+                                                       {"--fragment-ms", &o.fragment_ms}};
   char* end = nullptr;
   if (const auto s = strings.find(flag); s != strings.end()) {
     *s->second = value;
@@ -268,6 +286,13 @@ fe::Status run_mode(const Options& o) {
   plan_options.main.preview_config.set("voxel_mm", std::max(0.5, o.voxel));
   plan_options.main.fragment_config.set("voxel_mm", o.voxel);
   plan_options.main.marker_recon_config.set("test_noise_px", o.marker_noise);
+  if (o.fragment_ms > 0) {
+    plan_options.main.fragment_config.set("max_duration_ms",
+                                          static_cast<std::int64_t>(o.fragment_ms));
+  }
+  if (o.fragment_overlap >= 0) {
+    plan_options.main.fragment_config.set("min_marker_overlap", o.fragment_overlap);
+  }
   plan_options.finalize.bundle_adjust_config.set("solver", o.solver);
   plan_options.finalize.bundle_adjust_config.set("keyframes_final_path",
                                                  o.out + "/keyframes_final.bin");
@@ -469,8 +494,53 @@ void pose_error(const fe::scanner::RigidTransform& a, const fe::scanner::RigidTr
       180.0 / 3.14159265358979323846);
 }
 
+// Drift: the keyframe positions after aligning on the keyframes of the first 2 s only (the
+// start of the scan holds the world frame), the largest error per tenth of the frames.
+fe::Status print_drift(const std::vector<fe::scanner::RigidTransform>& estimates,
+                       const std::vector<fe::scanner::RigidTransform>& truths,
+                       const std::vector<std::uint64_t>& frames, double fps) {
+  constexpr double kAnchorS = 2.0;
+  constexpr std::size_t kParts = 10;
+  std::vector<fe::scanner::RigidTransform> anchor_estimates;
+  std::vector<fe::scanner::RigidTransform> anchor_truths;
+  for (std::size_t i = 0; i < estimates.size(); ++i) {
+    if (static_cast<double>(frames[i] - frames.front()) <= kAnchorS * fps) {
+      anchor_estimates.push_back(estimates[i]);
+      anchor_truths.push_back(truths[i]);
+    }
+  }
+  FE_ASSIGN_OR_RETURN(const fe::scanner::RigidTransform anchor,
+                      fe::scanner::align_trajectory(anchor_estimates, anchor_truths));
+  std::array<double, kParts> part{};
+  double worst = 0;
+  std::uint64_t worst_frame = 0;
+  const double span = static_cast<double>(frames.back() - frames.front() + 1);
+  for (std::size_t i = 0; i < estimates.size(); ++i) {
+    const double e =
+        fe::scanner::norm((anchor * estimates[i]).translation - truths[i].translation);
+    const auto p = std::min(kParts - 1, static_cast<std::size_t>(
+                                            static_cast<double>(kParts) *
+                                            static_cast<double>(frames[i] - frames.front()) / span));
+    part[p] = std::max(part[p], e);
+    if (e > worst) {
+      worst = e;
+      worst_frame = frames[i];
+    }
+  }
+  std::cout << std::fixed << std::setprecision(3) << "drift (aligned on the " << anchor_estimates.size()
+            << " keyframes of the first 2 s): position error max per tenth of the frames";
+  for (const double e : part) {
+    std::cout << " " << e;
+  }
+  std::cout << " mm; max " << worst << " mm at frame " << worst_frame << ", last keyframe "
+            << fe::scanner::norm((anchor * estimates.back()).translation -
+                                 truths.back().translation)
+            << " mm\n";
+  return {};
+}
+
 // World -> truth: the keyframe poses (P keyframes_final.bin, else marker_obs.bin) aligned with
-// their true poses; prints the remaining keyframe pose error.
+// their true poses; prints the drift and the remaining keyframe pose error.
 fe::Result<fe::scanner::RigidTransform> truth_from_world_of(const Options& o,
                                                             std::size_t frame_count) {
   std::string path = o.out + "/" + o.prefix + "keyframes_final.bin";
@@ -480,11 +550,16 @@ fe::Result<fe::scanner::RigidTransform> truth_from_world_of(const Options& o,
   FE_ASSIGN_OR_RETURN(const fe::scanner::MarkerObsExport obs, load_obs(path));
   std::vector<fe::scanner::RigidTransform> estimates;
   std::vector<fe::scanner::RigidTransform> truths;
+  std::vector<std::uint64_t> frames;
   for (const fe::scanner::Keyframe& k : obs.keyframes) {
     FE_ASSIGN_OR_RETURN(const fe::scanner::RigidTransform truth,
                         true_pose(o, k.frame, frame_count));
     estimates.push_back(k.world_from_camera);
     truths.push_back(truth);
+    frames.push_back(k.frame);
+  }
+  if (!estimates.empty()) {
+    FE_RETURN_IF_ERROR(print_drift(estimates, truths, frames, o.fps));
   }
   FE_ASSIGN_OR_RETURN(const fe::scanner::RigidTransform truth_from_world,
                       fe::scanner::align_trajectory(estimates, truths));
@@ -606,6 +681,12 @@ struct FragmentErrors {
   Stats to_truth_r;
   std::size_t fragments = 0;
   std::size_t fitted = 0;
+  // Frames spanned and markers per fragment; frames fused; the fragments with frames that
+  // were not fused (lost) inside their span.
+  Stats span;
+  Stats markers;
+  std::uint64_t fused = 0;
+  std::string gaps;
 };
 
 // A fragment's markers moved by truth_from_fragment against the true markers.
@@ -676,6 +757,15 @@ fe::Status print_fragment_error(const Options& o, const fe::scanner::Simulator& 
     }
     ++err.fragments;
     FE_ASSIGN_OR_RETURN(const std::vector<fe::scanner::FragmentMarker> markers, store.markers(i));
+    FE_ASSIGN_OR_RETURN(const fe::scanner::Fragment fragment, store.fragment(i));
+    const std::uint64_t span = e.last_frame - e.first_frame + 1;
+    err.span.add(static_cast<double>(span));
+    err.markers.add(static_cast<double>(markers.size()));
+    err.fused += fragment.frames;
+    if (fragment.frames < span) {
+      err.gaps += " " + std::to_string(e.first_frame) + "-" + std::to_string(e.last_frame) + " (" +
+                  std::to_string(span - fragment.frames) + ")";
+    }
     const fe::scanner::FragmentFit fit = o.solver == "lm"
                                              ? fe::scanner::fit_fragment_correction(markers, lookup)
                                              : fe::scanner::FragmentFit{};
@@ -687,7 +777,11 @@ fe::Status print_fragment_error(const Options& o, const fe::scanner::Simulator& 
   std::cout << std::setprecision(4) << "  fragments (" << o.solver << "): " << err.fragments << ", "
             << err.fitted << " fitted; corrected fragment markers vs truth rms " << err.marker.rms()
             << " max " << err.marker.quantile(1.0) << " mm, worst fragment rms "
-            << err.fragment_rms.quantile(1.0) << " mm\n"
+            << err.fragment_rms.quantile(1.0) << " mm; frames spanned mean " << err.span.mean()
+            << " min " << err.span.quantile(0) << " max " << err.span.quantile(1.0)
+            << ", markers per fragment mean " << err.markers.mean() << " min "
+            << err.markers.quantile(0) << "; " << err.fused << " frames fused, lost inside:"
+            << (err.gaps.empty() ? " none" : err.gaps) << "\n"
             << "  keyframes inside fragments (" << err.to_truth_t.values.size()
             << "): corrected tracking pose vs adjusted pose: position rms "
             << err.to_adjusted_t.rms() << " max " << err.to_adjusted_t.quantile(1.0)
@@ -760,11 +854,9 @@ void print_topology(const fe::scanner::TriangleMesh& final_mesh) {
 }
 
 fe::Status evaluate_mode(const Options& o) {
-  if (o.scene != "test_part") {
-    return fe::invalid_argument_error("evaluate: only --scene test_part is supported");
-  }
   fe::scanner::SimulatorConfig config;
-  config.scene = fe::scanner::ScenePreset::TestPart;
+  FE_ASSIGN_OR_RETURN(config.scene, fe::scanner::parse_scene_preset(o.scene));
+  config.markers.min_spacing_mm = o.marker_spacing;
   FE_ASSIGN_OR_RETURN(const fe::scanner::Simulator sim, fe::scanner::Simulator::create(config));
   const fe::scanner::MeshDistance mesh(sim.mesh());
   const std::size_t frame_count = truth_frame_count(o.dir);
