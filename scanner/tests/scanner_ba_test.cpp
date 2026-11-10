@@ -492,6 +492,7 @@ Vec3 ahead(const RigidTransform& world_from_camera) {
 
 // The markers frame `f` sees, their ellipse centres (zero axes: BA uses them as they are)
 // moved by noise_px and triangulated, as scan.marker_recon with test_noise_px.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): frame number and noise (px).
 fe::scanner::Markers3D noisy_markers(std::uint64_t f, double noise_px) {
   const fe::scanner::Simulator& s = strip_sim();
   const fe::scanner::StereoCalibration& cal = s.calibration();
@@ -509,10 +510,11 @@ fe::scanner::Markers3D noisy_markers(std::uint64_t f, double noise_px) {
     fe::scanner::Marker3D marker;
     marker.left.center = *l + Vec2{noise_px * rng.normal(), noise_px * rng.normal()};
     marker.right.center = *r + Vec2{noise_px * rng.normal(), noise_px * rng.normal()};
-    const fe::Result<Vec2> ln = fe::scanner::pixel_to_normalized(cal.left, marker.left.center);
-    const fe::Result<Vec2> rn = fe::scanner::pixel_to_normalized(cal.right, marker.right.center);
-    if (ln.ok() && rn.ok() &&
-        fe::scanner::triangulate_midpoint(cal.right_from_left, *ln, *rn, marker.center)) {
+    const fe::Result<Vec2> left_n = fe::scanner::pixel_to_normalized(cal.left, marker.left.center);
+    const fe::Result<Vec2> right_n =
+        fe::scanner::pixel_to_normalized(cal.right, marker.right.center);
+    if (left_n.ok() && right_n.ok() &&
+        fe::scanner::triangulate_midpoint(cal.right_from_left, *left_n, *right_n, marker.center)) {
       out.markers.push_back(marker);
     }
   }
@@ -580,8 +582,7 @@ RigidTransform truth_from_world(const std::vector<fe::scanner::Keyframe>& keyfra
 }
 
 void add_pose(const RigidTransform& truth_from_camera, std::uint64_t frame, DriftSolve& out) {
-  out.pose_mm.add(
-      fe::scanner::norm(ahead(truth_from_camera) - ahead(strip_sim().rig_pose(frame))));
+  out.pose_mm.add(fe::scanner::norm(ahead(truth_from_camera) - ahead(strip_sim().rig_pose(frame))));
 }
 
 // One correction per fragment: the fragment records and the poses of its frames.
@@ -626,8 +627,8 @@ DriftSolve per_frame(const Adjusted& adjusted, const std::vector<fe::scanner::Ke
     std::vector<fe::scanner::FragmentMarker> markers;
     for (std::size_t i = 0; i < pose.marker_ids.size(); ++i) {
       if (pose.marker_ids[i] != fe::scanner::kNoMarkerId) {
-        markers.push_back({pose.marker_ids[i],
-                           pose.world_from_camera.apply(frame.markers.markers[i].center), 1});
+        markers.push_back(
+            {pose.marker_ids[i], pose.world_from_camera.apply(frame.markers.markers[i].center), 1});
       }
     }
     const fe::scanner::FragmentFit fit = correction(markers, adjusted);

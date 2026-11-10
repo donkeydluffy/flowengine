@@ -763,22 +763,24 @@ RigidTransform Simulator::loop_pose(double time) const noexcept {
   const double turn = kPi * radius;
   const double perimeter = (2.0 * straight) + (2.0 * turn);
   const double phase = time / t.loop_period_s;
-  double s = (phase - std::floor(phase)) * perimeter;
+  // Arc length from the start of the first row.
+  const double s = (phase - std::floor(phase)) * perimeter;
   Vec3 ground;
   if (s < straight) {
     ground = {s - (0.5 * straight), -radius, 0};
-  } else if ((s -= straight) < turn) {
-    const double a = (s / radius) - (0.5 * kPi);
+  } else if (s < straight + turn) {
+    const double a = ((s - straight) / radius) - (0.5 * kPi);
     ground = {(0.5 * straight) + (radius * std::cos(a)), radius * std::sin(a), 0};
-  } else if ((s -= turn) < straight) {
-    ground = {(0.5 * straight) - s, radius, 0};
+  } else if (s < (2.0 * straight) + turn) {
+    ground = {(1.5 * straight) + turn - s, radius, 0};
   } else {
-    const double a = ((s - straight) / radius) + (0.5 * kPi);
+    const double a = ((s - (2.0 * straight) - turn) / radius) + (0.5 * kPi);
     ground = {(-0.5 * straight) + (radius * std::cos(a)), radius * std::sin(a), 0};
   }
-  const double tilt = t.elevation_period_s > 0 ? t.elevation_amplitude_deg * kDegree *
-                                                     std::sin(2.0 * kPi * time / t.elevation_period_s)
-                                               : 0.0;
+  const double tilt =
+      t.elevation_period_s > 0
+          ? t.elevation_amplitude_deg * kDegree * std::sin(2.0 * kPi * time / t.elevation_period_s)
+          : 0.0;
   // Looking down: x along +x, y along -y, z along -z; then tilted about x.
   const Mat3 down = Mat3::from_columns({1, 0, 0}, {0, -1, 0}, {0, 0, -1});
   const Mat3 rotation = so3_exp({tilt, 0, 0}) * down;

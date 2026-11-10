@@ -136,20 +136,16 @@ struct Options {
 bool parse_flag(std::string_view flag, const std::string& value, Options& o) {
   const std::map<std::string_view, std::string*> strings = {
       {"--dir", &o.dir}, {"--out", &o.out}, {"--scene", &o.scene}, {"--solver", &o.solver}};
-  const std::map<std::string_view, double*> reals = {
-      {"--fps", &o.fps},
-      {"--voxel", &o.voxel},
-      {"--marker-noise", &o.marker_noise},
-      {"--fragment-overlap", &o.fragment_overlap},
-      {"--marker-spacing", &o.marker_spacing}};
-  const std::map<std::string_view, long long*> ints = {{"--workers", &o.workers},
-                                                       {"--reruns", &o.reruns},
-                                                       {"--filter", &o.filter},
-                                                       {"--tile-voxels", &o.tile_voxels},
-                                                       {"--tile-points", &o.tile_points},
-                                                       {"--outputs", &o.outputs},
-                                                       {"--points", &o.points},
-                                                       {"--fragment-ms", &o.fragment_ms}};
+  const std::map<std::string_view, double*> reals = {{"--fps", &o.fps},
+                                                     {"--voxel", &o.voxel},
+                                                     {"--marker-noise", &o.marker_noise},
+                                                     {"--fragment-overlap", &o.fragment_overlap},
+                                                     {"--marker-spacing", &o.marker_spacing}};
+  const std::map<std::string_view, long long*> ints = {
+      {"--workers", &o.workers},         {"--reruns", &o.reruns},
+      {"--filter", &o.filter},           {"--tile-voxels", &o.tile_voxels},
+      {"--tile-points", &o.tile_points}, {"--outputs", &o.outputs},
+      {"--points", &o.points},           {"--fragment-ms", &o.fragment_ms}};
   char* end = nullptr;
   if (const auto s = strings.find(flag); s != strings.end()) {
     *s->second = value;
@@ -514,20 +510,21 @@ fe::Status print_drift(const std::vector<fe::scanner::RigidTransform>& estimates
   std::array<double, kParts> part{};
   double worst = 0;
   std::uint64_t worst_frame = 0;
-  const double span = static_cast<double>(frames.back() - frames.front() + 1);
+  const auto span = static_cast<double>(frames.back() - frames.front() + 1);
   for (std::size_t i = 0; i < estimates.size(); ++i) {
-    const double e =
-        fe::scanner::norm((anchor * estimates[i]).translation - truths[i].translation);
-    const auto p = std::min(kParts - 1, static_cast<std::size_t>(
-                                            static_cast<double>(kParts) *
-                                            static_cast<double>(frames[i] - frames.front()) / span));
+    const double e = fe::scanner::norm((anchor * estimates[i]).translation - truths[i].translation);
+    const auto p =
+        std::min(kParts - 1,
+                 static_cast<std::size_t>(static_cast<double>(kParts) *
+                                          static_cast<double>(frames[i] - frames.front()) / span));
     part[p] = std::max(part[p], e);
     if (e > worst) {
       worst = e;
       worst_frame = frames[i];
     }
   }
-  std::cout << std::fixed << std::setprecision(3) << "drift (aligned on the " << anchor_estimates.size()
+  std::cout << std::fixed << std::setprecision(3) << "drift (aligned on the "
+            << anchor_estimates.size()
             << " keyframes of the first 2 s): position error max per tenth of the frames";
   for (const double e : part) {
     std::cout << " " << e;
@@ -689,6 +686,19 @@ struct FragmentErrors {
   std::string gaps;
 };
 
+// The frames a fragment spans, its markers, its frames fused and the lost frames inside it.
+void add_fragment_shape(const fe::scanner::Fragment& fragment, FragmentErrors& err) {
+  const std::uint64_t span = fragment.last_frame - fragment.first_frame + 1;
+  const std::uint32_t frames = fragment.frames;
+  err.span.add(static_cast<double>(span));
+  err.markers.add(static_cast<double>(fragment.markers.size()));
+  err.fused += frames;
+  if (frames < span) {
+    err.gaps += " " + std::to_string(fragment.first_frame) + "-" +
+                std::to_string(fragment.last_frame) + " (" + std::to_string(span - frames) + ")";
+  }
+}
+
 // A fragment's markers moved by truth_from_fragment against the true markers.
 void add_marker_errors(const fe::scanner::Simulator& sim,
                        const fe::scanner::RigidTransform& truth_from_fragment,
@@ -758,14 +768,7 @@ fe::Status print_fragment_error(const Options& o, const fe::scanner::Simulator& 
     ++err.fragments;
     FE_ASSIGN_OR_RETURN(const std::vector<fe::scanner::FragmentMarker> markers, store.markers(i));
     FE_ASSIGN_OR_RETURN(const fe::scanner::Fragment fragment, store.fragment(i));
-    const std::uint64_t span = e.last_frame - e.first_frame + 1;
-    err.span.add(static_cast<double>(span));
-    err.markers.add(static_cast<double>(markers.size()));
-    err.fused += fragment.frames;
-    if (fragment.frames < span) {
-      err.gaps += " " + std::to_string(e.first_frame) + "-" + std::to_string(e.last_frame) + " (" +
-                  std::to_string(span - fragment.frames) + ")";
-    }
+    add_fragment_shape(fragment, err);
     const fe::scanner::FragmentFit fit = o.solver == "lm"
                                              ? fe::scanner::fit_fragment_correction(markers, lookup)
                                              : fe::scanner::FragmentFit{};
@@ -780,8 +783,8 @@ fe::Status print_fragment_error(const Options& o, const fe::scanner::Simulator& 
             << err.fragment_rms.quantile(1.0) << " mm; frames spanned mean " << err.span.mean()
             << " min " << err.span.quantile(0) << " max " << err.span.quantile(1.0)
             << ", markers per fragment mean " << err.markers.mean() << " min "
-            << err.markers.quantile(0) << "; " << err.fused << " frames fused, lost inside:"
-            << (err.gaps.empty() ? " none" : err.gaps) << "\n"
+            << err.markers.quantile(0) << "; " << err.fused
+            << " frames fused, lost inside:" << (err.gaps.empty() ? " none" : err.gaps) << "\n"
             << "  keyframes inside fragments (" << err.to_truth_t.values.size()
             << "): corrected tracking pose vs adjusted pose: position rms "
             << err.to_adjusted_t.rms() << " max " << err.to_adjusted_t.quantile(1.0)
