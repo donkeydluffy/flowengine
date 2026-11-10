@@ -72,7 +72,13 @@ Result<RunPlan> build_scan_plan(const NodeRegistry& registry, const ScanPlanOpti
   main_options.fragments = true;
   main_options.outputs = false;
   FE_ASSIGN_OR_RETURN(GraphRevision main, build_main_graph(registry, main_options));
-  FE_ASSIGN_OR_RETURN(GraphRevision finalize, build_finalize_graph(registry, options.finalize));
+  // bundle_adjust uses the reconstruction nodes' calibration unless told otherwise.
+  FinalizeGraphOptions finalize_options = options.finalize;
+  if (!finalize_options.bundle_adjust_config.contains("calibration_path") &&
+      !options.main.calibration_path.empty()) {
+    finalize_options.bundle_adjust_config.set("calibration_path", options.main.calibration_path);
+  }
+  FE_ASSIGN_OR_RETURN(GraphRevision finalize, build_finalize_graph(registry, finalize_options));
   return scan_plan_from_graphs(options.name, std::move(main), std::move(finalize),
                                options.finalize_timeout_ns);
 }

@@ -13,14 +13,26 @@
 // recognition functions run once without helper threads and once with W helper threads in a
 // TaskPool (the node's "workers" parameter). Every step runs R times per frame, each run one
 // sample. Prints median, p95 and max in milliseconds.
+//
+//   fe_scan_bench --ba-keyframes K [--ba-markers M]
+//
+// Times bundle_adjust() alone on a synthetic problem of the default rig: M markers (default
+// 2000) 30 mm apart on a plane, K keyframes 300 mm above it on a back-and-forth sweep (rows
+// 100 mm apart) with up to 10 degrees of tilt, every marker inside both images observed with
+// 0.05 px noise. The start is the truth with each marker moved by 0.05 mm and the poses by
+// 0.02 mm / 0.005 degrees plus a random walk of 0.002 mm per keyframe (drift). Prints the
+// problem size, iterations, conjugate-gradient steps, RMS before and after, the time and the
+// peak RSS.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -28,15 +40,21 @@
 
 #include "flowengine/status.h"
 
+#include "flowengine_scanner/bundle_adjust.h"
+#include "flowengine_scanner/camera.h"
+#include "flowengine_scanner/geometry.h"
 #include "flowengine_scanner/markers.h"
+#include "flowengine_scanner/math.h"
 #include "flowengine_scanner/parallel.h"
 #include "flowengine_scanner/payloads.h"
 #include "flowengine_scanner/preview.h"
+#include "flowengine_scanner/random.h"
 #include "flowengine_scanner/recon.h"
 #include "flowengine_scanner/scene.h"
 #include "flowengine_scanner/simulator.h"
 #include "flowengine_scanner/stripes.h"
 #include "flowengine_scanner/tracking.h"
+#include <sys/resource.h>
 
 namespace {
 
@@ -63,6 +81,8 @@ struct Options {
   fe::scanner::SimulatorConfig config;
   long long workers = 3;
   long long repeat = 1;
+  long long ba_keyframes = 0;
+  long long ba_markers = 2000;
 };
 
 bool apply_option(std::string_view flag, const std::string& value, Options& o) {
@@ -72,6 +92,10 @@ bool apply_option(std::string_view flag, const std::string& value, Options& o) {
   if (flag == "--frames") {
     ok = parse_int(value, 1, 100000, n);
     c.frames = static_cast<std::uint64_t>(n);
+  } else if (flag == "--ba-keyframes") {
+    ok = parse_int(value, 2, 10000000, o.ba_keyframes);
+  } else if (flag == "--ba-markers") {
+    ok = parse_int(value, 3, 10000000, o.ba_markers);
   } else if (flag == "--repeat") {
     ok = parse_int(value, 1, 100000, o.repeat);
   } else if (flag == "--workers") {
@@ -183,6 +207,145 @@ fe::Status time_recognition(std::vector<Frame>& frames, fe::scanner::TaskPool* p
   print_row("marker_detect (2 images) " + label, markers_ms);
   return status;
 }
+// The synthetic bundle adjustment problem of --ba-keyframes (see the file comment).
+fe::scanner::BaProblem ba_problem(const fe::scanner::StereoCalibration& cal, const Options& o,
+                                  fe::scanner::BaProblem& truth) {
+  const auto keyframes = static_cast<std::size_t>(o.ba_keyframes);
+  const auto markers = static_cast<std::size_t>(o.ba_markers);
+  using fe::scanner::Vec3;
+  constexpr double kSpacing = 30.0;
+  constexpr double kRowStep = 100.0;
+  constexpr double kHeight = 300.0;
+  fe::scanner::Rng rng(42);
+  const auto side = static_cast<std::size_t>(std::ceil(std::sqrt(static_cast<double>(markers))));
+  const double extent = kSpacing * static_cast<double>(side);
+  truth = {};
+  for (std::size_t i = 0; i < markers; ++i) {
+    const std::size_t row = i / side;
+    truth.points.push_back(Vec3{(kSpacing * static_cast<double>(i % side)) + rng.uniform(-8, 8),
+                                (kSpacing * static_cast<double>(row)) + rng.uniform(-8, 8),
+                                rng.uniform(-5, 5)});
+  }
+  // Sweep: rows along x, 100 mm apart, alternating direction.
+  const auto rows = static_cast<std::size_t>(std::max(1.0, std::floor(extent / kRowStep)));
+  const double length = extent * static_cast<double>(rows);
+  const fe::scanner::Mat3 down = fe::scanner::Mat3::from_columns({1, 0, 0}, {0, -1, 0}, {0, 0, -1});
+  constexpr double kTilt = 10.0 * 3.14159265358979 / 180.0;
+  for (std::size_t k = 0; k < keyframes; ++k) {
+    const double s = length * static_cast<double>(k) / static_cast<double>(keyframes);
+    const auto row = static_cast<std::size_t>(s / extent);
+    const double along = s - (extent * static_cast<double>(row));
+    const double x = row % 2 == 0 ? along : extent - along;
+    const Vec3 tilt{kTilt * std::sin(0.05 * static_cast<double>(k)),
+                    kTilt * std::cos(0.031 * static_cast<double>(k)), 0};
+    // The camera looks at (x, y) from 300 mm.
+    const fe::scanner::Mat3 r = down * fe::scanner::so3_exp(tilt);
+    const Vec3 target{x, kRowStep * (static_cast<double>(row) + 0.5), 0};
+    truth.poses.push_back({r, target - (r * Vec3{0, 0, kHeight})});
+  }
+  for (std::size_t k = 0; k < keyframes; ++k) {
+    for (std::size_t i = 0; i < markers; ++i) {
+      const Vec3 d = truth.points[i] - truth.poses[k].translation;
+      if (std::abs(d.x) > 250 || std::abs(d.y) > 250) {
+        continue;
+      }
+      const std::optional<fe::scanner::StereoPixel> px =
+          fe::scanner::project_stereo(cal, truth.poses[k], truth.points[i]);
+      if (px && fe::scanner::in_image(cal.left, px->left) &&
+          fe::scanner::in_image(cal.right, px->right)) {
+        truth.observations.push_back(
+            {static_cast<std::uint32_t>(k), static_cast<std::uint32_t>(i),
+             px->left + fe::scanner::Vec2{0.05 * rng.normal(), 0.05 * rng.normal()},
+             px->right + fe::scanner::Vec2{0.05 * rng.normal(), 0.05 * rng.normal()}});
+      }
+    }
+  }
+  fe::scanner::BaProblem start = truth;
+  Vec3 walk;
+  for (std::size_t k = 1; k < keyframes; ++k) {
+    walk += Vec3{0.002 * rng.normal(), 0.002 * rng.normal(), 0.002 * rng.normal()};
+    start.poses[k].rotation =
+        start.poses[k].rotation *
+        fe::scanner::so3_exp(Vec3{rng.normal(), rng.normal(), rng.normal()} * 8.7e-5);
+    start.poses[k].translation +=
+        walk + Vec3{0.02 * rng.normal(), 0.02 * rng.normal(), 0.02 * rng.normal()};
+  }
+  for (Vec3& p : start.points) {
+    p += Vec3{0.05 * rng.normal(), 0.05 * rng.normal(), 0.05 * rng.normal()};
+  }
+  return start;
+}
+
+// RMS distance of `estimate` from `truth` (mm), after the rigid alignment that minimises it
+// when `align`.
+double point_rms(const std::vector<fe::scanner::Vec3>& estimate,
+                 const std::vector<fe::scanner::Vec3>& truth, bool align) {
+  fe::scanner::RigidTransform t;
+  if (align) {
+    const fe::Result<fe::scanner::RigidTransform> fit = fe::scanner::kabsch(estimate, truth);
+    if (fit.ok()) {
+      t = *fit;
+    }
+  }
+  double sum = 0;
+  for (std::size_t i = 0; i < truth.size(); ++i) {
+    const fe::scanner::Vec3 d = t.apply(estimate[i]) - truth[i];
+    sum += fe::scanner::dot(d, d);
+  }
+  return truth.empty() ? 0 : std::sqrt(sum / static_cast<double>(truth.size()));
+}
+
+int ba_bench(const Options& o) {
+  fe::Result<fe::scanner::Simulator> sim = fe::scanner::Simulator::create(o.config);
+  if (!sim.ok()) {
+    return fail(sim.status());
+  }
+  fe::scanner::BaProblem truth;
+  fe::scanner::BaProblem p = ba_problem(sim->calibration(), o, truth);
+  std::vector<bool> seen(p.points.size(), false);
+  for (const fe::scanner::BaObservation& ob : p.observations) {
+    seen[ob.point] = true;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  const fe::Result<fe::scanner::BaSummary> s =
+      fe::scanner::bundle_adjust(sim->calibration(), p, fe::scanner::BaOptions{});
+  const double seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  if (!s.ok()) {
+    return fail(s.status());
+  }
+  const fe::scanner::BaProblem start = ba_problem(sim->calibration(), o, truth);
+  std::vector<fe::scanner::Vec3> start_seen;
+  std::vector<fe::scanner::Vec3> after_seen;
+  std::vector<fe::scanner::Vec3> truth_seen;
+  for (std::size_t i = 0; i < p.points.size(); ++i) {
+    if (seen[i]) {
+      start_seen.push_back(start.points[i]);
+      after_seen.push_back(p.points[i]);
+      truth_seen.push_back(truth.points[i]);
+    }
+  }
+  const std::size_t n = truth_seen.size();
+  rusage usage{};
+  getrusage(RUSAGE_SELF, &usage);
+#ifdef __APPLE__
+  const double rss_mib = static_cast<double>(usage.ru_maxrss) / (1024.0 * 1024.0);
+#else
+  const double rss_mib = static_cast<double>(usage.ru_maxrss) / 1024.0;
+#endif
+  std::cout << std::fixed << std::setprecision(4) << "bundle adjustment: " << p.poses.size()
+            << " keyframes, " << n << " observed markers, " << p.observations.size()
+            << " observations\n  iterations " << s->iterations << " (" << s->accepted
+            << " accepted), conjugate-gradient steps " << s->pcg_iterations << ", converged "
+            << (s->converged ? "yes" : "no") << "\n  reprojection rms " << s->rms_before_px
+            << " -> " << s->rms_after_px << " px; marker error rms "
+            << point_rms(start_seen, truth_seen, false) << " -> "
+            << point_rms(after_seen, truth_seen, false) << " mm (after a rigid alignment "
+            << point_rms(start_seen, truth_seen, true) << " -> "
+            << point_rms(after_seen, truth_seen, true) << " mm)\n  time " << std::setprecision(2)
+            << seconds << " s, peak RSS " << rss_mib << " MiB\n";
+  return 0;
+}
 
 }  // namespace
 
@@ -192,6 +355,9 @@ int main(int argc, char** argv) {
   if (!parse_args(std::vector<std::string_view>(argv + 1, argv + argc), o)) {
     usage();
     return kUsageError;
+  }
+  if (o.ba_keyframes > 0) {
+    return ba_bench(o);
   }
   fe::Result<fe::scanner::Simulator> sim = fe::scanner::Simulator::create(o.config);
   if (!sim.ok()) {

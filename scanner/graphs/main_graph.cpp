@@ -29,6 +29,9 @@ Result<GraphRevision> build_main_graph(const NodeRegistry& registry,
   detect.config.set("workers", options.workers);
   NodeOptions recon;
   recon.config.set("calibration_path", options.calibration_path);
+  NodeOptions marker_recon;
+  marker_recon.config = options.marker_recon_config;
+  marker_recon.config.set("calibration_path", options.calibration_path);
   NodeOptions tracking;
   tracking.config = options.tracking_config;
   NodeOptions preview;
@@ -45,7 +48,7 @@ Result<GraphRevision> build_main_graph(const NodeRegistry& registry,
       .add_node(id(kMainExtractRightNode), id(kLaserExtractType), right)
       .add_node(id(kMainDetectNode), id(kMarkerDetectType), detect)
       .add_node(id(kMainLaserReconNode), id(kLaserReconType), recon)
-      .add_node(id(kMainMarkerReconNode), id(kMarkerReconType), recon)
+      .add_node(id(kMainMarkerReconNode), id(kMarkerReconType), marker_recon)
       .add_node(id(kMainTrackingNode), id(kTrackingType), tracking)
       .add_node(id(kMainPreviewFusionNode), id(kPreviewFusionType), preview)
       .connect({id(kMainSourceNode), "frames"}, {id(kMainExtractLeftNode), "frames"}, block)

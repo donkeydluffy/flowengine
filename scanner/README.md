@@ -2,7 +2,7 @@
 
 The 3D laser scanner pipeline built on FlowEngine. The design is in
 [docs/scanner-pipeline-design.md](../docs/scanner-pipeline-design.md); it lands in slices
-(§9 of the design). This directory holds slices **P1** to **P5a**. P1: the math library, the
+(§9 of the design). This directory holds slices **P1** to **P5b**. P1: the math library, the
 data types, the camera model, a stereo laser scanner simulator with ground truth, and the
 `scan.sim_source` node that streams simulated frames into a graph. P2: laser stripe
 extraction, marker detection, stereo reconstruction of both, their payloads, and the four
@@ -14,9 +14,11 @@ throughput tool `fe_scan_graph`. P4: preview fusion (`PreviewFusion`, node
 output of the Main graph, and a minimal macOS Metal viewer. P5a: fragment fusion and the
 on-disk fragment store (`scan.fragment_fusion`, `scan.fragment_store`), the Freeze export of
 the tracker (marker_map, marker_obs), the Run Plan `laser_scan` (Main with freeze, then
-Finalize) and the Finalize graph: `scan.bundle_adjust` (identity corrections for now; the
-real solver is P5b), `scan.fragment_merge`, `scan.outlier_filter`, `scan.mesher` (TSDF and
-Marching Cubes) and `scan.quality` (report.json), with the tool `fe_scan_run`.
+Finalize) and the Finalize graph: `scan.bundle_adjust`, `scan.fragment_merge`,
+`scan.outlier_filter`, `scan.mesher` (TSDF and Marching Cubes) and `scan.quality`
+(report.json), with the tool `fe_scan_run`. P5b: the bundle adjustment of the marker map and
+keyframes (Levenberg-Marquardt, Schur complement, PCG) and the Kabsch correction of each
+fragment.
 
 Everything is portable C++17 with no third-party library. `fe_scanner` depends only on
 `fe_core` and builds with `FE_NO_EXCEPTIONS=ON`. Errors are `fe::Status` / `fe::Result`.
@@ -61,6 +63,7 @@ The 1600x1200 accuracy cases (doctest test suite `accuracy`, ctest entries
 | `include/flowengine_scanner/voxel_grid.h` | `BlockGrid` (sparse 8³ blocks in an open-addressing hash), voxel moments and the normal fit shared by preview, fragments and Finalize |
 | `include/flowengine_scanner/preview.h` | `PreviewFusion` (voxel grid, normals), `PreviewDelta` encoding and merging, `PreviewMirror`, the PLY writer |
 | `include/flowengine_scanner/fragments.h` | `FragmentFusion`, the fragment encoding (12-byte records), `FragmentStoreWriter` / `FragmentStoreReader` |
+| `include/flowengine_scanner/bundle_adjust.h` | `bundle_adjust()` (LM, Schur complement, PCG), the problem of a tracker export, `fit_fragment_correction()` |
 | `include/flowengine_scanner/finalize.h` | `FragmentCorrection`, `CloudMerger`, `filter_outliers()`, the TSDF mesher, `Cloud` and the PLY writers |
 | `include/flowengine_scanner/evaluation.h` | ground-truth comparison used by the tests and `fe_scan_run evaluate` |
 | `include/flowengine_scanner/nodes.h` | the node types, `register_all()` and `preview_delta_coalesce()` |
@@ -70,11 +73,11 @@ The 1600x1200 accuracy cases (doctest test suite `accuracy`, ctest entries
 | `graphs/main_graph.cpp` | the Main graph: source, recognition, reconstruction, tracking, preview fusion, fragments |
 | `graphs/scan_plan.cpp` | the Finalize graph and the Run Plan |
 | `tools/fe_scan_sim.cpp` | writes simulated frames to a directory |
-| `tools/fe_scan_bench.cpp` | times the P2 functions, tracking and preview fusion per frame |
+| `tools/fe_scan_bench.cpp` | times the P2 functions, tracking and preview fusion per frame, and `bundle_adjust()` on a synthetic problem |
 | `tools/fe_scan_graph.cpp` | whole-graph throughput and latency of the Main graph on replayed frames |
 | `tools/fe_scan_run.cpp` | runs the `laser_scan` plan on replayed frames, reruns Finalize, evaluates against the truth |
 | `tools/viewer_macos/` | `fe_scan_viewer`, a Metal point viewer of the `preview` output (macOS, opt-in) |
-| `tests/` | doctest tests, including the simulator, the P2 to P5a accuracy checks, the graph and the plan tests |
+| `tests/` | doctest tests, including the simulator, the P2 to P5b accuracy checks, the graph and the plan tests |
 
 ## Conventions
 
@@ -282,7 +285,7 @@ frames that see about the same markers into fragments, at the output resolution 
 by less than `min_marker_overlap` (Jaccard, 0.5), after `max_duration_ms` (2 s), at
 `max_voxels` (2^20) or on a world epoch change. Each voxel keeps the mean point, the mean view
 direction and the weight. A fragment also keeps every marker its frames saw, with the mean
-world position over those frames: the "old" coordinates of the P5b Kabsch correction.
+world position over those frames: the "old" coordinates of the Kabsch correction.
 
 A record is 12 bytes: a 16-bit position in its 16³-voxel block (at most 0.06 µm off for
 0.5 mm voxels; the test measures 0.105 µm round-trip with float rounding), an octahedral
@@ -329,12 +332,33 @@ Finalize gives byte-identical artifacts. A failed Finalize ends the run as
 ## Finalize
 
 - **`scan.bundle_adjust`** (source). `prepare()` reads and validates `marker_map`,
-  `marker_obs` and the store index; errors name the artifact. The first activation publishes
-  `marker_map_final` and a report (markers, keyframes, observations, fragments). Each later
-  activation emits one `FragmentCorrection` for a fragment of the final world epoch. **P5a
-  solver "identity"**: the map is copied and every correction is the identity. The node sets
-  an explicit `activation_timeout_ns` (600 s by default, `FinalizeGraphOptions`) and checks
-  `on_cancel()` between activations.
+  `marker_obs`, the store index and the calibration (the phase's `calibration` artifact,
+  else `calibration_path`; `build_scan_plan()` passes the Main graph's); errors name the
+  artifact. The first activation solves, publishes `marker_map_final` (the adjusted map, same
+  format) and the report; each later activation emits one `FragmentCorrection` for a fragment
+  of the final world epoch. A final epoch without fragments (a reset near the end) is not an
+  error: the report says `store.final_epoch_empty`, the cloud and the mesh are empty.
+  - **Solver** (`solver` `lm`, [bundle_adjust.h](include/flowengine_scanner/bundle_adjust.h)):
+    Levenberg-Marquardt over the keyframe poses (6-DoF) and the marker positions (3-DoF). The
+    first keyframe is fixed (the gauge keeps the tracker's world frame); the stereo baseline
+    fixes the scale. Residual: the stereo reprojection of each marker against the observed
+    image of its centre in both cameras, with a Huber loss (`huber_px` 0.5). The ellipse
+    centre of a tilted disc is biased, so the observation is the disc-centre correction
+    `scan.marker_recon` triangulates from (ellipse centres only when an outline is
+    degenerate). The poses are Schur-eliminated: markers are bounded by the object, keyframes
+    grow with the scan, so the reduced system is on the markers. It is never formed:
+    conjugate gradients with a block-Jacobi preconditioner (the 3x3 diagonal blocks of the
+    Schur complement) apply it with one pass over the observations. Single-threaded, sums in
+    a fixed order: the output is bit-identical between runs. `solver` `identity` keeps the
+    P5a behaviour (copied map, identity corrections) for comparison.
+  - **Corrections**: per fragment, the weighted Kabsch transform (weights: observations) from
+    its stored marker positions to the adjusted ones. Fewer than 3 adjusted markers, or a
+    layout whose spread across its best line is below `min_spread_mm` (5), gives the
+    identity and counts in `ba.fragments_identity`.
+  - The node writes the adjusted keyframes to `keyframes_final_path` (marker_obs format) when
+    set. Its `activation_timeout_ns` is 30 min (`FinalizeGraphOptions`; the design's bound,
+    50 times the measured solve of a 3 h scan, see [Timing](#fragments-and-finalize)).
+    Cancel is checked in every LM iteration and every conjugate-gradient step.
 - **`scan.fragment_merge`** reads each corrected fragment from the store into a `CloudMerger`
   (weighted means of position and view direction per output voxel). The normals are fitted on
   the merged grid and oriented towards the merged view direction.
@@ -350,23 +374,39 @@ Finalize gives byte-identical artifacts. A failed Finalize ends the run as
   diagonal joins two edges of one face; the result has no non-manifold edge.
 - **`scan.quality`** writes report.json with sorted keys and no times or paths. It holds the
   merge counts, the dedup factor d (points per record), the overlap factor (records per voxel),
-  the outlier counts, the mesh counts and the store size. The BA residual fields are null until
-  P5b.
+  the outlier counts, the mesh counts, the store size and the BA fields: `ba.rms_before_px` /
+  `ba.rms_after_px` (reprojection RMS), `ba.rms_before_mm` / `ba.rms_after_mm` (RMS of
+  |keyframe pose × triangulated marker − map marker| over the observations, mm),
+  `ba.max_correction_mm` (the largest displacement a correction applies to a fragment
+  marker), `ba.fragment_fit_rms_mm` / `ba.fragment_fit_max_mm` (Kabsch residual),
+  `ba.iterations`, `ba.solver`, `ba.fragments_corrected` / `ba.fragments_identity`. With
+  the identity solver the residual fields are null.
 
 ## `fe_scan_run`
 
 ```sh
 build/scanner/fe_scan_sim --out /tmp/frames --frames 400 --fps 15
-build/scanner/fe_scan_run run --dir /tmp/frames --out /tmp/scan --voxel 0.5 --reruns 2
-build/scanner/fe_scan_run evaluate --dir /tmp/frames --out /tmp/scan
-build/scanner/fe_scan_run finalize --out /tmp/scan
+build/scanner/fe_scan_run run --dir /tmp/frames --out /tmp/scan --voxel 0.5 --reruns 2 \
+    [--marker-noise 0.2]
+build/scanner/fe_scan_run finalize --out /tmp/scan --solver identity --prefix identity_
+build/scanner/fe_scan_run finalize --out /tmp/scan --solver lm --prefix ba_
+build/scanner/fe_scan_run evaluate --dir /tmp/frames --out /tmp/scan --prefix ba_ --solver lm
 ```
 
-`run` executes the plan with the frames replayed at `--fps`, copies the artifacts to OUT,
-reruns Finalize N times and compares the SHA-256 of each artifact, then prints report.json and
-the peak RSS. `evaluate` aligns the trajectory with the truth on the keyframes of `marker_obs`
-and compares the final cloud and the mesh vertices with the scene mesh. `finalize` runs the
-Finalize graph alone on the copied Main artifacts and reports its time and peak RSS.
+`run` executes the plan with the frames replayed at `--fps`, copies the artifacts and the
+calibration to OUT, reruns Finalize N times and compares the SHA-256 of each artifact, then
+prints report.json and the peak RSS. `--marker-noise PX` sets `scan.marker_recon`'s
+diagnostic `test_noise_px`: seeded Gaussian noise on the ellipse centres before
+triangulation, which the tracker turns into map and pose error (the bundle adjustment sees
+the same noisy observations). `finalize` runs the Finalize graph alone on the copied Main
+artifacts with `--solver`, writes its outputs as OUT/P* and reports the time and peak RSS.
+`evaluate` aligns the world frame with the truth on the keyframe poses of
+P`keyframes_final.bin` and prints the keyframe pose error, the map error of
+P`marker_map_final.bin`, the reprojection RMS of the true poses and markers on the
+observations, the fragment approximation error (each fragment's markers moved by its
+correction against the truth, and the corrected tracking poses of the keyframes inside a
+fragment against the adjusted and the true ones), then compares P`final_cloud.ply` and the
+mesh vertices with the scene mesh.
 
 ## Accuracy
 
@@ -486,8 +526,8 @@ The truth→cloud Chamfer term is the coverage gap (surface the trajectory never
 1 mm), not an error of the points. At 0.5 mm the mesh rounds sharp edges and open borders by
 up to about one band width (1 mm); the 0.2 mm mesh has a narrower band. The cloud's largest
 removed component was 0.94 % (0.5 mm) and 0.55 % (0.2 mm) of the largest kept one, which is
-why the fraction is 0.05. The identity corrections mean this measures fusion, merge, filter
-and mesher, not bundle adjustment.
+why the fraction is 0.05. The table is the identity solver, so it measures fusion, merge,
+filter and mesher; [Bundle adjustment](#bundle-adjustment) compares it with `lm`.
 
 `scanner_preview_test` (240 frames, 0.5 mm) also runs the fragments, the merge, the filter and
 the mesher and checks: cloud points beyond 0.5 mm < 0.1 % (measured 0), cloud rms < 0.03 mm
@@ -500,6 +540,63 @@ crack). `scanner_plan_test` runs the plan end to end with a byte-identical rerun
 failure (`MainSucceededFinalizeFailed`) followed by a successful rerun, a corrupt store and a
 missing marker_map (the error names the artifact), and a cancel during Finalize (`Canceled`,
 no Finalize artifact published).
+
+### Bundle adjustment
+
+The same 400 frames at 0.5 mm, Finalize run twice on the same Main artifacts
+(`fe_scan_run finalize --solver identity` / `--solver lm`), each evaluated on its own
+keyframes. Two cases: no added noise, and a drift case with `--marker-noise 0.2` (0.2 px
+Gaussian noise on every ellipse centre before triangulation, seed 1). The noise is
+deterministic, the tracker sees it the way it would see a worse detector, and BA sees the
+same noisy observations, so neither side gets information the other does not. Measured on an
+M1 (27 keyframes, 51 adjusted markers, 16 fragments; the swap was nearly full, 14.7 of
+15 GB):
+
+| Quantity | No noise: identity | No noise: lm | 0.2 px: identity | 0.2 px: lm |
+|---|---|---|---|---|
+| Keyframe position error rms / max | 0.0238 / 0.0451 mm | 0.0389 / 0.0888 mm | 0.1807 / 0.4414 mm | **0.1055 / 0.1931 mm** |
+| Keyframe rotation error rms / max | 0.0057° / 0.0111° | 0.0083° / 0.0192° | 0.0421° / 0.1018° | **0.0242° / 0.0422°** |
+| Map error rms / max (53 confirmed markers) | 0.0333 / 0.219 mm | 0.0329 / 0.216 mm | 0.0659 / 0.287 mm | **0.0582 / 0.286 mm** |
+| Reprojection rms (lm report: before = tracker, after = BA) | 0.0920 px | 0.0760 px | 0.2967 px | 0.2664 px |
+| Consistency rms (lm report: before, after) | 0.0295 mm | 0.0267 mm | 0.0724 mm | 0.0691 mm |
+| Fragment markers vs truth rms / max | 0.0442 / 0.402 mm | 0.0428 / 0.391 mm | 0.0677 / 0.320 mm | **0.0568 / 0.312 mm** |
+| Keyframes inside fragments, corrected pose vs truth rms | 0.0238 mm | 0.0366 mm | 0.1807 mm | 0.1692 mm |
+| Cloud rms / p95 / max | 0.0090 / 0.0136 / 0.471 mm | 0.0087 / 0.0126 / 0.473 mm | 0.0304 / 0.0554 / 0.446 mm | **0.0236 / 0.0429 / 0.492 mm** |
+| Cloud points beyond 0.5 mm | 0 | 0 | 0 | 0 |
+| Mesh vertex rms / p95 | 0.0640 / 0.0434 mm | 0.0644 / 0.0431 mm | 0.0706 / 0.0688 mm | **0.0665 / 0.0615 mm** |
+| Mesh vertices beyond 0.5 mm | 1130 (0.484 %) | 1145 (0.490 %) | 1225 (0.525 %) | **1067 (0.456 %)** |
+| LM iterations / CG steps, converged | | 6 / 192, yes | | 8 / 255, yes |
+| Fragments corrected / identity, max correction | | 16 / 0, 0.026 mm | | 16 / 0, 0.095 mm |
+
+With drift, BA lowers the keyframe error by 42 % (rms) and 56 % (max), the map error by
+12 %, the cloud rms by 22 % and p95 by 23 %. Without noise, the cloud is not worse (rms
+0.0090 → 0.0087, p95 0.0136 → 0.0126 mm) and the mesh is the same within 15 of 233k vertices
+(0.484 → 0.490 % beyond 0.5 mm), but **the keyframe poses are**: 0.024 → 0.039 mm rms. This
+is the observation model, not the solver: the true poses and markers reproject onto these
+observations with 0.0889 px rms, more than BA's optimum (0.0760 px) and less than the
+tracker's (0.0920 px). So BA reaches a lower cost than the truth; in the no-noise case the
+remaining error of the observations (detector, disc-centre model on rendered images) is of
+the size of the improvement there is to make, and BA fits it. With 0.2 px noise the truth
+reprojects at 0.2947 px against BA's 0.2664 px, and BA's gain dominates.
+
+Fragment approximation: a rigid correction per fragment cannot follow pose noise inside a
+fragment, so the corrected poses of the keyframes inside fragments improve much less than
+the BA poses (0.181 → 0.169 mm with noise, against 0.106 mm for the BA poses themselves);
+the fragment markers improve from 0.068 to 0.057 mm and the cloud follows them. The Kabsch
+residual of the corrections is 0.042 mm rms (no noise) and 0.052 mm rms (noise), maximum
+0.39 / 0.35 mm on single markers that one fragment saw in only a few frames; their weight is
+their observation count, so they move a correction little. The added noise is per-frame jitter,
+not slow drift; a slow drift, which the per-fragment correction can follow, should gain more.
+
+`scanner_ba_test` checks: exact recovery of a perturbed problem from noise-free observations
+(60 markers, 30 poses; 9.8 px → 1e-11 px, markers and poses within 1e-6), Huber against least
+squares with 62 gross outliers (0.0045 against 0.149 mm marker error), cancel inside the
+first iteration's conjugate gradients (`Cancelled`, problem unchanged), bit-identical
+repeated solves, option validation, the Kabsch correction (a known transform, two markers,
+collinear and near-collinear layouts give the identity), the problem built from a tracker
+export with the map format unchanged, and a Finalize whose final epoch has no fragment
+(success, `store.final_epoch_empty`, empty cloud and mesh). `scanner_plan_test` checks that
+the plan's `marker_map_final` keeps the IDs, flags and counts and that the solver converged.
 
 ## Timing
 
@@ -676,6 +773,34 @@ peak RSS at 0.5 mm; 1.34 to 1.36 s and 380 MiB at 0.2 mm, of which the mesher ta
 In the plan, Finalize takes 0.40 to 0.44 s (0.5 mm) and 1.49 to 1.52 s (0.2 mm); each rerun
 0.36 s and 1.45 to 1.66 s. The plan's peak RSS (2.7 to 3.2 GB) is the replay source holding the
 frames in memory.
+
+With the `lm` solver (same artifacts, 0.5 mm) Finalize alone takes 0.35 to 0.39 s and 124 MiB,
+as with `identity`: `bundle_adjust`'s longest activation is 2.8 to 9.2 ms over four runs (27
+keyframes, 445 observations) against 0.42 ms. The plan runs Finalize in 0.42 to 0.47 s and each rerun is
+byte-identical (`--reruns 1`, both noise settings).
+
+A long scan, `fe_scan_bench --ba-keyframes K --ba-markers 2000`: 2000 markers 30 mm apart on a
+plane, keyframes 300 mm above it on a back-and-forth sweep, 0.05 px noise, the start perturbed
+by 0.05 mm per marker and 0.02 mm per pose plus a 0.002 mm per keyframe random walk. The
+400-frame scan had 27 keyframes in 27 s, about one a second, so 10800 keyframes is a 3 h scan;
+the synthetic problem has 44 observations per keyframe against 16 in the scan. Same M1, swap
+nearly full:
+
+| Keyframes | Observations | Iterations / CG steps | Reprojection rms | Marker error rms (aligned) | Time | Peak RSS |
+|---|---|---|---|---|---|---|
+| 300 (500 markers) | 12423 | 9 / 1207 | 0.602 → 0.068 px | 0.085 → 0.0040 mm | 0.14 s | 7.5 MiB |
+| 1000 | 44015 | 10 / 4122 | 0.851 → 0.068 px | 0.086 → 0.0058 mm | 1.74 s | 17 MiB |
+| 3000 | 131968 | 11 / 4696 | 1.082 → 0.069 px | 0.087 → 0.0041 mm | 10.1 s | 50 MiB |
+| 10800 | 476074 | 12 / 5305 | 2.662 → 0.069 px | 0.087 → 0.0017 mm | 35.3 s | 151 MiB |
+
+The reprojection RMS ends at the noise (0.05 px per axis is 0.071 px per camera). Marker
+error is after a rigid alignment with the truth; unaligned it is 0.024, 0.042, 0.076 and 0.055 mm,
+the uncertainty of the gauge (the first pose) carried across the plane. The CG steps per
+iteration stay about 400 to 450 as the problem grows, so the time grows with the
+observations (and the cache misses: 0.4 ms per CG step at 44k observations, 6.6 ms at 476k).
+A 3 h scan solves in 35 s, 1/50 of the 30 min bound, which is why that bound only catches a
+solve that does not end. Memory is one 6x3 block per observation and a 6x6 inverse per
+keyframe: 151 MiB at 476k observations.
 
 ## Viewer (macOS)
 

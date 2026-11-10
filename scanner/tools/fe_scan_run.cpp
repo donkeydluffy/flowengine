@@ -2,20 +2,27 @@
 // (fe_scan_sim output), its Finalize alone, and the accuracy of the result.
 //
 //   fe_scan_run run --dir DIR --out OUT [--fps F] [--voxel MM] [--workers N] [--reruns N]
+//                   [--marker-noise PX] [--solver lm|identity]
 //       Main (scan.frame_replay at F fps, default 15) with the freeze, then Finalize; then N
 //       reruns of Finalize (Engine::rerun_phase, default 1) whose artifacts are compared with
 //       the first Finalize's by SHA-256. Prints phase times, artifact sizes and digests,
-//       report.json and the peak RSS, and copies the artifacts to OUT (marker_map.bin,
-//       marker_obs.bin, fragment_store.bin, marker_map_final.bin, final_cloud.ply,
-//       final_mesh.ply, report.json). Engine artifacts live in OUT/artifacts.
-//   fe_scan_run finalize --out OUT
+//       report.json and the peak RSS, and copies the artifacts and DIR/calibration.bin to OUT
+//       (marker_map.bin, marker_obs.bin, fragment_store.bin, marker_map_final.bin,
+//       final_cloud.ply, final_mesh.ply, report.json; bundle_adjust also writes
+//       keyframes_final.bin). Engine artifacts live in OUT/artifacts. --marker-noise sets
+//       scan.marker_recon's diagnostic test_noise_px (tracking drift on simulated frames).
+//   fe_scan_run finalize --out OUT [--solver lm|identity] [--prefix P] [--filter 0|1]
 //       The Finalize graph alone (no engine Run Plan) on the copies in OUT: wall time and peak
-//       RSS of a process that only finalizes. Writes OUT/standalone_*.
-//   fe_scan_run evaluate --dir DIR --out OUT [--scene test_part]
-//       Aligns the world frame with the truth through marker_obs's keyframe poses and the truth
-//       files, then measures final_cloud.ply and final_mesh.ply against the scene mesh:
-//       distances (RMS, p95, fraction beyond 0.5 mm), coverage of the true laser samples,
-//       Chamfer distance in the scanned area, and the mesh's edge manifoldness.
+//       RSS of a process that only finalizes. Writes OUT/P* (P default standalone_).
+//   fe_scan_run evaluate --dir DIR --out OUT [--scene test_part] [--prefix P] [--solver S]
+//       Aligns the world frame with the truth through the keyframe poses of P keyframes_final.bin
+//       (marker_obs.bin when missing) and the truth files; reports the keyframe pose error, the
+//       error of the map P marker_map_final.bin against the true markers, the fragment
+//       approximation error (each fragment's markers moved by its correction, recomputed for
+//       solver S, against the truth), then measures P final_cloud.ply and P final_mesh.ply
+//       against the scene mesh: distances (RMS, p95, fraction beyond 0.5 mm), coverage of the
+//       true laser samples, Chamfer distance in the scanned area, and the mesh's edge
+//       manifoldness.
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -28,8 +35,10 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -41,13 +50,17 @@
 #include "flowengine/run_plan.h"
 #include "flowengine/status.h"
 
+#include "flowengine_scanner/bundle_adjust.h"
+#include "flowengine_scanner/camera.h"
 #include "flowengine_scanner/evaluation.h"
+#include "flowengine_scanner/fragments.h"
 #include "flowengine_scanner/geometry.h"
 #include "flowengine_scanner/ground_truth.h"
 #include "flowengine_scanner/math.h"
 #include "flowengine_scanner/mesh.h"
 #include "flowengine_scanner/nodes.h"
 #include "flowengine_scanner/scan_plan.h"
+#include "flowengine_scanner/scene.h"
 #include "flowengine_scanner/simulator.h"
 #include "flowengine_scanner/tracking.h"
 #include <sys/resource.h>
@@ -61,11 +74,12 @@ constexpr double kFarMm = 50.0;
 constexpr double kChamferCapMm = 1.0;
 
 void usage() {
-  std::cerr
-      << "usage: fe_scan_run run --dir DIR --out OUT [--fps F] [--voxel MM] [--workers N]\n"
-         "                        [--reruns N]\n"
-         "       fe_scan_run finalize --out OUT [--filter 0|1]\n"
-         "       fe_scan_run evaluate --dir DIR --out OUT [--scene test_part] [--cloud FILE]\n";
+  std::cerr << "usage: fe_scan_run run --dir DIR --out OUT [--fps F] [--voxel MM] [--workers N]\n"
+               "                        [--reruns N] [--marker-noise PX] [--solver lm|identity]\n"
+               "       fe_scan_run finalize --out OUT [--solver lm|identity] [--prefix P] "
+               "[--filter 0|1]\n"
+               "       fe_scan_run evaluate --dir DIR --out OUT [--scene test_part] [--prefix P]\n"
+               "                        [--solver lm|identity]\n";
 }
 
 struct Options {
@@ -77,9 +91,13 @@ struct Options {
   double voxel = 0.5;
   long long workers = 3;
   long long reruns = 1;
-  // finalize: 0 disables the outlier filter; evaluate: the cloud file name in OUT.
+  // finalize: 0 disables the outlier filter.
   long long filter = 1;
-  std::string cloud = "final_cloud.ply";
+  double marker_noise = 0;
+  std::string solver = "lm";
+  // finalize: prefix of the files written (default standalone_); evaluate: of the files read.
+  std::string prefix;
+  bool prefix_set = false;
 };
 
 bool parse_args(int argc, char** argv, Options& o) {
@@ -107,8 +125,13 @@ bool parse_args(int argc, char** argv, Options& o) {
       o.reruns = std::strtoll(value.c_str(), &end, 10);
     } else if (flag == "--filter") {
       o.filter = std::strtoll(value.c_str(), &end, 10);
-    } else if (flag == "--cloud") {
-      o.cloud = value;
+    } else if (flag == "--marker-noise") {
+      o.marker_noise = std::strtod(value.c_str(), &end);
+    } else if (flag == "--solver") {
+      o.solver = value;
+    } else if (flag == "--prefix") {
+      o.prefix = value;
+      o.prefix_set = true;
     } else {
       return false;
     }
@@ -116,7 +139,7 @@ bool parse_args(int argc, char** argv, Options& o) {
       return false;
     }
   }
-  if (argc % 2 != 0 || o.out.empty()) {
+  if (argc % 2 != 0 || o.out.empty() || (o.solver != "lm" && o.solver != "identity")) {
     return false;
   }
   return o.mode == "finalize" || ((o.mode == "run" || o.mode == "evaluate") && !o.dir.empty());
@@ -224,7 +247,17 @@ fe::Status run_mode(const Options& o) {
   plan_options.main.calibration_path = o.dir + "/calibration.bin";
   plan_options.main.preview_config.set("voxel_mm", std::max(0.5, o.voxel));
   plan_options.main.fragment_config.set("voxel_mm", o.voxel);
+  plan_options.main.marker_recon_config.set("test_noise_px", o.marker_noise);
+  plan_options.finalize.bundle_adjust_config.set("solver", o.solver);
+  plan_options.finalize.bundle_adjust_config.set("keyframes_final_path",
+                                                 o.out + "/keyframes_final.bin");
   FE_ASSIGN_OR_RETURN(const fe::RunPlan plan, fe::scanner::build_scan_plan(registry, plan_options));
+  std::error_code copy_error;
+  std::filesystem::copy_file(o.dir + "/calibration.bin", o.out + "/calibration.bin",
+                             std::filesystem::copy_options::overwrite_existing, copy_error);
+  if (copy_error) {
+    return fe::internal_error("copying calibration.bin: " + copy_error.message());
+  }
 
   const auto t0 = std::chrono::steady_clock::now();
   FE_ASSIGN_OR_RETURN(std::unique_ptr<fe::Run> run, engine->start_run(plan, {}));
@@ -257,20 +290,23 @@ fe::Status finalize_mode(const Options& o) {
   fe::NodeRegistry registry;
   FE_RETURN_IF_ERROR(fe::scanner::register_all(registry));
   FE_ASSIGN_OR_RETURN(std::unique_ptr<fe::Engine> engine, fe::Engine::create());
+  const std::string prefix = o.out + "/" + (o.prefix_set ? o.prefix : "standalone_");
   fe::scanner::FinalizeGraphOptions options;
   options.bundle_adjust_config.set("marker_map_path", o.out + "/marker_map.bin");
   options.bundle_adjust_config.set("marker_obs_path", o.out + "/marker_obs.bin");
   options.bundle_adjust_config.set("store_path", o.out + "/fragment_store.bin");
-  options.bundle_adjust_config.set("marker_map_final_path",
-                                   o.out + "/standalone_marker_map_final.bin");
+  options.bundle_adjust_config.set("calibration_path", o.out + "/calibration.bin");
+  options.bundle_adjust_config.set("solver", o.solver);
+  options.bundle_adjust_config.set("marker_map_final_path", prefix + "marker_map_final.bin");
+  options.bundle_adjust_config.set("keyframes_final_path", prefix + "keyframes_final.bin");
   options.merge_config.set("store_path", o.out + "/fragment_store.bin");
-  options.outlier_config.set("path", o.out + "/standalone_final_cloud.ply");
+  options.outlier_config.set("path", prefix + "final_cloud.ply");
   if (o.filter == 0) {
     options.outlier_config.set("min_component_fraction", 0.0);
     options.outlier_config.set("min_component_voxels", std::int64_t{0});
   }
-  options.mesher_config.set("path", o.out + "/standalone_final_mesh.ply");
-  options.quality_config.set("path", o.out + "/standalone_report.json");
+  options.mesher_config.set("path", prefix + "final_mesh.ply");
+  options.quality_config.set("path", prefix + "report.json");
   FE_ASSIGN_OR_RETURN(const fe::GraphRevision graph,
                       fe::scanner::build_finalize_graph(registry, options));
   FE_ASSIGN_OR_RETURN(std::unique_ptr<fe::GraphInstance> instance, engine->instantiate(graph));
@@ -281,6 +317,9 @@ fe::Status finalize_mode(const Options& o) {
   FE_RETURN_IF_ERROR(run.status);
   std::cout << std::fixed << std::setprecision(2) << "finalize (standalone): " << seconds_since(t0)
             << " s, peak RSS " << peak_rss_mib() << " MiB\n";
+  FE_ASSIGN_OR_RETURN(const std::vector<std::uint8_t> report,
+                      fe::scanner::read_file(prefix + "report.json"));
+  std::cout << std::string(report.begin(), report.end());
   for (const fe::NodeMetrics& m : instance->node_metrics()) {
     std::cout << "  " << std::left << std::setw(16) << m.id << std::right << std::setw(10)
               << static_cast<double>(m.latency.max_ns) / 1e6 << " ms max activation\n";
@@ -370,27 +409,263 @@ std::size_t truth_frame_count(const std::string& dir) {
   return n;
 }
 
-// World -> truth: the keyframe poses of marker_obs aligned with their true poses.
+fe::Result<fe::scanner::MarkerMapExport> load_map(const std::string& path) {
+  FE_ASSIGN_OR_RETURN(const std::vector<std::uint8_t> bytes, fe::scanner::read_file(path));
+  return fe::scanner::decode_marker_map(bytes.data(), bytes.size());
+}
+
+fe::Result<fe::scanner::MarkerObsExport> load_obs(const std::string& path) {
+  FE_ASSIGN_OR_RETURN(const std::vector<std::uint8_t> bytes, fe::scanner::read_file(path));
+  return fe::scanner::decode_marker_obs(bytes.data(), bytes.size());
+}
+
+// The true rig pose of a replayed frame (the replay loops: frame k is file k mod n).
+fe::Result<fe::scanner::RigidTransform> true_pose(const Options& o, std::uint64_t frame,
+                                                  std::size_t frame_count) {
+  FE_ASSIGN_OR_RETURN(const std::vector<std::uint8_t> bytes,
+                      fe::scanner::read_file(fe::scanner::frame_file_name(
+                          o.dir, "truth", frame % std::max<std::size_t>(1, frame_count))));
+  FE_ASSIGN_OR_RETURN(const fe::scanner::FrameGroundTruth truth,
+                      fe::scanner::decode_ground_truth(bytes.data(), bytes.size()));
+  return truth.world_from_left;
+}
+
+// Translation and rotation (degrees) difference of two poses.
+void pose_error(const fe::scanner::RigidTransform& a, const fe::scanner::RigidTransform& b,
+                Stats& translation, Stats& rotation) {
+  translation.add(fe::scanner::norm(a.translation - b.translation));
+  rotation.add(
+      fe::scanner::norm(fe::scanner::so3_log(fe::scanner::transpose(a.rotation) * b.rotation)) *
+      180.0 / 3.14159265358979323846);
+}
+
+// World -> truth: the keyframe poses (P keyframes_final.bin, else marker_obs.bin) aligned with
+// their true poses; prints the remaining keyframe pose error.
 fe::Result<fe::scanner::RigidTransform> truth_from_world_of(const Options& o,
                                                             std::size_t frame_count) {
-  FE_ASSIGN_OR_RETURN(const std::vector<std::uint8_t> obs_bytes,
-                      fe::scanner::read_file(o.out + "/marker_obs.bin"));
-  FE_ASSIGN_OR_RETURN(const fe::scanner::MarkerObsExport obs,
-                      fe::scanner::decode_marker_obs(obs_bytes.data(), obs_bytes.size()));
+  std::string path = o.out + "/" + o.prefix + "keyframes_final.bin";
+  if (!std::filesystem::exists(path)) {
+    path = o.out + "/marker_obs.bin";
+  }
+  FE_ASSIGN_OR_RETURN(const fe::scanner::MarkerObsExport obs, load_obs(path));
   std::vector<fe::scanner::RigidTransform> estimates;
   std::vector<fe::scanner::RigidTransform> truths;
   for (const fe::scanner::Keyframe& k : obs.keyframes) {
-    // The replay loops over the frames: frame k is file k mod n.
-    FE_ASSIGN_OR_RETURN(const std::vector<std::uint8_t> bytes,
-                        fe::scanner::read_file(fe::scanner::frame_file_name(
-                            o.dir, "truth", k.frame % std::max<std::size_t>(1, frame_count))));
-    FE_ASSIGN_OR_RETURN(const fe::scanner::FrameGroundTruth truth,
-                        fe::scanner::decode_ground_truth(bytes.data(), bytes.size()));
+    FE_ASSIGN_OR_RETURN(const fe::scanner::RigidTransform truth,
+                        true_pose(o, k.frame, frame_count));
     estimates.push_back(k.world_from_camera);
-    truths.push_back(truth.world_from_left);
+    truths.push_back(truth);
   }
-  std::cout << std::fixed << "aligned on " << estimates.size() << " keyframes\n";
-  return fe::scanner::align_trajectory(estimates, truths);
+  FE_ASSIGN_OR_RETURN(const fe::scanner::RigidTransform truth_from_world,
+                      fe::scanner::align_trajectory(estimates, truths));
+  Stats translation;
+  Stats rotation;
+  for (std::size_t i = 0; i < estimates.size(); ++i) {
+    pose_error(truth_from_world * estimates[i], truths[i], translation, rotation);
+  }
+  std::cout << std::fixed << std::setprecision(4) << "aligned on " << estimates.size()
+            << " keyframes of " << path << ": position error rms " << translation.rms() << " max "
+            << translation.quantile(1.0) << " mm, rotation rms " << rotation.rms() << " max "
+            << rotation.quantile(1.0) << " deg\n";
+  return truth_from_world;
+}
+
+// The true marker nearest to `p` (truth frame) within 3 mm, or nullptr.
+const fe::scanner::Marker* true_marker(const fe::scanner::Simulator& sim, fe::scanner::Vec3 p) {
+  const fe::scanner::Marker* best = nullptr;
+  double best_d = 3.0;
+  for (const fe::scanner::Marker& m : sim.markers()) {
+    const double d = fe::scanner::norm(m.center - p);
+    if (d < best_d) {
+      best_d = d;
+      best = &m;
+    }
+  }
+  return best;
+}
+
+// The error of the confirmed markers of P marker_map_final.bin against the true markers.
+fe::Status print_map_error(const Options& o, const fe::scanner::Simulator& sim,
+                           const fe::scanner::RigidTransform& truth_from_world) {
+  const std::string path = o.out + "/" + o.prefix + "marker_map_final.bin";
+  FE_ASSIGN_OR_RETURN(const fe::scanner::MarkerMapExport map, load_map(path));
+  Stats error;
+  std::size_t confirmed = 0;
+  for (const fe::scanner::MapMarker& m : map.markers) {
+    if (!m.confirmed) {
+      continue;
+    }
+    ++confirmed;
+    const fe::scanner::Vec3 p = truth_from_world.apply(m.position);
+    if (const fe::scanner::Marker* t = true_marker(sim, p)) {
+      error.add(fe::scanner::norm(p - t->center));
+    }
+  }
+  std::cout << std::setprecision(4) << "  marker map " << path << ": " << error.values.size()
+            << " of " << confirmed << " confirmed markers matched, error rms " << error.rms()
+            << " max " << error.quantile(1.0) << " mm\n";
+  return {};
+}
+
+// The reprojection RMS (px) of the true poses and true marker centres on the observations of
+// marker_obs.bin (observed side as in scan.bundle_adjust): the floor the bundle adjustment's
+// cost would reach if the observation model had no bias.
+fe::Status print_truth_reprojection(const Options& o, const fe::scanner::Simulator& sim,
+                                    const fe::scanner::RigidTransform& truth_from_world,
+                                    std::size_t frame_count) {
+  FE_ASSIGN_OR_RETURN(const fe::scanner::MarkerMapExport map, load_map(o.out + "/marker_map.bin"));
+  FE_ASSIGN_OR_RETURN(const fe::scanner::MarkerObsExport obs, load_obs(o.out + "/marker_obs.bin"));
+  FE_ASSIGN_OR_RETURN(const std::vector<std::uint8_t> cal_bytes,
+                      fe::scanner::read_file(o.out + "/calibration.bin"));
+  FE_ASSIGN_OR_RETURN(const fe::scanner::StereoCalibration cal,
+                      fe::scanner::decode_calibration(cal_bytes.data(), cal_bytes.size()));
+  std::unordered_map<std::uint32_t, fe::scanner::Vec3> position;
+  for (const fe::scanner::MapMarker& m : map.markers) {
+    position.emplace(m.id, m.position);
+  }
+  Stats px;
+  for (const fe::scanner::Keyframe& k : obs.keyframes) {
+    FE_ASSIGN_OR_RETURN(const fe::scanner::RigidTransform pose, true_pose(o, k.frame, frame_count));
+    for (const fe::scanner::MarkerObservation& ob : k.observations) {
+      const auto found = position.find(ob.marker_id);
+      const fe::scanner::Marker* t = found == position.end()
+                                         ? nullptr
+                                         : true_marker(sim, truth_from_world.apply(found->second));
+      const std::optional<fe::scanner::StereoPixel> p =
+          t == nullptr ? std::nullopt : fe::scanner::project_stereo(cal, pose, t->center);
+      if (p) {
+        const fe::scanner::StereoPixel seen = fe::scanner::marker_image_centers(cal, ob.marker);
+        px.add(fe::scanner::norm(p->left - seen.left));
+        px.add(fe::scanner::norm(p->right - seen.right));
+      }
+    }
+  }
+  std::cout << std::setprecision(4)
+            << "  true poses and markers on the observations: " << px.values.size()
+            << " camera observations, reprojection rms " << px.rms() << " px\n";
+  return {};
+}
+
+// Marker ID -> adjusted position of the markers scan.bundle_adjust adjusted (empty for identity).
+fe::Result<std::unordered_map<std::uint32_t, fe::scanner::Vec3>> adjusted_markers(
+    const Options& o, const fe::scanner::MarkerMapExport& map,
+    const fe::scanner::MarkerObsExport& obs) {
+  std::unordered_map<std::uint32_t, fe::scanner::Vec3> adjusted;
+  if (o.solver != "lm") {
+    return adjusted;
+  }
+  FE_ASSIGN_OR_RETURN(const fe::scanner::MarkerMapExport final_map,
+                      load_map(o.out + "/" + o.prefix + "marker_map_final.bin"));
+  FE_ASSIGN_OR_RETURN(const std::vector<std::uint8_t> cal_bytes,
+                      fe::scanner::read_file(o.out + "/calibration.bin"));
+  FE_ASSIGN_OR_RETURN(const fe::scanner::StereoCalibration cal,
+                      fe::scanner::decode_calibration(cal_bytes.data(), cal_bytes.size()));
+  FE_ASSIGN_OR_RETURN(const fe::scanner::BaInput in, fe::scanner::build_ba_input(cal, map, obs));
+  for (const std::uint32_t i : in.map_index) {
+    adjusted.emplace(final_map.markers[i].id, final_map.markers[i].position);
+  }
+  return adjusted;
+}
+
+struct FragmentErrors {
+  Stats marker;
+  Stats fragment_rms;
+  Stats to_adjusted_t;
+  Stats to_adjusted_r;
+  Stats to_truth_t;
+  Stats to_truth_r;
+  std::size_t fragments = 0;
+  std::size_t fitted = 0;
+};
+
+// A fragment's markers moved by truth_from_fragment against the true markers.
+void add_marker_errors(const fe::scanner::Simulator& sim,
+                       const fe::scanner::RigidTransform& truth_from_fragment,
+                       const std::vector<fe::scanner::FragmentMarker>& markers,
+                       FragmentErrors& err) {
+  Stats own;
+  for (const fe::scanner::FragmentMarker& m : markers) {
+    const fe::scanner::Vec3 p = truth_from_fragment.apply(m.position);
+    if (const fe::scanner::Marker* t = true_marker(sim, p)) {
+      err.marker.add(fe::scanner::norm(p - t->center));
+      own.add(fe::scanner::norm(p - t->center));
+    }
+  }
+  err.fragment_rms.add(own.rms());
+}
+
+// The poses of the keyframes inside fragment `e`: tracking pose moved by the correction
+// against the adjusted and the true pose.
+fe::Status add_keyframe_errors(
+    const Options& o, const fe::scanner::FragmentIndexEntry& e,
+    const fe::scanner::RigidTransform& correction,
+    const std::array<const fe::scanner::MarkerObsExport*, 2>& tracked_adjusted,
+    const fe::scanner::RigidTransform& truth_from_world, std::size_t frame_count,
+    FragmentErrors& err) {
+  const fe::scanner::MarkerObsExport& obs = *tracked_adjusted[0];
+  const fe::scanner::MarkerObsExport& adjusted = *tracked_adjusted[1];
+  for (std::size_t k = 0; k < obs.keyframes.size(); ++k) {
+    const std::uint64_t frame = obs.keyframes[k].frame;
+    if (frame < e.first_frame || frame > e.last_frame) {
+      continue;
+    }
+    const fe::scanner::RigidTransform corrected = correction * obs.keyframes[k].world_from_camera;
+    pose_error(corrected, adjusted.keyframes[k].world_from_camera, err.to_adjusted_t,
+               err.to_adjusted_r);
+    FE_ASSIGN_OR_RETURN(const fe::scanner::RigidTransform truth, true_pose(o, frame, frame_count));
+    pose_error(truth_from_world * corrected, truth, err.to_truth_t, err.to_truth_r);
+  }
+  return {};
+}
+
+// Fragment approximation: each final-epoch fragment's markers moved by its correction (identity,
+// or recomputed as scan.bundle_adjust does) against the true markers; and at the keyframes
+// inside a fragment, the corrected tracking pose against the adjusted and the true pose.
+fe::Status print_fragment_error(const Options& o, const fe::scanner::Simulator& sim,
+                                const fe::scanner::RigidTransform& truth_from_world,
+                                std::size_t frame_count) {
+  FE_ASSIGN_OR_RETURN(const fe::scanner::MarkerMapExport map, load_map(o.out + "/marker_map.bin"));
+  FE_ASSIGN_OR_RETURN(const fe::scanner::MarkerObsExport obs, load_obs(o.out + "/marker_obs.bin"));
+  std::string kf_path = o.out + "/" + o.prefix + "keyframes_final.bin";
+  if (!std::filesystem::exists(kf_path)) {
+    kf_path = o.out + "/marker_obs.bin";
+  }
+  FE_ASSIGN_OR_RETURN(const fe::scanner::MarkerObsExport adjusted_obs, load_obs(kf_path));
+  FE_ASSIGN_OR_RETURN(const fe::scanner::FragmentStoreReader store,
+                      fe::scanner::FragmentStoreReader::open(o.out + "/fragment_store.bin"));
+  FE_ASSIGN_OR_RETURN(const auto adjusted, adjusted_markers(o, map, obs));
+  const auto lookup = [&adjusted](std::uint32_t id) -> const fe::scanner::Vec3* {
+    const auto found = adjusted.find(id);
+    return found == adjusted.end() ? nullptr : &found->second;
+  };
+  FragmentErrors err;
+  for (std::size_t i = 0; i < store.index().size(); ++i) {
+    const fe::scanner::FragmentIndexEntry& e = store.index()[i];
+    if (e.world_epoch != map.world_epoch) {
+      continue;
+    }
+    ++err.fragments;
+    FE_ASSIGN_OR_RETURN(const std::vector<fe::scanner::FragmentMarker> markers, store.markers(i));
+    const fe::scanner::FragmentFit fit = o.solver == "lm"
+                                             ? fe::scanner::fit_fragment_correction(markers, lookup)
+                                             : fe::scanner::FragmentFit{};
+    err.fitted += fit.fitted ? 1 : 0;
+    add_marker_errors(sim, truth_from_world * fit.corrected_from_world, markers, err);
+    FE_RETURN_IF_ERROR(add_keyframe_errors(o, e, fit.corrected_from_world, {&obs, &adjusted_obs},
+                                           truth_from_world, frame_count, err));
+  }
+  std::cout << std::setprecision(4) << "  fragments (" << o.solver << "): " << err.fragments << ", "
+            << err.fitted << " fitted; corrected fragment markers vs truth rms " << err.marker.rms()
+            << " max " << err.marker.quantile(1.0) << " mm, worst fragment rms "
+            << err.fragment_rms.quantile(1.0) << " mm\n"
+            << "  keyframes inside fragments (" << err.to_truth_t.values.size()
+            << "): corrected tracking pose vs adjusted pose: position rms "
+            << err.to_adjusted_t.rms() << " max " << err.to_adjusted_t.quantile(1.0)
+            << " mm, rotation max " << err.to_adjusted_r.quantile(1.0)
+            << " deg; vs truth: position rms " << err.to_truth_t.rms() << " max "
+            << err.to_truth_t.quantile(1.0) << " mm, rotation max " << err.to_truth_r.quantile(1.0)
+            << " deg\n";
+  return {};
 }
 
 // Coverage and Chamfer over the true laser samples (every 4th point of every frame).
@@ -465,15 +740,18 @@ fe::Status evaluate_mode(const Options& o) {
   const std::size_t frame_count = truth_frame_count(o.dir);
   FE_ASSIGN_OR_RETURN(const fe::scanner::RigidTransform truth_from_world,
                       truth_from_world_of(o, frame_count));
+  FE_RETURN_IF_ERROR(print_map_error(o, sim, truth_from_world));
+  FE_RETURN_IF_ERROR(print_truth_reprojection(o, sim, truth_from_world, frame_count));
+  FE_RETURN_IF_ERROR(print_fragment_error(o, sim, truth_from_world, frame_count));
 
   FE_ASSIGN_OR_RETURN(const fe::scanner::TriangleMesh cloud,
-                      fe::scanner::load_ply(o.out + "/" + o.cloud));
+                      fe::scanner::load_ply(o.out + "/" + o.prefix + "final_cloud.ply"));
   DistanceReport cloud_report = distances(cloud.vertices, truth_from_world, mesh);
   print_distances("final cloud", cloud_report);
   FE_RETURN_IF_ERROR(print_coverage(o, frame_count, cloud, truth_from_world, cloud_report));
 
   FE_ASSIGN_OR_RETURN(const fe::scanner::TriangleMesh final_mesh,
-                      fe::scanner::load_ply(o.out + "/final_mesh.ply"));
+                      fe::scanner::load_ply(o.out + "/" + o.prefix + "final_mesh.ply"));
   DistanceReport mesh_report = distances(final_mesh.vertices, truth_from_world, mesh);
   print_distances("final mesh vertices", mesh_report);
   print_topology(final_mesh);

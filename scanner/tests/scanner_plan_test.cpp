@@ -252,8 +252,25 @@ fe::RunPlan plan_with(fe::GraphRevision finalize) {
   return std::move(plan).value();
 }
 
+// The simulator's calibration in a file for bundle_adjust (the process's lifetime).
+const std::string& calibration_path() {
+  static const ScratchDir kDir;
+  static const std::string kPath = [] {
+    fe::scanner::SimulatorConfig config;
+    const fe::Result<fe::scanner::Simulator> sim = fe::scanner::Simulator::create(config);
+    REQUIRE(sim.ok());
+    const std::string path = kDir.path() + "/calibration.bin";
+    REQUIRE(
+        fe::scanner::write_file(path, fe::scanner::encode_calibration(sim->calibration())).ok());
+    return path;
+  }();
+  return kPath;
+}
+
 fe::RunPlan scan_plan() {
-  fe::Result<fe::GraphRevision> finalize = fe::scanner::build_finalize_graph(registry(), {});
+  fe::scanner::FinalizeGraphOptions options;
+  options.bundle_adjust_config.set("calibration_path", calibration_path());
+  fe::Result<fe::GraphRevision> finalize = fe::scanner::build_finalize_graph(registry(), options);
   REQUIRE_MESSAGE(finalize.ok(), finalize.status().to_string());
   return plan_with(std::move(finalize).value());
 }
@@ -338,11 +355,24 @@ TEST_CASE("laser_scan freezes Main, finalizes, and reruns Finalize byte-identica
   // Finalize's artifacts.
   const fe::PhaseResult& finalize = *result->phase(PhaseKind::Finalize);
   REQUIRE(finalize.artifacts.size() == 4);
-  CHECK(artifact_bytes(finalize, fe::scanner::kMarkerMapFinalArtifact) == map);
+  // marker_map_final: the same markers (IDs, flags, counts) at adjusted positions.
+  const std::vector<std::uint8_t> final_map =
+      artifact_bytes(finalize, fe::scanner::kMarkerMapFinalArtifact);
+  const fe::Result<fe::scanner::MarkerMapExport> adjusted =
+      fe::scanner::decode_marker_map(final_map.data(), final_map.size());
+  REQUIRE(adjusted.ok());
+  REQUIRE(adjusted->markers.size() == markers->markers.size());
+  for (std::size_t i = 0; i < adjusted->markers.size(); ++i) {
+    CHECK(adjusted->markers[i].id == markers->markers[i].id);
+    CHECK(adjusted->markers[i].confirmed == markers->markers[i].confirmed);
+    CHECK(adjusted->markers[i].observations == markers->markers[i].observations);
+  }
   const std::vector<std::uint8_t> report = artifact_bytes(finalize, fe::scanner::kReportArtifact);
   const std::string text(report.begin(), report.end());
   CHECK(text.find("\"fragments\": " + std::to_string(store->index().size())) != std::string::npos);
-  CHECK(text.find("\"solver\": \"identity\"") != std::string::npos);
+  CHECK(text.find("\"solver\": \"lm_schur_pcg\"") != std::string::npos);
+  CHECK(text.find("\"converged\": true") != std::string::npos);
+  CHECK(text.find("\"rms_before_mm\": null") == std::string::npos);
   const fe::Result<fe::scanner::TriangleMesh> cloud = fe::scanner::load_ply(
       finalize.artifacts.at(std::string(fe::scanner::kFinalCloudArtifact)).info().uri);
   REQUIRE(cloud.ok());

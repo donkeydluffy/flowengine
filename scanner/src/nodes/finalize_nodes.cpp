@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -27,6 +28,8 @@
 #include "flowengine/phase_context.h"
 #include "flowengine/status.h"
 
+#include "flowengine_scanner/bundle_adjust.h"
+#include "flowengine_scanner/camera.h"
 #include "flowengine_scanner/finalize.h"
 #include "flowengine_scanner/fragments.h"
 #include "flowengine_scanner/ground_truth.h"
@@ -152,14 +155,19 @@ Status copy_metadata(const Metadata& from, Metadata& to) {
 
 // ---- scan.bundle_adjust ----
 
+constexpr std::string_view kSolverLm = "lm";
+constexpr std::string_view kSolverIdentity = "identity";
+constexpr double kDefaultMinSpreadMm = 5.0;
+
 class BundleAdjustNode final : public Node {
  public:
   static NodeDescriptor descriptor() {
+    const BaOptions defaults;
     NodeDescriptor d;
     d.type_id = std::string(kBundleAdjustType);
     d.display_name = "Bundle adjustment";
     d.version = {1, 0, 0};
-    d.implementation_version = "scanner-p5a-identity";
+    d.implementation_version = "scanner-p5b";
     d.concurrency = Concurrency::instance_serial();
     d.state = StateKind::Stateless;
     d.outputs.push_back(PortDescriptor::of("report", std::string(kBundleReportDataType)));
@@ -172,6 +180,23 @@ class BundleAdjustNode final : public Node {
                                     "Fragment store used when no artifact is bound."));
     d.params.push_back(string_param("marker_map_final_path", "", ParamCategory::Run,
                                     "Also write marker_map_final here (optional)."));
+    d.params.push_back(string_param("keyframes_final_path", "", ParamCategory::Run,
+                                    "Write the adjusted keyframe poses here (marker_obs "
+                                    "format; optional, for evaluation)."));
+    d.params.push_back(calibration_path_param());
+    d.params.push_back(enum_param("solver", {std::string(kSolverLm), std::string(kSolverIdentity)},
+                                  std::string(kSolverLm), ParamCategory::Run,
+                                  "lm: bundle adjustment and Kabsch corrections; identity: the "
+                                  "map unchanged and identity corrections (for comparison)."));
+    d.params.push_back(int_param("max_iterations",
+                                 static_cast<std::int64_t>(defaults.max_iterations), {0, 1000},
+                                 ParamCategory::Run, "Levenberg-Marquardt iterations."));
+    d.params.push_back(double_param("huber_px", defaults.huber_px, {1e-3, 100}, ParamCategory::Run,
+                                    "Huber threshold of a camera's reprojection error (px)."));
+    d.params.push_back(double_param("min_spread_mm", kDefaultMinSpreadMm, {0, 1000},
+                                    ParamCategory::Run,
+                                    "A fragment whose adjusted markers spread less than this "
+                                    "across their best line keeps the identity."));
     return d;
   }
 
@@ -180,10 +205,18 @@ class BundleAdjustNode final : public Node {
     obs_path_ = value_or<std::string>(config.values, "marker_obs_path", "");
     store_path_ = value_or<std::string>(config.values, "store_path", "");
     final_path_ = value_or<std::string>(config.values, "marker_map_final_path", "");
-    return {};
+    keyframes_path_ = value_or<std::string>(config.values, "keyframes_final_path", "");
+    calibration_path_ = value_or<std::string>(config.values, "calibration_path", "");
+    identity_ =
+        value_or<std::string>(config.values, "solver", std::string(kSolverLm)) == kSolverIdentity;
+    options_.max_iterations = static_cast<std::size_t>(value_or<std::int64_t>(
+        config.values, "max_iterations", static_cast<std::int64_t>(options_.max_iterations)));
+    options_.huber_px = value_or<double>(config.values, "huber_px", options_.huber_px);
+    min_spread_mm_ = value_or<double>(config.values, "min_spread_mm", kDefaultMinSpreadMm);
+    return validate_ba_options(options_);
   }
 
-  // Reads and checks the frozen tracking state and the store's index.
+  // Reads and checks the frozen tracking state, the store's index and (lm) the calibration.
   Status prepare(LifecycleContext& ctx) override {
     FE_ASSIGN_OR_RETURN(const InputFile map, input_file(ctx, kMarkerMapArtifact, map_path_));
     FE_ASSIGN_OR_RETURN(const InputFile obs, input_file(ctx, kMarkerObsArtifact, obs_path_));
@@ -204,43 +237,42 @@ class BundleAdjustNode final : public Node {
     }
     Result<FragmentStoreReader> reader = FragmentStoreReader::open(store.path);
     FE_RETURN_IF_ERROR(prefixed(reader.status(), "bundle_adjust: " + store.source));
-    map_bytes_ = std::move(map_bytes).value();
+    if (!identity_) {
+      Result<StereoCalibration> calibration = load_calibration(ctx, calibration_path_, 0);
+      FE_RETURN_IF_ERROR(prefixed(calibration.status(), "bundle_adjust"));
+      calibration_ = std::move(calibration).value();
+    }
     map_ = std::move(decoded_map).value();
     obs_ = std::move(decoded_obs).value();
-    index_ = reader->index();
+    reader_ = std::move(reader).value();
+    store_source_ = store.source;
     return {};
   }
 
   Status start(LifecycleContext& /*ctx*/) override {
     cancelled_.store(false);
+    corrections_.clear();
     next_ = 0;
     reported_ = false;
     return {};
   }
 
-  // First activation: marker_map_final (P5a: the input unchanged) and the report; then one
-  // correction per activation (Block back-pressure paces it), identity in P5a.
+  // First activation: the solve, the corrections, marker_map_final and the report; then one
+  // correction per activation (Block back-pressure paces them), for the fragments of the final
+  // world epoch in store order.
   Status process(ProcessContext& ctx) override {
     if (cancelled_.load()) {
       return cancelled_status(kBundleAdjustType);
     }
     if (!reported_) {
       reported_ = true;
-      return report(ctx);
+      return solve_and_report(ctx);
     }
-    while (next_ < index_.size() && index_[next_].world_epoch != map_.world_epoch) {
-      ++next_;
-    }
-    if (next_ >= index_.size()) {
+    if (next_ >= corrections_.size()) {
       ctx.source_done();
       return {};
     }
-    const FragmentIndexEntry& e = index_[next_];
-    FragmentCorrection c;
-    c.fragment_id = e.id;
-    c.index = static_cast<std::uint32_t>(next_);
-    c.world_epoch = e.world_epoch;
-    ++next_;
+    const FragmentCorrection& c = corrections_[next_++];
     FE_ASSIGN_OR_RETURN(Packet packet,
                         exact_packet("scan.ba_correction", encode_fragment_correction(c)));
     packet.header().sequence = c.index;
@@ -250,39 +282,177 @@ class BundleAdjustNode final : public Node {
   void on_cancel() noexcept override { cancelled_.store(true); }
 
  private:
-  Status report(ProcessContext& ctx) {
-    FE_RETURN_IF_ERROR(
-        publish_bytes(ctx.phase(), kMarkerMapFinalArtifact, final_path_, map_bytes_));
+  struct Counts {
+    BaSummary summary;
+    double consistency_before_mm = 0;
+    double consistency_after_mm = 0;
+    std::size_t markers_adjusted = 0;
+    std::size_t keyframes_adjusted = 0;
+    std::size_t keyframes_skipped = 0;
+    std::size_t observations_skipped = 0;
+    std::size_t fragments_fitted = 0;
+    std::size_t fragments_identity = 0;
+    double max_correction_mm = 0;
+    double fit_squares = 0;
+    std::size_t fit_markers = 0;
+    double fit_max_mm = 0;
+  };
+
+  // The final map (lm: bundle adjusted) and the encoded keyframes with their final poses.
+  Result<MarkerMapExport> adjust(const PhaseContext& phase, Counts& n,
+                                 std::vector<std::uint8_t>& keyframes) {
+    adjusted_.clear();
+    if (identity_) {
+      keyframes = encode_marker_obs(obs_);
+      return map_;
+    }
+    FE_ASSIGN_OR_RETURN(BaInput in, build_ba_input(calibration_, map_, obs_));
+    n.keyframes_skipped = in.keyframes_skipped;
+    n.observations_skipped = in.observations_skipped;
+    n.consistency_before_mm = ba_consistency_mm(in);
+    const BaCancel cancel = [this, &phase] {
+      return cancelled_.load() || (phase.valid() && phase.cancelled());
+    };
+    Result<BaSummary> summary = bundle_adjust(calibration_, in.problem, options_, cancel);
+    if (!summary.ok()) {
+      return summary.status().code() == StatusCode::Cancelled
+                 ? cancelled_status(kBundleAdjustType)
+                 : prefixed(summary.status(), "bundle_adjust");
+    }
+    n.summary = *summary;
+    n.consistency_after_mm = ba_consistency_mm(in);
+    n.markers_adjusted = in.problem.points.size();
+    n.keyframes_adjusted = in.problem.poses.size();
+    keyframes = encode_marker_obs(adjusted_keyframes(obs_, in));
+    MarkerMapExport adjusted = adjusted_map(map_, in);
+    for (const std::uint32_t i : in.map_index) {
+      adjusted_.emplace(adjusted.markers[i].id, adjusted.markers[i].position);
+    }
+    return adjusted;
+  }
+
+  // One correction per fragment of the final world epoch, in store order.
+  Status correct_fragments(const FragmentStoreReader& store, Counts& n) {
+    for (std::size_t i = 0; i < store.index().size(); ++i) {
+      const FragmentIndexEntry& e = store.index()[i];
+      if (e.world_epoch != map_.world_epoch) {
+        continue;
+      }
+      if (cancelled_.load()) {
+        return cancelled_status(kBundleAdjustType);
+      }
+      FragmentCorrection c;
+      c.fragment_id = e.id;
+      c.index = static_cast<std::uint32_t>(i);
+      c.world_epoch = e.world_epoch;
+      if (identity_) {
+        ++n.fragments_identity;
+        corrections_.push_back(c);
+        continue;
+      }
+      Result<std::vector<FragmentMarker>> markers = store.markers(i);
+      FE_RETURN_IF_ERROR(prefixed(markers.status(), "bundle_adjust: " + store_source_));
+      const FragmentFit fit = fit_fragment_correction(
+          *markers,
+          [this](std::uint32_t id) -> const Vec3* {
+            const auto found = adjusted_.find(id);
+            return found == adjusted_.end() ? nullptr : &found->second;
+          },
+          min_spread_mm_);
+      c.corrected_from_world = fit.corrected_from_world;
+      n.fragments_fitted += fit.fitted ? 1 : 0;
+      n.fragments_identity += fit.fitted ? 0 : 1;
+      n.max_correction_mm = std::max(n.max_correction_mm, fit.max_shift_mm);
+      if (fit.fitted) {
+        n.fit_squares += fit.rms_mm * fit.rms_mm * static_cast<double>(fit.markers);
+        n.fit_markers += fit.markers;
+        n.fit_max_mm = std::max(n.fit_max_mm, fit.max_mm);
+      }
+      corrections_.push_back(c);
+    }
+    return {};
+  }
+
+  Status solve_and_report(ProcessContext& ctx) {
+    if (!reader_.has_value()) {
+      return failed_precondition_error("bundle_adjust: not prepared");
+    }
+    const FragmentStoreReader& store = *reader_;
+    Counts n;
+    std::vector<std::uint8_t> keyframes;
+    FE_ASSIGN_OR_RETURN(const MarkerMapExport final_map, adjust(ctx.phase(), n, keyframes));
+    FE_RETURN_IF_ERROR(correct_fragments(store, n));
+    FE_RETURN_IF_ERROR(publish_bytes(ctx.phase(), kMarkerMapFinalArtifact, final_path_,
+                                     encode_marker_map(final_map)));
+    if (!keyframes_path_.empty()) {
+      FE_RETURN_IF_ERROR(write_file(keyframes_path_, keyframes));
+    }
+    Packet packet;
+    FE_RETURN_IF_ERROR(fill_report(packet.metadata(), n, store.index().size()));
+    return ctx.emit(0, std::move(packet));
+  }
+
+  // The report of the solve; `stored` is the number of fragments in the store.
+  Status fill_report(Metadata& m, const Counts& n, std::size_t stored) const {
     std::uint64_t observations = 0;
     for (const Keyframe& k : obs_.keyframes) {
       observations += k.observations.size();
     }
-    std::uint64_t merged = 0;
-    for (const FragmentIndexEntry& e : index_) {
-      merged += e.world_epoch == map_.world_epoch ? 1 : 0;
-    }
-    Packet packet;
-    Metadata& m = packet.metadata();
-    FE_RETURN_IF_ERROR(m.set_string("ba.solver", "identity"));
+    const std::size_t merged = corrections_.size();
+    FE_RETURN_IF_ERROR(m.set_string("ba.solver", identity_ ? "identity" : "lm_schur_pcg"));
     FE_RETURN_IF_ERROR(set_ints(m, {{"ba.world_epoch", map_.world_epoch},
                                     {"ba.markers", map_.markers.size()},
                                     {"ba.keyframes", obs_.keyframes.size()},
                                     {"ba.observations", observations},
-                                    {"ba.iterations", 0},
-                                    {"store.fragments", index_.size()},
+                                    {"ba.iterations", n.summary.iterations},
+                                    {"ba.accepted_steps", n.summary.accepted},
+                                    {"ba.pcg_iterations", n.summary.pcg_iterations},
+                                    {"ba.markers_adjusted", n.markers_adjusted},
+                                    {"ba.keyframes_adjusted", n.keyframes_adjusted},
+                                    {"ba.keyframes_skipped", n.keyframes_skipped},
+                                    {"ba.observations_skipped", n.observations_skipped},
+                                    {"ba.fragments_corrected", n.fragments_fitted},
+                                    {"ba.fragments_identity", n.fragments_identity},
+                                    {"store.fragments", stored},
                                     {"store.fragments_merged", merged},
-                                    {"store.fragments_other_epochs", index_.size() - merged}}));
-    return ctx.emit(0, std::move(packet));
+                                    {"store.fragments_other_epochs", stored - merged}}));
+    FE_RETURN_IF_ERROR(m.set_bool("ba.converged", identity_ || n.summary.converged));
+    // Finding 5 of P5a: a final epoch without fragments (a reset near the end) gives an empty
+    // cloud and mesh, not a failure.
+    FE_RETURN_IF_ERROR(m.set_bool("store.final_epoch_empty", merged == 0));
+    return identity_ ? Status{} : fill_lm_report(m, n);
+  }
+
+  // The accuracy fields of an lm solve (see the bundle_adjust entry in nodes.h for the units).
+  static Status fill_lm_report(Metadata& m, const Counts& n) {
+    const double fit_rms =
+        n.fit_markers > 0 ? std::sqrt(n.fit_squares / static_cast<double>(n.fit_markers)) : 0;
+    FE_RETURN_IF_ERROR(m.set_double("ba.rms_before_px", n.summary.rms_before_px));
+    FE_RETURN_IF_ERROR(m.set_double("ba.rms_after_px", n.summary.rms_after_px));
+    FE_RETURN_IF_ERROR(m.set_double("ba.rms_before_mm", n.consistency_before_mm));
+    FE_RETURN_IF_ERROR(m.set_double("ba.rms_after_mm", n.consistency_after_mm));
+    FE_RETURN_IF_ERROR(m.set_double("ba.max_correction_mm", n.max_correction_mm));
+    FE_RETURN_IF_ERROR(m.set_double("ba.fragment_fit_rms_mm", fit_rms));
+    return m.set_double("ba.fragment_fit_max_mm", n.fit_max_mm);
   }
 
   std::string map_path_;
   std::string obs_path_;
   std::string store_path_;
   std::string final_path_;
-  std::vector<std::uint8_t> map_bytes_;
+  std::string keyframes_path_;
+  std::string calibration_path_;
+  std::string store_source_;
+  bool identity_ = false;
+  BaOptions options_;
+  double min_spread_mm_ = kDefaultMinSpreadMm;
+  StereoCalibration calibration_;
   MarkerMapExport map_;
   MarkerObsExport obs_;
-  std::vector<FragmentIndexEntry> index_;
+  std::optional<FragmentStoreReader> reader_;
+  // Marker ID -> adjusted position (lm).
+  std::unordered_map<std::uint32_t, Vec3> adjusted_;
+  std::vector<FragmentCorrection> corrections_;
   std::size_t next_ = 0;
   bool reported_ = false;
   std::atomic<bool> cancelled_{false};
@@ -370,8 +540,13 @@ class FragmentMergeNode final : public Node {
     if (cancelled_.load()) {
       return cancelled_status(kFragmentMergeType);
     }
-    if (!merger_.has_value() || !reader_.has_value()) {
-      return failed_precondition_error("fragment_merge: no fragment to merge");
+    if (!reader_.has_value()) {
+      return failed_precondition_error("fragment_merge: no store (prepare failed)");
+    }
+    if (!merger_.has_value()) {
+      // No fragment in the final world epoch (a map reset near the end): an empty cloud at the
+      // default spacing; bundle_adjust reports store.final_epoch_empty.
+      merger_.emplace(FragmentOptions{}.voxel_mm);
     }
     const Cloud cloud = merger_->finish();
     const MergeStats stats = merger_->stats();
@@ -638,9 +813,10 @@ class QualityNode final : public Node {
         json_number(input > 0 ? (input - kept) / input : NAN);
     sections_["store"]["bytes_per_record"] =
         json_number(records > 0 ? number("store", "bytes") / records : NAN);
-    sections_["ba"]["rms_before_mm"] = "null";
-    sections_["ba"]["rms_after_mm"] = "null";
-    sections_["ba"]["max_correction_mm"] = "null";
+    // The identity solver has no residuals: null.
+    for (const char* field : {"rms_before_mm", "rms_after_mm", "max_correction_mm"}) {
+      sections_["ba"].emplace(field, "null");
+    }
     std::string json = "{\n  \"format\": \"flowengine.scan.report\",\n  \"version\": 1";
     for (const auto& [section, fields] : sections_) {
       json += ",\n  " + json_string(section) + ": {";

@@ -573,4 +573,38 @@ Result<Fragment> FragmentStoreReader::fragment(std::size_t i) const {
   return f;
 }
 
+Result<std::vector<FragmentMarker>> FragmentStoreReader::markers(std::size_t i) const {
+  if (i >= index_.size()) {
+    return out_of_range_error("fragment store: no entry " + std::to_string(i));
+  }
+  const FragmentIndexEntry& e = index_[i];
+  // Magic, version, id, epoch, first and last frame, frames, voxel size, marker count.
+  constexpr std::size_t kHeaderBytes = (6 * kU32) + (3 * kU64);
+  const std::size_t size =
+      std::min<std::size_t>(e.size, kHeaderBytes + (std::size_t{e.markers} * kMarkerBytes));
+  FE_ASSIGN_OR_RETURN(std::FILE * raw, open_for_reading(path_));
+  const FileCloser closer{raw};
+  std::vector<std::uint8_t> prefix(size);
+  FE_RETURN_IF_ERROR(read_at(raw, e.offset, prefix.data(), prefix.size(), path_));
+  Reader r(prefix.data(), prefix.size());
+  std::vector<FragmentMarker> markers;
+  Status status = check_header(r, kFragmentMagic, kFragmentFormatVersion, kWhat);
+  if (status.ok()) {
+    const std::uint32_t id = r.u32();
+    const std::uint32_t epoch = r.u32();
+    r.bytes((2 * kU64) + kU32 + kF64);
+    status = !r.ok() || id != e.id || epoch != e.world_epoch
+                 ? invalid_argument_error("header does not match the index")
+                 : decode_markers(r, markers);
+  }
+  if (status.ok() && markers.size() != e.markers) {
+    status = invalid_argument_error("marker count does not match the index");
+  }
+  if (!status.ok()) {
+    return data_loss(path_,
+                     "fragment " + std::to_string(e.id) + ": " + std::string(status.message()));
+  }
+  return markers;
+}
+
 }  // namespace fe::scanner

@@ -30,6 +30,7 @@ add_library(fe_scanner STATIC
   src/sim/mesh.cpp
   src/sim/scene.cpp
   src/sim/simulator.cpp
+  src/track/bundle_adjust.cpp
   src/track/tracking.cpp
   src/vision/camera.cpp
   src/vision/markers.cpp
@@ -146,4 +147,5 @@ if(FE_BUILD_TESTS)
   fe_add_scanner_test(scanner_finalize_test)
   fe_add_scanner_test(scanner_plan_test)
   fe_add_scanner_test(scanner_simd_test)
+  fe_add_scanner_test(scanner_ba_test)
 endif()

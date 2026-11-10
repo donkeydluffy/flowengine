@@ -53,8 +53,11 @@ struct FinalizeGraphOptions {
   ParamSet mesher_config;
   ParamSet quality_config;
   // NodeOptions::activation_timeout_ns of bundle_adjust (> 0; FailRun): bounds one
-  // activation, the whole solve in P5b.
-  std::int64_t bundle_adjust_timeout_ns = 600'000'000'000;
+  // activation, the first one holds the whole solve. 30 min, the design's bound for the
+  // solve: a 3 h scan (10800 keyframes at the measured ~1 keyframe/s, 2000 markers, 476k
+  // observations; fe_scan_bench --ba-keyframes) solves in 35 s, so the bound only catches a
+  // solve that does not end.
+  std::int64_t bundle_adjust_timeout_ns = 1'800'000'000'000;
   std::size_t edge_capacity = 2;
 };
 
