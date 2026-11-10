@@ -459,9 +459,9 @@ struct DriftResult {
   std::size_t lost = 0;
   std::uint64_t first_lost = 0;
   // Frames relocalized above max_residual_mm and kept for the pose only; the largest error of
-  // their poses (300 mm in front, start-aligned as drift_mm); their markers matched to another
-  // scene marker than the one the map marker stands for; pose-only frames that changed the map
-  // or the keyframes.
+  // their poses (300 mm in front, start-aligned as drift_mm); their markers matched to a map
+  // marker that stands for another scene marker; pose-only frames
+  // that changed the map or the keyframes.
   std::size_t pose_only = 0;
   double pose_only_error_mm = 0;
   std::size_t pose_only_wrong_ids = 0;
@@ -676,8 +676,8 @@ DriftResult run_drift(const DriftOptions& options) {
   std::vector<fe::scanner::Fragment> fragments;
   std::vector<fe::scanner::PosedFrame> frames;
   DriftResult result;
-  // The scene marker each map marker stands for (from the frames that updated the map).
-  std::unordered_map<std::uint32_t, std::size_t> scene_of;
+  // (map marker ID, scene marker index) of every marker a pose-only frame matched.
+  std::vector<std::pair<std::uint32_t, std::size_t>> pose_only_matches;
   std::vector<std::uint64_t> pose_only_frames;
   std::vector<std::size_t> scene_ids;
   for (std::uint64_t f = 0; f < options.frames; ++f) {
@@ -701,13 +701,10 @@ DriftResult run_drift(const DriftOptions& options) {
                                           ? 0
                                           : 1;
     }
-    for (std::size_t i = 0; i < scene_ids.size(); ++i) {
-      const std::uint32_t id = frame.pose.marker_ids[i];
-      if (id == fe::scanner::kNoMarkerId) {
-        continue;
+    for (std::size_t i = 0; pose_only && i < scene_ids.size(); ++i) {
+      if (frame.pose.marker_ids[i] != fe::scanner::kNoMarkerId) {
+        pose_only_matches.emplace_back(frame.pose.marker_ids[i], scene_ids[i]);
       }
-      const auto [it, inserted] = scene_of.emplace(id, scene_ids[i]);
-      result.pose_only_wrong_ids += pose_only && it->second != scene_ids[i] ? 1 : 0;
     }
     fusion.add(frame, static_cast<std::int64_t>(static_cast<double>(f) * 1e9 / s.config().fps));
     drain(fusion, fragments);
@@ -728,6 +725,19 @@ DriftResult run_drift(const DriftOptions& options) {
   for (const fe::scanner::Keyframe& k : obs.keyframes) {
     result.drift_mm.add(
         fe::scanner::norm(ahead(anchor * k.world_from_camera) - ahead(s.rig_pose(k.frame))));
+  }
+  // A map marker stands for the scene marker nearest to it (start-aligned: the drift is below
+  // 1 mm, the markers are at least 40 mm apart).
+  for (const auto& [id, scene] : pose_only_matches) {
+    const Vec3 p = anchor.apply(map.markers[id].position);
+    std::size_t nearest = 0;
+    for (std::size_t k = 1; k < s.markers().size(); ++k) {
+      if (fe::scanner::norm(s.markers()[k].center - p) <
+          fe::scanner::norm(s.markers()[nearest].center - p)) {
+        nearest = k;
+      }
+    }
+    result.pose_only_wrong_ids += nearest != scene ? 1 : 0;
   }
   for (const std::uint64_t f : pose_only_frames) {
     result.pose_only_error_mm = std::max(
@@ -802,7 +812,7 @@ TEST_CASE("slow drift along a loop: BA and the fragment corrections remove it") 
 // correct pose: 12 to 19 inliers, the next hypothesis at most 5, residual 0.152 to 0.203 mm).
 // They are now relocalized for the pose only: no frame is lost, their poses are within the
 // drift of the truth, every marker they match is the right one, and they leave the map and
-// the keyframes as they were. Measured: 30 pose-only frames, max error 0.52 mm.
+// the keyframes as they were. Measured: 29 pose-only frames, max error 0.52 mm.
 TEST_CASE("slow drift at loop closure: relocalized for the pose only, the result stays corrected") {
   DriftOptions options;
   options.noise_px = 0.2;
