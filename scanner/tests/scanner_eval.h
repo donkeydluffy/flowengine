@@ -462,7 +462,8 @@ inline void print_marker_metrics(const char* label, const MarkerMetrics& m) {
 
 // A frame's markers built from the truth: every scene marker in front of both cameras, inside
 // both images and facing the left camera (cos >= 0.35), in the left camera frame with Gaussian
-// noise `sigma` (mm) per axis. `ids` receives the scene marker IDs.
+// noise `sigma` (mm) per axis; the ellipses are the exact projections of the centre (zero axes,
+// so bundle adjustment uses the centres as they are). `ids` receives the scene marker IDs.
 inline fe::scanner::Markers3D synthetic_markers(const fe::scanner::Simulator& sim,
                                                 std::uint64_t trajectory_frame,
                                                 std::uint64_t sequence, double sigma,
@@ -489,6 +490,8 @@ inline fe::scanner::Markers3D synthetic_markers(const fe::scanner::Simulator& si
     }
     fe::scanner::Marker3D marker;
     marker.center = p + Vec3{sigma * rng.normal(), sigma * rng.normal(), sigma * rng.normal()};
+    marker.left.center = *l;
+    marker.right.center = *r;
     out.markers.push_back(marker);
     if (ids != nullptr) {
       ids->push_back(m.id);

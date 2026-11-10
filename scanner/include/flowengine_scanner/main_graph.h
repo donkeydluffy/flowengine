@@ -71,6 +71,8 @@ struct MainGraphOptions {
   std::int64_t workers = 3;
   // "calibration_path" of the reconstruction nodes (empty: a bound "calibration" artifact).
   std::string calibration_path;
+  // Further parameters of scan.marker_recon (e.g. the diagnostic test_noise_px).
+  ParamSet marker_recon_config;
   // Parameters of scan.tracking.
   ParamSet tracking_config;
   // Parameters of scan.preview_fusion (voxel_mm: max(0.5, output point spacing)).

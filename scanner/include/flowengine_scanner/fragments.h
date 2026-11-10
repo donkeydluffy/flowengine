@@ -295,6 +295,10 @@ class FragmentStoreReader {
   // The payload of index entry `i`, its checksum verified (DataLoss otherwise).
   Result<std::vector<std::uint8_t>> read(std::size_t i) const;
   Result<Fragment> fragment(std::size_t i) const;
+  // The markers of index entry `i`, read from the start of its payload only (the records are
+  // not read, so the payload checksum is not verified; fragment() verifies it). DataLoss for a
+  // payload whose header does not decode or does not match the index entry.
+  Result<std::vector<FragmentMarker>> markers(std::size_t i) const;
 
  private:
   std::string path_;

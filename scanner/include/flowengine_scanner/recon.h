@@ -39,7 +39,9 @@
 // Both functions expect a calibration that passed validate_calibration().
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <optional>
 
 #include "flowengine/status.h"
 
@@ -104,6 +106,14 @@ Status reconstruct_laser(const StereoCalibration& calibration, const Stripes2D& 
 // ordered by left ellipse); out.frame is markers.frame.
 Status reconstruct_markers(const StereoCalibration& calibration, const Markers2D& markers,
                            const MarkerReconOptions& options, Markers3D& out);
+
+// The images of a marker's disc centre on the undistorted normalized plane of each camera:
+// the ellipse centres corrected for the perspective bias of a tilted disc (the correction
+// reconstruct_markers() triangulates from), left then right. nullopt when either outline is
+// degenerate (e.g. a zero axis); then only the ellipse centres are known.
+std::optional<std::array<Vec2, 2>> marker_disc_centers(const StereoCalibration& calibration,
+                                                       const Ellipse2D& left,
+                                                       const Ellipse2D& right);
 
 // Midpoint of the closest approach of the left ray (0, 0, 0) + s (x_left, 1) and the right
 // ray through the normalized right point (both in their camera frame), in the left camera

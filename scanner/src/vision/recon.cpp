@@ -613,6 +613,16 @@ Status validate_marker_recon_options(const MarkerReconOptions& o) {
   return {};
 }
 
+std::optional<std::array<Vec2, 2>> marker_disc_centers(const StereoCalibration& calibration,
+                                                       const Ellipse2D& left,
+                                                       const Ellipse2D& right) {
+  const std::optional<std::pair<Vec2, Vec2>> c = disc_centers(calibration, left, right);
+  if (!c) {
+    return std::nullopt;
+  }
+  return std::array<Vec2, 2>{c->first, c->second};
+}
+
 bool triangulate_midpoint(const RigidTransform& right_from_left, Vec2 left_normalized,
                           Vec2 right_normalized, Vec3& out) noexcept {
   const Mat3 rt = transpose(right_from_left.rotation);

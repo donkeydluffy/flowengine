@@ -43,7 +43,10 @@
 //                       reconstruct_laser(). Parameter: calibration_path String ("").
 //   scan.marker_recon   input "markers", output "markers3d" (kMarkers3DDataType):
 //                       reconstruct_markers(). Parameters: calibration_path String (""),
-//                       marker_diameter_mm Double (6).
+//                       marker_diameter_mm Double (6). Diagnostics for simulated frames:
+//                       test_noise_px Double (0) adds Gaussian noise of that sigma to each
+//                       ellipse centre before triangulation (seeded by test_noise_seed Int (1),
+//                       the frame and the camera), a deterministic source of tracking drift.
 //
 //   scan.tracking       inputs "points3d" (kPoints3DDataType) and "markers3d"
 //                       (kMarkers3DDataType) in Input Group "frame": ExactKey on
@@ -141,15 +144,37 @@
 //
 //   scan.bundle_adjust  source, StateKind::Stateless. prepare() reads and validates
 //                       kMarkerMapArtifact, kMarkerObsArtifact and kFragmentStoreArtifact
-//                       (index only). The first activation publishes kMarkerMapFinalArtifact
-//                       and emits on "report" (kBundleReportDataType) the metadata ba.solver,
-//                       ba.markers, ba.keyframes, ba.observations, ba.world_epoch,
-//                       store.fragments, store.fragments_merged, store.fragments_other_epochs;
-//                       each later activation emits on "correction"
-//                       (kFragmentCorrectionDataType) one FragmentCorrection for a fragment of
-//                       the final world epoch, in store order. P5a solver "identity": the map
-//                       is copied and every correction is the identity (P5b: real bundle
-//                       adjustment). on_cancel() is honoured between activations.
+//                       (index only) and, for solver "lm", the calibration (as the
+//                       reconstruction nodes: the phase's "calibration" artifact, else
+//                       calibration_path). The first activation solves (bundle_adjust.h:
+//                       Levenberg-Marquardt over the keyframe poses and the marker positions,
+//                       Schur complement on the markers, PCG), computes one Kabsch correction
+//                       per fragment of the final world epoch (identity with fewer than three
+//                       adjusted markers or a near-collinear layout), publishes
+//                       kMarkerMapFinalArtifact (the adjusted map, same layout), writes the
+//                       adjusted keyframes to keyframes_final_path (optional, marker_obs
+//                       format), and emits on "report" (kBundleReportDataType): ba.solver
+//                       ("lm_schur_pcg" or "identity"), ba.world_epoch, ba.markers,
+//                       ba.keyframes, ba.observations, ba.iterations, ba.accepted_steps,
+//                       ba.pcg_iterations, ba.converged, ba.markers_adjusted,
+//                       ba.keyframes_adjusted, ba.keyframes_skipped, ba.observations_skipped,
+//                       ba.fragments_corrected, ba.fragments_identity, store.fragments,
+//                       store.fragments_merged, store.fragments_other_epochs,
+//                       store.final_epoch_empty; for lm also ba.rms_before_px/ba.rms_after_px
+//                       (reprojection RMS, px), ba.rms_before_mm/ba.rms_after_mm (RMS of
+//                       |pose x triangulated marker - map marker| over the observations, mm),
+//                       ba.max_correction_mm (largest displacement a correction applies to a
+//                       fragment marker, mm), ba.fragment_fit_rms_mm/ba.fragment_fit_max_mm
+//                       (Kabsch residual of the corrections, mm). Each later activation emits
+//                       on "correction" (kFragmentCorrectionDataType) one FragmentCorrection,
+//                       in store order. A final epoch without fragments is not an error: no
+//                       correction, an empty cloud and mesh. Solver "identity" copies the map
+//                       and keyframes and emits identity corrections. cancel is checked in
+//                       every LM iteration and conjugate-gradient step. Parameters:
+//                       marker_map_path, marker_obs_path, store_path, marker_map_final_path,
+//                       keyframes_final_path, calibration_path String; solver Enum (lm),
+//                       max_iterations Int (50), huber_px Double (0.5), min_spread_mm Double
+//                       (5).
 //   scan.fragment_merge input "correction", output "cloud" (kCloudDataType). RunScoped.
 //                       Reads each corrected fragment from the store and adds it to a
 //                       CloudMerger; flush() emits the merged cloud with merge.* metadata.
