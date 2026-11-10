@@ -100,6 +100,11 @@ Result<RunPlan> scan_plan_from_graphs(std::string name, GraphRevision main, Grap
        {kMarkerMapFinalArtifact, kFinalCloudArtifact, kFinalMeshArtifact, kReportArtifact}) {
     finalize_phase.artifacts.push_back(scan_artifact_decl(artifact));
   }
+  // The scratch files of the merge, the filter and the mesher go next to this artifact's
+  // temporary path; it is never published.
+  ArtifactDecl work = scan_artifact_decl(kFinalizeWorkArtifact);
+  work.required = false;
+  finalize_phase.artifacts.push_back(std::move(work));
   RunPlanBuilder builder(std::move(name));
   builder.set_phase(PhaseKind::Main, std::move(main), main_phase)
       .set_phase(PhaseKind::Finalize, std::move(finalize), finalize_phase);

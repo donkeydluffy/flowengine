@@ -393,13 +393,14 @@ Cloud cloud_of(const std::vector<Vec3>& points, double voxel) {
             static_cast<std::int64_t>(std::floor(p.y / voxel)),
             static_cast<std::int64_t>(std::floor(p.z / voxel))}] = p;
   }
+  // By (z, y, x).
   std::map<std::array<std::int32_t, 3>, fe::scanner::PreviewBlock> blocks;
   for (const auto& [c, p] : voxels) {
     const std::array<std::int32_t, 3> bc = {
         static_cast<std::int32_t>(fe::scanner::floor_div(c[0], 8)),
         static_cast<std::int32_t>(fe::scanner::floor_div(c[1], 8)),
         static_cast<std::int32_t>(fe::scanner::floor_div(c[2], 8))};
-    fe::scanner::PreviewBlock& b = blocks[bc];
+    fe::scanner::PreviewBlock& b = blocks[{bc[2], bc[1], bc[0]}];
     b.coord = bc;
     fe::scanner::PreviewVoxel v;
     v.index = static_cast<std::uint16_t>((c[0] - (bc[0] * 8)) + (8 * (c[1] - (bc[1] * 8))) +
@@ -417,6 +418,14 @@ Cloud cloud_of(const std::vector<Vec3>& points, double voxel) {
     cloud.blocks.push_back(std::move(b));
   }
   return cloud;
+}
+
+// Sorts a cloud's blocks by (z, y, x).
+void sort_blocks(Cloud& cloud) {
+  std::sort(cloud.blocks.begin(), cloud.blocks.end(), [](const auto& a, const auto& b) {
+    return std::array<std::int32_t, 3>{a.coord[2], a.coord[1], a.coord[0]} <
+           std::array<std::int32_t, 3>{b.coord[2], b.coord[1], b.coord[0]};
+  });
 }
 
 }  // namespace
@@ -705,6 +714,7 @@ TEST_CASE("the mesher keeps edges 2^20 cells apart distinct") {
   const Cloud right = cloud_of(plane_points(4, 0.25, offset), 0.5);
   Cloud both = left;
   both.blocks.insert(both.blocks.end(), right.blocks.begin(), right.blocks.end());
+  sort_blocks(both);
   fe::scanner::MeshStats stats;
   const TriangleMesh mesh_left = fe::scanner::mesh_cloud(left, {}, stats);
   const TriangleMesh mesh_right = fe::scanner::mesh_cloud(right, {}, stats);
@@ -718,4 +728,228 @@ TEST_CASE("the mesher keeps edges 2^20 cells apart distinct") {
     long_edges += norm(mesh.vertices[t[0]] - mesh.vertices[t[2]]) > 5.0 ? 1 : 0;
   }
   CHECK(long_edges == 0);
+}
+
+namespace {
+
+// Points on a sphere about `step` apart.
+std::vector<Vec3> sphere_points(const Vec3& centre, double radius, double step) {
+  std::vector<Vec3> points;
+  const int rings = static_cast<int>(radius * scan_eval::kPi / step);
+  for (int i = 0; i <= rings; ++i) {
+    const double theta = scan_eval::kPi * i / rings;
+    const int segments = std::max(1, static_cast<int>(2 * rings * std::sin(theta)));
+    for (int j = 0; j < segments; ++j) {
+      const double phi = 2 * scan_eval::kPi * j / segments;
+      points.push_back(centre + Vec3{radius * std::sin(theta) * std::cos(phi),
+                                     radius * std::sin(theta) * std::sin(phi),
+                                     radius * std::cos(theta)});
+    }
+  }
+  return points;
+}
+
+// Two overlapping fragments of a 40 mm plane (z = 300), a sphere above it and a 3 x 3 mm
+// island 25 mm above the plane whose centre is a block corner (0.5 mm voxels: 4 mm blocks).
+std::vector<Fragment> tile_scene() {
+  std::vector<Vec3> points = plane_points(40, 0.25, -20);
+  for (const Vec3& p : sphere_points({-8, 28, 306}, 5, 0.25)) {
+    points.push_back(p);
+  }
+  for (const Vec3& p : plane_points(3, 0.25)) {
+    points.push_back(p + Vec3{6.5, 6.5, 25});
+  }
+  FragmentFusion fusion;
+  fusion.add(posed(0, points, {1, 2, 3}), 0);
+  fusion.add(posed(1, points, {7, 8, 9}), 1);
+  fusion.close();
+  return drain(fusion);
+}
+
+// A mesh as a sink that stops after `limit` vertices.
+class CountingSink final : public fe::scanner::MeshSink {
+ public:
+  fe::Status vertex(const Vec3& /*v*/) override {
+    ++vertices;
+    return fe::Status{};
+  }
+  fe::Status triangle(const std::array<std::uint32_t, 3>& /*t*/) override {
+    ++triangles;
+    return fe::Status{};
+  }
+  std::uint64_t vertices = 0;
+  std::uint64_t triangles = 0;
+};
+
+}  // namespace
+
+TEST_CASE("tiles: a many-tile merge equals one tile; an island across tiles is removed") {
+  const std::vector<Fragment> fragments = tile_scene();
+  REQUIRE(fragments.size() == 2);
+  fe::scanner::CloudMerger one(0.5);
+  fe::scanner::CloudMerger many(0.5);
+  for (const Fragment& f : fragments) {
+    one.add(f, RigidTransform{});
+    many.add(f, RigidTransform{});
+  }
+  const Cloud a = one.finish();
+  constexpr std::uint64_t kBudget = 2000;
+  const Cloud b = many.finish(fe::scanner::MergeOptions{kBudget});
+  CHECK(one.stats().tiles == 1);
+  CHECK(many.stats().tiles >= 4);
+  CHECK(many.stats().max_tile_voxels <= kBudget);
+  CHECK(many.stats().fragment_reads > 2);
+  CHECK(fe::scanner::encode_cloud(a) == fe::scanner::encode_cloud(b));
+  // The island (in four blocks, so in more than one tile's halo) is its own component.
+  std::uint64_t island = 0;
+  for (const auto& block : b.blocks) {
+    for (const auto& v : block.voxels) {
+      island += v.position[2] > 320 ? 1 : 0;
+    }
+  }
+  REQUIRE(island > 0);
+  fe::scanner::OutlierStats stats;
+  const Cloud filtered = fe::scanner::filter_outliers(b, {}, stats);
+  CHECK(stats.removed == island);
+  CHECK(stats.components == 2);
+  for (const auto& block : filtered.blocks) {
+    for (const auto& v : block.voxels) {
+      CHECK(v.position[2] < 320);
+    }
+  }
+}
+
+TEST_CASE("the outlier filter's largest component is the union of parts linked late") {
+  // A U of two 10 x 40 mm arms joined by a base at the far end, and a 40 x 22 mm sheet
+  // larger than either arm but smaller than the U; in (z, y, x) order the arms meet last.
+  std::vector<Vec3> points;
+  const auto rect = [&points](double x0, double x1, double y0, double y1) {
+    for (double y = y0; y < y1; y += 0.25) {
+      for (double x = x0; x < x1; x += 0.25) {
+        points.push_back({x, y, 300});
+      }
+    }
+  };
+  rect(0, 10, 0, 40);
+  rect(30, 40, 0, 40);
+  rect(0, 40, 40, 46);
+  rect(100, 140, 0, 22);
+  const Cloud in = cloud_of(points, 0.5);
+  fe::scanner::OutlierOptions options;
+  options.min_component_fraction = 0.9;
+  fe::scanner::OutlierStats stats;
+  const Cloud out = fe::scanner::filter_outliers(in, options, stats);
+  CHECK(stats.components == 2);
+  CHECK(stats.largest_component == 1600 + 1600 + 960);
+  CHECK(stats.removed == 3520);
+  CHECK(stats.largest_removed_component == 3520);
+  for (const auto& block : out.blocks) {
+    for (const auto& v : block.voxels) {
+      CHECK(v.position[0] < 50);
+    }
+  }
+}
+
+TEST_CASE("tiles: a many-tile mesh equals one tile and stays closed across tile corners") {
+  // A closed sphere whose centre is a block corner, and an open plane below it.
+  const Vec3 centre{4, 4, 316};
+  std::vector<Vec3> points = sphere_points(centre, 6, 0.25);
+  const std::size_t sphere = points.size();
+  for (const Vec3& p : plane_points(20, 0.25, -10)) {
+    points.push_back(p);
+  }
+  Cloud cloud = cloud_of(points, 0.5);
+  for (auto& b : cloud.blocks) {
+    for (auto& v : b.voxels) {
+      const Vec3 p{v.position[0], v.position[1], v.position[2]};
+      const Vec3 n = p.z > 305 ? fe::scanner::normalized(p - centre) : Vec3{0, 0, 1};
+      v.normal = {static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z)};
+    }
+  }
+  REQUIRE(sphere > 0);
+  fe::scanner::MeshOptions one;
+  one.tile_points = 0;
+  fe::scanner::MeshOptions many;
+  many.tile_points = 1500;
+  fe::scanner::MeshStats one_stats;
+  fe::scanner::MeshStats many_stats;
+  const TriangleMesh a = fe::scanner::mesh_cloud(cloud, one, one_stats);
+  const TriangleMesh b = fe::scanner::mesh_cloud(cloud, many, many_stats);
+  CHECK(one_stats.tiles == 1);
+  CHECK(many_stats.tiles >= 3);
+  CHECK(many_stats.max_tile_points <= 1500);
+  CHECK(many_stats.max_carried_edges > 0);
+  REQUIRE(!a.triangles.empty());
+  REQUIRE(a.vertices.size() == b.vertices.size());
+  std::size_t moved = 0;
+  for (std::size_t i = 0; i < a.vertices.size(); ++i) {
+    const Vec3 d = a.vertices[i] - b.vertices[i];
+    moved += d.x != 0 || d.y != 0 || d.z != 0 ? 1 : 0;
+  }
+  CHECK(moved == 0);
+  CHECK(a.triangles == b.triangles);
+  CHECK(many_stats.shared_boundary_vertices == one_stats.shared_boundary_vertices);
+  const EdgeCounts c = edge_counts(b);
+  CHECK(c.non_manifold == 0);
+  CHECK(c.misoriented == 0);
+  // The sphere's edges are all interior (the only boundary is the plane's rim).
+  std::size_t sphere_boundary = 0;
+  std::map<std::pair<std::uint32_t, std::uint32_t>, int> edges;
+  for (const auto& t : b.triangles) {
+    for (int e = 0; e < 3; ++e) {
+      const std::uint32_t u = t[static_cast<std::size_t>(e)];
+      const std::uint32_t w = t[static_cast<std::size_t>((e + 1) % 3)];
+      ++edges[{std::min(u, w), std::max(u, w)}];
+    }
+  }
+  for (const auto& [key, n] : edges) {
+    sphere_boundary += n == 1 && b.vertices[key.first].z > 305 ? 1 : 0;
+  }
+  CHECK(sphere_boundary == 0);
+  // Blocks out of (z, y, x) order are refused.
+  Cloud unsorted = cloud;
+  std::reverse(unsorted.blocks.begin(), unsorted.blocks.end());
+  fe::scanner::CloudView view(unsorted);
+  CountingSink sink;
+  fe::scanner::MeshStats stats;
+  const fe::Status refused = fe::scanner::mesh_cloud(view, many, sink, stats);
+  CHECK(refused.code() == fe::StatusCode::InvalidArgument);
+}
+
+TEST_CASE("tiles: the merge and the mesher stop mid-run when cancelled") {
+  const std::vector<Fragment> fragments = tile_scene();
+  fe::scanner::TiledMerge merge(0.5);
+  for (const Fragment& f : fragments) {
+    merge.add(f, RigidTransform{});
+  }
+  int calls = 0;
+  const fe::scanner::CancelCheck after_three = [&calls] { return ++calls > 3; };
+  fe::scanner::CloudCollector merged(0.5);
+  const fe::Status merge_status =
+      merge.run([&fragments](std::size_t i) { return fe::Result<Fragment>(fragments[i]); },
+                fe::scanner::MergeOptions{2000}, merged, after_three);
+  CHECK(merge_status.code() == fe::StatusCode::Cancelled);
+  CHECK(merge.stats().tiles >= 1);
+  CHECK(merged.cloud.voxel_count() < merge.voxel_count());
+
+  fe::scanner::CloudMerger full(0.5);
+  for (const Fragment& f : fragments) {
+    full.add(f, RigidTransform{});
+  }
+  const Cloud cloud = full.finish();
+  fe::scanner::CloudView view(cloud);
+  fe::scanner::MeshOptions options;
+  options.tile_points = 800;
+  CountingSink all;
+  fe::scanner::MeshStats all_stats;
+  REQUIRE(fe::scanner::mesh_cloud(view, options, all, all_stats).ok());
+  REQUIRE(all_stats.tiles > 3);
+  calls = 0;
+  CountingSink part;
+  fe::scanner::MeshStats part_stats;
+  const fe::Status mesh_status =
+      fe::scanner::mesh_cloud(view, options, part, part_stats, after_three);
+  CHECK(mesh_status.code() == fe::StatusCode::Cancelled);
+  CHECK(part_stats.tiles < all_stats.tiles);
+  CHECK(part.vertices < all.vertices);
 }

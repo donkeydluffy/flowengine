@@ -12,8 +12,18 @@
 //       keyframes_final.bin). Engine artifacts live in OUT/artifacts. --marker-noise sets
 //       scan.marker_recon's diagnostic test_noise_px (tracking drift on simulated frames).
 //   fe_scan_run finalize --out OUT [--solver lm|identity] [--prefix P] [--filter 0|1]
+//                        [--tile-voxels N] [--tile-points N] [--outputs 0|1]
 //       The Finalize graph alone (no engine Run Plan) on the copies in OUT: wall time and peak
-//       RSS of a process that only finalizes. Writes OUT/P* (P default standalone_).
+//       RSS of a process that only finalizes, and each node's busy time. Writes OUT/P* (P
+//       default standalone_); scratch files go to OUT. --tile-voxels / --tile-points set the
+//       merge's and the mesher's tile budgets; --outputs 0 writes no PLY file (their sizes are
+//       still reported), for scale tests on a small disk.
+//   fe_scan_run synth --out OUT --points N [--voxel MM]
+//       A synthetic Finalize input for scale tests: OUT/fragment_store.bin with about N
+//       voxels at MM (default 0.5) of a wavy surface (z = 300 + 8 sin(2 pi x / 120)
+//       sin(2 pi y / 90) mm over a square), in fragments of 512 x 512 voxels that overlap their
+//       neighbours by 64 voxels, viewed from +z; empty OUT/marker_map.bin and marker_obs.bin
+//       (run finalize with --solver identity). Deterministic.
 //   fe_scan_run evaluate --dir DIR --out OUT [--scene test_part] [--prefix P] [--solver S]
 //       Aligns the world frame with the truth through the keyframe poses of P keyframes_final.bin
 //       (marker_obs.bin when missing) and the truth files; reports the keyframe pose error, the
@@ -78,6 +88,8 @@ void usage() {
                "                        [--reruns N] [--marker-noise PX] [--solver lm|identity]\n"
                "       fe_scan_run finalize --out OUT [--solver lm|identity] [--prefix P] "
                "[--filter 0|1]\n"
+               "                        [--tile-voxels N] [--tile-points N] [--outputs 0|1]\n"
+               "       fe_scan_run synth --out OUT --points N [--voxel MM]\n"
                "       fe_scan_run evaluate --dir DIR --out OUT [--scene test_part] [--prefix P]\n"
                "                        [--solver lm|identity]\n";
 }
@@ -93,6 +105,13 @@ struct Options {
   long long reruns = 1;
   // finalize: 0 disables the outlier filter.
   long long filter = 1;
+  // finalize: tile budgets (-1: the nodes' defaults).
+  long long tile_voxels = -1;
+  long long tile_points = -1;
+  // finalize: 0 writes no PLY file.
+  long long outputs = 1;
+  // synth: voxels of the synthetic surface.
+  long long points = 0;
   double marker_noise = 0;
   std::string solver = "lm";
   // finalize: prefix of the files written (default standalone_); evaluate: of the files read.
@@ -100,49 +119,50 @@ struct Options {
   bool prefix_set = false;
 };
 
+// Sets the option of one flag; false for an unknown flag or a malformed number.
+bool parse_flag(std::string_view flag, const std::string& value, Options& o) {
+  const std::map<std::string_view, std::string*> strings = {
+      {"--dir", &o.dir}, {"--out", &o.out}, {"--scene", &o.scene}, {"--solver", &o.solver}};
+  const std::map<std::string_view, double*> reals = {
+      {"--fps", &o.fps}, {"--voxel", &o.voxel}, {"--marker-noise", &o.marker_noise}};
+  const std::map<std::string_view, long long*> ints = {{"--workers", &o.workers},
+                                                       {"--reruns", &o.reruns},
+                                                       {"--filter", &o.filter},
+                                                       {"--tile-voxels", &o.tile_voxels},
+                                                       {"--tile-points", &o.tile_points},
+                                                       {"--outputs", &o.outputs},
+                                                       {"--points", &o.points}};
+  char* end = nullptr;
+  if (const auto s = strings.find(flag); s != strings.end()) {
+    *s->second = value;
+  } else if (const auto r = reals.find(flag); r != reals.end()) {
+    *r->second = std::strtod(value.c_str(), &end);
+  } else if (const auto n = ints.find(flag); n != ints.end()) {
+    *n->second = std::strtoll(value.c_str(), &end, 10);
+  } else if (flag == "--prefix") {
+    o.prefix = value;
+    o.prefix_set = true;
+  } else {
+    return false;
+  }
+  return end == nullptr || *end == '\0';
+}
+
 bool parse_args(int argc, char** argv, Options& o) {
   if (argc < 2) {
     return false;
   }
   o.mode = argv[1];
   for (int i = 2; i + 1 < argc; i += 2) {
-    const std::string_view flag = argv[i];
-    const std::string value = argv[i + 1];
-    char* end = nullptr;
-    if (flag == "--dir") {
-      o.dir = value;
-    } else if (flag == "--out") {
-      o.out = value;
-    } else if (flag == "--scene") {
-      o.scene = value;
-    } else if (flag == "--fps") {
-      o.fps = std::strtod(value.c_str(), &end);
-    } else if (flag == "--voxel") {
-      o.voxel = std::strtod(value.c_str(), &end);
-    } else if (flag == "--workers") {
-      o.workers = std::strtoll(value.c_str(), &end, 10);
-    } else if (flag == "--reruns") {
-      o.reruns = std::strtoll(value.c_str(), &end, 10);
-    } else if (flag == "--filter") {
-      o.filter = std::strtoll(value.c_str(), &end, 10);
-    } else if (flag == "--marker-noise") {
-      o.marker_noise = std::strtod(value.c_str(), &end);
-    } else if (flag == "--solver") {
-      o.solver = value;
-    } else if (flag == "--prefix") {
-      o.prefix = value;
-      o.prefix_set = true;
-    } else {
-      return false;
-    }
-    if (end != nullptr && *end != '\0') {
+    if (!parse_flag(argv[i], argv[i + 1], o)) {
       return false;
     }
   }
   if (argc % 2 != 0 || o.out.empty() || (o.solver != "lm" && o.solver != "identity")) {
     return false;
   }
-  return o.mode == "finalize" || ((o.mode == "run" || o.mode == "evaluate") && !o.dir.empty());
+  return o.mode == "finalize" || (o.mode == "synth" && o.points > 0) ||
+         ((o.mode == "run" || o.mode == "evaluate") && !o.dir.empty());
 }
 
 int fail(const fe::Status& status) {
@@ -300,12 +320,21 @@ fe::Status finalize_mode(const Options& o) {
   options.bundle_adjust_config.set("marker_map_final_path", prefix + "marker_map_final.bin");
   options.bundle_adjust_config.set("keyframes_final_path", prefix + "keyframes_final.bin");
   options.merge_config.set("store_path", o.out + "/fragment_store.bin");
-  options.outlier_config.set("path", prefix + "final_cloud.ply");
+  options.merge_config.set("work_dir", o.out);
+  if (o.tile_voxels >= 0) {
+    options.merge_config.set("tile_voxels", static_cast<std::int64_t>(o.tile_voxels));
+  }
+  if (o.tile_points >= 0) {
+    options.mesher_config.set("tile_points", static_cast<std::int64_t>(o.tile_points));
+  }
+  if (o.outputs != 0) {
+    options.outlier_config.set("path", prefix + "final_cloud.ply");
+    options.mesher_config.set("path", prefix + "final_mesh.ply");
+  }
   if (o.filter == 0) {
     options.outlier_config.set("min_component_fraction", 0.0);
     options.outlier_config.set("min_component_voxels", std::int64_t{0});
   }
-  options.mesher_config.set("path", prefix + "final_mesh.ply");
   options.quality_config.set("path", prefix + "report.json");
   FE_ASSIGN_OR_RETURN(const fe::GraphRevision graph,
                       fe::scanner::build_finalize_graph(registry, options));
@@ -322,7 +351,8 @@ fe::Status finalize_mode(const Options& o) {
   std::cout << std::string(report.begin(), report.end());
   for (const fe::NodeMetrics& m : instance->node_metrics()) {
     std::cout << "  " << std::left << std::setw(16) << m.id << std::right << std::setw(10)
-              << static_cast<double>(m.latency.max_ns) / 1e6 << " ms max activation\n";
+              << static_cast<double>(m.latency.max_ns) / 1e6 << " ms max activation, "
+              << static_cast<double>(m.latency.total_ns) / 1e6 << " ms busy\n";
   }
   return {};
 }
@@ -758,6 +788,105 @@ fe::Status evaluate_mode(const Options& o) {
   return {};
 }
 
+// ---- synth ----
+
+// A deterministic value in [0, 1) of an integer pair.
+double hash01(std::int64_t a, std::int64_t b) {
+  std::uint64_t h = (static_cast<std::uint64_t>(a) * 0x9E3779B97F4A7C15ULL) ^
+                    (static_cast<std::uint64_t>(b) * 0xC2B2AE3D27D4EB4FULL);
+  h ^= h >> 31U;
+  h *= 0xBF58476D1CE4E5B9ULL;
+  h ^= h >> 29U;
+  constexpr double kScale = 1.0 / 9007199254740992.0;
+  return static_cast<double>(h >> 11U) * kScale;
+}
+
+// Voxels [x0, x1) x [y0, y1) of the synthetic surface.
+struct SynthPatch {
+  std::int64_t x0 = 0;
+  std::int64_t x1 = 0;
+  std::int64_t y0 = 0;
+  std::int64_t y1 = 0;
+};
+
+// The fragment covering `patch`.
+fe::scanner::Fragment synth_fragment(std::uint32_t id, const SynthPatch& patch, double voxel) {
+  constexpr double kPi = 3.14159265358979323846;
+  constexpr double kRecordSide = fe::scanner::kRecordBlockSide;
+  using Key = std::array<std::int32_t, 3>;
+  std::map<std::array<std::int32_t, 3>,
+           std::vector<std::pair<std::uint32_t, fe::scanner::FragmentRecord>>>
+      blocks;
+  const fe::scanner::Vec3 view{0, 0, 1};
+  for (std::int64_t iy = patch.y0; iy < patch.y1; ++iy) {
+    for (std::int64_t ix = patch.x0; ix < patch.x1; ++ix) {
+      const double x = (static_cast<double>(ix) + 0.3 + (0.4 * hash01(ix, iy))) * voxel;
+      const double y = (static_cast<double>(iy) + 0.3 + (0.4 * hash01(iy, ix))) * voxel;
+      const double z = 300 + (8 * std::sin(2 * kPi * x / 120) * std::sin(2 * kPi * y / 90));
+      const fe::scanner::Vec3 p{x, y, z};
+      const Key coord = {static_cast<std::int32_t>(std::floor(x / (kRecordSide * voxel))),
+                         static_cast<std::int32_t>(std::floor(y / (kRecordSide * voxel))),
+                         static_cast<std::int32_t>(std::floor(z / (kRecordSide * voxel)))};
+      const fe::scanner::FragmentRecord r =
+          fe::scanner::make_record(p, view, 2 + std::floor(3 * hash01(ix + 7, iy)), coord, voxel);
+      const auto local = static_cast<std::uint32_t>(r.offset[0] / 4096U) +
+                         (16U * static_cast<std::uint32_t>(r.offset[1] / 4096U)) +
+                         (256U * static_cast<std::uint32_t>(r.offset[2] / 4096U));
+      blocks[{coord[2], coord[1], coord[0]}].emplace_back(local, r);
+    }
+  }
+  fe::scanner::Fragment f;
+  f.id = id;
+  f.first_frame = id;
+  f.last_frame = id;
+  f.frames = 1;
+  f.voxel_mm = voxel;
+  for (auto& [zyx, records] : blocks) {
+    std::stable_sort(records.begin(), records.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    fe::scanner::FragmentBlock b;
+    b.coord = {zyx[2], zyx[1], zyx[0]};
+    for (const auto& r : records) {
+      b.records.push_back(r.second);
+    }
+    f.blocks.push_back(std::move(b));
+  }
+  return f;
+}
+
+fe::Status synth_mode(const Options& o) {
+  constexpr std::int64_t kPatch = 512;
+  constexpr std::int64_t kOverlap = 64;
+  std::error_code error;
+  std::filesystem::create_directories(o.out, error);
+  const auto side = static_cast<std::int64_t>(std::ceil(std::sqrt(static_cast<double>(o.points))));
+  const std::int64_t patches = (side + kPatch - 1) / kPatch;
+  fe::scanner::FragmentStoreWriter store;
+  FE_RETURN_IF_ERROR(store.open(o.out + "/fragment_store.bin"));
+  std::uint64_t records = 0;
+  std::uint32_t id = 0;
+  for (std::int64_t py = 0; py < patches; ++py) {
+    for (std::int64_t px = 0; px < patches; ++px) {
+      const SynthPatch patch{std::max<std::int64_t>(0, (px * kPatch) - kOverlap),
+                             std::min(side, ((px + 1) * kPatch) + kOverlap),
+                             std::max<std::int64_t>(0, (py * kPatch) - kOverlap),
+                             std::min(side, ((py + 1) * kPatch) + kOverlap)};
+      const fe::scanner::Fragment f = synth_fragment(id++, patch, o.voxel);
+      records += f.record_count();
+      const std::vector<std::uint8_t> bytes = fe::scanner::encode_fragment(f);
+      FE_RETURN_IF_ERROR(store.append(bytes.data(), bytes.size()));
+    }
+  }
+  FE_RETURN_IF_ERROR(store.finish());
+  FE_RETURN_IF_ERROR(
+      fe::scanner::write_file(o.out + "/marker_map.bin", fe::scanner::encode_marker_map({})));
+  FE_RETURN_IF_ERROR(
+      fe::scanner::write_file(o.out + "/marker_obs.bin", fe::scanner::encode_marker_obs({})));
+  std::cout << "synth: " << side << " x " << side << " voxels of " << o.voxel << " mm, " << id
+            << " fragments, " << records << " records, store " << store.bytes() << " B\n";
+  return {};
+}
+
 }  // namespace
 
 // NOLINTNEXTLINE(bugprone-exception-escape): an allocation failure may terminate the tool.
@@ -772,6 +901,8 @@ int main(int argc, char** argv) {
     status = run_mode(o);
   } else if (o.mode == "finalize") {
     status = finalize_mode(o);
+  } else if (o.mode == "synth") {
+    status = synth_mode(o);
   } else {
     status = evaluate_mode(o);
   }

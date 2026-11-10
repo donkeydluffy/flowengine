@@ -5,9 +5,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <map>
-#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -19,6 +16,7 @@
 #include "flowengine_scanner/math.h"
 #include "flowengine_scanner/mesh.h"
 #include "flowengine_scanner/voxel_grid.h"
+#include "tiling.h"
 
 namespace fe::scanner {
 namespace {
@@ -226,14 +224,29 @@ struct TsdfVertex {
 // the grid limit (+-2^20) are skipped, so edge_key() never wraps.
 constexpr std::int64_t kTsdfMargin = 16;
 constexpr std::int64_t kMaxTsdfCoord = (std::int64_t{1} << 20U) - 1;
+constexpr std::int64_t kEdgeBias = std::int64_t{1} << 20U;
+constexpr std::uint64_t kEdgeMask = (std::uint64_t{1} << 21U) - 1;
 
 // Key of the cell edge from vertex v (21 bits per coordinate biased by 2^20; the axis selects
 // the map the key goes into).
 std::uint64_t edge_key(const VoxelCoord& v) {
-  constexpr std::int64_t kBias = std::int64_t{1} << 20U;
-  constexpr std::uint64_t kMask = (std::uint64_t{1} << 21U) - 1;
-  const auto pack = [](std::int64_t c) { return static_cast<std::uint64_t>(c + kBias) & kMask; };
+  const auto pack = [](std::int64_t c) {
+    return static_cast<std::uint64_t>(c + kEdgeBias) & kEdgeMask;
+  };
   return pack(v[0]) | (pack(v[1]) << 21U) | (pack(v[2]) << 42U);
+}
+
+// The vertex an edge key starts at.
+VoxelCoord edge_start(std::uint64_t key) {
+  const auto unpack = [key](unsigned shift) {
+    return static_cast<std::int64_t>((key >> shift) & kEdgeMask) - kEdgeBias;
+  };
+  return {unpack(0), unpack(21), unpack(42)};
+}
+
+BlockCoord block_coord_of(const VoxelCoord& v) {
+  const BlockCoord b = block_of(v);
+  return {b[0], b[1], b[2]};
 }
 
 // The axis along which two corners of a cube edge differ.
@@ -262,35 +275,24 @@ class TsdfBuilder {
         truncation_(options.band_voxels * h),
         max_point_weight_(options.max_point_weight) {}
 
-  // Adds the points with a normal; returns how many.
-  std::uint64_t add(const Cloud& cloud, BlockGrid<TsdfVertex>& tsdf) const {
-    std::uint64_t points = 0;
-    for (const PreviewBlock& b : cloud.blocks) {
-      for (const PreviewVoxel& v : b.voxels) {
-        const Vec3 n{v.normal[0], v.normal[1], v.normal[2]};
-        if (!(norm(n) > 0.5)) {
-          continue;
-        }
-        ++points;
-        splat({v.position[0], v.position[1], v.position[2]}, n,
-              std::min<double>(v.weight, max_point_weight_), tsdf);
-      }
+  // The TSDF vertex a point's splat starts from (its "base"); false for a point without a
+  // normal or too close to the grid limit.
+  bool base_of(const PreviewVoxel& v, VoxelCoord& base) const {
+    const Vec3 n{v.normal[0], v.normal[1], v.normal[2]};
+    if (!(norm(n) > 0.5) ||
+        !voxel_of({v.position[0], v.position[1], v.position[2]}, inverse_, base)) {
+      return false;
     }
-    return points;
+    return std::all_of(base.begin(), base.end(), [](std::int64_t c) {
+      return c >= -kMaxTsdfCoord + kTsdfMargin && c <= kMaxTsdfCoord - kTsdfMargin;
+    });
   }
 
- private:
-  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): point, then its normal.
-  void splat(const Vec3& p, const Vec3& n, double w, BlockGrid<TsdfVertex>& tsdf) const {
-    VoxelCoord base;
-    if (!voxel_of(p, inverse_, base)) {
-      return;
-    }
-    for (const std::int64_t c : base) {
-      if (c < -kMaxTsdfCoord + kTsdfMargin || c > kMaxTsdfCoord - kTsdfMargin) {
-        return;
-      }
-    }
+  // Adds the point `v` (base_of() true) to the vertices within the band.
+  void splat(const PreviewVoxel& v, const VoxelCoord& base, BlockGrid<TsdfVertex>& tsdf) const {
+    const Vec3 p{v.position[0], v.position[1], v.position[2]};
+    const Vec3 n{v.normal[0], v.normal[1], v.normal[2]};
+    const double w = std::min<double>(v.weight, max_point_weight_);
     const double r2_max = radius_ * radius_;
     for (std::int64_t z = base[2] - band_; z <= base[2] + band_ + 1; ++z) {
       for (std::int64_t y = base[1] - band_; y <= base[1] + band_ + 1; ++y) {
@@ -312,6 +314,7 @@ class TsdfBuilder {
     }
   }
 
+ private:
   double h_;
   double inverse_;
   int band_;
@@ -321,21 +324,23 @@ class TsdfBuilder {
 };
 
 // Marching Cubes over the TSDF, one cell at a time. A vertex on a cell edge is created once
-// and shared by every cell (in any block) that has the edge, through a global edge key.
+// and shared by every cell (in any block and any tile) that has the edge, through a global
+// edge key; prune() drops the edges no later cell can have.
 class CubeMarcher {
  public:
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): grid spacing, then minimum weight.
-  CubeMarcher(const BlockGrid<TsdfVertex>& tsdf, double h, double min_weight, TriangleMesh& mesh,
-              MeshStats& stats)
-      : tsdf_(&tsdf),
-        h_(h),
+  CubeMarcher(double h, double min_weight, MeshSink& out, MeshStats& stats)
+      : h_(h),
         min_weight_(min_weight),
         table_(&marching_cubes_table()),
-        mesh_(&mesh),
+        out_(&out),
         stats_(&stats) {}
 
-  // The cell with lowest corner `origin`, a TSDF vertex of block `block`.
-  void cell(const VoxelCoord& origin, std::uint32_t block) {
+  void set_tsdf(const BlockGrid<TsdfVertex>* tsdf) { tsdf_ = tsdf; }
+  const Status& status() const noexcept { return status_; }
+
+  // The cell with lowest corner `origin`, a TSDF vertex of the block with key `block`.
+  void cell(const VoxelCoord& origin, std::uint64_t block) {
     std::array<double, 8> values{};
     int config = 0;
     for (int i = 0; i < 8; ++i) {
@@ -348,7 +353,7 @@ class CubeMarcher {
         config |= 1 << i;
       }
     }
-    if (config == 0 || config == 255) {
+    if (config == 0 || config == 255 || !status_.ok()) {
       return;
     }
     ++stats_->cells;
@@ -358,10 +363,28 @@ class CubeMarcher {
       const std::size_t e = row_edge(row, k);
       vertex[e] = edge_vertex(origin, e, values, block);
     }
-    for (std::size_t k = 0; k + 2 < row.size() && row[k] >= 0; k += 3) {
-      mesh_->triangles.push_back(
+    for (std::size_t k = 0; k + 2 < row.size() && row[k] >= 0 && status_.ok(); k += 3) {
+      status_ = out_->triangle(
           {vertex[row_edge(row, k)], vertex[row_edge(row, k + 1)], vertex[row_edge(row, k + 2)]});
+      ++stats_->triangles;
     }
+  }
+
+  // Drops the edges whose start vertex lies in a block with key <= `last`: every cell that
+  // has such an edge has its origin in that block or before it in (z, y, x) order.
+  void prune(std::uint64_t last) {
+    std::uint64_t kept = 0;
+    for (auto& edges : edges_) {
+      for (auto it = edges.begin(); it != edges.end();) {
+        if (detail::order_key(block_coord_of(edge_start(it->first))) <= last) {
+          it = edges.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      kept += edges.size();
+    }
+    stats_->max_carried_edges = std::max(stats_->max_carried_edges, kept);
   }
 
  private:
@@ -384,7 +407,7 @@ class CubeMarcher {
   }
 
   std::uint32_t edge_vertex(const VoxelCoord& origin, std::size_t e,
-                            const std::array<double, 8>& values, std::uint32_t block) {
+                            const std::array<double, 8>& values, std::uint64_t block) {
     const int ca = kCubeEdges[e][0];
     const int cb = kCubeEdges[e][1];
     const CornerPos pa = corner_pos(ca);
@@ -405,20 +428,218 @@ class CubeMarcher {
     const double t = va / (va - vb);
     const Vec3 a = corner_point(origin, pa);
     const Vec3 c = corner_point(origin, pb);
-    const auto index = static_cast<std::uint32_t>(mesh_->vertices.size());
-    mesh_->vertices.push_back(a + ((c - a) * t));
+    // PLY face indices are signed 32-bit.
+    if (stats_->vertices >= std::uint64_t{0x7FFFFFFF} && status_.ok()) {
+      status_ = out_of_range_error("mesh: more than 2^31 - 1 vertices");
+    }
+    const auto index = static_cast<std::uint32_t>(stats_->vertices++);
+    if (status_.ok()) {
+      status_ = out_->vertex(a + ((c - a) * t));
+    }
     edges.emplace(key, std::make_pair(index, block));
     return index;
   }
 
-  const BlockGrid<TsdfVertex>* tsdf_;
+  const BlockGrid<TsdfVertex>* tsdf_ = nullptr;
   double h_;
   double min_weight_;
   const MarchingCubesTable* table_;
-  TriangleMesh* mesh_;
+  MeshSink* out_;
   MeshStats* stats_;
-  // Per axis: edge key -> (vertex, block that created it).
-  std::array<std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::uint32_t>>, 3> edges_;
+  Status status_;
+  // Per axis: edge key -> (vertex, key of the block whose cell created it).
+  std::array<std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::uint64_t>>, 3> edges_;
+};
+
+// Collects a mesh in memory.
+class MeshCollector final : public MeshSink {
+ public:
+  Status vertex(const Vec3& v) override {
+    mesh.vertices.push_back(v);
+    return {};
+  }
+  Status triangle(const std::array<std::uint32_t, 3>& t) override {
+    mesh.triangles.push_back(t);
+    return {};
+  }
+
+  TriangleMesh mesh;
+};
+
+// The TSDF tiles of a cloud: tile_points points per tile by their base block.
+class TiledMesher {
+ public:
+  TiledMesher(CloudSource& cloud, const MeshOptions& options, double h)
+      : cloud_(&cloud),
+        tsdf_(options, h),
+        h_(h),
+        // A tile's cells read the vertices of its blocks and one more (the far corners); a
+        // vertex gets splats from points whose base is band + 1 below to band above it.
+        reach_low_((options.band_voxels + 1 + kGridBlockSide - 1) / kGridBlockSide),
+        reach_high_(1 + (options.band_voxels / kGridBlockSide)) {}
+
+  // The points with a normal per base block, cut into tiles; counts the points. The tiles
+  // need the blocks by ascending (z, y, x).
+  Status plan(std::uint64_t tile_points, MeshStats& stats, const CancelCheck& cancel) {
+    BlockGrid<std::uint32_t> census;
+    FE_RETURN_IF_ERROR(count_points(census, stats, cancel));
+    const BlockGrid<std::uint32_t> cover = cover_of(census);
+    census = BlockGrid<std::uint32_t>();
+    tiles_ = detail::plan_tiles(detail::census_keys(cover, [](std::uint32_t n) { return n; }),
+                                tile_points, reach_high_, reach_low_);
+    return {};
+  }
+
+  // The points per base block (and their number in `stats`).
+  Status count_points(BlockGrid<std::uint32_t>& census, MeshStats& stats,
+                      const CancelCheck& cancel) {
+    PreviewBlock block;
+    for (std::size_t i = 0; i < cloud_->block_count(); ++i) {
+      if (i % kCancelBlocks == 0 && cancel && cancel()) {
+        return {StatusCode::Cancelled, "cancelled"};
+      }
+      if (i > 0 && detail::order_key(cloud_->block_coord(i - 1)) >=
+                       detail::order_key(cloud_->block_coord(i))) {
+        return invalid_argument_error("cloud blocks are not in ascending (z, y, x) order");
+      }
+      FE_RETURN_IF_ERROR(cloud_->read_block(i, block));
+      for (const PreviewVoxel& v : block.voxels) {
+        const Vec3 n{v.normal[0], v.normal[1], v.normal[2]};
+        stats.points += norm(n) > 0.5 ? 1 : 0;
+        VoxelCoord base;
+        if (tsdf_.base_of(v, base)) {
+          const BlockCoord b = block_of(base);
+          ++census.at({b[0], b[1], b[2]});
+        }
+      }
+    }
+    return {};
+  }
+
+  // The blocks the tiles must contain, those that can have TSDF vertices: the blocks within
+  // reach of a base block (weight 0) and the base blocks (weight: their points).
+  BlockGrid<std::uint32_t> cover_of(const BlockGrid<std::uint32_t>& census) const {
+    BlockGrid<std::uint32_t> cover;
+    const auto& blocks = census.blocks();
+    for (std::uint32_t b = 0; b < blocks.size(); ++b) {
+      for_each_voxel(blocks[b].occupied, [&](std::uint32_t local) {
+        const VoxelCoord c = voxel_at(blocks[b].coord, local);
+        for (std::int64_t dz = -reach_high_; dz <= reach_low_; ++dz) {
+          for (std::int64_t dy = -reach_high_; dy <= reach_low_; ++dy) {
+            for (std::int64_t dx = -reach_high_; dx <= reach_low_; ++dx) {
+              cover.at({c[0] + dx, c[1] + dy, c[2] + dz});
+            }
+          }
+        }
+        cover.at(c) += census.voxels()[census.voxel_index(b, local)];
+      });
+    }
+    return cover;
+  }
+
+  const std::vector<detail::KeyRange>& tiles() const noexcept { return tiles_; }
+
+  // The TSDF of the points a tile needs; returns how many.
+  Result<std::uint64_t> build(const detail::KeyRange& tile, BlockGrid<TsdfVertex>& tsdf,
+                              const CancelCheck& cancel) {
+    const auto [first, last] = cloud_blocks(tile);
+    std::uint64_t points = 0;
+    // The membership of the last base block asked (points come in runs of one block).
+    std::uint64_t last_key = detail::kMaxOrderKey;
+    bool last_keep = false;
+    PreviewBlock block;
+    for (std::size_t i = first; i < last; ++i) {
+      if (i % kCancelBlocks == 0 && cancel && cancel()) {
+        return Status{StatusCode::Cancelled, "cancelled"};
+      }
+      const auto [lo, hi] = base_blocks(cloud_->block_coord(i));
+      if (!detail::box_near_range(lo, hi, reach_high_, reach_low_, tile)) {
+        continue;
+      }
+      FE_RETURN_IF_ERROR(cloud_->read_block(i, block));
+      for (const PreviewVoxel& v : block.voxels) {
+        VoxelCoord base;
+        if (!tsdf_.base_of(v, base)) {
+          continue;
+        }
+        const BlockCoord b = block_coord_of(base);
+        const std::uint64_t key = detail::order_key(b);
+        if (key != last_key) {
+          last_key = key;
+          last_keep = detail::near_range(b, reach_high_, reach_low_, tile);
+        }
+        if (last_keep) {
+          tsdf_.splat(v, base, tsdf);
+          ++points;
+        }
+      }
+    }
+    return points;
+  }
+
+ private:
+  static constexpr std::size_t kCancelBlocks = 4096;
+
+  // The base blocks the points of cloud block `c` can have (one cloud voxel of margin for
+  // positions rounded onto a voxel face).
+  std::pair<BlockCoord, BlockCoord> base_blocks(const BlockCoord& c) const {
+    const double voxel = cloud_->voxel_mm();
+    std::pair<BlockCoord, BlockCoord> box;
+    for (std::size_t k = 0; k < 3; ++k) {
+      const double from = ((static_cast<double>(c[k]) * kGridBlockSide) - 1) * voxel;
+      const double to = ((static_cast<double>(c[k] + 1) * kGridBlockSide) + 1) * voxel;
+      box.first[k] = static_cast<std::int32_t>(
+          floor_div(static_cast<std::int64_t>(std::floor(from / h_)), kGridBlockSide));
+      box.second[k] = static_cast<std::int32_t>(
+          floor_div(static_cast<std::int64_t>(std::floor(to / h_)), kGridBlockSide));
+    }
+    return box;
+  }
+
+  // The cloud blocks [first, last) whose z can hold points the tile needs.
+  std::pair<std::size_t, std::size_t> cloud_blocks(const detail::KeyRange& tile) const {
+    const double voxel = cloud_->voxel_mm();
+    const std::int64_t z_lo = detail::order_tuple(tile.first)[0] - reach_low_;
+    const std::int64_t z_hi = detail::order_tuple(tile.last)[0] + reach_high_;
+    const double block_mm = kGridBlockSide * voxel;
+    const double tsdf_block_mm = kGridBlockSide * h_;
+    const auto lowest = static_cast<std::int64_t>(
+        std::floor(((static_cast<double>(z_lo) * tsdf_block_mm) - (2 * voxel)) / block_mm));
+    const auto highest = static_cast<std::int64_t>(
+        std::floor(((static_cast<double>(z_hi + 1) * tsdf_block_mm) + (2 * voxel)) / block_mm));
+    std::size_t first = 0;
+    std::size_t last = cloud_->block_count();
+    // Blocks are sorted by z first.
+    std::size_t a = 0;
+    std::size_t b = last;
+    while (a < b) {
+      const std::size_t m = a + ((b - a) / 2);
+      if (cloud_->block_coord(m)[2] < lowest) {
+        a = m + 1;
+      } else {
+        b = m;
+      }
+    }
+    first = a;
+    b = last;
+    while (a < b) {
+      const std::size_t m = a + ((b - a) / 2);
+      if (cloud_->block_coord(m)[2] <= highest) {
+        a = m + 1;
+      } else {
+        b = m;
+      }
+    }
+    last = a;
+    return {first, last};
+  }
+
+  CloudSource* cloud_;
+  TsdfBuilder tsdf_;
+  double h_;
+  std::int64_t reach_low_;
+  std::int64_t reach_high_;
+  std::vector<detail::KeyRange> tiles_;
 };
 
 }  // namespace
@@ -441,58 +662,57 @@ Status validate_mesh_options(const MeshOptions& options) {
   return {};
 }
 
-TriangleMesh mesh_cloud(const Cloud& cloud, const MeshOptions& options, MeshStats& stats) {
+Status mesh_cloud(CloudSource& cloud, const MeshOptions& options, MeshSink& out, MeshStats& stats,
+                  const CancelCheck& cancel) {
   stats = MeshStats{};
-  const double h = options.mesh_voxel_mm > 0 ? options.mesh_voxel_mm : cloud.voxel_mm;
-  BlockGrid<TsdfVertex> tsdf;
-  stats.points = TsdfBuilder(options, h).add(cloud, tsdf);
-  stats.tsdf_vertices = tsdf.voxel_count();
-  TriangleMesh mesh;
-  CubeMarcher marcher(tsdf, h, options.min_weight, mesh, stats);
-  const auto& blocks = tsdf.blocks();
-  for (const std::uint32_t b : tsdf.sorted_blocks()) {
-    ++stats.blocks;
-    for_each_voxel(blocks[b].occupied,
-                   [&](std::uint32_t local) { marcher.cell(voxel_at(blocks[b].coord, local), b); });
+  const double h = options.mesh_voxel_mm > 0 ? options.mesh_voxel_mm : cloud.voxel_mm();
+  TiledMesher mesher(cloud, options, h);
+  FE_RETURN_IF_ERROR(mesher.plan(options.tile_points, stats, cancel));
+  CubeMarcher marcher(h, options.min_weight, out, stats);
+  for (const detail::KeyRange& tile : mesher.tiles()) {
+    if (cancel && cancel()) {
+      return {StatusCode::Cancelled, "cancelled"};
+    }
+    BlockGrid<TsdfVertex> tsdf;
+    FE_ASSIGN_OR_RETURN(const std::uint64_t points, mesher.build(tile, tsdf, cancel));
+    stats.max_tile_points = std::max(stats.max_tile_points, points);
+    marcher.set_tsdf(&tsdf);
+    const auto& blocks = tsdf.blocks();
+    for (const std::uint32_t b : tsdf.sorted_blocks()) {
+      const std::uint64_t key = detail::order_key(blocks[b].coord);
+      if (!tile.contains(key)) {
+        continue;
+      }
+      ++stats.blocks;
+      for_each_voxel(blocks[b].occupied, [&](std::uint32_t local) {
+        ++stats.tsdf_vertices;
+        marcher.cell(voxel_at(blocks[b].coord, local), key);
+      });
+      FE_RETURN_IF_ERROR(marcher.status());
+    }
+    marcher.prune(tile.last);
+    ++stats.tiles;
   }
-  stats.vertices = mesh.vertices.size();
-  stats.triangles = mesh.triangles.size();
-  return mesh;
+  return marcher.status();
 }
 
-Status write_mesh_ply(const std::string& path, const TriangleMesh& mesh) {
-  const std::string header =
-      "ply\nformat binary_little_endian 1.0\ncomment FlowEngine scan.mesher\n"
-      "element vertex " +
-      std::to_string(mesh.vertices.size()) +
-      "\nproperty float x\nproperty float y\nproperty float z\n"
-      "element face " +
-      std::to_string(mesh.triangles.size()) +
-      "\nproperty list uchar int vertex_indices\nend_header\n";
-  std::vector<std::uint8_t> bytes(header.size() + (mesh.vertices.size() * 12) +
-                                  (mesh.triangles.size() * 13));
-  std::memcpy(bytes.data(), header.data(), header.size());
-  std::size_t pos = header.size();
-  const auto put32 = [&bytes, &pos](std::uint32_t bits) {
-    for (unsigned i = 0; i < 4; ++i) {
-      bytes[pos++] = static_cast<std::uint8_t>((bits >> (8U * i)) & 0xFFU);
-    }
-  };
-  for (const Vec3& v : mesh.vertices) {
-    for (const double c : {v.x, v.y, v.z}) {
-      const auto f = static_cast<float>(c);
-      std::uint32_t bits = 0;
-      std::memcpy(&bits, &f, sizeof bits);
-      put32(bits);
-    }
+TriangleMesh mesh_cloud(const Cloud& cloud, const MeshOptions& options, MeshStats& stats) {
+  const auto key = [](const PreviewBlock& b) { return detail::order_key(b.coord); };
+  const bool sorted = std::is_sorted(
+      cloud.blocks.begin(), cloud.blocks.end(),
+      [&key](const PreviewBlock& a, const PreviewBlock& b) { return key(a) < key(b); });
+  Cloud copy;
+  if (!sorted) {
+    copy = cloud;
+    std::sort(copy.blocks.begin(), copy.blocks.end(),
+              [&key](const PreviewBlock& a, const PreviewBlock& b) { return key(a) < key(b); });
   }
-  for (const auto& t : mesh.triangles) {
-    bytes[pos++] = 3;
-    for (const std::uint32_t i : t) {
-      put32(i);
-    }
-  }
-  return write_file(path, bytes);
+  CloudView view(sorted ? cloud : copy);
+  MeshCollector out;
+  // In-memory source and sink, blocks in order: meshing cannot fail.
+  const Status status = mesh_cloud(view, options, out, stats);
+  (void)status;
+  return std::move(out.mesh);
 }
 
 }  // namespace fe::scanner

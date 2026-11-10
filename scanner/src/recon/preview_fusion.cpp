@@ -288,45 +288,4 @@ void PreviewMirror::clear() {
   last_delta_ = 0;
 }
 
-Status write_preview_ply(const std::string& path, const std::vector<PreviewBlock>& blocks) {
-  std::size_t count = 0;
-  for (const PreviewBlock& b : blocks) {
-    count += b.voxels.size();
-  }
-  const std::string header =
-      "ply\nformat binary_little_endian 1.0\ncomment FlowEngine scan.preview_fusion\n"
-      "element vertex " +
-      std::to_string(count) +
-      "\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\n"
-      "property float ny\nproperty float nz\nproperty float weight\nproperty ushort frames\n"
-      "end_header\n";
-  constexpr std::size_t kVertexBytes = (7 * sizeof(float)) + sizeof(std::uint16_t);
-  std::vector<std::uint8_t> bytes(header.size() + (count * kVertexBytes));
-  std::memcpy(bytes.data(), header.data(), header.size());
-  std::size_t pos = header.size();
-  const auto put = [&bytes, &pos](std::uint32_t bits, unsigned size) {
-    for (unsigned i = 0; i < size; ++i) {
-      bytes[pos++] = static_cast<std::uint8_t>((bits >> (8U * i)) & 0xFFU);
-    }
-  };
-  const auto put_float = [&put](float f) {
-    std::uint32_t bits = 0;
-    std::memcpy(&bits, &f, sizeof bits);
-    put(bits, 4);
-  };
-  for (const PreviewBlock& b : blocks) {
-    for (const PreviewVoxel& v : b.voxels) {
-      for (const float f : v.position) {
-        put_float(f);
-      }
-      for (const float f : v.normal) {
-        put_float(f);
-      }
-      put_float(v.weight);
-      put(v.frames, 2);
-    }
-  }
-  return write_file(path, bytes);
-}
-
 }  // namespace fe::scanner

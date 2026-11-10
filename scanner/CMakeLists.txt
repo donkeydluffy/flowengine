@@ -5,6 +5,7 @@
 add_library(fe_scanner STATIC
   graphs/main_graph.cpp
   graphs/scan_plan.cpp
+  src/io/file_stream.cpp
   src/io/fragment_io.cpp
   src/io/payloads.cpp
   src/io/preview_payload.cpp
@@ -20,10 +21,12 @@ add_library(fe_scanner STATIC
   src/nodes/reconstruction.cpp
   src/nodes/sim_source.cpp
   src/nodes/tracking_node.cpp
+  src/recon/cloud_file.cpp
   src/recon/fragment_fusion.cpp
   src/recon/merge.cpp
   src/recon/mesher.cpp
   src/recon/ply.cpp
+  src/recon/ply_writer.cpp
   src/recon/preview_fusion.cpp
   src/recon/voxel_grid.cpp
   src/sim/evaluation.cpp

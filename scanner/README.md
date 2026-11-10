@@ -294,6 +294,8 @@ a normal: within one fragment the stripes are too sparse at 0.1 to 0.2 mm to fit
 so Finalize fits them on the merged grid. The store file ("FEFS") appends each fragment with
 its own checksum and flushes it; `finish()` writes an index and a footer and syncs. A reader
 trusts only a finished file; `recover()` keeps every complete fragment of an unfinished one.
+Finalize reads the store by index: each fragment once when it is corrected, then once more for
+every merge tile its box meets (`merge.fragment_reads` in the report).
 
 ## `scan.fragment_fusion` and `scan.fragment_store`
 
@@ -359,19 +361,25 @@ Finalize gives byte-identical artifacts. A failed Finalize ends the run as
     set. Its `activation_timeout_ns` is 30 min (`FinalizeGraphOptions`; the design's bound,
     50 times the measured solve of a 3 h scan, see [Timing](#fragments-and-finalize)).
     Cancel is checked in every LM iteration and every conjugate-gradient step.
-- **`scan.fragment_merge`** reads each corrected fragment from the store into a `CloudMerger`
-  (weighted means of position and view direction per output voxel). The normals are fitted on
-  the merged grid and oriented towards the merged view direction.
+- **`scan.fragment_merge`** reads each corrected fragment from the store and counts its
+  voxels per block (the census). `flush()` merges tile by tile (weighted means of position and
+  view direction per output voxel; normals fitted on the merged grid and oriented towards the
+  merged view direction) into a scratch cloud file and passes a reference to it downstream.
 - **`scan.outlier_filter`** groups the voxels into 1 mm cells, finds connected components
   (26-neighbourhood) and removes the components smaller than
   max(`min_component_voxels` (50), `min_component_fraction` (0.05) × the largest). The
   wrong-plane points of [Accuracy](#accuracy) form small separate islands, so they go. The
   limit: a real separate piece smaller than 5 % of the largest is removed too. The coarse
-  cells keep a 0.2 mm cloud connected where its stripes leave gaps.
+  cells keep a 0.2 mm cloud connected where its stripes leave gaps. The components are
+  global: one table of the occupied cells (about 45 bytes per 1 mm cell, not per voxel), the
+  merged cloud read twice. The second pass streams `final_cloud.ply` and writes a keep mask
+  (one bit per voxel) instead of a filtered copy.
 - **`scan.mesher`** builds a narrow-band TSDF (2 voxels each side) from the points with a
   normal, and runs Marching Cubes per 8³ block. Vertices on block boundaries are shared through
   a global edge key, so the mesh has no cracks. Ambiguous cube cases are triangulated so that no
-  diagonal joins two edges of one face; the result has no non-manifold edge.
+  diagonal joins two edges of one face; the result has no non-manifold edge. It meshes tile
+  by tile and streams `final_mesh.ply` (vertices and faces are staged in two scratch files
+  because the PLY header needs their counts first).
 - **`scan.quality`** writes report.json with sorted keys and no times or paths. It holds the
   merge counts, the dedup factor d (points per record), the overlap factor (records per voxel),
   the outlier counts, the mesh counts, the store size and the BA fields: `ba.rms_before_px` /
@@ -382,6 +390,64 @@ Finalize gives byte-identical artifacts. A failed Finalize ends the run as
   `ba.iterations`, `ba.solver`, `ba.fragments_corrected` / `ba.fragments_identity`. With
   the identity solver the residual fields are null.
 
+### Out of core
+
+Finalize's memory is bounded by tile budgets, not by the scan
+([finalize.h](include/flowengine_scanner/finalize.h)):
+
+- **Tiles.** A tile is a run of consecutive blocks in (z, y, x) order, the order of the cloud
+  and of the mesh. Each tile is processed with a halo: the blocks whose points it reads (the
+  normal fit's 3 x 3 x 3 cells for the merge, 1 to 2 blocks; the TSDF band for the mesher, 1
+  block). The planner cuts the tiles from a census so that a tile *with its halo* holds at
+  most `tile_voxels` (merge, 4 M) or `tile_points` (mesher, 2 M); the count is exact, including
+  the halo of the empty rows a tile spans. Every value inside a tile is computed from the same
+  inputs in the same order as with one tile, and tiles are written in order, so the outputs do
+  not depend on the tiling, byte for byte (one tile is the special case, budget 0).
+- **Mesh across tiles.** An edge vertex stays in the edge table until no later tile can reach
+  it (its block key is at or below the tile's last key), so vertex numbers and sharing are
+  those of one tile: no crack, no duplicate, no renumbering.
+- **Scratch files.** The merged cloud (32 bytes per voxel plus 16 per block), the keep mask
+  and the mesh staging files go to `work_dir` (merge parameter), else the staging directory
+  of the phase's optional `finalize_work` artifact, which the engine deletes with the attempt.
+  They are removed on success, failure and cancel (rollback actions as well as the nodes).
+  The merge checks the free disk before writing; a write error stops a stage at the next
+  block with the path, byte count and OS reason. Cancel is checked per tile, per fragment
+  read and every 4096 blocks.
+
+Peak RSS bound (fitted on the runs below): about 30 MiB + 8 bytes x final voxels (the outlier
+cell table, the census, the fragment boxes) + max(210 bytes x `tile_voxels`, 310 bytes x
+`tile_points`). With the defaults that is about 0.8 GiB + 8 bytes per voxel: 1.2 GiB at 50 M
+voxels, under 4 GiB up to about 400 M.
+
+Scale test: `fe_scan_run synth` stores at 0.1 mm (a wavy surface, 512 x 512-voxel fragments
+overlapping by 64), `finalize --solver identity --outputs 0` (sizes counted, no PLY written),
+default budgets, M1 with 14.7 of 15 GB swap in use:
+
+| Final voxels | 5 M | 20 M | 50 M |
+|---|---|---|---|
+| Store (fragments) | 91 MB (25) | 365 MB (81) | 922 MB (196) |
+| Finalize wall time | 9.2 s | 76.3 s | 224.8 s |
+| merge / outlier filter / mesher | 1.60 / 0.23 / 7.41 s | 25.6 / 1.05 / 49.7 s | 85.9 / 2.98 / 136.0 s |
+| Peak RSS | 833 MiB | 776 MiB | 900 MiB |
+| Tiles merge / mesher | 2 / 4 | 22 / 29 | 62 / 76 |
+| Fragment reads | 49 | 1468 | 4964 |
+| Merged cloud scratch | 162 MB | 647 MB | 1.62 GB |
+| final_cloud.ply / final_mesh.ply | 150 MB / 267 MB | 600 MB / 1.06 GB | 1.50 GB / 2.66 GB |
+| Mesh vertices / triangles | 7.0 M / 14.0 M | 28.0 M / 56.0 M | 70.0 M / 139.9 M |
+
+The stage peaks on 20 M (`--tile-voxels` / `--tile-points` set so one stage dominates): merge at
+4 M voxels 774 MiB, mesher at 2 M points 726 MiB, both at 0.2 M 145 MiB (the per-voxel part).
+Before the halo was counted the tiles held 2.4 to 2.6 times their budget (20 M: 1848 MiB).
+
+Disk with PLY output: merged cloud + keep mask + final_cloud.ply + the mesh staging files +
+final_mesh.ply, at most about 8.4 GB at 50 M voxels (the store not included).
+
+Time: about 4.5 µs per final voxel at 50 M, two thirds in the mesher. A 3 h scan with 50 M final
+voxels needs about 4 min of Finalize plus the 35 s bundle adjustment. That is an estimate: the
+merge also reads each fragment once per tile its box meets (25 times on average at 50 M here,
+from the page cache), and a real 3 h store (about 5400 two-second fragments, 2 to 5 GB) has
+other fragment shapes than this synthetic one.
+
 ## `fe_scan_run`
 
 ```sh
@@ -390,6 +456,9 @@ build/scanner/fe_scan_run run --dir /tmp/frames --out /tmp/scan --voxel 0.5 --re
     [--marker-noise 0.2]
 build/scanner/fe_scan_run finalize --out /tmp/scan --solver identity --prefix identity_
 build/scanner/fe_scan_run finalize --out /tmp/scan --solver lm --prefix ba_
+build/scanner/fe_scan_run finalize --out /tmp/scan --tile-voxels 20000 --tile-points 20000
+build/scanner/fe_scan_run synth --out /tmp/syn --points 50000000 --voxel 0.1
+build/scanner/fe_scan_run finalize --out /tmp/syn --solver identity --outputs 0
 build/scanner/fe_scan_run evaluate --dir /tmp/frames --out /tmp/scan --prefix ba_ --solver lm
 ```
 
@@ -399,7 +468,11 @@ prints report.json and the peak RSS. `--marker-noise PX` sets `scan.marker_recon
 diagnostic `test_noise_px`: seeded Gaussian noise on the ellipse centres before
 triangulation, which the tracker turns into map and pose error (the bundle adjustment sees
 the same noisy observations). `finalize` runs the Finalize graph alone on the copied Main
-artifacts with `--solver`, writes its outputs as OUT/P* and reports the time and peak RSS.
+artifacts with `--solver`, writes its outputs as OUT/P* and reports the time, the peak RSS
+and each node's busy time; its scratch files go to OUT. `--tile-voxels` and `--tile-points` set
+the tile budgets, `--outputs 0` writes no PLY file (the sizes are still reported). `synth` writes
+a deterministic Finalize input of about N voxels for scale tests (empty marker files; use
+`--solver identity`).
 `evaluate` aligns the world frame with the truth on the keyframe poses of
 P`keyframes_final.bin` and prints the keyframe pose error, the map error of
 P`marker_map_final.bin`, the reprojection RMS of the true poses and markers on the
@@ -536,10 +609,20 @@ the mesher and checks: cloud points beyond 0.5 mm < 0.1 % (measured 0), cloud rm
 recovery and corruption, the tracker export and restore, the merge, the filter, the Marching
 Cubes table on random fields (every one of the 256 cases, no non-manifold edge), a closed
 sphere (Euler characteristic 2, no boundary edge) and a plane across block boundaries (no
-crack). `scanner_plan_test` runs the plan end to end with a byte-identical rerun, a Finalize
+crack), and the tiles: a many-tile merge and mesh equal one tile (a plane, a sphere whose
+centre is a block corner, an island 25 mm above the plane in four blocks), the island removed
+across tiles, a component that is the largest only after its parts are joined, cancel in the
+middle of the merge and of the mesher, and unsorted blocks refused. `scanner_plan_test` runs the
+plan end to end with a byte-identical rerun, a Finalize
 failure (`MainSucceededFinalizeFailed`) followed by a successful rerun, a corrupt store and a
-missing marker_map (the error names the artifact), and a cancel during Finalize (`Canceled`,
-no Finalize artifact published).
+missing marker_map (the error names the artifact), a cancel during Finalize (`Canceled`,
+no Finalize artifact published), and the scratch files: none left after a run with small tiles
+(same outputs as one tile), a failed mesh output, and a cancel during the merge.
+
+The out-of-core Finalize gives the same bytes as the in-memory one: `fe_scan_run run` on these
+400 frames writes `final_cloud.ply` and `final_mesh.ply` identical to the previous version at
+0.5 and 0.2 mm, and `finalize` with tiles of 8000 to 60000 voxels and 15000 to 50000 points (up
+to 254 tiles) gives the same files again.
 
 ### Bundle adjustment
 
@@ -768,10 +851,11 @@ nodes would remove that oversubscription; it is not done here.
 Store size and write rate (37 fragments per 1200 frames): 15.2 to 15.4 MB at 2.28 to 2.31 MB/s
 (0.5 mm), 34.3 to 35.1 MB at 5.14 to 5.25 MB/s (0.2 mm), 12.25 to 12.48 bytes per record.
 
-Finalize alone (`fe_scan_run finalize`, the 400-frame artifacts): 0.33 to 0.35 s and 124 MiB
-peak RSS at 0.5 mm; 1.34 to 1.36 s and 380 MiB at 0.2 mm, of which the mesher takes 1.1 s.
-In the plan, Finalize takes 0.40 to 0.44 s (0.5 mm) and 1.49 to 1.52 s (0.2 mm); each rerun
-0.36 s and 1.45 to 1.66 s. The plan's peak RSS (2.7 to 3.2 GB) is the replay source holding the
+Finalize alone (`fe_scan_run finalize`, the 400-frame artifacts, one tile each): 0.34 to
+0.35 s and 102 MiB peak RSS at 0.5 mm; 1.42 to 1.47 s and 252 MiB at 0.2 mm (in-memory
+version: 0.31 s and 124 MiB, 1.27 s and 384 MiB; the scratch file and streamed PLY cost about
+10 % time and save the in-memory copies). In the plan, Finalize takes 0.45 s (0.5 mm) and
+1.69 s (0.2 mm); each rerun 0.41 s and 1.76 s. The plan's peak RSS (2.7 to 3.2 GB) is the replay source holding the
 frames in memory.
 
 With the `lm` solver (same artifacts, 0.5 mm) Finalize alone takes 0.35 to 0.39 s and 124 MiB,
