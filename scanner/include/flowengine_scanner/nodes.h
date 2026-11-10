@@ -81,6 +81,20 @@
 // "captured", "emitted", "dropped" (this run, or the last one; read separately, so during a
 // run they are approximate: captured = emitted + dropped holds once the run has ended).
 //
+// scan.preview_fusion: input "posed_frame" (kPosedFrameDataType), output "preview_delta"
+// (kPreviewDeltaDataType, flowengine_scanner/preview.h). InstanceSerial, StateKind::RunScoped:
+// every run starts with an empty PreviewFusion grid. Per input packet it fuses the frame's
+// points with its pose (a frame of a new world epoch first clears the grid; lost frames are
+// not fused) and emits one packet, with the input's sequence, event time and stream key,
+// holding the delta of the blocks that changed (full contents); nothing is emitted when no
+// block changed and no reset is pending. The first delta of a run, and the first after an
+// epoch change, has `reset` set. Parameters: voxel_mm Double (0.5, >= 0.5), normal_radius Int
+// (1). Operation kExportSnapshotOperation (Sync), argument path String (""): writes every
+// voxel as binary PLY (write_preview_ply) when path is set; results "blocks", "voxels",
+// "digest" (preview_digest() of the blocks, its bits as Int), "world_epoch", "frames_fused",
+// "frames_lost", "deltas", "resets" and "sequence_gaps" (frames missing between consecutive
+// inputs: dropped on its input edge or anywhere upstream, e.g. in the source's ring).
+//
 // workers: Thread Service threads (LifecycleContext::start_thread(), started in prepare())
 // that share an image's row bands with the activation's thread; results do not depend on it.
 //
@@ -99,6 +113,7 @@
 #include <string_view>
 
 #include "flowengine/config.h"
+#include "flowengine/graph.h"
 #include "flowengine/node_registry.h"
 #include "flowengine/status.h"
 
@@ -113,10 +128,12 @@ inline constexpr std::string_view kLaserReconType = "scan.laser_recon";
 inline constexpr std::string_view kMarkerReconType = "scan.marker_recon";
 inline constexpr std::string_view kTrackingType = "scan.tracking";
 inline constexpr std::string_view kFrameReplayType = "scan.frame_replay";
+inline constexpr std::string_view kPreviewFusionType = "scan.preview_fusion";
 inline constexpr std::string_view kFramesDataType = "scan.frames";
 
 inline constexpr std::string_view kResetMapOperation = "tracking.reset_map";
 inline constexpr std::string_view kReplayStatsOperation = "frame_replay.stats";
+inline constexpr std::string_view kExportSnapshotOperation = "preview_fusion.export_snapshot";
 
 inline constexpr std::size_t kLeftImagePayload = 0;
 inline constexpr std::size_t kRightImagePayload = 1;
@@ -135,6 +152,18 @@ Result<SimulatorConfig> sim_source_config(const ParamSet& values);
 // digits, zero-padded).
 std::string frame_file_name(const std::string& directory, std::string_view kind,
                             std::uint64_t frame);
+
+// The Coalesce function of an edge carrying scan.preview_delta packets (the Main graph's
+// "preview" output): merge_preview_deltas() of the queued and the arriving packet, in a buffer
+// from a pool of its own (1 to 256 MiB, allocated on demand; a larger merged delta, after a
+// long consumer stall, gets a buffer of its own size); the merged packet carries the arriving
+// packet's header. A merge error (deltas that do not follow each other) fails the run.
+Result<CoalesceFunction> preview_delta_coalesce();
+
+namespace detail {
+// preview_delta_coalesce() with `largest_pooled` bytes as the largest pooled buffer (tests).
+Result<CoalesceFunction> preview_delta_coalesce(std::size_t largest_pooled);
+}  // namespace detail
 
 // Registers every scanner node type in `registry`; AlreadyExists when one is already
 // registered.

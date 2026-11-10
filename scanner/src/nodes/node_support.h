@@ -81,5 +81,7 @@ Status register_reconstruction_nodes(NodeRegistry& registry);
 // scan.tracking (tracking_node.cpp) and scan.frame_replay (frame_replay.cpp).
 Status register_tracking_node(NodeRegistry& registry);
 Status register_frame_replay_node(NodeRegistry& registry);
+// scan.preview_fusion (preview_fusion_node.cpp).
+Status register_preview_fusion_node(NodeRegistry& registry);
 
 }  // namespace fe::scanner::detail

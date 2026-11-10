@@ -1,15 +1,26 @@
-// The Main graph of the scan (design §2.2), as far as P3 builds it:
+// The Main graph of the scan (design §2.2), as far as P4 builds it:
 //
 //   source ──frames──┬─► extract_left ──┐
 //                    ├─► extract_right ─┼─► laser_recon ──points3d──┐
-//                    └─► detect ────────┴─► marker_recon ─markers3d─┴─► tracking ─► "posed_frame"
+//                    └─► detect ────────┴─► marker_recon ─markers3d─┴─► tracking ─┬─► "posed_frame"
+//                                                                                └─► preview_fusion
+//                                                                                ─► "preview"
 //
-// Every edge is Block with MainGraphOptions::edge_capacity packets: frames are never dropped on
-// an edge. Under load they are dropped in the source (scan.frame_replay's ring; a camera
-// node's ring later). Back-pressure bounds queue depth, not time, so a branch that stalls for
-// longer than an Input Group timeout (500 ms in laser_recon and tracking) also drops that
-// frame there; input_group_metrics() counts it.
-// Preview and fragment fusion (P4, P5) are not part of it yet.
+// Every edge up to tracking, and the "posed_frame" output, is Block with
+// MainGraphOptions::edge_capacity packets: frames are never dropped on those edges. Under load
+// they are dropped in the source (scan.frame_replay's ring; a camera node's ring later).
+// Back-pressure bounds queue depth, not time, so a branch that stalls for longer than an
+// Input Group timeout (500 ms in laser_recon and tracking) also drops that frame there;
+// input_group_metrics() counts it.
+//
+// The preview branch may degrade (design §2.3): tracking -> preview_fusion is DropOldest with
+// edge_capacity packets (EdgeMetrics::dropped counts the frames it skips), and the "preview"
+// output is Coalesce with one packet and preview_delta_coalesce(): while the consumer
+// (RunOptions::on_output) is busy, new deltas merge into the queued one, so no block is lost.
+// One packet, because a Coalesce queue holding two packets drops the older one when the
+// merged one would exceed max_bytes. A control packet queued behind a delta (a watermark or a
+// barrier; the scanner nodes emit neither) would also make the next delta drop the older one.
+// Fragment fusion (P5) is not part of it yet.
 #pragma once
 
 #include <cstddef>
@@ -34,7 +45,9 @@ inline constexpr std::string_view kMainDetectNode = "detect";
 inline constexpr std::string_view kMainLaserReconNode = "laser_recon";
 inline constexpr std::string_view kMainMarkerReconNode = "marker_recon";
 inline constexpr std::string_view kMainTrackingNode = "tracking";
+inline constexpr std::string_view kMainPreviewFusionNode = "preview_fusion";
 inline constexpr std::string_view kPosedFrameOutput = "posed_frame";
+inline constexpr std::string_view kPreviewOutput = "preview";
 
 struct MainGraphOptions {
   std::string name = "scan_main";
@@ -42,15 +55,18 @@ struct MainGraphOptions {
   // scan.frame_replay with "directory", or scan.sim_source.
   std::string source_type = std::string(kFrameReplayType);
   ParamSet source_config;
-  // "workers" of the three recognition nodes. 2 measured best in the whole graph on an M1
-  // (8 cores): 180 fps with p95 latency 8.4 ms; 3 gives the same rate with a longer tail and
-  // 0 tops out at 120 fps (scanner/README.md).
-  std::int64_t workers = 2;
+  // "workers" of the three recognition nodes. With preview_fusion in the graph, 3 is the only
+  // setting that held 180 fps without source drops in repeated runs on an M1 (8 cores); 2
+  // dropped 0.5-2.5 % of frames and 0 tops out at 120 fps (scanner/README.md).
+  std::int64_t workers = 3;
   // "calibration_path" of the reconstruction nodes (empty: a bound "calibration" artifact).
   std::string calibration_path;
   // Parameters of scan.tracking.
   ParamSet tracking_config;
-  // Capacity of every edge and of the graph output binding (packets, >= 1).
+  // Parameters of scan.preview_fusion (voxel_mm: max(0.5, output point spacing)).
+  ParamSet preview_config;
+  // Capacity of every edge and of the "posed_frame" output binding (packets, >= 1); the
+  // "preview" output always holds one (merged) packet.
   std::size_t edge_capacity = 2;
 };
 

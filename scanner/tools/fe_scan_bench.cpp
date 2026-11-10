@@ -7,7 +7,9 @@
 // frame, what each node's process() computes: extract_stripes() of one camera
 // (scan.laser_extract), detect_markers() of both images (scan.marker_detect),
 // reconstruct_laser() (scan.laser_recon), reconstruct_markers() (scan.marker_recon) and
-// MarkerTracker::track() over the frames in order (scan.tracking; once per frame). The
+// MarkerTracker::track() over the frames in order (scan.tracking; once per frame) and
+// PreviewFusion::integrate() + take_delta() + encode_preview_delta() of each posed frame in
+// order (scan.preview_fusion; once per frame, with the tracked pose). The
 // recognition functions run once without helper threads and once with W helper threads in a
 // TaskPool (the node's "workers" parameter). Every step runs R times per frame, each run one
 // sample. Prints median, p95 and max in milliseconds.
@@ -29,6 +31,7 @@
 #include "flowengine_scanner/markers.h"
 #include "flowengine_scanner/parallel.h"
 #include "flowengine_scanner/payloads.h"
+#include "flowengine_scanner/preview.h"
 #include "flowengine_scanner/recon.h"
 #include "flowengine_scanner/scene.h"
 #include "flowengine_scanner/simulator.h"
@@ -239,6 +242,11 @@ int main(int argc, char** argv) {
   std::vector<double> laser_ms;
   std::vector<double> marker_ms;
   std::vector<double> tracking_ms;
+  std::vector<double> preview_ms;
+  fe::scanner::PreviewFusion fusion;
+  fe::scanner::PreviewDelta delta;
+  std::size_t delta_blocks = 0;
+  std::size_t delta_bytes = 0;
   fe::scanner::Points3D points;
   fe::scanner::Markers3D markers;
   fe::scanner::MarkerTracker tracker;
@@ -270,6 +278,17 @@ int main(int argc, char** argv) {
         },
         status);
     lost += pose.status == fe::scanner::TrackingStatus::Lost ? 1 : 0;
+    time_ms(
+        preview_ms, 1,
+        [&] {
+          fusion.integrate(pose, points);
+          if (fusion.take_delta(delta)) {
+            delta_blocks += delta.blocks.size();
+            delta_bytes += fe::scanner::encode_preview_delta(delta).size();
+          }
+          return fe::Status{};
+        },
+        status);
   }
   if (!status.ok()) {
     return fail(status);
@@ -277,7 +296,11 @@ int main(int argc, char** argv) {
   print_row("laser_recon", laser_ms);
   print_row("marker_recon", marker_ms);
   print_row("tracking", tracking_ms);
+  print_row("preview_fusion", preview_ms);
   std::cout << "points per frame " << point_count / frames.size() << ", markers per frame "
-            << marker_count / frames.size() << ", lost frames " << lost << "\n";
+            << marker_count / frames.size() << ", lost frames " << lost << "\n"
+            << "preview: " << fusion.voxel_count() << " voxels in " << fusion.block_count()
+            << " blocks; per delta " << delta_blocks / frames.size() << " blocks, "
+            << delta_bytes / frames.size() / 1024 << " KiB\n";
   return 0;
 }

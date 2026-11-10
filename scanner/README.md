@@ -2,14 +2,16 @@
 
 The 3D laser scanner pipeline built on FlowEngine. The design is in
 [docs/scanner-pipeline-design.md](../docs/scanner-pipeline-design.md); it lands in slices
-(§9 of the design). This directory holds slices **P1**, **P2** and **P3**. P1: the math library, the
+(§9 of the design). This directory holds slices **P1** to **P4**. P1: the math library, the
 data types, the camera model, a stereo laser scanner simulator with ground truth, and the
 `scan.sim_source` node that streams simulated frames into a graph. P2: laser stripe
 extraction, marker detection, stereo reconstruction of both, their payloads, and the four
 nodes `scan.laser_extract`, `scan.marker_detect`, `scan.laser_recon` and `scan.marker_recon`.
 P3: marker tracking (`MarkerTracker`, node `scan.tracking`), the `PosedFrame` payload, the
 real-time replay source `scan.frame_replay`, the Main graph up to tracking and the whole-graph
-throughput tool `fe_scan_graph`.
+throughput tool `fe_scan_graph`. P4: preview fusion (`PreviewFusion`, node
+`scan.preview_fusion`), the `PreviewDelta` payload and its Coalesce function, the `preview`
+output of the Main graph, and a minimal macOS Metal viewer.
 
 Everything is portable C++17 with no third-party library. `fe_scanner` depends only on
 `fe_core` and builds with `FE_NO_EXCEPTIONS=ON`. Errors are `fe::Status` / `fe::Result`.
@@ -51,14 +53,16 @@ The 1600x1200 accuracy cases (doctest test suite `accuracy`, ctest entries
 | `include/flowengine_scanner/recon.h` | laser and marker stereo reconstruction |
 | `include/flowengine_scanner/parallel.h` | `TaskPool`: row bands on Thread Service threads |
 | `include/flowengine_scanner/tracking.h` | `MarkerTracker`: pose from markers, relocalization, the marker map, keyframes |
-| `include/flowengine_scanner/nodes.h` | the node types and `register_all()` |
+| `include/flowengine_scanner/preview.h` | `PreviewFusion` (voxel grid, normals), `PreviewDelta` encoding and merging, `PreviewMirror`, the PLY writer |
+| `include/flowengine_scanner/nodes.h` | the node types, `register_all()` and `preview_delta_coalesce()` |
 | `include/flowengine_scanner/main_graph.h` | `build_main_graph()` (implemented in `graphs/`) |
 | `src/` | `math/`, `vision/`, `io/`, `recon/`, `sim/`, `track/`, `nodes/` |
-| `graphs/main_graph.cpp` | the Main graph: source, recognition, reconstruction, tracking |
+| `graphs/main_graph.cpp` | the Main graph: source, recognition, reconstruction, tracking, preview fusion |
 | `tools/fe_scan_sim.cpp` | writes simulated frames to a directory |
-| `tools/fe_scan_bench.cpp` | times the P2 functions and tracking per frame |
+| `tools/fe_scan_bench.cpp` | times the P2 functions, tracking and preview fusion per frame |
 | `tools/fe_scan_graph.cpp` | whole-graph throughput and latency of the Main graph on replayed frames |
-| `tests/` | doctest tests, including the simulator, the P2 and P3 accuracy checks and the graph tests |
+| `tools/viewer_macos/` | `fe_scan_viewer`, a Metal point viewer of the `preview` output (macOS, opt-in) |
+| `tests/` | doctest tests, including the simulator, the P2, P3 and P4 accuracy checks and the graph tests |
 
 ## Conventions
 
@@ -185,15 +189,58 @@ includes queueing. Its out-edges are Block, so the ring is the only place it dro
 Parameters: `directory` (required), `fps`, `frames`, `loops`, `ring`. Operation
 `frame_replay.stats` returns `captured`, `emitted` and `dropped`.
 
+## Preview fusion
+
+`PreviewFusion` ([preview.h](include/flowengine_scanner/preview.h)) averages the posed laser
+points of every frame in a sparse voxel grid: 0.5 mm voxels (at least), 8³ voxels per block,
+blocks in an open-addressing hash, a dense voxel index and occupancy bitmasks per block. Each
+voxel keeps the mean of its points, the summed view directions, its weight, the number of
+distinct frames and a normal. The normal is the smallest-eigenvalue eigenvector of the
+covariance of the voxel means within `normal_radius` (default 1: 3x3x3), oriented towards the
+sensor. It is refitted when a block is emitted, only for voxels that got points and whose
+weight doubled since the last fit. Fewer than 4 means, or a line-like neighbourhood, keep the
+previous normal (zero until the first fit).
+
+`PreviewDelta` carries every block that changed since the previous delta with its full
+contents, so applying a delta replaces blocks. `merge_preview_deltas()` merges two consecutive
+deltas (union, newer contents win), so a consumer that applies whatever it receives ends with
+exactly the producer's blocks. Deltas are numbered from 1; a merged delta covers
+`[first_delta, last_delta]`, and `PreviewMirror::apply()` reports a gap. `reset` drops every
+block first: the first delta of a run and the first after a world epoch change. The encoding
+is versioned ("FEPV", version 1); the block digest (sum of FNV block hashes) does not depend
+on block order.
+
+## `scan.preview_fusion`
+
+Input `posed_frame`, output `preview_delta`, InstanceSerial, RunScoped. Parameters `voxel_mm`
+(0.5 to 100) and `normal_radius` (1 to 3). Lost frames are not fused; a frame of another
+world epoch clears the grid. The node counts gaps in the input `sequence` (frames skipped by
+the DropOldest edge in front of it).
+
+`preview_fusion.export_snapshot` writes the current points as binary little-endian PLY
+(`float x y z nx ny nz weight, ushort frames`) when `path` is not empty, and returns
+`blocks`, `voxels`, `digest`, `world_epoch`, `frames_fused`, `frames_lost`, `deltas`,
+`resets` and `sequence_gaps`.
+
 ## Main graph
 
 `build_main_graph()` ([main_graph.h](include/flowengine_scanner/main_graph.h)) builds
 source → `extract_left`, `extract_right`, `detect` → `laser_recon`, `marker_recon` →
 `tracking`, with the graph output `posed_frame`. Every edge is Block (capacity 2 by default).
-The source is `scan.frame_replay` by default. `workers` (default 2) goes to the three
+The source is `scan.frame_replay` by default. `workers` (default 3) goes to the three
 recognition nodes. Under load frames are dropped in the source's ring. Back-pressure bounds
 queue depth, not time: a branch that stalls for more than the 500 ms Input Group timeout of
 `laser_recon` or `tracking` also drops that frame there (counted in `input_group_metrics()`).
+
+The preview branch may degrade: `tracking` → `preview_fusion` is DropOldest (the edge's
+`EdgeMetrics::dropped` counts the frames it skips), and the graph output `preview` is
+Coalesce with capacity 1 and `preview_delta_coalesce()`. While `on_output` is busy, new
+deltas merge into the queued one, so no block is lost. The capacity is 1 because a Coalesce
+queue of two packets drops the older one when the merged one would exceed `max_bytes`, and a
+Coalesce edge without a merge function replaces the queued packet. Merged deltas come from a
+pool of 1 to 256 MiB buffers; a larger one (a long consumer stall) gets a buffer of its own
+size rather than failing the run. Each merge copies the whole union, so a consumer that stays
+slow makes merging cost grow with the backlog. `posed_frame` stays Block.
 
 Limits of the tracker: frames with more than 1024 markers are lost (`kMaxFrameMarkers`). The
 fast path has no ambiguity check; it assumes the motion between frames is well below the
@@ -259,6 +306,39 @@ too many markers, symmetric layouts (grid, rectangle, square, mirror about a mar
 never a wrong pose) and `reset()`. `scanner_graph_test` checks frame order, the replay drop
 counter, the Input Group timeout and `tracking.reset_map` in graphs.
 
+### Preview
+
+`scanner_preview_test` (suite `accuracy`) runs the same 240 frames (σ = 2) through
+recognition, reconstruction, tracking and `PreviewFusion`, aligns the trajectory with the
+truth once, and compares every voxel with the `test_part` mesh. Measured on an M1 with
+`normal_radius` 1:
+
+| Quantity | Result | Checked |
+|---|---|---|
+| Voxels | 114006 | reported |
+| Inlier (≤ 0.5 mm) distance rms / median / p95 / max | 0.0081 / 0.0036 / 0.0113 / 0.373 mm | rms < 0.03, p95 < 0.05 mm |
+| Outliers (> 0.5 mm) | 1920 (1.68 %), nearest 17.05 mm | < 2.5 %, nearest > 5 mm |
+| Outliers among voxels seen in ≥ 3 frames | 0.79 % | reported |
+| Rms over all voxels (each capped at 50 mm) | 5.41 mm | reported |
+| Inliers with a normal | 93.9 % | ≥ 90 % |
+| Normal error median / p95 / > 30° | 0.26° / 1.96° / 0.57 % | median < 2°, p95 < 10° |
+| Coverage (truth laser samples with an inlier voxel within 0.5 mm) | 92.77 % | > 90 % |
+| `integrate` + `take_delta` median / p95 | 0.426 / 0.582 ms | reported (budget 2 ms) |
+
+The target was an rms of about 0.1 mm. It holds for the inliers only: the outliers are the
+wrong-plane laser points of [Accuracy](#accuracy), 17 mm or more off the surface, and they
+repeat over frames, so neither the weight nor the frame count separates them. The preview
+keeps them (it has no cross-frame check); the Finalize outlier filter (P5) is the place to
+remove them. With `normal_radius` 2, 98.4 % of the inliers get a normal (median 0.19°, p95
+2.46°) at about twice the cost (0.76 / 1.08 ms), so the default is 1.
+
+The unit tests check the encoding (round trip, every rejection), merging (union, reset,
+errors, a random walk of merges against the producer), plane normals, changed blocks, lost
+frames and epoch resets. `scanner_graph_test` checks that deltas reach a prompt consumer in
+frame order, and that a slow consumer (4 ms per delta, a frame every 300 µs) rebuilds exactly
+the PLY that `export_snapshot` writes while both DropOldest (about 71 frames) and Coalesce
+(about 63 deltas) trigger, across an epoch change and lost frames.
+
 ## Timing
 
 `fe_scan_bench` renders the frames into memory first, then times each node's computation per
@@ -272,7 +352,9 @@ frame. Measured on an M1, `test_part`, 1600x1200, σ = 2, 24 frames (RelWithDebI
 | `reconstruct_markers` | — | 0.03 ms | — |
 
 These are per node, one at a time. `tracking` (`MarkerTracker::track`) takes 0.025 ms median,
-0.027 ms p95 (budget 0.5 ms).
+0.027 ms p95 (budget 0.5 ms). `preview_fusion` (integrate, take_delta and encode, about 2750
+points per frame) takes 0.423 ms median, 0.453 ms p95, 0.508 ms max (budget 2 ms); a delta
+holds about 280 blocks, 169 KiB.
 
 ```sh
 build/scanner/fe_scan_bench --frames 24 --noise 2 --workers 3
@@ -309,12 +391,69 @@ median / p95 in ms (NodeMetrics buckets, within about 12.5 %):
 | tracking | 0.05 / 0.05 | 0.05 / 0.12 | 0.05 / 0.15 |
 
 180 fps holds with 2 or 3 workers. With 0, `detect` (8.4 ms) limits the graph to 120 fps
-and the source drops a third of the frames. The Main graph defaults to 2 workers: the same
-rate as 3, a shorter latency tail, and 6 helper threads instead of 9 on 8 cores. The margin
+and the source drops a third of the frames. P3 chose 2 workers as the default (same rate as
+3, a shorter tail, 6 helper threads instead of 9); P4 changed it to 3, see below. The margin
 is small: `detect` p95 is 4.7 to 5.2 ms (two runs) against a 5.56 ms frame period. Latency
 tails vary by several ms between runs (an earlier run had the same rates and drops).
+
+With P4 the graph also runs `preview_fusion` and the `preview` output (the callback returns
+at once). The preview latency is the `preview` callback time minus the capture time of the
+newest frame in the delta. Same frames and settings:
+
+| fps | workers | Sustained fps | Source drops | Preview edge drops / coalesced | Latency median / p95 / max | Preview latency median / p95 | `preview_fusion` median / p95 |
+|---|---|---|---|---|---|---|---|
+| 120 | 2 | 120.04 | 0 | 0 / 0 | 7.66 / 10.15 / 18.53 ms | 8.24 / 11.22 ms | 0.655 / 1.180 ms |
+| 120 | 3 | 119.95 | 0 | 0 / 0 | 7.33 / 9.79 / 38.12 ms | 7.94 / 10.81 ms | 0.655 / 0.918 ms |
+| 180 | 2 | 179.95 | 0 | 0 / 0 | 8.25 / 13.44 / 22.88 ms | 8.55 / 13.55 ms | 0.655 / 1.442 ms |
+| 180 | 3 | 178.85 | 0 | 0 / 0 | 7.85 / 15.61 / 38.79 ms | 8.07 / 16.28 ms | 0.655 / 1.442 ms |
+
+Every run delivered 600 deltas with no gap, and the consumer's mirror (67812 voxels) equals
+the producer's snapshot. Node times at 180 fps with 2 workers (median / p95, ms):
+extract_left 3.41 / 4.19, extract_right 3.67 / 4.72, detect 4.72 / 5.77, laser_recon
+1.84 / 3.15, tracking 0.05 / 0.16, preview_fusion 0.66 / 1.44. 180 fps still holds with no
+source drop in this run, without SIMD in `marker_detect`, but the margin is thinner:
+`detect` p95 is now 5.2 to 6.3 ms against the 5.56 ms period, absorbed by the pipeline and the
+4-frame ring. A run before the fusion was optimized, on a loaded machine (fusion p95 2.88 ms),
+dropped 8 (2 workers) and 6 (3 workers) frames at the source at 180 fps; another such run
+dropped none.
+
+Re-runs of the final code at 180 fps, on the same M1 with ordinary background load (600 frames
+each, source drops):
+
+| Run | 2 workers | 3 workers |
+|---|---|---|
+| 1 | 11 (1.83 %) | 2 (0.33 %) |
+| 2 | 15 (2.50 %) | 0 |
+| 3 | 3 (0.50 %) | 0 |
+
+`detect` p95 was 5.2 to 7.3 ms with 2 workers and 5.2 to 5.8 ms with 3. The Main graph
+(`MainGraphOptions::workers`) and the viewer therefore default to 3 workers: 9 helper
+threads on 8 cores, but the only setting that held 180 fps without drops. The next step for
+headroom is SIMD in `marker_detect` (§5 of the design).
 
 ```sh
 build/scanner/fe_scan_sim --out /tmp/frames --frames 200 --fps 120
 build/scanner/fe_scan_graph --dir /tmp/frames --fps 120,180 --workers 0,2,3 --loops 3
 ```
+
+## Viewer (macOS)
+
+`tools/viewer_macos/fe_scan_viewer.mm` runs the Main graph on replayed frames in-process and
+draws the `preview` output as Metal point sprites shaded by normal, one vertex buffer per
+block. It uses only system frameworks (Cocoa, Metal, MetalKit, QuartzCore, ImageIO,
+CoreGraphics). It is built only on Apple platforms with `-DFE_SCANNER_VIEWER=ON`; it is not
+part of `fe_scanner` and not in the default tests.
+
+```sh
+cmake -S . -B build -DFE_SCANNER_VIEWER=ON
+cmake --build build --target fe_scan_viewer
+build/scanner/fe_scan_sim --out /tmp/frames --frames 200 --fps 120
+# Window: drag to orbit, scroll to zoom.
+build/scanner/fe_scan_viewer --dir /tmp/frames --fps 120 --loops 2
+# Headless: render to PNG once the deltas cover frame N, then exit.
+build/scanner/fe_scan_viewer --dir /tmp/frames --snapshot preview.png --after-frames 200
+```
+
+Other flags: `--workers`, `--frames`, `--min-frames`, `--size WxH`, `--quit-after SECONDS`.
+At the end the viewer prints the deltas, gaps and voxels it drew, and whether its mirror's
+digest equals `preview_fusion.export_snapshot`'s.

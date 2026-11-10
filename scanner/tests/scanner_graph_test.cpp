@@ -1,10 +1,13 @@
 // scan.tracking and scan.frame_replay as nodes, and the Main graph (main_graph.h): frame
-// order, the source's drop counter, the tracking group's timeout and tracking.reset_map.
+// order, the source's drop counter, the tracking group's timeout, tracking.reset_map, and the
+// preview branch (DropOldest into scan.preview_fusion, Coalesce on the "preview" output).
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -13,6 +16,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -34,6 +38,7 @@
 #include "flowengine_scanner/main_graph.h"
 #include "flowengine_scanner/nodes.h"
 #include "flowengine_scanner/payloads.h"
+#include "flowengine_scanner/preview.h"
 #include "flowengine_scanner/simulator.h"
 #include "scanner_eval.h"
 
@@ -124,6 +129,15 @@ PosedFrame decode(const fe::Packet& packet) {
   fe::Result<PosedFrame> frame = fe::scanner::decode_posed_frame(data, packet.payload(0).length());
   REQUIRE_MESSAGE(frame.ok(), frame.status().to_string());
   return std::move(frame).value();
+}
+
+fe::scanner::PreviewDelta decode_delta(const fe::Packet& packet) {
+  REQUIRE(packet.payload_count() == 1);
+  const auto* data = reinterpret_cast<const std::uint8_t*>(packet.payload(0).data());
+  fe::Result<fe::scanner::PreviewDelta> delta =
+      fe::scanner::decode_preview_delta(data, packet.payload(0).length());
+  REQUIRE_MESSAGE(delta.ok(), delta.status().to_string());
+  return std::move(delta).value();
 }
 
 // Synthetic tracking inputs: markers from the truth (0.005 mm noise) and a few laser points.
@@ -460,9 +474,19 @@ TEST_CASE("the Main graph replays frames into posed frames in sequence order") {
   std::vector<std::uint64_t> sequences;
   std::vector<PosedFrame> frames;
   std::vector<std::int64_t> latency_ns;
+  fe::scanner::PreviewMirror mirror;
+  std::vector<std::uint64_t> preview_frames;
   fe::RunOptions run_options;
   run_options.mode = fe::RunMode::FiniteBatch;
-  run_options.on_output = [&](std::string_view /*output*/, const fe::PacketRef& packet) {
+  run_options.on_output = [&](std::string_view output, const fe::PacketRef& packet) {
+    if (output == fe::scanner::kPreviewOutput) {
+      const fe::scanner::PreviewDelta delta = decode_delta(*packet);
+      CHECK(packet->header().sequence == delta.frame);
+      preview_frames.push_back(delta.frame);
+      CHECK(mirror.apply(delta).ok());
+      return;
+    }
+    REQUIRE(output == fe::scanner::kPosedFrameOutput);
     latency_ns.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(
                              std::chrono::steady_clock::now().time_since_epoch())
                              .count() -
@@ -496,5 +520,282 @@ TEST_CASE("the Main graph replays frames into posed frames in sequence order") {
     const fe::scanner::RigidTransform a = frames[0].pose.world_from_camera;
     const fe::scanner::RigidTransform b = frames[kFrames].pose.world_from_camera;
     CHECK(norm(a.translation - b.translation) < 0.5);
+  }
+  // The preview: in frame order, and its mirror is the producer's state.
+  REQUIRE_FALSE(preview_frames.empty());
+  check_increasing(preview_frames);
+  const fe::Result<fe::OperationRecord> snapshot = invoke(
+      **instance, fe::scanner::kMainPreviewFusionNode, fe::scanner::kExportSnapshotOperation);
+  REQUIRE_MESSAGE(snapshot.ok(), snapshot.status().to_string());
+  CHECK(result_int(*snapshot, "voxels") > 1000);
+  CHECK(static_cast<std::size_t>(result_int(*snapshot, "voxels")) == mirror.voxel_count());
+  CHECK(static_cast<std::uint64_t>(result_int(*snapshot, "digest")) == mirror.digest());
+  CHECK(result_int(*snapshot, "frames_fused") + result_int(*snapshot, "frames_lost") ==
+        static_cast<std::int64_t>(2 * kFrames));
+}
+
+namespace {
+
+// A posed frame whose points are a flat `n` x `n` patch (0.1 mm apart) at depth 300 in front of
+// a camera translated to `at` (identity rotation).
+fe::Packet patch_frame(std::uint64_t frame, fe::scanner::Vec3 at, TrackingStatus status,
+                       std::uint32_t epoch, int n) {
+  PosedFrame f;
+  f.pose.frame = frame;
+  f.pose.status = status;
+  f.pose.world_epoch = epoch;
+  f.pose.world_from_camera.translation = at;
+  f.points.frame = frame;
+  f.markers.frame = frame;
+  for (int i = 0; i < n; ++i) {
+    for (int j = 0; j < n; ++j) {
+      f.points.points.push_back({{(i - (n / 2)) * 0.1, (j - (n / 2)) * 0.1, 300.0}, 0, 0.0});
+    }
+  }
+  fe::Packet packet = bytes_packet(frame, fe::scanner::encode_posed_frame(f));
+  packet.header().event_time_ns = static_cast<std::int64_t>(frame);
+  return packet;
+}
+
+// A source that emits one packet every `period_us` microseconds (as a camera would), then ends.
+class PacedSource final : public fe::Node {
+ public:
+  PacedSource(std::vector<fe::Packet> packets, int period_us)
+      : packets_(std::move(packets)), period_us_(period_us) {}
+
+  fe::Status start(fe::LifecycleContext& /*ctx*/) override {
+    next_ = 0;
+    t0_ = std::chrono::steady_clock::now();
+    return {};
+  }
+
+  fe::Status process(fe::ProcessContext& ctx) override {
+    if (next_ >= packets_.size()) {
+      ctx.source_done();
+      return {};
+    }
+    std::this_thread::sleep_until(t0_ + std::chrono::microseconds(period_us_ * next_));
+    return ctx.emit(0, packets_[next_++]);
+  }
+
+ private:
+  std::vector<fe::Packet> packets_;
+  long long period_us_;
+  std::size_t next_ = 0;
+  std::chrono::steady_clock::time_point t0_;
+};
+
+struct PreviewRun {
+  std::size_t deltas = 0;
+  std::size_t gaps = 0;
+  bool in_order = true;
+  bool saw_reset_after_start = false;
+  std::uint64_t fusion_dropped = 0;
+  std::uint64_t coalesced = 0;
+  std::uint64_t merged_away = 0;
+  fe::scanner::PreviewMirror mirror;
+  std::int64_t snapshot_voxels = 0;
+  std::uint64_t snapshot_digest = 0;
+  std::int64_t frames_fused = 0;
+  std::int64_t frames_lost = 0;
+  std::vector<fe::scanner::PreviewVoxel> ply;
+};
+
+// Reads write_preview_ply()'s format back.
+std::vector<fe::scanner::PreviewVoxel> read_preview_ply(const std::string& path) {
+  fe::Result<std::vector<std::uint8_t>> bytes = fe::scanner::read_file(path);
+  REQUIRE(bytes.ok());
+  const std::string text(bytes->begin(), bytes->end());
+  const std::size_t end = text.find("end_header\n");
+  REQUIRE(end != std::string::npos);
+  const std::size_t count_at = text.find("element vertex ");
+  REQUIRE(count_at != std::string::npos);
+  const std::size_t count = std::stoul(text.substr(count_at + 15));
+  const std::size_t body = end + 11;
+  constexpr std::size_t kVertex = 30;
+  REQUIRE(bytes->size() == body + (count * kVertex));
+  std::vector<fe::scanner::PreviewVoxel> voxels(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    // Little-endian host.
+    std::array<float, 7> f{};
+    std::memcpy(f.data(), bytes->data() + body + (i * kVertex), 28);
+    std::memcpy(&voxels[i].frames, bytes->data() + body + (i * kVertex) + 28, 2);
+    voxels[i].position = {f[0], f[1], f[2]};
+    voxels[i].normal = {f[3], f[4], f[5]};
+    voxels[i].weight = f[6];
+  }
+  return voxels;
+}
+
+// Runs test.posed (one frame every `period_us`) -> preview_fusion (DropOldest, 1 packet) ->
+// "preview" (Coalesce, 1 packet, preview_delta_coalesce(), as in the Main graph) with a consumer
+// that sleeps `delay_ms` per delta, then exports the snapshot (to `ply` when not empty).
+// `largest_pooled` > 0 shrinks the Coalesce function's largest pooled buffer.
+void run_preview_graph(const std::vector<fe::Packet>& frames, int period_us, int delay_ms,
+                       const std::string& ply, PreviewRun& out, std::size_t largest_pooled = 0) {
+  fe::NodeRegistry registry;
+  REQUIRE(fe::scanner::register_all(registry).ok());
+  REQUIRE(registry
+              .register_node(
+                  PacketSource::describe("test.posed", fe::scanner::kPosedFrameDataType),
+                  [frames, period_us] { return std::make_unique<PacedSource>(frames, period_us); })
+              .ok());
+  fe::EdgeOptions coalesce = fe::EdgeOptions::with_policy(fe::QueueFullPolicy::Coalesce, 1);
+  fe::Result<fe::CoalesceFunction> merge =
+      largest_pooled > 0 ? fe::scanner::detail::preview_delta_coalesce(largest_pooled)
+                         : fe::scanner::preview_delta_coalesce();
+  REQUIRE(merge.ok());
+  coalesce.coalesce = *merge;
+  fe::GraphBuilder builder("preview", registry);
+  builder.add_node("posed", "test.posed")
+      .add_node("fusion", std::string(fe::scanner::kPreviewFusionType))
+      .connect({"posed", "out"}, {"fusion", "posed_frame"},
+               fe::EdgeOptions::with_policy(fe::QueueFullPolicy::DropOldest, 1))
+      .add_output("preview", {"fusion", "preview_delta"}, coalesce);
+  const fe::Result<fe::GraphRevision> graph = builder.build();
+  REQUIRE_MESSAGE(graph.ok(), graph.status().to_string());
+  fe::Result<std::unique_ptr<fe::Engine>> engine = fe::Engine::create();
+  REQUIRE(engine.ok());
+  fe::Result<std::unique_ptr<fe::GraphInstance>> instance = (*engine)->instantiate(*graph);
+  REQUIRE_MESSAGE(instance.ok(), instance.status().to_string());
+  fe::RunOptions options;
+  options.mode = fe::RunMode::FiniteBatch;
+  std::uint64_t last_frame = 0;
+  options.on_output = [&](std::string_view /*output*/, const fe::PacketRef& packet) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+    const fe::scanner::PreviewDelta delta = decode_delta(*packet);
+    if (out.deltas > 0 && delta.frame <= last_frame) {
+      out.in_order = false;
+    }
+    out.saw_reset_after_start = out.saw_reset_after_start || (out.deltas > 0 && delta.reset);
+    last_frame = delta.frame;
+    out.merged_away += delta.last_delta - delta.first_delta;
+    ++out.deltas;
+    out.gaps += out.mirror.apply(delta).ok() ? 0 : 1;
+  };
+  const fe::Result<fe::RunResult> run = (*instance)->run_finite_batch(std::move(options));
+  REQUIRE(run.ok());
+  REQUIRE_MESSAGE(run->status.ok(), run->status.to_string());
+  for (const fe::EdgeMetrics& e : (*instance)->edge_metrics()) {
+    if (e.policy == fe::QueueFullPolicy::DropOldest) {
+      out.fusion_dropped += e.dropped;
+    } else if (e.policy == fe::QueueFullPolicy::Coalesce) {
+      out.coalesced += e.coalesced;
+      CHECK(e.dropped == 0);
+    }
+  }
+  fe::OperationRequest request;
+  request.node = "fusion";
+  request.operation = std::string(fe::scanner::kExportSnapshotOperation);
+  request.caller = "test";
+  request.args.set("path", ply);
+  const fe::Result<fe::OperationRecord> snapshot = (*instance)->invoke_operation(request);
+  REQUIRE_MESSAGE(snapshot.ok(), snapshot.status().to_string());
+  REQUIRE(snapshot->state == fe::OperationState::Succeeded);
+  out.snapshot_voxels = result_int(*snapshot, "voxels");
+  out.snapshot_digest = static_cast<std::uint64_t>(result_int(*snapshot, "digest"));
+  out.frames_fused = result_int(*snapshot, "frames_fused");
+  out.frames_lost = result_int(*snapshot, "frames_lost");
+  if (!ply.empty()) {
+    out.ply = read_preview_ply(ply);
+  }
+}
+
+bool voxel_less(const fe::scanner::PreviewVoxel& a, const fe::scanner::PreviewVoxel& b) {
+  return std::tie(a.position[0], a.position[1], a.position[2]) <
+         std::tie(b.position[0], b.position[1], b.position[2]);
+}
+
+}  // namespace
+
+TEST_CASE("a slow preview consumer rebuilds the producer's state from coalesced deltas") {
+  // 160 frames of a 16 mm patch moving 2 mm per frame (sweeping back and forth so blocks are
+  // revisited), every 9th frame lost and placed far away; from frame 100 a new world epoch
+  // in another region. A frame every 0.3 ms is faster than the fusion (about 0.6 ms for these
+  // 25600 points on an M1): its DropOldest input drops frames; the 4 ms consumer makes the
+  // output coalesce.
+  std::vector<fe::Packet> frames;
+  for (std::uint64_t f = 0; f < 160; ++f) {
+    const bool lost = f % 9 == 4;
+    const std::uint32_t epoch = f < 100 ? 0 : 1;
+    const double sweep = static_cast<double>(f % 40 < 20 ? f % 40 : 40 - (f % 40)) * 2.0;
+    const fe::scanner::Vec3 at =
+        lost ? fe::scanner::Vec3{500, 0, 0} : fe::scanner::Vec3{sweep, epoch == 0 ? 0.0 : 200.0, 0};
+    frames.push_back(
+        patch_frame(f, at, lost ? TrackingStatus::Lost : TrackingStatus::Ok, epoch, 160));
+  }
+  const ScratchDir dir;
+  PreviewRun run;
+  run_preview_graph(frames, 300, 4, dir.path() + "/preview.ply", run);
+  MESSAGE("deltas " << run.deltas << ", fusion input dropped " << run.fusion_dropped
+                    << ", coalesced " << run.coalesced << ", deltas merged away " << run.merged_away
+                    << ", fused " << run.frames_fused << ", lost " << run.frames_lost);
+  CHECK(run.fusion_dropped > 0);
+  CHECK(run.coalesced > 0);
+  CHECK(run.merged_away == run.coalesced);
+  CHECK(run.gaps == 0);
+  CHECK(run.in_order);
+  // Exactly the producer's state.
+  CHECK(run.snapshot_voxels > 0);
+  CHECK(static_cast<std::size_t>(run.snapshot_voxels) == run.mirror.voxel_count());
+  CHECK(run.snapshot_digest == run.mirror.digest());
+  std::vector<fe::scanner::PreviewVoxel> mirrored;
+  for (const auto& [key, block] : run.mirror.blocks()) {
+    mirrored.insert(mirrored.end(), block.voxels.begin(), block.voxels.end());
+  }
+  REQUIRE(mirrored.size() == run.ply.size());
+  std::sort(mirrored.begin(), mirrored.end(), voxel_less);
+  std::sort(run.ply.begin(), run.ply.end(), voxel_less);
+  for (std::size_t i = 0; i < mirrored.size(); ++i) {
+    run.ply[i].index = mirrored[i].index;  // the PLY has no voxel index
+    REQUIRE(run.ply[i] == mirrored[i]);
+  }
+  // The epoch change cleared the state (only the epoch-1 region is left) and no lost frame
+  // was fused.
+  for (const fe::scanner::PreviewVoxel& v : mirrored) {
+    REQUIRE(v.position[1] > 150);
+    REQUIRE(v.position[0] < 400);
+  }
+}
+
+TEST_CASE("a merged preview delta larger than the pooled buffers does not fail the run") {
+  // Regression: a merge beyond the coalesce pool's largest size class (256 MiB in the Main
+  // graph, after a long consumer stall) failed the run. Here the largest pooled buffer is
+  // 16 KiB and a single delta of this patch is already larger.
+  std::vector<fe::Packet> frames;
+  for (std::uint64_t f = 0; f < 60; ++f) {
+    const double sweep = static_cast<double>(f % 20) * 2.0;
+    frames.push_back(patch_frame(f, fe::scanner::Vec3{sweep, 0, 0}, TrackingStatus::Ok, 0, 160));
+  }
+  PreviewRun run;
+  run_preview_graph(frames, 300, 4, "", run, std::size_t{16} << 10U);
+  CHECK(run.coalesced > 0);
+  CHECK(run.gaps == 0);
+  CHECK(run.snapshot_digest == run.mirror.digest());
+}
+
+TEST_CASE("preview deltas reach a prompt consumer in frame order") {
+  std::vector<fe::Packet> frames;
+  for (std::uint64_t f = 0; f < 60; ++f) {
+    const bool lost = f % 10 == 3;
+    const std::uint32_t epoch = f < 30 ? 0 : 1;
+    const fe::scanner::Vec3 at{lost ? 500.0 : static_cast<double>(f), epoch == 0 ? 0.0 : 200.0, 0};
+    frames.push_back(
+        patch_frame(f, at, lost ? TrackingStatus::Lost : TrackingStatus::Ok, epoch, 20));
+  }
+  // The fusion may fall behind the source on a loaded machine: drops are allowed, but every
+  // frame is fused, lost, or counted as dropped on the input edge.
+  PreviewRun run;
+  run_preview_graph(frames, 2000, 0, "", run);
+  CHECK(run.gaps == 0);
+  CHECK(run.in_order);
+  CHECK(run.saw_reset_after_start);
+  CHECK(run.frames_fused + run.frames_lost + static_cast<std::int64_t>(run.fusion_dropped) == 60);
+  CHECK(run.mirror.digest() == run.snapshot_digest);
+  for (const auto& [key, block] : run.mirror.blocks()) {
+    for (const fe::scanner::PreviewVoxel& v : block.voxels) {
+      CHECK(v.position[1] > 150);
+      CHECK(v.position[0] < 400);
+    }
   }
 }
