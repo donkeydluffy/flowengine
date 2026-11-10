@@ -179,6 +179,14 @@ markers (camera frame) into the camera pose in a world frame and grows a map of 
   equally voted candidates than are kept is not used.
 - **Refinement and loss.** Huber-weighted Kabsch on all matches (4 iterations). Fewer than 4
   inliers within 0.5 mm, or an RMS residual over 0.15 mm, makes the frame lost.
+- **Pose only.** A relocalized pose whose residual is over 0.15 mm but at most 0.3 mm (twice
+  `max_residual_mm`) is kept when it has at least 8 inliers (twice `min_markers`) and no other
+  pose scores more than half of it: the frame is relocalized, but the map learns nothing from it
+  (no observation, no candidate, no keyframe). This is the loop closure of a drifted map (see
+  [Slow drift](#slow-drift)): old and new map markers disagree by the drift, so a correct pose
+  fits them only to about 0.2 mm, and adding the frame to the map would spread the
+  disagreement. The rules are fixed (no option or parameter): the evidence for them is one
+  failure mode, and the inlier rms can never exceed the 0.5 mm inlier gate anyway.
 - **Map.** Matched markers update by weighted mean, at most once per frame number and only
   from a newer frame (a repeated frame adds no observation). An unmatched marker is a further
   observation of a candidate within 0.5 mm, or a new candidate when no marker is within 6 mm.

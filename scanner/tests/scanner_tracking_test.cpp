@@ -456,6 +456,153 @@ TEST_CASE("relocalization reports a symmetric layout as lost, not as a guess") {
   }
 }
 
+namespace {
+
+// Each point moved by `mm` in a random direction (seeded).
+std::vector<Vec3> shaken_points(std::vector<Vec3> points, double mm, std::uint64_t seed) {
+  fe::scanner::Rng rng(seed);
+  for (Vec3& p : points) {
+    const Vec3 d{rng.normal(), rng.normal(), rng.normal()};
+    p = p + (d * (mm / norm(d)));
+  }
+  return points;
+}
+
+// A frame whose markers disagree with the map by `mm` each.
+Markers3D shaken(Markers3D frame, double mm, std::uint64_t seed) {
+  std::vector<Vec3> centers;
+  for (const Marker3D& m : frame.markers) {
+    centers.push_back(m.center);
+  }
+  centers = shaken_points(std::move(centers), mm, seed);
+  for (std::size_t i = 0; i < centers.size(); ++i) {
+    frame.markers[i].center = centers[i];
+  }
+  return frame;
+}
+
+bool same_map(const std::vector<fe::scanner::MapMarker>& a,
+              const std::vector<fe::scanner::MapMarker>& b) {
+  return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const auto& x, const auto& y) {
+    return norm(x.position - y.position) == 0 && x.weight == y.weight &&
+           x.observations == y.observations && x.confirmed == y.confirmed;
+  });
+}
+
+// 40 markers at least 20 mm apart, within 90 mm of the origin (seeded).
+std::vector<Vec3> scattered_layout(std::uint64_t seed) {
+  fe::scanner::Rng rng(seed);
+  std::vector<Vec3> points;
+  while (points.size() < 40) {
+    const Vec3 p{rng.uniform(-90, 90), rng.uniform(-90, 90), rng.uniform(-5, 5)};
+    if (std::all_of(points.begin(), points.end(),
+                    [&](const Vec3& q) { return norm(q - p) >= 20; })) {
+      points.push_back(p);
+    }
+  }
+  return points;
+}
+
+}  // namespace
+
+// A relocalized pose with a residual over max_residual_mm (the map drifted, the frame agrees
+// with it only to 0.2 mm) is kept for the pose only when it is far from every other hypothesis
+// and has many inliers; the map and the keyframes stay as they were. Anything else stays lost.
+TEST_CASE("relocalization above the residual gate: the pose only, and only when unambiguous") {
+  // Bootstrap and confirmation from two full views, a lost frame, then the shaken frame.
+  const auto run = [](const TrackingOptions& options, const std::vector<Vec3>& world, double cx,
+                      double cy, double radius, double shake, TrackingStats& stats) {
+    MarkerTracker tracker(options);
+    FramePose pose;
+    const RigidTransform start = camera_above(0, 0, 0);
+    tracker.track(view(world, start, 0, 0, 1000, 0), pose);
+    REQUIRE(pose.status == TrackingStatus::Ok);
+    tracker.track(view(world, camera_above(0.5, 0, 0), 0, 0, 1000, 1), pose);
+    REQUIRE(pose.status == TrackingStatus::Ok);
+    Markers3D two = view(world, start, 0, 0, 1000, 2);
+    two.markers.resize(2);
+    tracker.track(two, pose);
+    REQUIRE(pose.status == TrackingStatus::Lost);
+    const std::vector<fe::scanner::MapMarker> map = tracker.markers();
+    const std::size_t keyframes = tracker.keyframes().size();
+    const RigidTransform camera = camera_above(cx, cy, 0.4);
+    tracker.track(shaken(view(world, camera, cx, cy, radius, 3), shake, 11), pose, &stats);
+    if (pose.status != TrackingStatus::Lost) {
+      const PoseError e = pose_error(pose.world_from_camera, camera, start);
+      CHECK(e.translation < 0.2);
+      CHECK(e.rotation_deg < 0.1);
+    }
+    if (stats.path == TrackingPath::RelocalizedPoseOnly) {
+      CHECK(pose.status == TrackingStatus::Relocalized);
+      CHECK(pose.residual_mm > options.max_residual_mm);
+      CHECK_FALSE(pose.keyframe);
+      CHECK(same_map(map, tracker.markers()));
+      CHECK(tracker.keyframes().size() == keyframes);
+      const auto matched = static_cast<std::size_t>(
+          std::count_if(pose.marker_ids.begin(), pose.marker_ids.end(),
+                        [](std::uint32_t id) { return id != fe::scanner::kNoMarkerId; }));
+      CHECK(matched == pose.inliers);
+      // The next frame predicts from the pose.
+      FramePose next;
+      TrackingStats next_stats;
+      tracker.track(view(world, camera, cx, cy, radius, 4), next, &next_stats);
+      CHECK(next_stats.path == TrackingPath::FastPath);
+    }
+    return pose.status;
+  };
+  const std::vector<Vec3> scattered = scattered_layout(3);
+  TrackingOptions options;
+  options.min_bootstrap_markers = 4;
+  TrackingStats stats;
+  SUBCASE("within the gate: an ordinary relocalization") {
+    CHECK(run(options, scattered, 10, -5, 1000, 0.05, stats) == TrackingStatus::Relocalized);
+    CHECK(stats.path == TrackingPath::Relocalized);
+  }
+  SUBCASE("0.2 mm off the map: relocalized for the pose only") {
+    CHECK(run(options, scattered, 10, -5, 1000, 0.2, stats) == TrackingStatus::Relocalized);
+    CHECK(stats.path == TrackingPath::RelocalizedPoseOnly);
+    CHECK(stats.second_score * 2 <= stats.best_score);
+  }
+  SUBCASE("a residual over twice max_residual_mm stays lost") {
+    options.max_residual_mm = 0.08;
+    CHECK(run(options, scattered, 10, -5, 1000, 0.2, stats) == TrackingStatus::Lost);
+    CHECK(stats.path == TrackingPath::RelocalizationFailed);
+  }
+  SUBCASE("fewer than twice min_markers inliers stay lost") {
+    options.min_markers = 21;
+    options.min_bootstrap_markers = 21;
+    CHECK(run(options, scattered, 10, -5, 1000, 0.2, stats) == TrackingStatus::Lost);
+    CHECK(stats.path == TrackingPath::RelocalizationFailed);
+    CHECK(stats.best_score >= options.min_markers);
+  }
+  SUBCASE("a jittered regular grid stays ambiguous") {
+    CHECK(run(options, grid_layout(0, 1), 7, 3, 45, 0.2, stats) == TrackingStatus::Lost);
+    CHECK(stats.path == TrackingPath::Ambiguous);
+  }
+  SUBCASE("a partial copy elsewhere: unambiguous enough to relocalize, not for the pose only") {
+    // 22 of the 40 markers again 250 mm away: the wrong pose explains 55 % of the frame, below
+    // ambiguity_ratio (0.6) but above the pose-only ratio (0.5).
+    std::vector<Vec3> partial = scattered;
+    for (std::size_t i = 0; i < 22; ++i) {
+      partial.push_back(scattered[i] + Vec3{250, 0, 0});
+    }
+    CHECK(run(options, partial, 10, -5, 110, 0.05, stats) == TrackingStatus::Relocalized);
+    CHECK(stats.path == TrackingPath::Relocalized);
+    CHECK(stats.second_score * 2 > stats.best_score);
+    CHECK(run(options, partial, 10, -5, 110, 0.2, stats) == TrackingStatus::Lost);
+    CHECK(stats.path == TrackingPath::RelocalizationFailed);
+  }
+  SUBCASE("a near copy of the layout elsewhere: never the wrong copy") {
+    // The same 40 markers again 250 mm away, each moved by 0.25 mm: the frame sees the copy.
+    std::vector<Vec3> twice = scattered;
+    for (const Vec3& p : shaken_points(scattered, 0.25, 7)) {
+      twice.push_back(p + Vec3{250, 0, 0});
+    }
+    CHECK(run(options, twice, 260, -5, 70, 0.2, stats) == TrackingStatus::Lost);
+    CHECK(stats.path == TrackingPath::Ambiguous);
+  }
+}
+
 TEST_CASE("reset() empties the map and starts a new world epoch") {
   const fe::scanner::Simulator sim = make_sim(1600, 1200, 30, 0);
   MarkerTracker tracker;
