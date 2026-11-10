@@ -725,27 +725,29 @@ images, σ = 2 DN) drifts the map. `--marker-noise` (the per-frame jitter of
 that adds markers to the map stays in it. *Drift* is the keyframe position error after
 aligning on the keyframes of the first 2 s only (the world frame is the first frame); the other
 rows align each solver's keyframes as a whole, as before. Main once per column, Finalize with
-both solvers on the same artifacts (0.5 mm, default fragments), measured on an M1:
+both solvers on the same artifacts (0.5 mm, default fragments), measured on an M1 (the 0.2 px
+columns with the pose-only relocalization of [Tracking](#tracking); the run without it is in
+the failure mode below):
 
 | Quantity | none: identity | none: lm | 0.1 px: identity | 0.1 px: lm | 0.2 px: identity | 0.2 px: lm |
 |---|---|---|---|---|---|---|
-| Drift max (keyframes, start-aligned) | 0.263 mm | 0.092 mm | 0.939 mm | 0.287 mm | 1.224 mm | 0.438 mm |
-| Keyframe position rms / max | 0.090 / 0.214 mm | 0.037 / 0.065 mm | 0.282 / 0.760 mm | 0.091 / 0.166 mm | 0.392 / 0.904 mm | 0.157 / 0.324 mm |
-| Keyframe rotation max | 0.034° | 0.011° | 0.133° | 0.028° | 0.136° | 0.052° |
-| Map error rms / max (154 markers) | 0.075 / 0.254 mm | 0.021 / 0.098 mm | 0.212 / 0.429 mm | 0.041 / 0.089 mm | 0.279 / 0.436 mm | 0.075 / 0.233 mm |
-| Fragment markers vs truth rms | 0.073 mm | 0.029 mm | 0.208 mm | 0.047 mm | 0.277 mm | 0.075 mm |
-| Keyframes inside fragments, corrected pose rms | 0.090 mm | 0.040 mm | 0.282 mm | 0.114 mm | 0.392 mm | 0.186 mm |
-| Cloud rms / p95 | 0.0344 / 0.0650 mm | **0.0142 / 0.0266 mm** | 0.0995 / 0.1861 mm | **0.0265 / 0.0527 mm** | 0.1365 / 0.2549 mm | **0.0473 / 0.0891 mm** |
+| Drift max (keyframes, start-aligned) | 0.263 mm | 0.092 mm | 0.939 mm | 0.287 mm | 1.222 mm | 0.459 mm |
+| Keyframe position rms / max | 0.090 / 0.214 mm | 0.037 / 0.065 mm | 0.282 / 0.760 mm | 0.091 / 0.166 mm | 0.394 / 0.894 mm | 0.156 / 0.322 mm |
+| Keyframe rotation max | 0.034° | 0.011° | 0.133° | 0.028° | 0.136° | 0.053° |
+| Map error rms / max (154 markers) | 0.075 / 0.254 mm | 0.021 / 0.098 mm | 0.212 / 0.429 mm | 0.041 / 0.089 mm | 0.276 / 0.438 mm | 0.080 / 0.276 mm |
+| Fragment markers vs truth rms | 0.073 mm | 0.029 mm | 0.208 mm | 0.047 mm | 0.274 mm | 0.079 mm |
+| Keyframes inside fragments, corrected pose rms | 0.090 mm | 0.040 mm | 0.282 mm | 0.114 mm | 0.394 mm | 0.190 mm |
+| Cloud rms / p95 | 0.0344 / 0.0650 mm | **0.0142 / 0.0266 mm** | 0.0995 / 0.1861 mm | **0.0265 / 0.0527 mm** | 0.1372 / 0.2554 mm | **0.0505 / 0.0959 mm** |
 | Cloud points beyond 0.5 mm | 0 | 0 | 0 | 0 | 0 | 0 |
-| Mesh vertex rms / p95 | 0.035 / 0.066 mm | 0.015 / 0.028 mm | 0.101 / 0.189 mm | 0.030 / 0.056 mm | 0.140 / 0.261 mm | 0.052 / 0.092 mm |
-| Mesh vertices beyond 0.5 mm (of 1.9 M) | 5 | 3 | 125 | 75 | 2106 | 361 |
-| Coverage | 97.95 % | 97.92 % | 97.91 % | 97.89 % | 95.70 % | 95.76 % |
-| Frames fused (of 480) / fragments | 476 / 26 | | 476 / 26 | | 448 / 25 | |
-| LM iterations, reprojection rms | | 8, 0.057 → 0.031 px | | 8, 0.166 → 0.127 px | | 9, 0.312 → 0.247 px |
-| Max correction, Kabsch residual rms | | 0.155, 0.021 mm | | 0.587, 0.032 mm | | 0.616, 0.047 mm |
+| Mesh vertex rms / p95 | 0.035 / 0.066 mm | 0.015 / 0.028 mm | 0.101 / 0.189 mm | 0.030 / 0.056 mm | 0.139 / 0.259 mm | 0.056 / 0.099 mm |
+| Mesh vertices beyond 0.5 mm (of 1.9 M) | 5 | 3 | 125 | 75 | 1635 | 800 |
+| Coverage | 97.95 % | 97.92 % | 97.91 % | 97.89 % | 97.85 % | 97.87 % |
+| Frames fused (of 480) / fragments | 476 / 26 | | 476 / 26 | | 476 / 26 | |
+| LM iterations, reprojection rms | | 8, 0.057 → 0.031 px | | 8, 0.166 → 0.127 px | | 9, 0.307 → 0.248 px |
+| Max correction, Kabsch residual rms | | 0.155, 0.021 mm | | 0.587, 0.032 mm | | 0.640, 0.046 mm |
 
 BA with one rigid correction per fragment removes most of the drift: the cloud rms falls by
-59 %, 73 % and 65 %, the map error by 72 %, 81 % and 73 %, and every fragment is fitted (no
+59 %, 73 % and 63 %, the map error by 72 %, 81 % and 71 %, and every fragment is fitted (no
 identity fallback: at least 17 markers per fragment). The rigid correction follows slow drift
 where it could not follow jitter: at no noise the corrected keyframes inside fragments are
 0.017 mm rms (0.073 max) from the BA keyframes. Without noise the BA keyframes are better here
@@ -788,30 +790,65 @@ for 12 % more records; a looser Jaccard (0.3) saves 6 % of the records and costs
 synthetic test agrees (0.2 px: 0.0618 mm at 0.5 s, 0.0625 mm at 2 s, for 2.3 times the
 fragments). The defaults (2 s, Jaccard 0.5) stay.
 
-**Failure mode: loop closure beyond the tracker's gates.** When the scan comes back over its
-start, the frame sees old markers and recent ones whose map positions disagree by the
-accumulated drift. With no noise and with 0.1 px (drift up to 0.94 mm) the fit absorbs it and
-no frame is lost there. At 0.2 px the disagreement plus the frame's own jitter takes the inlier
-RMS over `max_residual_mm` (0.15): the frame is lost. In the synthetic run (instrumented) the
-fast path fails, relocalization finds the right pose (19 inliers against 3 for the next
-hypothesis) and rejects it for the same residual (path `RelocalizationFailed`); 33 frames from
-frame 394 are lost, with single frames in between passing as Relocalized. The rendered run lost
-28 frames between frames 385 and 436 (coverage 97.9 → 95.7 %; not instrumented, the same place
-in the loop). Tracking never resets the map and nothing is posed wrongly, and lm still lowers
-the cloud rms by 65 %; the cost is the lost frames' data. Not seen: an identity fallback
-(every fragment had at least 17 markers), a map reset, BA not converging. The 4 frames lost in
-every run in the first turn (frames 162 to 195) were not investigated. The follow-up worth
-doing is at the gate, not in the fragments: accept a relocalized pose with many inliers and no
-ambiguity whose residual is somewhat above `max_residual_mm` (for the pose only, without
-updating the map), which should recover the 6 % of frames lost at 0.2 px; it needs a
-synthetic check first that no wrong pose gets through.
+**Loop closure beyond the tracker's gates (fixed by the pose-only relocalization).** When the
+scan comes back over its start, the frame sees old markers and recent ones whose map positions
+disagree by the accumulated drift. With no noise and with 0.1 px (drift up to 0.94 mm) the fit
+absorbs it. At 0.2 px the disagreement plus the frame's own jitter takes the inlier RMS over
+`max_residual_mm` (0.15), and before the pose-only rule the frame was lost. Probed on every lost
+frame (pose against the truth, start-aligned): each was a relocalization that found the correct
+pose and was rejected for its residual alone (path `RelocalizationFailed` after a converged
+refinement). Synthetic: 33 frames from frame 394, 12 to 19 inliers, the next distinct
+hypothesis at most 5 (0.33 of the best), residual 0.152 to 0.203 mm, pose error 0.04 to 0.52 mm
+(the drift there). Rendered (the same pipeline in memory): 28 frames from 397 to 440, 12 to 18
+inliers, the next hypothesis at most 0.4 of the best, residual 0.150 to 0.187 mm, pose error at
+most 0.61 mm. At 0 and 0.1 px no frame reached refinement with a residual over the gate, so
+those runs are unchanged. With the rule these frames are relocalized for the pose only: the
+synthetic run loses no frame (29 pose-only frames, all matched to the right markers, the map
+and the keyframes unchanged by them), the rendered one fuses 476 of 480 frames instead of 448
+and the coverage returns from 95.70 to 97.85 % (identity) and 97.87 % (lm).
 
-`scanner_ba_test` keeps the finding at small scale (480 frames without images, about 1.3 s
-each, RelWithDebInfo): at 0.15 px no frame is lost, the drift exceeds 0.25 mm, the identity
-cloud rms exceeds 0.08 mm, the lm cloud rms stays below 0.06 mm and half the identity's, the
-corrected poses below 0.06 mm rms and 0.15 mm max, and the per-fragment cloud within 10 % of
-the per-frame one; at 0.2 px fewer than 10 % of the frames are lost and the cloud stays
-corrected (below 0.08 mm).
+The recovered frames are not free. On the same render and build, without and with the rule:
+
+| 0.2 px | identity without / with | lm without / with |
+|---|---|---|
+| Frames fused / fragments | 448 / 25, 476 / 26 | |
+| Coverage | 95.70 / 97.85 % | 95.76 / 97.87 % |
+| Cloud rms / p95 | 0.1365 / 0.2549, 0.1372 / 0.2554 mm | 0.0473 / 0.0891, 0.0505 / 0.0959 mm |
+| Mesh vertices beyond 0.5 mm | 2106, 1635 | 361, 800 |
+| Map error rms / max | 0.279 / 0.436, 0.276 / 0.438 mm | 0.075 / 0.233, 0.080 / 0.276 mm |
+| Fragment markers vs truth rms | 0.277, 0.274 mm | 0.075, 0.079 mm |
+| Keyframes inside fragments vs truth rms / max | 0.392 / 0.904, 0.394 / 0.894 mm | 0.186 / 0.357, 0.190 / 0.464 mm |
+
+The lm cloud rms rises by 7 % (0.0473 → 0.0505 mm) for 2.1 points of coverage. Not isolated,
+inferred from the rows above: the recovered frames lie where old and new map disagree, one rigid
+correction per fragment fits them less well (the corrected keyframe max rises from 0.357 to
+0.464 mm), and the keyframes chosen after the loop closure differ, which leaves the adjusted map
+slightly worse (0.075 → 0.080 mm). Tracking never resets the map and nothing is posed wrongly.
+Not seen: an identity fallback (every fragment had at least 17 markers), a map reset, BA not
+converging.
+
+**The 4 frames lost in every run in the first turn** (frames 170, 171, 192 and 193; the gaps
+162-178 and 179-195 of `evaluate`) are a simulator artifact, not tracking: the left image of
+those frames is uniformly about 250 DN (every pixel at or above the detector threshold), so no
+marker is detected in it (`TooFewMarkers`). The cause is `image_marker()` in the simulator: a
+marker 2 to 5 mm in front of the left camera's centre plane (about 89° off the optical axis)
+still passes the visibility test, and `marker_ellipse()`, which linearizes the projection and
+the distortion at the disc centre, turns it into an ellipse of order 1e15 px that contains the
+whole image; the marker level is drawn over every pixel. It does not depend on the noise and is
+not fixed here (a fix changes rendered frames): the guard would skip a marker whose projected
+centre lies far outside the image.
+
+`scanner_ba_test` keeps the finding at small scale (480 frames without images, about 1.5 s
+each, RelWithDebInfo): at 0.15 px no frame is lost and none needs the pose-only rule, the drift
+exceeds 0.25 mm, the identity cloud rms exceeds 0.08 mm, the lm cloud rms stays below 0.06 mm
+and half the identity's, the corrected poses below 0.06 mm rms and 0.15 mm max, and the
+per-fragment cloud within 10 % of the per-frame one; at 0.2 px no frame is lost, more than 20
+are relocalized for the pose only, their poses are within 1.5 times the drift of the truth,
+every marker they match stands for the right scene marker, they leave the map and the
+keyframes unchanged, and the cloud stays corrected (below 0.08 mm). `scanner_tracking_test`
+covers the rule's limits: a residual over twice `max_residual_mm`, fewer than twice
+`min_markers` inliers, a second pose over half the best (a partial copy of the layout), a
+jittered grid and a near copy of the layout all stay lost.
 
 ## Timing
 
