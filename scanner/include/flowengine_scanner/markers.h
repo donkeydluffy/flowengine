@@ -81,6 +81,13 @@ Status validate_marker_options(const MarkerDetectorOptions& options);
 Status detect_markers(const GrayImageView& image, const MarkerDetectorOptions& options,
                       std::vector<Ellipse2D>& out, TaskPool* pool = nullptr);
 
+namespace detail {
+// detect_markers() with the SIMD kernels off (`simd` false: the portable scalar code) or on
+// where the target has them (tests: both give the same ellipses).
+Status detect_markers(const GrayImageView& image, const MarkerDetectorOptions& options,
+                      std::vector<Ellipse2D>& out, TaskPool* pool, bool simd);
+}  // namespace detail
+
 // Least-squares ellipse through `points` (at least 6, not all on a line or conic other than
 // an ellipse): algebraic fit with A + C = 1 on normalised coordinates, then `iterations`
 // Sampson-weighted refits; points farther than max(3 robust sigma, 0.05 px) from the

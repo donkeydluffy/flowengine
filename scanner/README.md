@@ -135,8 +135,14 @@ encoding from [payloads.h](include/flowengine_scanner/payloads.h).
 | `scan.marker_recon` | `markers` | `markers3d` (3D centre and both 2D observations) |
 
 The recognition nodes take a `workers` parameter (default 3): Thread Service threads, started
-in `prepare()`, that share an image's row bands with the activation's thread. The result does
-not depend on it.
+in `prepare()`, that share an image's row bands (and, in `marker_detect`, chunks of 48 rays of
+the candidate markers) with the activation's thread. The result does not depend on it.
+
+On ARM (`__ARM_NEON`) the full-image passes and the bilinear sampling along the marker rays
+use NEON; elsewhere the portable scalar code runs. The results are bit-identical:
+`fe_scanner` builds with `-ffp-contract=off` and the NEON code does the same IEEE operations
+in the same order. `detail::detect_markers()` and `detail::extract_stripes()` take a `simd`
+flag so `scanner_simd_test` can compare the two paths.
 
 Calibration (both reconstruction nodes): a `calibration` artifact bound to the Run Plan phase
 is used when there is one. Otherwise the node reads the file named by `calibration_path`
@@ -500,12 +506,31 @@ no Finalize artifact published).
 `fe_scan_bench` renders the frames into memory first, then times each node's computation per
 frame. Measured on an M1, `test_part`, 1600x1200, σ = 2, 24 frames (RelWithDebInfo):
 
-| Step | Budget | workers = 0 median / p95 | workers = 3 median / p95 |
-|---|---|---|---|
-| `extract_stripes`, one camera | < 3 ms | 3.66 / 3.78 ms | 1.58 / 1.84 ms |
-| `detect_markers`, both images | < 3 ms | 7.56 / 7.80 ms | 2.33 / 2.62 ms |
-| `reconstruct_laser` | < 2 ms | 1.45 / 1.56 ms | (single thread) |
-| `reconstruct_markers` | — | 0.03 ms | — |
+| Step | Budget | workers = 0 median / p95 | workers = 2 median / p95 | workers = 3 median / p95 |
+|---|---|---|---|---|
+| `extract_stripes`, one camera | < 3 ms | 2.23 / 2.30 ms | 1.37 / 1.47 ms | 1.24 / 1.31 ms |
+| `detect_markers`, both images | < 3 ms | 5.93 / 6.02 ms | 2.34 / 2.43 ms | 1.85 / 2.04 ms |
+| `reconstruct_laser` | < 2 ms | 1.45 / 1.56 ms | (single thread) | (single thread) |
+| `reconstruct_markers` | — | 0.03 ms | — | — |
+
+Before the NEON and ray-chunk changes (same run, load average 3.5 to 4.5): `extract_stripes`
+3.67 / 3.80 (workers 0), 1.84 / 1.89 (2), 1.59 / 1.77 ms (3); `detect_markers` 7.62 / 7.73,
+3.02 / 3.19, 2.38 / 2.82 ms. Where `detect_markers` spends its time per image without helper
+threads (instrumented build, so slightly inflated; load average about 5):
+
+| Part | Before | After |
+|---|---|---|
+| block-minimum downsampling (full image) | 0.36 ms | 0.12 ms |
+| connected components | 0.06 ms | 0.06 ms |
+| ray walk and outside check (`probe_ray`), about 5500 rays | 0.81 ms | 0.74 ms |
+| edge refinement (`refine_edge`, 75 bilinear samples per ray) | 2.19 ms | 1.61 ms |
+| ellipse fits | 0.35 ms | 0.41 ms |
+
+The fit dominates, not the full-image pass. The NEON bilinear sampler does two samples per
+vector but still gathers four pixels per sample with scalar loads, so it saves about a quarter
+of the sampling time. With helper threads the rays are split into tasks of 48 (a candidate's
+last task fits its ellipse) instead of one task per candidate. In `extract_stripes` the seed
+scan skips 16 pixels below `min_level` at a time, which removes 40 % of its time.
 
 These are per node, one at a time. `tracking` (`MarkerTracker::track`) takes 0.025 ms median,
 0.027 ms p95 (budget 0.5 ms). `preview_fusion` (integrate, take_delta and encode, about 2750
@@ -584,8 +609,8 @@ each, source drops):
 
 `detect` p95 was 5.2 to 7.3 ms with 2 workers and 5.2 to 5.8 ms with 3. The Main graph
 (`MainGraphOptions::workers`) and the viewer therefore default to 3 workers: 9 helper
-threads on 8 cores, but the only setting that held 180 fps without drops. The next step for
-headroom is SIMD in `marker_detect` (§5 of the design).
+threads on 8 cores, but the only setting that held 180 fps without drops. NEON in the
+recognition nodes followed; see below.
 
 ```sh
 build/scanner/fe_scan_sim --out /tmp/frames --frames 200 --fps 120
@@ -612,6 +637,36 @@ against a 5.56 ms period) rather than the fragment nodes themselves: `fragment_f
 and `fragment_store` p95 2.9 to 6.4 ms per fragment, about 6 fragments a second. Input Group and edge
 drops were 0 in every run. The branch still adds a thread's worth of work on 8 busy cores; SIMD
 in `marker_detect` remains the next step for headroom.
+
+With NEON in the recognition nodes (same frames and settings, rounds at load average 3.5 to
+5.7), the recognition nodes got faster in the graph but the drops did not go away:
+
+| Round | 0.5 mm | 0.2 mm |
+|---|---|---|
+| 1 | 0 | 0 |
+| 2 | 2 (0.17 %) | 0 |
+| 3 | 6 (0.50 %) | 11 (0.92 %) |
+
+| Node (median / p95, ms) | Before | After |
+|---|---|---|
+| extract_left / right | 3.41–3.67 / 4.19–5.77 | 2.36–2.62 / 3.41–4.72 |
+| detect | 4.72 / 5.77–7.34 | 3.15–3.41 / 3.93–5.77 |
+
+**The 0-drop target is still not met.** The drops do not follow `detect`'s p95: in every round
+with drops the maximum time of the source node itself (14 to 23 ms, normally 8.3 ms) and of
+all three recognition nodes (21 to 35 ms) jump together, which is the whole process stalling,
+not one node falling behind. In the same session the code before this change dropped 2, 0, 33
+(0.5 mm) and 0, 2, 12 (0.2 mm) frames, so six rounds cannot show a change in the drop rate. The machine had 14.7 GB of its 15 GB swap in use and a full memory
+compressor, and the replay holds the 1.5 GB of frames in memory: rounds that decompressed
+100 000 to 180 000 pages dropped frames or stalled for 45 to 670 ms, while two rounds with 100
+frames (375 MB, 300 frames, about 3 500 decompressions each) had no drop and a node maximum of
+3.7 to 6.6 ms. A diagnostic round with an 8-frame ring (not the acceptance setting) also had no
+drop. Other results with fragments at 0.5 mm: 120 fps with 2 or 3 workers, no drop; 180 fps
+with 2 workers, 9, 4 and 125 drops (the last with a 667 ms stall), so the default stays 3.
+
+The recognition nodes still run 12 compute threads on 4 performance and 4 efficiency cores;
+in the graph `detect` takes about 1.8 times its time alone. One pool shared by the three
+nodes would remove that oversubscription; it is not done here.
 
 Store size and write rate (37 fragments per 1200 frames): 15.2 to 15.4 MB at 2.28 to 2.31 MB/s
 (0.5 mm), 34.3 to 35.1 MB at 5.14 to 5.25 MB/s (0.2 mm), 12.25 to 12.48 bytes per record.
