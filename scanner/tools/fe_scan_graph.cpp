@@ -8,7 +8,7 @@
 // (FiniteBatch), then prints: posed frames delivered and the sustained rate between the first
 // and the last, frames dropped in the source's ring and in the Input Groups, tracking status
 // counts, end-to-end latency (graph output arrival minus the frame's capture time) and each
-// node's execution time under concurrency (NodeMetrics::latency: median and p95, bucketed to
+// node's execution time under concurrency (NodeMetrics::latency: median, p95, p99, bucketed to
 // within 12.5 %). For the "preview" output: deltas received (applied to a PreviewMirror, as a
 // renderer would), frames dropped on preview_fusion's DropOldest input, deltas merged by the
 // Coalesce output, gaps in the delta numbering, the latency from the capture of a delta's
@@ -288,15 +288,16 @@ PreviewEdgeCounts preview_edge_counts(const fe::GraphInstance& instance) {
   return counts;
 }
 
-// Median, p95 and max activation time (ms) and activations of every node.
+// Median, p95, p99 and max activation time (ms) and activations of every node.
 void print_node_times(const fe::GraphInstance& instance) {
   std::cout << std::left << std::setw(16) << "node" << std::right << std::setw(10) << "median"
-            << std::setw(10) << "p95" << std::setw(10) << "max" << std::setw(12) << "activations"
-            << "\n";
+            << std::setw(10) << "p95" << std::setw(10) << "p99" << std::setw(10) << "max"
+            << std::setw(12) << "activations" << "\n";
   for (const fe::NodeMetrics& m : instance.node_metrics()) {
     std::cout << std::left << std::setw(16) << m.id << std::right << std::setprecision(3)
               << std::setw(10) << static_cast<double>(m.latency.p50_ns) / kNsPerMs << std::setw(10)
               << static_cast<double>(m.latency.p95_ns) / kNsPerMs << std::setw(10)
+              << static_cast<double>(m.latency.p99_ns) / kNsPerMs << std::setw(10)
               << static_cast<double>(m.latency.max_ns) / kNsPerMs << std::setw(12) << m.activations
               << "\n";
   }
