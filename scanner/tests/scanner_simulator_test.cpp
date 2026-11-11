@@ -267,6 +267,58 @@ TEST_CASE("(b) visible markers' intensity centroids match the truth ellipse cent
   CHECK(outline.max < 0.01);
 }
 
+TEST_CASE("a marker facing the camera far outside its field of view is not drawn") {
+  // Loop frames 170, 171, 192 and 193: a strip marker facing the left camera lies ~89 degrees
+  // off its axis. It used to become an ellipse covering the whole left image.
+  // Fraction of the pixels at or above the detector's marker threshold (128):
+  const auto lit_fraction = [](const GrayImage& image) {
+    const auto lit = std::count_if(image.pixels().begin(), image.pixels().end(),
+                                   [](std::uint8_t v) { return v >= 128; });
+    return static_cast<double>(lit) / static_cast<double>(image.pixels().size());
+  };
+  SimulatorConfig config;
+  config.width = 640;
+  config.height = 480;
+  config.scene = fe::scanner::ScenePreset::Strip;
+  config.trajectory.kind = fe::scanner::TrajectoryKind::Loop;
+  config.fps = 15;
+  config.markers.min_spacing_mm = 40;
+  const fe::Result<Simulator> sim = Simulator::create(config);
+  REQUIRE(sim.ok());
+  fe::scanner::RenderOptions markers_only;
+  markers_only.background = false;
+  markers_only.laser = false;
+  markers_only.noise = false;
+  for (const std::uint64_t frame : {170, 171, 192, 193}) {
+    const fe::scanner::RigidTransform left_from_world = sim->rig_pose(frame).inverse();
+    double max_off_axis = 0;
+    for (const fe::scanner::Marker& m : sim->markers()) {
+      const Vec3 c = left_from_world.apply(m.center);
+      const Vec3 n = left_from_world.apply_direction(m.normal);
+      if (c.z > 0 && -fe::scanner::dot(n, c) > 0.1 * fe::scanner::norm(c)) {
+        max_off_axis = std::max(max_off_axis, std::atan2(std::hypot(c.x, c.y), c.z));
+      }
+    }
+    CHECK(max_off_axis > 89.0 * kPi / 180.0);  // the case is still exercised
+    fe::scanner::StereoFrame f;
+    REQUIRE(sim->render(frame, f, markers_only).ok());
+    CHECK(f.truth.markers.size() >= 10);
+    CHECK(lit_fraction(f.left) < 0.05);
+    CHECK(lit_fraction(f.right) < 0.05);
+  }
+  // The right camera: the strip scene on the default orbit, frame 0, used to be covered whole.
+  SimulatorConfig orbit_config;
+  orbit_config.width = 640;
+  orbit_config.height = 480;
+  orbit_config.scene = fe::scanner::ScenePreset::Strip;
+  const fe::Result<Simulator> orbit = Simulator::create(orbit_config);
+  REQUIRE(orbit.ok());
+  fe::scanner::StereoFrame f;
+  REQUIRE(orbit->render(0, f, markers_only).ok());
+  CHECK(lit_fraction(f.left) < 0.05);
+  CHECK(lit_fraction(f.right) < 0.05);
+}
+
 TEST_CASE("(c) truth 3D points project to the truth 2D points through the calibration") {
   const fe::Result<Simulator> sim = Simulator::create(test_config());
   REQUIRE(sim.ok());

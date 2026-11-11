@@ -569,13 +569,41 @@ void render_fan(const SceneView& view, const WorldFan& fan, std::uint32_t plane,
   }
 }
 
+// Half-angle (radians) of the cone about the optical axis through the image's farthest corner;
+// it contains the whole image (the distortion is close to radial and monotonic).
+double field_of_view_half_angle(const CameraIntrinsics& k) {
+  const double right = k.width - 0.5;
+  const double bottom = k.height - 0.5;
+  double tangent = 0;
+  for (const Vec2 corner :
+       {Vec2{-0.5, -0.5}, Vec2{right, -0.5}, Vec2{-0.5, bottom}, Vec2{right, bottom}}) {
+    const Result<Vec2> n = pixel_to_normalized(k, corner);
+    if (!n.ok()) {
+      return kPi;  // unknown: no limit
+    }
+    tangent = std::max(tangent, norm(*n));
+  }
+  return std::atan(tangent);
+}
+
+// Whether no point of a disc of radius `radius` centred at `center` (camera frame) lies inside
+// the cone through the image's corners. The lens does not image such a disc, and the
+// distortion model, fitted inside the field of view, is meaningless out there: linearized at a
+// disc about 89 degrees off axis it gave an ellipse of ~1e15 px that covered the whole image.
+bool outside_field_of_view(const CameraIntrinsics& k, Vec3 center, double radius) {
+  const double off_axis = std::atan2(std::hypot(center.x, center.y), center.z);
+  const double disc = std::asin(std::min(1.0, radius / norm(center)));
+  return off_axis - disc > field_of_view_half_angle(k);
+}
+
 // Images marker `m` in camera `cam`: draws its coverage and returns its outline when the
-// whole disc is visible (nullopt when hidden, partly occluded or degenerate).
+// whole disc is visible (nullopt when hidden, partly occluded, outside the field of view or
+// degenerate).
 std::optional<EllipseImage> image_marker(const SceneView& view, std::size_t cam, const Marker& m,
                                          double radius, std::vector<float>& coverage) {
   const Camera& camera = view.cameras[cam];
   const Vec3 center = camera.from_world.apply(m.center);
-  if (!(center.z > 0)) {
+  if (!(center.z > 0) || outside_field_of_view(*camera.intrinsics, center, radius)) {
     return std::nullopt;
   }
   const MarkerVisibility visibility = marker_visibility(view, cam, m, radius);
