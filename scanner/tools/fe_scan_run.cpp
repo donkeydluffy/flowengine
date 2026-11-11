@@ -38,8 +38,9 @@
 //       approximation error (each fragment's markers moved by its correction, recomputed for
 //       solver S, against the truth), then measures P final_cloud.ply and P final_mesh.ply
 //       against the scene mesh: distances (RMS, p95, fraction beyond 0.5 mm), coverage of the
-//       true laser samples, Chamfer distance in the scanned area, and the mesh's edge
-//       manifoldness.
+//       true laser samples, Chamfer distance in the scanned area, the mesh's edge
+//       manifoldness, and the mesh vertices beyond 0.5 mm split by their mesh-edge distance to
+//       the mesh boundary (on it, 1-2 edges, interior).
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -856,6 +857,37 @@ void print_topology(const fe::scanner::TriangleMesh& final_mesh) {
             << boundary << " boundary, " << non_manifold << " non-manifold\n";
 }
 
+// Mesh vertices (all and beyond 0.5 mm) by their mesh-edge hops to the boundary: on a boundary
+// edge (0), near it (1 to kNearBoundaryHops) and interior. Fringe artifacts of an open scan
+// border fall in the first two; `distance` is per vertex, in vertex order.
+struct BoundarySplit {
+  std::array<std::size_t, 3> vertices{};
+  std::array<std::size_t, 3> beyond{};
+};
+constexpr std::uint32_t kNearBoundaryHops = 2;
+
+BoundarySplit boundary_split(const fe::scanner::TriangleMesh& final_mesh,
+                             const std::vector<double>& distance) {
+  const std::vector<std::uint32_t> hops = fe::scanner::boundary_hops(final_mesh, kNearBoundaryHops);
+  BoundarySplit s;
+  for (std::size_t i = 0; i < hops.size() && i < distance.size(); ++i) {
+    std::size_t k = 2;
+    if (hops[i] <= kNearBoundaryHops) {
+      k = hops[i] == 0 ? 0 : 1;
+    }
+    ++s.vertices[k];
+    s.beyond[k] += distance[i] > kInlierMm ? 1 : 0;
+  }
+  return s;
+}
+
+void print_boundary_split(const BoundarySplit& s) {
+  std::cout << "  mesh vertices beyond 0.5 mm by edges to the mesh boundary: on it " << s.beyond[0]
+            << " of " << s.vertices[0] << ", 1-" << kNearBoundaryHops << " edges " << s.beyond[1]
+            << " of " << s.vertices[1] << ", interior " << s.beyond[2] << " of " << s.vertices[2]
+            << "\n";
+}
+
 fe::Status evaluate_mode(const Options& o) {
   fe::scanner::SimulatorConfig config;
   FE_ASSIGN_OR_RETURN(config.scene, fe::scanner::parse_scene_preset(o.scene));
@@ -878,8 +910,11 @@ fe::Status evaluate_mode(const Options& o) {
   FE_ASSIGN_OR_RETURN(const fe::scanner::TriangleMesh final_mesh,
                       fe::scanner::load_ply(o.out + "/" + o.prefix + "final_mesh.ply"));
   DistanceReport mesh_report = distances(final_mesh.vertices, truth_from_world, mesh);
+  // Before print_distances(), which sorts the distances.
+  const BoundarySplit split = boundary_split(final_mesh, mesh_report.all.values);
   print_distances("final mesh vertices", mesh_report);
   print_topology(final_mesh);
+  print_boundary_split(split);
   return {};
 }
 

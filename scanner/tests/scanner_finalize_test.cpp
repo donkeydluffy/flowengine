@@ -15,6 +15,7 @@
 #include "flowengine/status.h"
 
 #include "doctest/doctest.h"
+#include "flowengine_scanner/evaluation.h"
 #include "flowengine_scanner/finalize.h"
 #include "flowengine_scanner/fragments.h"
 #include "flowengine_scanner/geometry.h"
@@ -381,6 +382,56 @@ TEST_CASE("merge: corrections move records, overlapping fragments share voxels")
   REQUIRE(cd.ok());
   CHECK(cd->fragment_id == 4);
   CHECK(cd->corrected_from_world.translation.z == 3);
+}
+
+TEST_CASE("merge: a nearly linear stripe gets no normal, a plane does") {
+  // One voxel per point at 0.5 mm. The stripe: two rows of voxels along x whose means are
+  // 0.1 mm apart across it; a voxel's 3 x 3 x 3 normal cells hold up to 6 of them, a second
+  // eigenvalue 0.015 (inside) to 0.04 (ends) times the largest.
+  std::vector<Vec3> stripe;
+  for (int i = 0; i < 8; ++i) {
+    const double x = 0.25 + (0.5 * i);
+    stripe.push_back({x, 0.45, 300});
+    stripe.push_back({x, 0.55, 300});
+  }
+  const auto merged = [](const std::vector<Vec3>& points, const fe::scanner::MergeOptions& o) {
+    FragmentFusion fusion;
+    fusion.add(posed(0, points, {1, 2, 3}), 0);
+    fusion.close();
+    fe::scanner::CloudMerger merger(0.5);
+    for (const Fragment& f : drain(fusion)) {
+      merger.add(f, RigidTransform{});
+    }
+    merger.finish(o);
+    CHECK(merger.stats().voxels == points.size());
+    return merger.stats().with_normal;
+  };
+  const fe::scanner::MergeOptions strict{0};
+  fe::scanner::MergeOptions preview_gate{0};
+  preview_gate.normal_line_ratio = 0.01;
+  CHECK(strict.normal_line_ratio == 0.1);
+  CHECK(merged(stripe, strict) == 0);
+  CHECK(merged(stripe, preview_gate) == stripe.size());
+  const std::vector<Vec3> plane = plane_points(4, 0.5, 0.25);
+  CHECK(merged(plane, strict) == plane.size());
+  CHECK(merged(plane, preview_gate) == plane.size());
+}
+
+TEST_CASE("boundary hops: rings of an open grid, none on a closed sphere") {
+  // 8 x 8 cells: rings of 32, 24, 16 and 8 vertices around the centre one.
+  const TriangleMesh plane = fe::scanner::make_plane(8, 8, 8);
+  const std::vector<std::uint32_t> hops = fe::scanner::boundary_hops(plane, 2);
+  REQUIRE(hops.size() == 81);
+  std::array<std::size_t, 4> count{};
+  for (const std::uint32_t h : hops) {
+    REQUIRE(h <= 3);
+    ++count[h];
+  }
+  CHECK(count == std::array<std::size_t, 4>{32, 24, 16, 9});
+  const TriangleMesh sphere = fe::scanner::make_sphere({0, 0, 0}, 10, 8, 12);
+  for (const std::uint32_t h : fe::scanner::boundary_hops(sphere, 2)) {
+    CHECK(h == 3);
+  }
 }
 
 namespace {

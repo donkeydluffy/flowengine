@@ -20,7 +20,8 @@
 // Merge. Every record of a fragment is moved by its correction and averaged into a voxel of
 // the global grid (output resolution) with its weight: weighted mean position, summed
 // weighted view directions, total weight and support. Normals are fitted once on the merged
-// grid (NormalGrid at max(0.5 mm, voxel)) and oriented towards the summed view directions.
+// grid (NormalGrid at max(0.5 mm, voxel), MergeOptions::normal_line_ratio) and oriented
+// towards the summed view directions.
 //
 // Outlier filter (statistical, over voxel neighbourhoods). The wrong-laser-plane points of
 // P2 (design §2.4) form small sheets 17 mm or more off the surface, repeated over frames, so
@@ -245,6 +246,12 @@ struct MergeStats {
 struct MergeOptions {
   // Voxels per tile (without the halo); 0: one tile.
   std::uint64_t tile_voxels = 4'000'000;
+  // A voxel gets no normal when the second eigenvalue of its normal cell's neighbourhood is
+  // below this times the largest (NormalGrid's line_ratio). Stricter than the preview's 0.01:
+  // at the outer fringe of a scan a neighbourhood can be one laser stripe, nearly a line,
+  // whose fitted normal turns freely about the stripe and moves the mesh surface there by up
+  // to about 1.3 mm. A voxel without a normal adds nothing to the mesh. See scanner/README.md.
+  double normal_line_ratio = 0.1;
 };
 
 // Fragment `i` (in add() order) again, for TiledMerge::run().

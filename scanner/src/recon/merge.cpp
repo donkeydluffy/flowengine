@@ -52,7 +52,9 @@ std::uint32_t find_root(std::vector<std::uint32_t>& parent, std::uint32_t x) {
 // normals are fitted on every voxel, the voxels of the tile's own blocks are emitted.
 class MergeGrid {
  public:
-  explicit MergeGrid(double voxel_mm) : voxel_mm_(voxel_mm) {}
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): voxel size, then line ratio.
+  MergeGrid(double voxel_mm, double normal_line_ratio)
+      : voxel_mm_(voxel_mm), normal_line_ratio_(normal_line_ratio) {}
 
   // Adds the records of `fragment` moved by `t` whose block passes `keep(block)`.
   template <typename Keep>
@@ -91,7 +93,7 @@ class MergeGrid {
 
   // Fits the normals and emits the blocks in `core` by ascending (z, y, x).
   Status emit(const KeyRange& core, CloudSink& sink, MergeStats& stats) {
-    NormalGrid normals(std::max(kMinNormalCell, voxel_mm_));
+    NormalGrid normals(std::max(kMinNormalCell, voxel_mm_), normal_line_ratio_);
     const auto& blocks = grid_.blocks();
     // Blocks in the order they were created, voxels by index: the order of the moments' sums.
     for (std::uint32_t b = 0; b < blocks.size(); ++b) {
@@ -147,6 +149,7 @@ class MergeGrid {
   }
 
   double voxel_mm_;
+  double normal_line_ratio_;
   BlockGrid<Voxel> grid_;
 };
 
@@ -198,8 +201,8 @@ struct TiledMerge::Impl {
   explicit Impl(double voxel) : voxel_mm(voxel) {}
 
   // Merges the fragments that meet `tile` and its halo, and emits the tile's blocks.
-  Status merge_tile(const KeyRange& tile, std::int64_t halo, const FragmentLoader& load,
-                    CloudSink& sink, const CancelCheck& cancel);
+  Status merge_tile(const KeyRange& tile, std::int64_t halo, const MergeOptions& options,
+                    const FragmentLoader& load, CloudSink& sink, const CancelCheck& cancel);
 
   double voxel_mm;
   std::vector<Entry> entries;
@@ -264,9 +267,9 @@ void TiledMerge::add(const Fragment& fragment, const RigidTransform& corrected_f
 }
 
 Status TiledMerge::Impl::merge_tile(const KeyRange& tile, std::int64_t halo,
-                                    const FragmentLoader& load, CloudSink& sink,
-                                    const CancelCheck& cancel) {
-  MergeGrid grid(voxel_mm);
+                                    const MergeOptions& options, const FragmentLoader& load,
+                                    CloudSink& sink, const CancelCheck& cancel) {
+  MergeGrid grid(voxel_mm, options.normal_line_ratio);
   // The membership of the last block asked (records come in runs of one block).
   std::uint64_t last_key = detail::kMaxOrderKey;
   bool last_keep = false;
@@ -322,7 +325,7 @@ Status TiledMerge::run(const FragmentLoader& load, const MergeOptions& options, 
     if (cancel && cancel()) {
       return cancelled();
     }
-    FE_RETURN_IF_ERROR(m.merge_tile(tile, halo, load, sink, cancel));
+    FE_RETURN_IF_ERROR(m.merge_tile(tile, halo, options, load, sink, cancel));
   }
   return {};
 }

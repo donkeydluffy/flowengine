@@ -70,7 +70,8 @@ void Moments::add_shifted(const Moments& o, Vec3 shift) noexcept {
   n += o.n;
 }
 
-bool Moments::normal(Vec3& out, double min_samples) const noexcept {
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): sample count, then line ratio.
+bool Moments::normal(Vec3& out, double min_samples, double line_ratio) const noexcept {
   if (n < min_samples) {
     return false;
   }
@@ -86,7 +87,7 @@ bool Moments::normal(Vec3& out, double min_samples) const noexcept {
   covariance(1, 0) = covariance(0, 1);
   covariance(2, 0) = covariance(0, 2);
   covariance(2, 1) = covariance(1, 2);
-  return smallest_eigenvector(covariance, out);
+  return smallest_eigenvector(covariance, out, line_ratio);
 }
 
 void NormalGrid::fit() {
@@ -108,7 +109,7 @@ void NormalGrid::fit() {
         }
       }
       Cell& cell = grid_.voxels()[grid_.voxel_index(b, local)];
-      cell.has_normal = sum.normal(cell.normal, kMinSamples);
+      cell.has_normal = sum.normal(cell.normal, kMinSamples, line_ratio_);
     });
   }
 }
