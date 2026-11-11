@@ -1,16 +1,25 @@
 name: CI
 
+# Docs-only changes do not run CI. No check is required by branch protection today; if one
+# ever is, a skipped workflow leaves it pending, so switch to an always-run aggregate job.
 on:
   push:
     branches: [main]
+    paths-ignore: ['docs/**', 'design/**', '**/*.md']
   pull_request:
+    paths-ignore: ['docs/**', 'design/**', '**/*.md']
 
+# A new push to a PR cancels its older run; every commit on main runs to completion.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+
+env:
+  # ctest runs tests in parallel; tests that must not share the machine are RUN_SERIAL.
+  CTEST_PARALLEL_LEVEL: 4
 
 jobs:
   build-test:
@@ -20,11 +29,19 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v4
-      - name: Install Ninja (Linux)
+      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        with:
+          key: ${{ github.job }}-${{ matrix.os }}
+          max-size: 300M
+          # Only main saves; PRs restore main's cache instead of evicting it.
+          save: ${{ github.event_name == 'push' }}
+      - uses: seanmiddleditch/gha-setup-ninja@3b1f8f94a2f8254bd26914c4ab9474d4f0015f67  # v6
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
       - name: Install Ninja (macOS)
         if: runner.os == 'macOS'
         run: brew list ninja >/dev/null 2>&1 || brew install ninja
@@ -66,10 +83,18 @@ jobs:
         # FE_WITH_SHM_IPC (C13, default OFF): the zero-copy extension under every sanitizer.
         shm: ['OFF', 'ON']
     runs-on: ubuntu-latest
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v4
-      - name: Install Ninja
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        with:
+          key: ${{ github.job }}-${{ matrix.sanitizer }}-shm${{ matrix.shm }}
+          max-size: 400M
+          # Only main saves; PRs restore main's cache instead of evicting it.
+          save: ${{ github.event_name == 'push' }}
+      - uses: seanmiddleditch/gha-setup-ninja@3b1f8f94a2f8254bd26914c4ab9474d4f0015f67  # v6
       - name: Reduce ASLR entropy for TSan/ASan
         # Newer kernels use 32 bits of mmap randomness, which older sanitizer runtimes
         # cannot map ("unexpected memory mapping").
@@ -93,10 +118,18 @@ jobs:
   no-exceptions:
     name: no-exceptions
     runs-on: ubuntu-latest
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v4
-      - name: Install Ninja
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        with:
+          key: ${{ github.job }}
+          max-size: 300M
+          # Only main saves; PRs restore main's cache instead of evicting it.
+          save: ${{ github.event_name == 'push' }}
+      - uses: seanmiddleditch/gha-setup-ninja@3b1f8f94a2f8254bd26914c4ab9474d4f0015f67  # v6
       - name: Configure (fe_core with -fno-exceptions)
         run: >
           cmake -S . -B build-noexc -G Ninja -DFE_BUILD_TESTS=ON -DFE_NO_EXCEPTIONS=ON
@@ -167,10 +200,18 @@ jobs:
   gcc-optimized:
     name: gcc-optimized (-O2 -Werror)
     runs-on: ubuntu-latest
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v4
-      - name: Install Ninja
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        with:
+          key: ${{ github.job }}
+          max-size: 300M
+          # Only main saves; PRs restore main's cache instead of evicting it.
+          save: ${{ github.event_name == 'push' }}
+      - uses: seanmiddleditch/gha-setup-ninja@3b1f8f94a2f8254bd26914c4ab9474d4f0015f67  # v6
       - name: Configure
         # RelWithDebInfo is -O2 with GCC; optimized builds surface warnings such as
         # -Wmaybe-uninitialized that unoptimized builds miss.
@@ -191,10 +232,18 @@ jobs:
     name: perf-smoke (3-minute soak, scaled bench)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v4
-      - name: Install Ninja
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        with:
+          key: ${{ github.job }}
+          max-size: 150M
+          # Only main saves; PRs restore main's cache instead of evicting it.
+          save: ${{ github.event_name == 'push' }}
+      - uses: seanmiddleditch/gha-setup-ninja@3b1f8f94a2f8254bd26914c4ab9474d4f0015f67  # v6
       - name: Configure (Release, tools)
         run: >
           cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=OFF -DFE_BUILD_TOOLS=ON
@@ -238,10 +287,18 @@ jobs:
   minimal:
     name: minimal (optional modules off)
     runs-on: ubuntu-latest
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v4
-      - name: Install Ninja
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        with:
+          key: ${{ github.job }}
+          max-size: 200M
+          # Only main saves; PRs restore main's cache instead of evicting it.
+          save: ${{ github.event_name == 'push' }}
+      - uses: seanmiddleditch/gha-setup-ninja@3b1f8f94a2f8254bd26914c4ab9474d4f0015f67  # v6
       - name: Configure (FR-DEP-001)
         run: >
           cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON
@@ -279,11 +336,19 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v4
-      - name: Install Ninja (Linux)
+      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        with:
+          key: ${{ github.job }}-${{ matrix.os }}
+          max-size: 300M
+          # Only main saves; PRs restore main's cache instead of evicting it.
+          save: ${{ github.event_name == 'push' }}
+      - uses: seanmiddleditch/gha-setup-ninja@3b1f8f94a2f8254bd26914c4ab9474d4f0015f67  # v6
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
       - name: Install Ninja (macOS)
         if: runner.os == 'macOS'
         run: brew list ninja >/dev/null 2>&1 || brew install ninja
@@ -293,6 +358,7 @@ jobs:
         run: >
           cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON -DFE_WITH_SHM_IPC=ON
           -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          -DCMAKE_POLICY_DEFAULT_CMP0141=NEW -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
       - name: Build
         run: cmake --build build
       - name: Test
@@ -312,11 +378,19 @@ jobs:
           - os: ubuntu-latest
             sanitizer: address
     runs-on: ${{ matrix.os }}
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v4
-      - name: Install Ninja (Linux)
+      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        with:
+          key: ${{ github.job }}-${{ matrix.os }}-${{ matrix.sanitizer || 'none' }}
+          max-size: 400M
+          # Only main saves; PRs restore main's cache instead of evicting it.
+          save: ${{ github.event_name == 'push' }}
+      - uses: seanmiddleditch/gha-setup-ninja@3b1f8f94a2f8254bd26914c4ab9474d4f0015f67  # v6
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
       - name: Install Ninja (macOS)
         if: runner.os == 'macOS'
         run: brew list ninja >/dev/null 2>&1 || brew install ninja
@@ -330,6 +404,7 @@ jobs:
           cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON -DFE_WITH_SANDBOX=ON
           -DFE_WITH_SHM_IPC=ON -DFE_SANITIZE=${{ matrix.sanitizer || '' }}
           -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          -DCMAKE_POLICY_DEFAULT_CMP0141=NEW -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
       - name: Build
         run: cmake --build build
       - name: Test
@@ -344,8 +419,17 @@ jobs:
     # skipped its cases.
     name: gpu-metal (macos-latest)
     runs-on: macos-latest
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v4
+      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        with:
+          key: ${{ github.job }}
+          max-size: 300M
+          # Only main saves; PRs restore main's cache instead of evicting it.
+          save: ${{ github.event_name == 'push' }}
       - name: Install Ninja
         run: brew list ninja >/dev/null 2>&1 || brew install ninja
       - name: Configure
@@ -366,10 +450,18 @@ jobs:
     # device cases. Building needs no CUDA toolkit: the driver is loaded at run time.
     name: gpu-cuda (ubuntu-latest)
     runs-on: ubuntu-latest
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v4
-      - name: Install Ninja
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        with:
+          key: ${{ github.job }}
+          max-size: 300M
+          # Only main saves; PRs restore main's cache instead of evicting it.
+          save: ${{ github.event_name == 'push' }}
+      - uses: seanmiddleditch/gha-setup-ninja@3b1f8f94a2f8254bd26914c4ab9474d4f0015f67  # v6
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON -DFE_WITH_GPU_CUDA=ON
@@ -384,13 +476,23 @@ jobs:
   windows:
     name: windows (MSVC)
     runs-on: windows-latest
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v4
+      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        with:
+          key: ${{ github.job }}
+          max-size: 400M
+          # Only main saves; PRs restore main's cache instead of evicting it.
+          save: ${{ github.event_name == 'push' }}
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756  # v1
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON
           -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          -DCMAKE_POLICY_DEFAULT_CMP0141=NEW -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
       - name: Build
         # -k 0: report every failing translation unit in one run.
         run: cmake --build build -- -k 0
@@ -407,10 +509,18 @@ jobs:
         abi: [arm64-v8a, x86_64]
         modules: [minimal, default]
     runs-on: ubuntu-latest
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v4
-      - name: Install Ninja
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        with:
+          key: ${{ github.job }}-${{ matrix.abi }}-${{ matrix.modules }}
+          max-size: 150M
+          # Only main saves; PRs restore main's cache instead of evicting it.
+          save: ${{ github.event_name == 'push' }}
+      - uses: seanmiddleditch/gha-setup-ninja@3b1f8f94a2f8254bd26914c4ab9474d4f0015f67  # v6
       - name: Configure
         run: |
           extra=""
@@ -428,16 +538,24 @@ jobs:
     name: android-emulator (x86_64 smoke)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v4
+      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        with:
+          key: ${{ github.job }}
+          max-size: 150M
+          # Only main saves; PRs restore main's cache instead of evicting it.
+          save: ${{ github.event_name == 'push' }}
       # The emulator needs ~7.4 GB free for its userdata partition; the build alone leaves
       # too little on the runner, so drop preinstalled toolchains this job does not use.
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost
           df -h "$HOME"
-      - name: Install Ninja
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - uses: seanmiddleditch/gha-setup-ninja@3b1f8f94a2f8254bd26914c4ab9474d4f0015f67  # v6
       - name: Build (x86_64, default modules)
         run: |
           cmake -S . -B build -G Ninja -DFE_BUILD_TESTS=ON \
@@ -465,8 +583,17 @@ jobs:
   ios:
     name: ios (device build, simulator smoke)
     runs-on: macos-latest
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v4
+      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        with:
+          key: ${{ github.job }}
+          max-size: 300M
+          # Only main saves; PRs restore main's cache instead of evicting it.
+          save: ${{ github.event_name == 'push' }}
       - name: Install Ninja
         run: brew list ninja >/dev/null 2>&1 || brew install ninja
       - name: Build for iOS devices (arm64)
