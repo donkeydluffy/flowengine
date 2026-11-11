@@ -1,68 +1,95 @@
 #include "flowengine_scanner/parallel.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
-#include <cstdint>
 #include <functional>
 #include <mutex>
 
 namespace fe::scanner {
 
-void TaskPool::drain(const std::function<void(std::size_t)>& task, std::size_t count) {
+void TaskPool::drain(Job& job, const std::function<bool()>* stop) {
   for (;;) {
-    const std::size_t i = next_.fetch_add(1, std::memory_order_relaxed);
-    if (i >= count) {
+    if (stop_.load(std::memory_order_relaxed) || (stop != nullptr && (*stop)())) {
       return;
     }
-    task(i);
-    if (done_.fetch_add(1, std::memory_order_acq_rel) + 1 == count) {
+    const std::size_t i = job.next.fetch_add(1, std::memory_order_relaxed);
+    if (i >= job.count) {
+      return;
+    }
+    (*job.task)(i);
+    if (job.done.fetch_add(1, std::memory_order_acq_rel) + 1 == job.count) {
       const std::scoped_lock lock(mutex_);
       idle_.notify_all();
     }
   }
 }
 
+TaskPool::Job* TaskPool::pick() const {
+  for (Job* job : jobs_) {
+    if (job->next.load(std::memory_order_relaxed) < job->count) {
+      return job;
+    }
+  }
+  return nullptr;
+}
+
 void TaskPool::run(std::size_t count, const std::function<void(std::size_t)>& task) {
   if (count == 0) {
     return;
   }
+  Job job;
+  job.task = &task;
+  job.count = count;
   {
     const std::scoped_lock lock(mutex_);
-    task_ = &task;
-    count_ = count;
-    next_.store(0, std::memory_order_relaxed);
-    done_.store(0, std::memory_order_relaxed);
-    ++generation_;
+    jobs_.push_back(&job);
   }
   wake_.notify_all();
-  drain(task, count);
+  // The caller takes no stop request: it alone guarantees that the call finishes.
+  for (;;) {
+    const std::size_t i = job.next.fetch_add(1, std::memory_order_relaxed);
+    if (i >= count) {
+      break;
+    }
+    task(i);
+    job.done.fetch_add(1, std::memory_order_acq_rel);
+  }
   std::unique_lock lock(mutex_);
-  // A worker that joined this job holds `task` until it leaves (active_ back to 0).
-  idle_.wait(lock, [&] { return done_.load(std::memory_order_acquire) == count && active_ == 0; });
-  task_ = nullptr;
-  count_ = 0;
+  // A worker that joined this job holds `job` and `task` until it leaves (helpers back to 0).
+  idle_.wait(lock,
+             [&] { return job.done.load(std::memory_order_acquire) == count && job.helpers == 0; });
+  jobs_.erase(std::find(jobs_.begin(), jobs_.end(), &job));
 }
 
 void TaskPool::worker_loop() {
+  worker_loop(nullptr);
+}
+
+void TaskPool::worker_loop(const std::function<bool()>& stop_requested) {
+  const std::function<bool()>* stop = stop_requested ? &stop_requested : nullptr;
+  const auto stopping = [&] {
+    return stop_.load(std::memory_order_relaxed) || (stop != nullptr && (*stop)());
+  };
   workers_.fetch_add(1, std::memory_order_relaxed);
   std::unique_lock lock(mutex_);
-  std::uint64_t seen = generation_;
   for (;;) {
-    wake_.wait(lock, [&] { return stop_ || generation_ != seen; });
-    if (stop_) {
-      break;
+    Job* job = nullptr;
+    wake_.wait(lock, [&] {
+      if (stopping()) {
+        return true;
+      }
+      job = pick();
+      return job != nullptr;
+    });
+    if (job == nullptr) {
+      break;  // stopping
     }
-    seen = generation_;
-    if (task_ == nullptr) {
-      continue;
-    }
-    const std::function<void(std::size_t)>* task = task_;
-    const std::size_t count = count_;
-    ++active_;
+    ++job->helpers;
     lock.unlock();
-    drain(*task, count);
+    drain(*job, stop);
     lock.lock();
-    --active_;
-    if (active_ == 0) {
+    if (--job->helpers == 0) {
       idle_.notify_all();
     }
   }
@@ -70,10 +97,13 @@ void TaskPool::worker_loop() {
 }
 
 void TaskPool::request_stop() {
-  {
-    const std::scoped_lock lock(mutex_);
-    stop_ = true;
-  }
+  stop_.store(true, std::memory_order_relaxed);
+  wake();
+}
+
+void TaskPool::wake() {
+  // Taking the mutex orders the waker's stop flag before a worker's next predicate check.
+  const std::scoped_lock lock(mutex_);
   wake_.notify_all();
 }
 

@@ -142,6 +142,10 @@ encoding from [payloads.h](include/flowengine_scanner/payloads.h).
 The recognition nodes take a `workers` parameter (default 3): Thread Service threads, started
 in `prepare()`, that share an image's row bands (and, in `marker_detect`, chunks of 48 rays of
 the candidate markers) with the activation's thread. The result does not depend on it.
+Nodes whose `pool` parameter has the same non-empty value share one `TaskPool` in the process:
+each still starts its own `workers` threads, but every thread helps whichever node has tasks
+left, and each thread stops with its own node. An empty `pool` (the default) gives the node a
+pool of its own.
 
 On ARM (`__ARM_NEON`) the full-image passes and the bilinear sampling along the marker rays
 use NEON; elsewhere the portable scalar code runs. The results are bit-identical:
@@ -261,7 +265,11 @@ the DropOldest edge in front of it).
 source → `extract_left`, `extract_right`, `detect` → `laser_recon`, `marker_recon` →
 `tracking`, with the graph output `posed_frame`. Every edge is Block (capacity 2 by default).
 The source is `scan.frame_replay` by default. `workers` (default 3) goes to the three
-recognition nodes. Under load frames are dropped in the source's ring. Back-pressure bounds
+recognition nodes, which share one task pool (9 helper threads; see "Shared worker pool"
+under Timing). The pool is named per `build_main_graph()` call, so separately built graphs
+never share it; instances of one revision (a Run Plan instantiates its Main revision for each
+run) do, which is safe: `TaskPool::run()` takes several callers at once and each worker
+stops with its own node. Under load frames are dropped in the source's ring. Back-pressure bounds
 queue depth, not time: a branch that stalls for more than the 500 ms Input Group timeout of
 `laser_recon` or `tracking` also drops that frame there (counted in `input_group_metrics()`).
 
@@ -1078,8 +1086,8 @@ drop. Other results with fragments at 0.5 mm: 120 fps with 2 or 3 workers, no dr
 with 2 workers, 9, 4 and 125 drops (the last with a 667 ms stall), so the default stays 3.
 
 The recognition nodes still run 12 compute threads on 4 performance and 4 efficiency cores;
-in the graph `detect` takes about 1.8 times its time alone. One pool shared by the three
-nodes would remove that oversubscription; it is not done here.
+in the graph `detect` takes about 1.8 times its time alone. The shared pool below lets those
+threads move to the node that has work.
 
 Store size and write rate (37 fragments per 1200 frames): 15.2 to 15.4 MB at 2.28 to 2.31 MB/s
 (0.5 mm), 34.3 to 35.1 MB at 5.14 to 5.25 MB/s (0.2 mm), 12.25 to 12.48 bytes per record.
@@ -1118,6 +1126,69 @@ observations (and the cache misses: 0.4 ms per CG step at 44k observations, 6.6 
 A 3 h scan solves in 35 s, 1/50 of the 30 min bound, which is why that bound only catches a
 solve that does not end. Memory is one 6x3 block per observation and a 6x6 inverse per
 keyframe: 151 MiB at 476k observations.
+
+### Shared worker pool
+
+The three recognition nodes run at the same time on each frame: the default domain has 8
+workers and they are separate nodes fed by the same source. A probe on every frame (180 fps,
+3 workers, 200 frames) found all three overlapping on all 200 frames, a mean span of 3.07 ms
+for 7.59 ms of summed node time. So a shared pool does not hand one node's idle threads to the
+other on a frame by taking turns; it lets every helper thread work for whichever node still
+has tasks, instead of 3 private pools of 3 threads each.
+
+`fe_scan_graph`, 200 frames replayed once per round (`--loops 1`), ring 4, edge capacity 2, the
+same M1, main and the shared pool interleaved round by round. Source drops per round, node
+median / p95 / p99 in ms (median over the rounds, NodeMetrics buckets), process CPU
+(user + sys, which includes loading the 744 MB of frames, about 2 s). "Helpers" are the
+recognition nodes' Thread Service threads:
+
+| Load | fps | Pools | Helpers | Drops | `detect` | `extract_left` | CPU s |
+|---|---|---|---|---|---|---|---|
+| load 1.7–3.1, 9 rounds | 180 | private, 3 each | 9 | 0 in all | 2.88 / 3.41–3.67 / 3.6–7.3 | 2.10 / 2.88–3.01 / 3.4 | 3.95 |
+| | 180 | shared, 2 each | 6 | 0 in all | 2.62 / 3.15 / 3.4–5.8 | 2.36–2.49 / 2.88–3.15 / 3.4–3.7 | 4.31 |
+| | 180 | shared, 3 each | 9 | 0 in all | 2.62 / 3.15–3.28 / 3.4–5.2 | 2.62 / 3.15 / 3.4–3.5 | 4.38 |
+| load 1.9–2.5, 4 rounds | 120 | private, 3 each | 9 | 0 in all | 2.88 / 3.41 / 3.5–7.3 | 2.36 / 3.01 / 3.4 | 4.14 |
+| | 120 | shared, 2 each | 6 | 0 in all | 2.62 / 3.15 / 3.4–5.8 | 2.36 / 3.15 / 3.7 | 4.54 |
+| | 120 | shared, 3 each | 9 | 0 in all | 2.62 / 3.15 / 3.2–3.7 | 2.62 / 2.88 / 3.1 | 4.62 |
+| 2 busy loops, 3 rounds | 180 | private, 3 each | 9 | 0, 0, 0 | 4.72 / 6.82 / 7.9 | 3.41 / 4.72 / 5.8 | 5.00 |
+| | 180 | shared, 2 each | 6 | 0, 0, 0 | 4.19 / 5.77 / 7.3 | 3.41 / 4.72 / 5.8 | 5.12 |
+| | 180 | shared, 3 each | 9 | 0, 0, 0 | 4.19 / 6.29 / 7.3 | 3.67 / 5.24 / 5.7 | 5.13 |
+| 3 busy loops, 4 rounds | 180 | private, 3 each | 9 | 23, 25, 24, 18 | 6.82 / 8.13 / 10.5 | 4.19 / 6.29 / 6.9 | 5.15 |
+| | 180 | shared, 2 each | 6 | 14, 11, 16, 14 | 6.29 / 8.13 / 10.0 | 4.72 / 7.60 / 10.8 | 5.37 |
+| | 180 | shared, 3 each | 9 | 6, 6, 9, 8 | 6.29 / 7.60 / 8.9 | 4.19 / 7.86 / 11.5 | 5.58 |
+
+At 120 fps with 3 busy loops (2 rounds, load average 14.7 to 15.5) no setting dropped a frame:
+`detect` 5.77 / 7.86–8.39 ms (private, 3 each), 5.24–5.77 / 7.34–8.39 ms (shared, 2 each),
+5.24 / 6.82–7.34 ms (shared, 3 each); CPU 5.67, 5.66 and 5.49 s.
+
+Without extra load nothing drops either way. `detect`, the longest node, gets one bucket
+faster (median 2.88 to 2.62 ms, p95 3.41 to 3.15 ms) and the extractions one bucket slower,
+because a free helper takes the oldest call with tasks left. The end-to-end latency median
+fell from 6.35–6.40 to 6.14–6.19 ms (3 rounds each). The busy loops are `yes > /dev/null`
+processes, one core each; with three of them every setting drops, and the shared pool drops
+about a third as many frames as the private pools with the same 9 threads (or about 60 % as
+many with 6). This is CPU contention only: the drops reported above for the fragment runs came
+from swap and memory-compressor stalls of the whole process, which these rounds did not
+reproduce.
+
+The cost is CPU: the shared pool uses 8 to 10 % more process CPU without extra load (4.3 vs
+3.95 s per round, so about 1.8 ms more CPU time per frame) and from 3 % less to 8 % more under
+load. The new `TaskPool` itself is not the cause: the same code with a pool per node used 3.92 s
+(3 rounds, interleaved). Counting
+the workers' wakeups on one round each, the shared pool woke them 5881 times against 4404,
+about 7 more per frame, far too few to explain 1.8 ms. The cause is not established (probably
+helpers moving between the three nodes' images and between the performance and efficiency
+clusters, which costs cache misses; not measured).
+
+The Main graph keeps 3 workers per node, now in one shared pool: the same 9 helper threads as
+before, and the fewest drops under saturation. `MainGraphOptions::workers = 2` (6 helpers)
+also held 180 fps without extra load and dropped fewer frames under saturation than the old
+private pools with 9.
+
+```sh
+build/scanner/fe_scan_sim --out /tmp/frames --frames 200 --fps 120
+build/scanner/fe_scan_graph --dir /tmp/frames --fps 180 --workers 3 --loops 1
+```
 
 ## Viewer (macOS)
 

@@ -40,6 +40,7 @@ class LaserExtract final : public Node {
                                   "Image of the frames packet to extract: left (payload 0) or "
                                   "right (payload 1)."));
     d.params.push_back(workers_param(kDefaultWorkers));
+    d.params.push_back(pool_param());
     return d;
   }
 
@@ -48,12 +49,14 @@ class LaserExtract final : public Node {
                                                                                 : kLeftCamera;
     workers_ =
         static_cast<std::size_t>(value_or<std::int64_t>(config.values, "workers", kDefaultWorkers));
+    pool_ = value_or<std::string>(config.values, "pool", "");
     return validate_stripe_options(options_);
   }
 
   Status prepare(LifecycleContext& ctx) override {
     FE_ASSIGN_OR_RETURN(payloads_, make_payload_pool(ctx, "stripes2d"));
-    return start_workers(ctx, *tasks_, workers_);
+    tasks_ = node_task_pool(pool_);
+    return start_workers(ctx, tasks_, workers_);
   }
 
   Status process(ProcessContext& ctx) override {
@@ -74,7 +77,8 @@ class LaserExtract final : public Node {
   StripeExtractorOptions options_;
   std::uint32_t camera_ = kLeftCamera;
   std::size_t workers_ = 0;
-  std::unique_ptr<TaskPool> tasks_ = std::make_unique<TaskPool>();
+  std::string pool_;
+  std::shared_ptr<TaskPool> tasks_;
   BufferPool payloads_;
   Stripes2D stripes_;
 };
@@ -92,18 +96,21 @@ class MarkerDetect final : public Node {
     d.inputs.push_back(PortDescriptor::of("frames", std::string(kFramesDataType)));
     d.outputs.push_back(PortDescriptor::of("markers2d", std::string(kMarkers2DDataType)));
     d.params.push_back(workers_param(kDefaultWorkers));
+    d.params.push_back(pool_param());
     return d;
   }
 
   Status configure(const NodeConfig& config) override {
     workers_ =
         static_cast<std::size_t>(value_or<std::int64_t>(config.values, "workers", kDefaultWorkers));
+    pool_ = value_or<std::string>(config.values, "pool", "");
     return validate_marker_options(options_);
   }
 
   Status prepare(LifecycleContext& ctx) override {
     FE_ASSIGN_OR_RETURN(payloads_, make_payload_pool(ctx, "markers2d"));
-    return start_workers(ctx, *tasks_, workers_);
+    tasks_ = node_task_pool(pool_);
+    return start_workers(ctx, tasks_, workers_);
   }
 
   Status process(ProcessContext& ctx) override {
@@ -124,7 +131,8 @@ class MarkerDetect final : public Node {
  private:
   MarkerDetectorOptions options_;
   std::size_t workers_ = 0;
-  std::unique_ptr<TaskPool> tasks_ = std::make_unique<TaskPool>();
+  std::string pool_;
+  std::shared_ptr<TaskPool> tasks_;
   BufferPool payloads_;
   Markers2D markers_;
 };

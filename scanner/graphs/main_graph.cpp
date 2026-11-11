@@ -1,5 +1,7 @@
 #include "flowengine_scanner/main_graph.h"
 
+#include <atomic>
+#include <cstdint>
 #include <string>
 
 #include "flowengine/config.h"
@@ -17,16 +19,23 @@ Result<GraphRevision> build_main_graph(const NodeRegistry& registry,
     return invalid_argument_error("main graph: edge_capacity must be at least 1");
   }
   const auto id = [](std::string_view s) { return std::string(s); };
+  // One task pool for the three recognition nodes, named per call so that graphs built
+  // separately never share it.
+  static std::atomic<std::uint64_t> graphs{0};
+  const std::string pool = "scan_main." + std::to_string(graphs.fetch_add(1) + 1);
   NodeOptions source;
   source.config = options.source_config;
   NodeOptions left;
   left.config.set("camera", std::string("left"));
   left.config.set("workers", options.workers);
+  left.config.set("pool", pool);
   NodeOptions right;
   right.config.set("camera", std::string("right"));
   right.config.set("workers", options.workers);
+  right.config.set("pool", pool);
   NodeOptions detect;
   detect.config.set("workers", options.workers);
+  detect.config.set("pool", pool);
   NodeOptions recon;
   recon.config.set("calibration_path", options.calibration_path);
   NodeOptions marker_recon;

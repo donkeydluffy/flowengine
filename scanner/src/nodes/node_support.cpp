@@ -1,6 +1,12 @@
 #include "node_support.h"
 
 #include <cstring>
+#include <functional>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <utility>
 
 #include "flowengine/artifact.h"
@@ -21,6 +27,23 @@ constexpr std::size_t kClassCount = 4;
 constexpr std::size_t kClassStepBits = 4;
 constexpr std::uint32_t kSmallBlocks = 4096;
 constexpr std::uint32_t kLargeBlocks = 64;
+
+// The pool registered under `name` (see node_task_pool()); expired entries are dropped here.
+std::shared_ptr<TaskPool> shared_task_pool(const std::string& name) {
+  static std::mutex mutex;
+  static std::map<std::string, std::weak_ptr<TaskPool>, std::less<>> pools;
+  const std::scoped_lock lock(mutex);
+  for (auto it = pools.begin(); it != pools.end();) {
+    it = it->second.expired() ? pools.erase(it) : std::next(it);
+  }
+  std::weak_ptr<TaskPool>& entry = pools[name];
+  std::shared_ptr<TaskPool> pool = entry.lock();
+  if (pool == nullptr) {
+    pool = std::make_shared<TaskPool>();
+    entry = pool;
+  }
+  return pool;
+}
 
 }  // namespace
 
@@ -127,13 +150,26 @@ Status emit_payload(ProcessContext& ctx, std::size_t port, const Packet& source,
   return ctx.emit(port, std::move(packet));
 }
 
-Status start_workers(const LifecycleContext& ctx, TaskPool& pool, std::size_t count) {
+ParamSpec pool_param() {
+  return string_param("pool", "", ParamCategory::NodeConstruction,
+                      "Nodes of this process with the same non-empty name share one task pool: "
+                      "each adds its \"workers\" threads, and every thread helps whichever of "
+                      "them has work. Empty: a pool of the node's own.");
+}
+
+std::shared_ptr<TaskPool> node_task_pool(const std::string& name) {
+  return name.empty() ? std::make_shared<TaskPool>() : shared_task_pool(name);
+}
+
+Status start_workers(const LifecycleContext& ctx, const std::shared_ptr<TaskPool>& pool,
+                     std::size_t count) {
   for (std::size_t i = 0; i < count; ++i) {
     NodeThreadOptions options;
     options.name = "worker-" + std::to_string(i);
-    options.on_stop = [&pool] { pool.request_stop(); };
-    FE_RETURN_IF_ERROR(ctx.start_thread(
-        std::move(options), [&pool](ThreadContext& /*thread*/) { pool.worker_loop(); }));
+    options.on_stop = [pool] { pool->wake(); };
+    FE_RETURN_IF_ERROR(ctx.start_thread(std::move(options), [pool](ThreadContext& thread) {
+      pool->worker_loop([&thread] { return thread.stop_requested(); });
+    }));
   }
   return {};
 }

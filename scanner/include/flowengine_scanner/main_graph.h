@@ -65,9 +65,11 @@ struct MainGraphOptions {
   // scan.frame_replay with "directory", or scan.sim_source.
   std::string source_type = std::string(kFrameReplayType);
   ParamSet source_config;
-  // "workers" of the three recognition nodes. With preview_fusion in the graph, 3 is the only
-  // setting that held 180 fps without source drops in repeated runs on an M1 (8 cores); 2
-  // dropped 0.5-2.5 % of frames and 0 tops out at 120 fps (scanner/README.md).
+  // "workers" of the three recognition nodes, which share one task pool ("pool", named per
+  // build_main_graph() call; instances of the returned revision share it). With private pools,
+  // 3 was the only setting that held 180 fps without source drops in repeated runs on an M1
+  // (8 cores); 0 tops out at 120 fps. Shared, 2 and 3 both hold 180 fps on that machine and
+  // drop fewer frames under CPU saturation than 3 private (scanner/README.md, Timing).
   std::int64_t workers = 3;
   // "calibration_path" of the reconstruction nodes (empty: a bound "calibration" artifact).
   std::string calibration_path;

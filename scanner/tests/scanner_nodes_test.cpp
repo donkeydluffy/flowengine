@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -186,14 +187,31 @@ TEST_CASE("scan.laser_extract and scan.marker_detect equal the direct functions"
   const fe::scanner::Simulator sim = make_sim();
   const std::vector<fe::Packet> frames = sim_frames();
   REQUIRE(frames.size() == kFrames);
-  for (const std::int64_t workers : {std::int64_t{0}, std::int64_t{3}}) {
-    CAPTURE(workers);
-    const std::vector<fe::Packet> left =
-        recognize(fe::scanner::kLaserExtractType, frames, camera_config("left", workers));
-    const std::vector<fe::Packet> right =
-        recognize(fe::scanner::kLaserExtractType, frames, camera_config("right", workers));
-    const std::vector<fe::Packet> markers =
-        recognize(fe::scanner::kMarkerDetectType, frames, workers_config(workers));
+  // The three nodes run at the same time: 0 and 3 workers with a pool per node, then 2 workers
+  // each in one shared pool.
+  struct Setup {
+    std::int64_t workers;
+    std::string pool;
+  };
+  for (const Setup& setup : {Setup{0, ""}, Setup{3, ""}, Setup{2, "nodes_test"}}) {
+    CAPTURE(setup.workers);
+    CAPTURE(setup.pool);
+    fe::ParamSet left_config = camera_config("left", setup.workers);
+    fe::ParamSet right_config = camera_config("right", setup.workers);
+    fe::ParamSet markers_config = workers_config(setup.workers);
+    for (fe::ParamSet* config : {&left_config, &right_config, &markers_config}) {
+      config->set("pool", setup.pool);
+    }
+    std::vector<fe::Packet> left;
+    std::vector<fe::Packet> right;
+    std::vector<fe::Packet> markers;
+    std::thread left_thread(
+        [&] { left = recognize(fe::scanner::kLaserExtractType, frames, left_config); });
+    std::thread right_thread(
+        [&] { right = recognize(fe::scanner::kLaserExtractType, frames, right_config); });
+    markers = recognize(fe::scanner::kMarkerDetectType, frames, markers_config);
+    left_thread.join();
+    right_thread.join();
     check_headers(left, frames);
     check_headers(right, frames);
     check_headers(markers, frames);

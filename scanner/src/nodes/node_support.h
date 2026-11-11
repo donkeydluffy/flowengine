@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -59,9 +60,21 @@ Result<BufferPool> make_payload_pool(const LifecycleContext& ctx, std::string_vi
 Status emit_payload(ProcessContext& ctx, std::size_t port, const Packet& source, BufferPool& pool,
                     const std::vector<std::uint8_t>& bytes);
 
-// Starts `count` Thread Service threads running pool.worker_loop() (stopped through
-// pool.request_stop()). Call from prepare(): the threads live until the node is destroyed.
-Status start_workers(const LifecycleContext& ctx, TaskPool& pool, std::size_t count);
+// The "pool" parameter of the recognition nodes: nodes with the same non-empty name share one
+// TaskPool (node_task_pool()); empty gives the node a pool of its own.
+ParamSpec pool_param();
+
+// The node's TaskPool for a "pool" parameter value: a new pool of its own for an empty name,
+// otherwise the pool registered under `name` in this process, created on first use. A
+// registered pool lives while a node or worker holds it; a call after the last holder
+// released it gets a new pool. Thread-safe.
+std::shared_ptr<TaskPool> node_task_pool(const std::string& name);
+
+// Starts `count` Thread Service threads that work for `pool`. Each stops on its own stop
+// request, so the threads of nodes that share a pool stop with their node only. Call from
+// prepare(): the threads live until the node is destroyed.
+Status start_workers(const LifecycleContext& ctx, const std::shared_ptr<TaskPool>& pool,
+                     std::size_t count);
 
 // The "calibration_path" parameter.
 ParamSpec calibration_path_param();
