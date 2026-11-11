@@ -727,31 +727,33 @@ aligning on the keyframes of the first 2 s only (the world frame is the first fr
 rows align each solver's keyframes as a whole, as before. Main once per column, Finalize with
 both solvers on the same artifacts (0.5 mm, default fragments), measured on an M1 (the 0.2 px
 columns with the pose-only relocalization of [Tracking](#tracking); the run without it is in
-the failure mode below):
+the failure mode below). The render has the simulator fix described after the failure mode;
+the fragment-length table and the failure-mode tables below were measured before it, on a
+render whose frames 170, 171, 192 and 193 were lost:
 
 | Quantity | none: identity | none: lm | 0.1 px: identity | 0.1 px: lm | 0.2 px: identity | 0.2 px: lm |
 |---|---|---|---|---|---|---|
-| Drift max (keyframes, start-aligned) | 0.263 mm | 0.092 mm | 0.939 mm | 0.287 mm | 1.222 mm | 0.459 mm |
-| Keyframe position rms / max | 0.090 / 0.214 mm | 0.037 / 0.065 mm | 0.282 / 0.760 mm | 0.091 / 0.166 mm | 0.394 / 0.894 mm | 0.156 / 0.322 mm |
-| Keyframe rotation max | 0.034° | 0.011° | 0.133° | 0.028° | 0.136° | 0.053° |
-| Map error rms / max (154 markers) | 0.075 / 0.254 mm | 0.021 / 0.098 mm | 0.212 / 0.429 mm | 0.041 / 0.089 mm | 0.276 / 0.438 mm | 0.080 / 0.276 mm |
-| Fragment markers vs truth rms | 0.073 mm | 0.029 mm | 0.208 mm | 0.047 mm | 0.274 mm | 0.079 mm |
-| Keyframes inside fragments, corrected pose rms | 0.090 mm | 0.040 mm | 0.282 mm | 0.114 mm | 0.394 mm | 0.190 mm |
-| Cloud rms / p95 | 0.0344 / 0.0650 mm | **0.0142 / 0.0266 mm** | 0.0995 / 0.1861 mm | **0.0265 / 0.0527 mm** | 0.1372 / 0.2554 mm | **0.0505 / 0.0959 mm** |
+| Drift max (keyframes, start-aligned) | 0.253 mm | 0.101 mm | 0.987 mm | 0.236 mm | 1.292 mm | 0.447 mm |
+| Keyframe position rms / max | 0.089 / 0.209 mm | 0.038 / 0.064 mm | 0.289 / 0.783 mm | 0.082 / 0.154 mm | 0.406 / 0.962 mm | 0.158 / 0.299 mm |
+| Keyframe rotation max | 0.034° | 0.011° | 0.136° | 0.027° | 0.161° | 0.058° |
+| Map error rms / max (154 markers) | 0.074 / 0.249 mm | 0.021 / 0.096 mm | 0.218 / 0.436 mm | 0.039 / 0.086 mm | 0.267 / 0.430 mm | 0.083 / 0.347 mm |
+| Fragment markers vs truth rms | 0.071 mm | 0.029 mm | 0.214 mm | 0.044 mm | 0.266 mm | 0.079 mm |
+| Keyframes inside fragments, corrected pose rms | 0.089 mm | 0.041 mm | 0.289 mm | 0.107 mm | 0.406 mm | 0.193 mm |
+| Cloud rms / p95 | 0.0341 / 0.0644 mm | **0.0145 / 0.0274 mm** | 0.1014 / 0.1905 mm | **0.0254 / 0.0502 mm** | 0.1325 / 0.2466 mm | **0.0503 / 0.0972 mm** |
 | Cloud points beyond 0.5 mm | 0 | 0 | 0 | 0 | 0 | 0 |
-| Mesh vertex rms / p95 | 0.035 / 0.066 mm | 0.015 / 0.028 mm | 0.101 / 0.189 mm | 0.030 / 0.056 mm | 0.139 / 0.259 mm | 0.056 / 0.099 mm |
-| Mesh vertices beyond 0.5 mm (of 1.9 M) | 5 | 3 | 125 | 75 | 1635 | 800 |
-| Coverage | 97.95 % | 97.92 % | 97.91 % | 97.89 % | 97.85 % | 97.87 % |
-| Frames fused (of 480) / fragments | 476 / 26 | | 476 / 26 | | 476 / 26 | |
-| LM iterations, reprojection rms | | 8, 0.057 → 0.031 px | | 8, 0.166 → 0.127 px | | 9, 0.307 → 0.248 px |
-| Max correction, Kabsch residual rms | | 0.155, 0.021 mm | | 0.587, 0.032 mm | | 0.640, 0.046 mm |
+| Mesh vertex rms / p95 | 0.035 / 0.065 mm | 0.015 / 0.029 mm | 0.102 / 0.193 mm | 0.029 / 0.054 mm | 0.135 / 0.250 mm | 0.058 / 0.102 mm |
+| Mesh vertices beyond 0.5 mm (of 1.9 M) | 5 | 3 | 129 | 87 | 1475 | 1349 |
+| Coverage | 98.08 % | 98.05 % | 98.03 % | 98.01 % | 98.00 % | 98.01 % |
+| Frames fused (of 480) / fragments | 480 / 26 | | 480 / 26 | | 480 / 26 | |
+| LM iterations, reprojection rms | | 8, 0.073 → 0.052 px | | 8, 0.174 → 0.133 px | | 8, 0.312 → 0.250 px |
+| Max correction, Kabsch residual rms | | 0.149, 0.020 mm | | 0.614, 0.031 mm | | 0.780, 0.047 mm |
 
 BA with one rigid correction per fragment removes most of the drift: the cloud rms falls by
-59 %, 73 % and 63 %, the map error by 72 %, 81 % and 71 %, and every fragment is fitted (no
+57 %, 75 % and 62 %, the map error by 72 %, 82 % and 69 %, and every fragment is fitted (no
 identity fallback: at least 17 markers per fragment). The rigid correction follows slow drift
 where it could not follow jitter: at no noise the corrected keyframes inside fragments are
-0.017 mm rms (0.073 max) from the BA keyframes. Without noise the BA keyframes are better here
-(0.090 → 0.037 mm), unlike on the orbit, because the drift is larger than the observation
+0.017 mm rms (0.071 max) from the BA keyframes. Without noise the BA keyframes are better here
+(0.089 → 0.038 mm), unlike on the orbit, because the drift is larger than the observation
 model's bias.
 
 **How much drift is left inside a fragment.** The rendered run has no per-frame poses, so
@@ -827,16 +829,24 @@ slightly worse (0.075 → 0.080 mm). Tracking never resets the map and nothing i
 Not seen: an identity fallback (every fragment had at least 17 markers), a map reset, BA not
 converging.
 
-**The 4 frames lost in every run in the first turn** (frames 170, 171, 192 and 193; the gaps
-162-178 and 179-195 of `evaluate`) are a simulator artifact, not tracking: the left image of
-those frames is uniformly about 250 DN (every pixel at or above the detector threshold), so no
-marker is detected in it (`TooFewMarkers`). The cause is `image_marker()` in the simulator: a
-marker 2 to 5 mm in front of the left camera's centre plane (about 89° off the optical axis)
-still passes the visibility test, and `marker_ellipse()`, which linearizes the projection and
-the distortion at the disc centre, turns it into an ellipse of order 1e15 px that contains the
-whole image; the marker level is drawn over every pixel. It does not depend on the noise and is
-not fixed here (a fix changes rendered frames): the guard would skip a marker whose projected
-centre lies far outside the image.
+**The 4 frames lost in the first turn (fixed in the simulator).** Before the fix every run
+lost frames 170, 171, 192 and 193: their left image was uniformly about 250 DN, so no marker
+was detected (`TooFewMarkers`). A strip marker facing the left camera about 89° off its axis
+(2 to 5 mm in front of the camera's centre plane, about 820 mm away) passed the visibility
+test, and `marker_ellipse()`, which linearizes the projection and the distortion at the disc
+centre, turned it into an ellipse of 1e13 to 1e17 px that contained the whole image. The
+simulator now skips a marker in a camera when no point of its disc lies inside the cone through
+the image's corners (the lens does not image it, and the distortion model is not valid there).
+Markers-only renders of every frame of the default orbit (2400 frames) and of this loop, and of
+every 2nd or 4th frame of the other scenes on both trajectories, are byte-identical before and
+after, except those frames and the strip scene on the orbit, where the right image was covered
+in 335 of 600 sampled frames; no frame's truth marker count changes. With the fix all 480 frames are fused at every noise level
+(table above). Against the render before the fix, at 0.2 px with the pose-only rule: coverage
+97.85 → 98.00 % (identity) and 97.87 → 98.01 % (lm), lm cloud rms 0.0505 → 0.0503 mm, lm map
+error 0.080 → 0.083 mm, mesh vertices beyond 0.5 mm 1635 → 1475 (identity) and 800 → 1349 (lm).
+The lm mesh count rises although the cloud rms does not (still 0 cloud points beyond 0.5 mm);
+not isolated: the 4 recovered frames change the keyframes and fragments of the first turn, and
+everything after them.
 
 `scanner_ba_test` keeps the finding at small scale (480 frames without images, about 1.5 s
 each, RelWithDebInfo): at 0.15 px no frame is lost and none needs the pose-only rule, the drift
