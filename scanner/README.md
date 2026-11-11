@@ -653,12 +653,12 @@ artifacts, `lm` (beyond 0.5 mm: on the boundary / 1-2 edges / interior; vertex c
 | Voxels with a normal (loop 0.2 px / test_part 0.5, 0.2, 0.1 mm) | 95.4 / 97.6, 99.0, 99.3 % | 93.9 / 97.3, 98.8 % | **91.8 / 96.8, 98.5, 98.9 %** | 86.4 / 95.2, 97.4 % |
 
 The cloud, its coverage and its distances do not change (only the normals do). 0.1 removes the
-loop's fringe vertices (1349 → 17) for 1.8 % of the vertices, which shortens the mesh at its
-border (the boundary vertex count rises by 2 to 5 %); 0.05 leaves ten times as many, 0.2 costs
-nearly twice the vertices for 16 more. On test_part the 0.5 mm outliers are the rounded borders and edges
-described above, which the gate barely touches; the denser grids lose 0.6 to 0.8 % of the
-vertices and no accuracy, so one ratio serves every spacing. Identity at 0.2 px: 1475 → 218 (217
-on the boundary).
+loop's fringe vertices (1349 → 17) for 1.8 % of the vertices (where they go was not isolated;
+the boundary vertex count rises by 2 to 5 %, so the border presumably recedes); 0.05 leaves
+ten times as many, 0.2 costs nearly twice the vertices for 16 more. On test_part the 0.5 mm
+outliers are the rounded borders and edges described above, which the gate barely touches;
+the denser grids lose 0.6 to 0.8 % of the vertices and no accuracy, so one ratio serves every
+spacing. Identity at 0.2 px: 1475 → 218 (217 on the boundary).
 
 `scanner_preview_test` (240 frames, 0.5 mm) also runs the fragments, the merge, the filter and
 the mesher and checks: cloud points beyond 0.5 mm < 0.1 % (measured 0), cloud rms < 0.03 mm
@@ -666,7 +666,8 @@ the mesher and checks: cloud points beyond 0.5 mm < 0.1 % (measured 0), cloud rm
 `scanner_finalize_test` checks the record precision, the encodings, fragment splitting, store
 recovery and corruption, the tracker export and restore, the merge, the merge's line gate (a
 two-voxel stripe gets no normal at 0.1 and all at 0.01, a plane gets them at both), the
-boundary hops of `fe_scan_run evaluate` (the rings of a grid, none on a sphere), the filter, the Marching
+boundary hops of `fe_scan_run evaluate` (the rings of a grid, none on a sphere), the filter,
+the Marching
 Cubes table on random fields (every one of the 256 cases, no non-manifold edge), a closed
 sphere (Euler characteristic 2, no boundary edge) and a plane across block boundaries (no
 crack), and the tiles: a many-tile merge and mesh equal one tile (a plane, a sphere whose
@@ -711,8 +712,8 @@ M1 (27 keyframes, 51 adjusted markers, 16 fragments; the swap was nearly full, 1
 | LM iterations / CG steps, converged | | 6 / 192, yes | | 8 / 255, yes |
 | Fragments corrected / identity, max correction | | 16 / 0, 0.026 mm | | 16 / 0, 0.095 mm |
 
-The mesh rows were measured before the merge's line gate ([Merge normal gate](#merge-normal-gate));
-with it the no-noise columns have 998 and 1026 vertices beyond 0.5 mm, rms 0.0612 and
+The mesh rows were measured before the merge's line gate
+([Merge normal gate](#merge-normal-gate)); with it the no-noise columns have 998 and 1026 vertices beyond 0.5 mm, rms 0.0612 and
 0.0619 mm (the 0.2 px columns were not re-measured).
 
 With drift, BA lowers the keyframe error by 42 % (rms) and 56 % (max), the map error by
