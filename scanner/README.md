@@ -498,8 +498,8 @@ and the frames lost inside it), then compares P`final_cloud.ply` and the
 mesh vertices with the scene mesh. Its last line splits the mesh vertices beyond 0.5 mm by
 their distance in mesh edges to the mesh boundary (a vertex of an edge with one triangle): on
 the boundary, 1 to 2 edges from it, and interior (more than 2). The open border of a scan is
-a mesh boundary, so the first two count fringe artifacts, the interior count is the error
-inside the scanned surface.
+a mesh boundary (so is the border of a hole in it), so the first two count fringe artifacts,
+the interior count is the error inside the scanned surface.
 
 ## Accuracy
 
@@ -610,9 +610,10 @@ point within 0.5 mm. Chamfer: mean distances, each capped at 1 mm.
 | Cloud points beyond 0.5 mm | 0 (target < 0.1 %) | 0 (target < 0.1 %) |
 | Coverage | 94.77 % | 95.14 % |
 | Chamfer cloud→truth / truth→cloud / symmetric | 0.0062 / 0.2034 / 0.1048 mm | 0.0063 / 0.1216 / 0.0640 mm |
-| Mesh vertices / triangles | 233542 / 455638 | 1318591 / 2530547 |
-| Mesh vertex rms / p95 / max | 0.064 / 0.043 / 1.17 mm | 0.0157 / 0.0138 / 0.694 mm |
-| Mesh vertices beyond 0.5 mm | 1130 (0.48 %) | 10 (0.001 %) |
+| Mesh vertices / triangles | 231672 / 451435 | 1307764 / 2512334 |
+| Mesh vertex rms / p95 / max | 0.061 / 0.041 / 1.17 mm | 0.0153 / 0.0137 / 0.694 mm |
+| Mesh vertices beyond 0.5 mm | 998 (0.43 %) | 10 (0.001 %) |
+| of them on the mesh boundary / 1-2 edges from it / interior | 982 / 14 / 2 | 10 / 0 / 0 |
 | Non-manifold edges | 0 | 0 |
 
 The truth→cloud Chamfer term is the coverage gap (surface the trajectory never lit, capped at
@@ -622,11 +623,50 @@ removed component was 0.94 % (0.5 mm) and 0.55 % (0.2 mm) of the largest kept on
 why the fraction is 0.05. The table is the identity solver, so it measures fusion, merge,
 filter and mesher; [Bundle adjustment](#bundle-adjustment) compares it with `lm`.
 
+#### Merge normal gate
+
+The merge fits each voxel's normal over the 3 x 3 x 3 normal cells around it and gives none
+when the second eigenvalue is below `MergeOptions::normal_line_ratio` (0.1) times the
+largest. With the preview fit's 0.01 a single laser stripe at the outer fringe of a scan
+passed: its neighbourhood is nearly a line, the fitted normal turns freely about the stripe,
+and the mesher's splat, d = n . (x - p), moves the zero crossing there 0.5 to 1.3 mm off the
+surface. On the 0.2 px slow-drift loop the mesh had 1349 vertices beyond 0.5 mm while the
+cloud had none: 1249 on the mesh boundary, 81 one or two edges from it, 19 inside. The ratio
+applies to the merge only (internal, not a node param; the preview and `smallest_eigenvector`
+keep 0.01). A voxel without a normal is kept in the cloud but adds nothing to the mesh, and
+the halo does not depend on the ratio, so tiled and single-tile merges stay byte-identical.
+
+Ratios against the previous 0.01, Main once per column, Finalize with each ratio on the same
+artifacts, `lm` (beyond 0.5 mm: on the boundary / 1-2 edges / interior; vertex change against
+0.01):
+
+| Run | 0.01 (before) | 0.05 | **0.1** | 0.2 |
+|---|---|---|---|---|
+| Loop 0.2 px: beyond 0.5 mm | 1349 (1249 / 81 / 19) | 193 (178 / 13 / 2) | **17 (17 / 0 / 0)** | 1 (1 / 0 / 0) |
+| Loop 0.2 px: mesh vertices, rms | 1903676, 0.0580 mm | −0.9 %, 0.0526 mm | **−1.8 %, 0.0510 mm** | −3.2 %, 0.0497 mm |
+| Loop 0.1 px: beyond 0.5 mm, vertices | 87 (83 / 2 / 2), 1899223 | 4, −0.9 % | **4, −1.7 %** | 4, −3.0 % |
+| Loop none: beyond 0.5 mm, vertices | 3, 1902975 | 3, −0.8 % | **3, −1.6 %** | 1, −2.9 % |
+| test_part 0.5 mm: beyond 0.5 mm | 1145 (1122 / 20 / 3) | 1109 | **1026 (1012 / 12 / 2)** | 827 |
+| test_part 0.5 mm: vertices, rms | 233474, 0.0644 mm | −0.4 %, 0.0636 mm | **−0.8 %, 0.0619 mm** | −1.7 %, 0.0578 mm |
+| test_part 0.2 mm: beyond 0.5 mm, vertices | 10, 1319335 | 10, −0.4 % | **10, −0.8 %** | 10, −2.0 % |
+| test_part 0.1 mm: beyond 0.5 mm, vertices | 7, 4210513 | | **7, −0.6 %** | |
+| Voxels with a normal (loop 0.2 px / test_part 0.5, 0.2, 0.1 mm) | 95.4 / 97.6, 99.0, 99.3 % | 93.9 / 97.3, 98.8 % | **91.8 / 96.8, 98.5, 98.9 %** | 86.4 / 95.2, 97.4 % |
+
+The cloud, its coverage and its distances do not change (only the normals do). 0.1 removes the
+loop's fringe vertices (1349 → 17) for 1.8 % of the vertices, which shortens the mesh at its
+border (the boundary vertex count rises by 2 to 5 %); 0.05 leaves ten times as many, 0.2 costs
+nearly twice the vertices for 16 more. On test_part the 0.5 mm outliers are the rounded borders and edges
+described above, which the gate barely touches; the denser grids lose 0.6 to 0.8 % of the
+vertices and no accuracy, so one ratio serves every spacing. Identity at 0.2 px: 1475 → 218 (217
+on the boundary).
+
 `scanner_preview_test` (240 frames, 0.5 mm) also runs the fragments, the merge, the filter and
 the mesher and checks: cloud points beyond 0.5 mm < 0.1 % (measured 0), cloud rms < 0.03 mm
 (0.0080), coverage > 90 % (92.59 %), mesh vertex p95 < 0.1 mm (0.0385), no non-manifold edge.
 `scanner_finalize_test` checks the record precision, the encodings, fragment splitting, store
-recovery and corruption, the tracker export and restore, the merge, the filter, the Marching
+recovery and corruption, the tracker export and restore, the merge, the merge's line gate (a
+two-voxel stripe gets no normal at 0.1 and all at 0.01, a plane gets them at both), the
+boundary hops of `fe_scan_run evaluate` (the rings of a grid, none on a sphere), the filter, the Marching
 Cubes table on random fields (every one of the 256 cases, no non-manifold edge), a closed
 sphere (Euler characteristic 2, no boundary edge) and a plane across block boundaries (no
 crack), and the tiles: a many-tile merge and mesh equal one tile (a plane, a sphere whose
@@ -670,6 +710,10 @@ M1 (27 keyframes, 51 adjusted markers, 16 fragments; the swap was nearly full, 1
 | Mesh vertices beyond 0.5 mm | 1130 (0.484 %) | 1145 (0.490 %) | 1225 (0.525 %) | **1067 (0.456 %)** |
 | LM iterations / CG steps, converged | | 6 / 192, yes | | 8 / 255, yes |
 | Fragments corrected / identity, max correction | | 16 / 0, 0.026 mm | | 16 / 0, 0.095 mm |
+
+The mesh rows were measured before the merge's line gate ([Merge normal gate](#merge-normal-gate));
+with it the no-noise columns have 998 and 1026 vertices beyond 0.5 mm, rms 0.0612 and
+0.0619 mm (the 0.2 px columns were not re-measured).
 
 With drift, BA lowers the keyframe error by 42 % (rms) and 56 % (max), the map error by
 12 %, the cloud rms by 22 % and p95 by 23 %. Without noise, the cloud is not worse (rms
@@ -733,7 +777,9 @@ both solvers on the same artifacts (0.5 mm, default fragments), measured on an M
 columns with the pose-only relocalization of [Tracking](#tracking); the run without it is in
 the failure mode below). The render has the simulator fix described after the failure mode;
 the fragment-length table and the failure-mode tables below were measured before it, on a
-render whose frames 170, 171, 192 and 193 were lost:
+render whose frames 170, 171, 192 and 193 were lost. The mesh rows have the merge's line gate
+of [Merge normal gate](#merge-normal-gate) (before it: 5, 3, 129, 87, 1475 and 1349 vertices
+beyond 0.5 mm, the other tables below were measured without it):
 
 | Quantity | none: identity | none: lm | 0.1 px: identity | 0.1 px: lm | 0.2 px: identity | 0.2 px: lm |
 |---|---|---|---|---|---|---|
@@ -745,8 +791,10 @@ render whose frames 170, 171, 192 and 193 were lost:
 | Keyframes inside fragments, corrected pose rms | 0.089 mm | 0.041 mm | 0.289 mm | 0.107 mm | 0.406 mm | 0.193 mm |
 | Cloud rms / p95 | 0.0341 / 0.0644 mm | **0.0145 / 0.0274 mm** | 0.1014 / 0.1905 mm | **0.0254 / 0.0502 mm** | 0.1325 / 0.2466 mm | **0.0503 / 0.0972 mm** |
 | Cloud points beyond 0.5 mm | 0 | 0 | 0 | 0 | 0 | 0 |
-| Mesh vertex rms / p95 | 0.035 / 0.065 mm | 0.015 / 0.029 mm | 0.102 / 0.193 mm | 0.029 / 0.054 mm | 0.135 / 0.250 mm | 0.058 / 0.102 mm |
-| Mesh vertices beyond 0.5 mm (of 1.9 M) | 5 | 3 | 129 | 87 | 1475 | 1349 |
+| Mesh vertices | 1877339 | 1873428 | 1879346 | 1867639 | 1884059 | 1870070 |
+| Mesh vertex rms / p95 | 0.034 / 0.065 mm | 0.015 / 0.028 mm | 0.101 / 0.191 mm | 0.026 / 0.051 mm | 0.132 / 0.247 mm | 0.051 / 0.097 mm |
+| Mesh vertices beyond 0.5 mm | 5 | 3 | 5 | 4 | 218 | 17 |
+| of them on the mesh boundary / 1-2 edges from it / interior | 5 / 0 / 0 | 3 / 0 / 0 | 5 / 0 / 0 | 4 / 0 / 0 | 217 / 1 / 0 | 17 / 0 / 0 |
 | Coverage | 98.08 % | 98.05 % | 98.03 % | 98.01 % | 98.00 % | 98.01 % |
 | Frames fused (of 480) / fragments | 480 / 26 | | 480 / 26 | | 480 / 26 | |
 | LM iterations, reprojection rms | | 8, 0.073 → 0.052 px | | 8, 0.174 → 0.133 px | | 8, 0.312 → 0.250 px |
@@ -850,7 +898,8 @@ in 335 of 600 sampled frames; no frame's truth marker count changes. With the fi
 error 0.080 → 0.083 mm, mesh vertices beyond 0.5 mm 1635 → 1475 (identity) and 800 → 1349 (lm).
 The lm mesh count rises although the cloud rms does not (still 0 cloud points beyond 0.5 mm);
 not isolated: the 4 recovered frames change the keyframes and fragments of the first turn, and
-everything after them.
+everything after them. The 1349 were fringe artifacts (93 % on the mesh boundary), which
+the merge's line gate removes ([Merge normal gate](#merge-normal-gate)).
 
 `scanner_ba_test` keeps the finding at small scale (480 frames without images, about 1.5 s
 each, RelWithDebInfo): at 0.15 px no frame is lost and none needs the pose-only rule, the drift
