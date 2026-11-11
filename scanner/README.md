@@ -1140,7 +1140,8 @@ has tasks, instead of 3 private pools of 3 threads each.
 same M1, main and the shared pool interleaved round by round. Source drops per round, node
 median / p95 / p99 in ms (median over the rounds, NodeMetrics buckets), process CPU
 (user + sys, which includes loading the 744 MB of frames, about 2 s). "Helpers" are the
-recognition nodes' Thread Service threads:
+recognition nodes' Thread Service threads. The load is the 1-minute load average sampled before
+each round; it lags, so it understates the busy-loop rounds:
 
 | Load | fps | Pools | Helpers | Drops | `detect` | `extract_left` | CPU s |
 |---|---|---|---|---|---|---|---|
