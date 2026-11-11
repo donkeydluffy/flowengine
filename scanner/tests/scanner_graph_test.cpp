@@ -799,3 +799,80 @@ TEST_CASE("preview deltas reach a prompt consumer in frame order") {
     }
   }
 }
+
+TEST_CASE("Main graph instances in one process run, cancel and stop independently") {
+  // Two graphs built separately (a recognition pool each) and a second instance of the first
+  // graph, which shares that graph's pool. Cancelling and destroying the second instance in
+  // the middle of its run must leave the first one's workers running.
+  constexpr std::uint64_t kFrames = 6;
+  const fe::scanner::Simulator sim = make_sim(640, 480);
+  const ScratchDir dir;
+  write_frames(sim, dir.path(), kFrames);
+  fe::NodeRegistry registry;
+  REQUIRE(fe::scanner::register_all(registry).ok());
+  fe::scanner::MainGraphOptions options;
+  options.source_config.set("directory", dir.path());
+  options.source_config.set("fps", 20.0);
+  options.source_config.set("loops", std::int64_t{2});
+  options.source_config.set("ring", std::int64_t{64});
+  options.calibration_path = dir.path() + "/calibration.bin";
+  options.workers = 2;
+  const fe::Result<fe::GraphRevision> graph_a = fe::scanner::build_main_graph(registry, options);
+  const fe::Result<fe::GraphRevision> graph_b = fe::scanner::build_main_graph(registry, options);
+  REQUIRE(graph_a.ok());
+  REQUIRE(graph_b.ok());
+  fe::Result<std::unique_ptr<fe::Engine>> engine = fe::Engine::create();
+  REQUIRE(engine.ok());
+  fe::Result<std::unique_ptr<fe::GraphInstance>> a = (*engine)->instantiate(*graph_a);
+  fe::Result<std::unique_ptr<fe::GraphInstance>> twin = (*engine)->instantiate(*graph_a);
+  fe::Result<std::unique_ptr<fe::GraphInstance>> b = (*engine)->instantiate(*graph_b);
+  REQUIRE(a.ok());
+  REQUIRE(twin.ok());
+  REQUIRE(b.ok());
+
+  struct Outcome {
+    std::mutex mutex;
+    std::vector<std::vector<std::uint8_t>> posed;
+    std::atomic<bool> first{false};
+    fe::Status status;
+  };
+  const auto run = [](fe::GraphInstance& instance, Outcome& out) {
+    fe::RunOptions run_options;
+    run_options.mode = fe::RunMode::FiniteBatch;
+    run_options.on_output = [&out](std::string_view output, const fe::PacketRef& packet) {
+      if (output != fe::scanner::kPosedFrameOutput) {
+        return;
+      }
+      const auto* data = reinterpret_cast<const std::uint8_t*>(packet->payload(0).data());
+      const std::scoped_lock lock(out.mutex);
+      out.posed.emplace_back(data, data + packet->payload(0).length());
+      out.first.store(true);
+    };
+    const fe::Result<fe::RunResult> result = instance.run_finite_batch(std::move(run_options));
+    out.status = result.ok() ? result->status : result.status();
+  };
+  Outcome out_a;
+  Outcome out_twin;
+  Outcome out_b;
+  std::thread thread_a([&] { run(**a, out_a); });
+  std::thread thread_b([&] { run(**b, out_b); });
+  std::thread thread_twin([&] { run(**twin, out_twin); });
+  while (!out_twin.first.load()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  (*twin)->cancel();
+  thread_twin.join();
+  CHECK(out_twin.status.code() == fe::StatusCode::Cancelled);
+  twin->reset();  // stops and joins the twin's workers while `a` is still running
+  thread_a.join();
+  thread_b.join();
+  REQUIRE_MESSAGE(out_a.status.ok(), out_a.status.to_string());
+  REQUIRE_MESSAGE(out_b.status.ok(), out_b.status.to_string());
+  CHECK(out_twin.posed.size() < 2 * kFrames);
+  REQUIRE(out_a.posed.size() == 2 * kFrames);
+  // Recognition does not depend on the scheduling: both graphs give the same posed frames.
+  CHECK(out_a.posed == out_b.posed);
+  for (std::size_t i = 0; i < out_twin.posed.size(); ++i) {
+    CHECK(out_twin.posed[i] == out_a.posed[i]);
+  }
+}
