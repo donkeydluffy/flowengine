@@ -64,8 +64,10 @@
 //                       writes. Freeze: export_artifact() publishes the same encodings as the
 //                       File artifacts kMarkerMapArtifact / kMarkerObsArtifact when the phase
 //                       declares them (otherwise it does nothing). Parameters: min_markers Int (4),
-//                       max_residual_mm Double (0.15). Operation kResetMapOperation (Sync,
-//                       no permission): empties the map and starts a new world epoch before
+//                       max_residual_mm Double (0.15; a relocalized pose up to twice it is
+//                       kept for the pose only, without a map update, under the fixed rules
+//                       of tracking.h; no parameter of its own). Operation kResetMapOperation
+//                       (Sync, no permission): empties the map and starts a new world epoch before
 //                       the next frame; results "markers" (map markers and candidates
 //                       cleared) and "world_epoch".
 //

@@ -4,6 +4,7 @@
 // export, Finalize with a final world epoch that has no fragment (P5a finding 5), and slow
 // drift along a loop over the Strip scene without images (BA and the fragment corrections
 // against the identity and a per-frame correction).
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -457,6 +458,14 @@ struct DriftResult {
   scan_eval::Distribution drift_mm;
   std::size_t lost = 0;
   std::uint64_t first_lost = 0;
+  // Frames relocalized above max_residual_mm and kept for the pose only; the largest error of
+  // their poses (300 mm in front, start-aligned as drift_mm); their markers matched to a map
+  // marker that stands for another scene marker; pose-only frames
+  // that changed the map or the keyframes.
+  std::size_t pose_only = 0;
+  double pose_only_error_mm = 0;
+  std::size_t pose_only_wrong_ids = 0;
+  std::size_t pose_only_map_changes = 0;
   std::size_t keyframes = 0;
   std::size_t fragments = 0;
   std::size_t records = 0;
@@ -493,17 +502,20 @@ Vec3 ahead(const RigidTransform& world_from_camera) {
 }
 
 // The markers frame `f` sees, their ellipse centres (zero axes: BA uses them as they are)
-// moved by noise_px and triangulated, as scan.marker_recon with test_noise_px.
+// moved by noise_px and triangulated, as scan.marker_recon with test_noise_px. `scene_ids`
+// gets the scene marker index of each.
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): frame number and noise (px).
-fe::scanner::Markers3D noisy_markers(std::uint64_t f, double noise_px) {
+fe::scanner::Markers3D noisy_markers(std::uint64_t f, double noise_px,
+                                     std::vector<std::size_t>& scene_ids) {
   const fe::scanner::Simulator& s = strip_sim();
   const fe::scanner::StereoCalibration& cal = s.calibration();
   const RigidTransform left_from_world = s.rig_pose(f).inverse();
   fe::scanner::Rng rng(fe::scanner::mix_seed(5, f, 0));
   fe::scanner::Markers3D out;
   out.frame = f;
-  for (const fe::scanner::Marker& m : s.markers()) {
-    const Vec3 p = left_from_world.apply(m.center);
+  scene_ids.clear();
+  for (std::size_t k = 0; k < s.markers().size(); ++k) {
+    const Vec3 p = left_from_world.apply(s.markers()[k].center);
     const std::optional<Vec2> l = fe::scanner::project(cal.left, p);
     const std::optional<Vec2> r = fe::scanner::project(cal.right, cal.right_from_left.apply(p));
     if (!l || !r || !fe::scanner::in_image(cal.left, *l) || !fe::scanner::in_image(cal.right, *r)) {
@@ -518,6 +530,7 @@ fe::scanner::Markers3D noisy_markers(std::uint64_t f, double noise_px) {
     if (left_n.ok() && right_n.ok() &&
         fe::scanner::triangulate_midpoint(cal.right_from_left, *left_n, *right_n, marker.center)) {
       out.markers.push_back(marker);
+      scene_ids.push_back(k);
     }
   }
   return out;
@@ -646,6 +659,15 @@ DriftSolve per_frame(const Adjusted& adjusted, const std::vector<fe::scanner::Ke
   return out;
 }
 
+bool same_map(const std::vector<fe::scanner::MapMarker>& a,
+              const std::vector<fe::scanner::MapMarker>& b) {
+  return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const auto& x, const auto& y) {
+    return x.position.x == y.position.x && x.position.y == y.position.y &&
+           x.position.z == y.position.z && x.weight == y.weight &&
+           x.observations == y.observations && x.confirmed == y.confirmed;
+  });
+}
+
 // Tracking, fragments, BA and the three correction schemes of one loop.
 DriftResult run_drift(const DriftOptions& options) {
   const fe::scanner::Simulator& s = strip_sim();
@@ -654,13 +676,35 @@ DriftResult run_drift(const DriftOptions& options) {
   std::vector<fe::scanner::Fragment> fragments;
   std::vector<fe::scanner::PosedFrame> frames;
   DriftResult result;
+  // (map marker ID, scene marker index) of every marker a pose-only frame matched.
+  std::vector<std::pair<std::uint32_t, std::size_t>> pose_only_matches;
+  std::vector<std::uint64_t> pose_only_frames;
+  std::vector<std::size_t> scene_ids;
   for (std::uint64_t f = 0; f < options.frames; ++f) {
     fe::scanner::PosedFrame frame;
-    frame.markers = noisy_markers(f, options.noise_px);
+    frame.markers = noisy_markers(f, options.noise_px, scene_ids);
     frame.points = surface_points(f);
-    tracker.track(frame.markers, frame.pose);
+    const std::vector<fe::scanner::MapMarker> map_before = tracker.markers();
+    const std::size_t keyframes_before = tracker.keyframes().size();
+    fe::scanner::TrackingStats stats;
+    tracker.track(frame.markers, frame.pose, &stats);
     if (frame.pose.status == fe::scanner::TrackingStatus::Lost && result.lost++ == 0) {
       result.first_lost = f;
+    }
+    const bool pose_only = stats.path == fe::scanner::TrackingPath::RelocalizedPoseOnly;
+    if (pose_only) {
+      ++result.pose_only;
+      pose_only_frames.push_back(f);
+      result.pose_only_map_changes += same_map(map_before, tracker.markers()) &&
+                                              keyframes_before == tracker.keyframes().size() &&
+                                              !frame.pose.keyframe
+                                          ? 0
+                                          : 1;
+    }
+    for (std::size_t i = 0; pose_only && i < scene_ids.size(); ++i) {
+      if (frame.pose.marker_ids[i] != fe::scanner::kNoMarkerId) {
+        pose_only_matches.emplace_back(frame.pose.marker_ids[i], scene_ids[i]);
+      }
     }
     fusion.add(frame, static_cast<std::int64_t>(static_cast<double>(f) * 1e9 / s.config().fps));
     drain(fusion, fragments);
@@ -681,6 +725,24 @@ DriftResult run_drift(const DriftOptions& options) {
   for (const fe::scanner::Keyframe& k : obs.keyframes) {
     result.drift_mm.add(
         fe::scanner::norm(ahead(anchor * k.world_from_camera) - ahead(s.rig_pose(k.frame))));
+  }
+  // A map marker stands for the scene marker nearest to it (start-aligned: the drift is below
+  // 1 mm, the markers are at least 40 mm apart).
+  for (const auto& [id, scene] : pose_only_matches) {
+    const Vec3 p = anchor.apply(map.markers[id].position);
+    std::size_t nearest = 0;
+    for (std::size_t k = 1; k < s.markers().size(); ++k) {
+      if (fe::scanner::norm(s.markers()[k].center - p) <
+          fe::scanner::norm(s.markers()[nearest].center - p)) {
+        nearest = k;
+      }
+    }
+    result.pose_only_wrong_ids += nearest != scene ? 1 : 0;
+  }
+  for (const std::uint64_t f : pose_only_frames) {
+    result.pose_only_error_mm = std::max(
+        result.pose_only_error_mm,
+        fe::scanner::norm(ahead(anchor * frames[f].pose.world_from_camera) - ahead(s.rig_pose(f))));
   }
   result.identity = per_fragment(fragments, {}, obs.keyframes, frames);
 
@@ -708,7 +770,8 @@ std::string describe(const DriftSolve& d) {
 }
 
 void print_drift(const std::string& label, const DriftResult& r) {
-  MESSAGE(label << ": lost " << r.lost << " (first " << r.first_lost << "), keyframes "
+  MESSAGE(label << ": lost " << r.lost << " (first " << r.first_lost << "), pose only "
+                << r.pose_only << " (max error " << r.pose_only_error_mm << " mm), keyframes "
                 << r.keyframes << ", fragments " << r.fragments << ", records " << r.records
                 << ", converged " << r.converged << "; drift max " << r.drift_mm.max()
                 << " mm, last keyframe " << r.drift_mm.values.back() << " mm\n  identity: "
@@ -730,6 +793,7 @@ TEST_CASE("slow drift along a loop: BA and the fragment corrections remove it") 
   const DriftResult r = run_drift(options);
   print_drift("0.15 px", r);
   CHECK(r.lost == 0);
+  CHECK(r.pose_only == 0);
   CHECK(r.converged);
   CHECK(r.drift_mm.max() > 0.25);
   CHECK(r.identity.cloud.rms() > 0.08);
@@ -743,14 +807,22 @@ TEST_CASE("slow drift along a loop: BA and the fragment corrections remove it") 
 }
 
 // With 0.2 px the drift (about 0.54 mm) reaches the tracker's gates when the loop closes: the
-// frames that see the start's markers again do not fit within max_residual_mm and are lost
-// (measured 33 of 480, from frame 394), never posed wrongly; the result stays corrected.
-TEST_CASE("slow drift at loop closure: frames may be lost, the result stays corrected") {
+// frames that see the start's markers again do not fit within max_residual_mm (33 of 480 were
+// lost from frame 394 before the pose-only acceptance; relocalization had found each one's
+// correct pose: 12 to 19 inliers, the next hypothesis at most 5, residual 0.152 to 0.203 mm).
+// They are now relocalized for the pose only: no frame is lost, their poses are within the
+// drift of the truth, every marker they match is the right one, and they leave the map and
+// the keyframes as they were. Measured: 29 pose-only frames, max error 0.52 mm.
+TEST_CASE("slow drift at loop closure: relocalized for the pose only, the result stays corrected") {
   DriftOptions options;
   options.noise_px = 0.2;
   const DriftResult r = run_drift(options);
   print_drift("0.2 px", r);
-  CHECK(r.lost < options.frames / 10);
+  CHECK(r.lost == 0);
+  CHECK(r.pose_only > 20);
+  CHECK(r.pose_only_error_mm < 1.5 * r.drift_mm.max());
+  CHECK(r.pose_only_wrong_ids == 0);
+  CHECK(r.pose_only_map_changes == 0);
   CHECK(r.converged);
   CHECK(r.lm.cloud.rms() < 0.08);
   CHECK(r.lm.cloud.rms() < 0.5 * r.identity.cloud.rms());

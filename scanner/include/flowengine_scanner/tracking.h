@@ -34,7 +34,17 @@
 //      layout gives several equally good poses: Lost, never a guess). Status Relocalized.
 //   Refinement: Kabsch with Huber weights (huber_mm) on the matches within inlier_mm,
 //   repeated; the frame is Lost when fewer than min_markers inliers remain or their RMS
-//   distance exceeds max_residual_mm.
+//   distance exceeds max_residual_mm. Exception, for a relocalized pose only (fixed rules, no
+//   option): a residual above max_residual_mm and at most 2 x max_residual_mm is accepted
+//   when the pose has at least 2 x min_markers inliers and the best distinct other hypothesis
+//   scores at most half of it (stricter than ambiguity_ratio). The frame is Relocalized (path
+//   RelocalizedPoseOnly) with its pose, residual, inliers and marker IDs, but the map is not
+//   updated from it (step 4 is skipped: no observation, no candidate, no keyframe). This is
+//   the loop closure of a drifted map: old and new map markers disagree by the drift, so a
+//   correct pose fits them only to about 0.2 mm. Measured on the loop over the Strip scene at
+//   0.2 px of noise (synthetic and rendered): 12 to 19 inliers, the next hypothesis at most
+//   0.4 of the best, residual 0.150 to 0.203 mm, every pose within the drift of the truth.
+//   Adding such a frame's markers to the map would spread the disagreement into it.
 //   4. Map growth (posed frames only): a matched map marker moves to the weighted mean of its
 //      observations (weight: the Huber weight of the fit). An unmatched marker farther than
 //      match_gate_mm from every map marker becomes a candidate, or adds an observation to the
@@ -80,7 +90,8 @@ struct TrackingOptions {
   double inlier_mm = 0.5;
   // Huber threshold of the refinement and map weights.
   double huber_mm = 0.01;
-  // RMS distance of the inliers above which a pose is rejected.
+  // RMS distance of the inliers above which a pose is rejected (a relocalized pose up to twice
+  // this is kept for the pose only; see the file comment).
   double max_residual_mm = 0.15;
   // Relocalization.
   double signature_radius_mm = 400.0;
@@ -141,6 +152,9 @@ enum class TrackingPath : std::uint8_t {
   Ambiguous = 5,
   // More than kMaxFrameMarkers markers.
   TooManyMarkers = 6,
+  // Relocalized with a residual above max_residual_mm: the pose is reported, the map is not
+  // updated (see the file comment).
+  RelocalizedPoseOnly = 7,
 };
 
 struct TrackingStats {
@@ -220,6 +234,10 @@ class MarkerTracker {
                            std::vector<Hypothesis>& distinct, TrackingStats& stats) const;
   bool choose_hypothesis(const std::vector<Vec3>& points, const std::vector<Hypothesis>& distinct,
                          Fit& fit, TrackingStats& stats) const;
+  // A relocalized fit over the residual gate that is still kept for the pose only.
+  bool pose_only_acceptable(const Fit& fit, const TrackingStats& stats) const;
+  // The map marker ID of every inlier, without updating the map.
+  void set_marker_ids(const Fit& fit, FramePose& pose) const;
   bool same_pose(const std::vector<Vec3>& points, const Hypothesis& h1, const Hypothesis& h2) const;
   void add_distinct(const std::vector<Vec3>& points, const Hypothesis& h,
                     std::vector<Hypothesis>& distinct) const;
@@ -229,7 +247,8 @@ class MarkerTracker {
   // one.
   std::vector<Match> match_all(const std::vector<Vec3>& points,
                                const RigidTransform& world_from_camera, double gate) const;
-  // Refines from an initial pose; false when it does not converge to an acceptable pose.
+  // Refines from an initial pose into `fit`; false when it does not converge (too few matches
+  // or a degenerate fit). The residual is not gated here: fit.rms is the inliers' RMS.
   bool refine(const std::vector<Vec3>& points, RigidTransform initial, Fit& fit) const;
   void build_signatures();
   void update_map(const Markers3D& markers, const std::vector<Vec3>& points, const Fit& fit,

@@ -66,6 +66,14 @@ bool within(double v, double lo, double hi) {
 
 // Hypotheses sharing this many assignments are the same pose.
 constexpr std::size_t kSamePose = 3;
+// A relocalized pose whose residual exceeds max_residual_mm is kept for the pose only (no map
+// update) when the residual is at most this many times max_residual_mm, it has at least this
+// many times min_markers inliers, and the best distinct other hypothesis scores at most this
+// fraction of it (see tracking.h). Measured at loop closure: residual up to 0.203 mm, at least
+// 12 inliers, the other hypothesis at most 0.4 of the best.
+constexpr double kPoseOnlyResidualFactor = 2.0;
+constexpr std::size_t kPoseOnlyInlierFactor = 2;
+constexpr double kPoseOnlyAmbiguityRatio = 0.5;
 
 // Distances between every two frame markers (row-major n x n; NaN when one is unusable).
 std::vector<double> pairwise_distances(const std::vector<Vec3>& points) {
@@ -280,14 +288,10 @@ bool MarkerTracker::refine(const std::vector<Vec3>& points, RigidTransform initi
     sum += r * r;
     weights.push_back(huber_weight(r, options_.huber_mm));
   }
-  const double rms = std::sqrt(sum / static_cast<double>(inliers.size()));
-  if (!(rms <= options_.max_residual_mm)) {
-    return false;
-  }
   fit.world_from_camera = t;
   fit.inliers = std::move(inliers);
   fit.weights = std::move(weights);
-  fit.rms = rms;
+  fit.rms = std::sqrt(sum / static_cast<double>(fit.inliers.size()));
   return true;
 }
 
@@ -303,7 +307,7 @@ bool MarkerTracker::fast_path(const std::vector<Vec3>& points, Fit& fit) {
     target.push_back(markers_[m.marker].position);
   }
   Result<RigidTransform> initial = kabsch(source, target);
-  return initial.ok() && refine(points, *initial, fit);
+  return initial.ok() && refine(points, *initial, fit) && fit.rms <= options_.max_residual_mm;
 }
 
 void MarkerTracker::build_signatures() {
@@ -524,6 +528,19 @@ bool MarkerTracker::choose_hypothesis(const std::vector<Vec3>& points,
   return refine(points, distinct[best].pose, fit);
 }
 
+bool MarkerTracker::pose_only_acceptable(const Fit& fit, const TrackingStats& stats) const {
+  return fit.rms <= kPoseOnlyResidualFactor * options_.max_residual_mm &&
+         fit.inliers.size() >= kPoseOnlyInlierFactor * options_.min_markers &&
+         static_cast<double>(stats.second_score) <=
+             kPoseOnlyAmbiguityRatio * static_cast<double>(stats.best_score);
+}
+
+void MarkerTracker::set_marker_ids(const Fit& fit, FramePose& pose) const {
+  for (const Match& match : fit.inliers) {
+    pose.marker_ids[match.observed] = markers_[match.marker].id;
+  }
+}
+
 std::vector<bool> MarkerTracker::crowded(const std::vector<Vec3>& points) const {
   std::vector<bool> result(points.size(), false);
   for (std::size_t i = 0; i < points.size(); ++i) {
@@ -708,12 +725,17 @@ void MarkerTracker::track(const Markers3D& markers, FramePose& pose, TrackingSta
     pose.status = TrackingStatus::Ok;
     s.path = TrackingPath::FastPath;
   }
+  bool pose_only = false;
   if (!posed) {
     s.path = TrackingPath::RelocalizationFailed;
     posed = relocalize(points, fit, s);
     pose.status = TrackingStatus::Relocalized;
+    if (posed && !(fit.rms <= options_.max_residual_mm)) {
+      pose_only = pose_only_acceptable(fit, s);
+      posed = pose_only;
+    }
     if (posed) {
-      s.path = TrackingPath::Relocalized;
+      s.path = pose_only ? TrackingPath::RelocalizedPoseOnly : TrackingPath::Relocalized;
     }
   }
   if (!posed) {
@@ -723,7 +745,13 @@ void MarkerTracker::track(const Markers3D& markers, FramePose& pose, TrackingSta
   pose.world_from_camera = fit.world_from_camera;
   pose.residual_mm = fit.rms;
   pose.inliers = static_cast<std::uint32_t>(fit.inliers.size());
-  update_map(markers, points, fit, pose);
+  if (pose_only) {
+    // The pose is reported, the map learns nothing from it (no observation, no candidate, no
+    // keyframe): its residual says the map and the frame disagree beyond the usual gate.
+    set_marker_ids(fit, pose);
+  } else {
+    update_map(markers, points, fit, pose);
+  }
   has_previous_ = true;
   previous_ = fit.world_from_camera;
   previous_frame_ = markers.frame;
