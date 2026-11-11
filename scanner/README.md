@@ -495,7 +495,11 @@ observations, the fragment approximation error (each fragment's markers moved by
 correction against the truth, and the corrected tracking poses of the keyframes inside a
 fragment against the adjusted and the true ones; the frames each fragment spans, its markers
 and the frames lost inside it), then compares P`final_cloud.ply` and the
-mesh vertices with the scene mesh.
+mesh vertices with the scene mesh. Its last line splits the mesh vertices beyond 0.5 mm by
+their distance in mesh edges to the mesh boundary (a vertex of an edge with one triangle): on
+the boundary, 1 to 2 edges from it, and interior (more than 2). The open border of a scan is
+a mesh boundary, so the first two count fringe artifacts, the interior count is the error
+inside the scanned surface.
 
 ## Accuracy
 

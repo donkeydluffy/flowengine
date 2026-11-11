@@ -46,6 +46,11 @@ class MeshDistance {
 Result<RigidTransform> align_trajectory(const std::vector<RigidTransform>& estimates,
                                         const std::vector<RigidTransform>& truths);
 
+// Per vertex, the number of mesh edges to the nearest boundary vertex (an end of an edge with
+// one triangle): 0 on the boundary, max_hops + 1 when farther than max_hops or when its
+// component has no boundary. The mesh must be valid (TriangleMesh::validate()).
+std::vector<std::uint32_t> boundary_hops(const TriangleMesh& mesh, std::uint32_t max_hops);
+
 // Points hashed on a grid of `radius` for "is there a point within radius of p" queries.
 class PointLookup {
  public:

@@ -292,16 +292,19 @@ struct Moments {
   // Adds `o` whose coordinates are relative to a corner `shift` mm from this one's.
   void add_shifted(const Moments& o, Vec3 shift) noexcept;
   // The smallest-eigenvalue direction of the covariance; false with fewer than `min_samples`
-  // points or a line-like (or point-like) spread.
-  bool normal(Vec3& out, double min_samples) const noexcept;
+  // points or a line-like (or point-like) spread (smallest_eigenvector's `line_ratio`).
+  bool normal(Vec3& out, double min_samples, double line_ratio = 0.01) const noexcept;
 };
 
 // Normals of a point set through a grid of point moments at `cell_mm`: a point's normal is the
 // smallest-eigenvalue direction of the points within its cell and the 26 neighbouring cells
-// (the P4 preview fit when the points are the voxel means of a grid of the same size).
+// (the P4 preview fit when the points are the voxel means of a grid of the same size). A
+// neighbourhood whose second eigenvalue is below `line_ratio` times the largest gets no normal.
 class NormalGrid {
  public:
-  explicit NormalGrid(double cell_mm) : cell_(cell_mm), inverse_(1.0 / cell_mm) {}
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): cell size, then line ratio.
+  explicit NormalGrid(double cell_mm, double line_ratio = 0.01)
+      : cell_(cell_mm), inverse_(1.0 / cell_mm), line_ratio_(line_ratio) {}
 
   void add(Vec3 p) {
     VoxelCoord c;
@@ -338,6 +341,7 @@ class NormalGrid {
 
   double cell_;
   double inverse_;
+  double line_ratio_;
   BlockGrid<Cell> grid_;
 };
 

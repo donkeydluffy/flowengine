@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <unordered_map>
 #include <vector>
 
 #include "flowengine/status.h"
@@ -182,6 +183,52 @@ double PointLookup::nearest(Vec3 p) const {
     }
   }
   return best;
+}
+
+std::vector<std::uint32_t> boundary_hops(const TriangleMesh& mesh, std::uint32_t max_hops) {
+  // Edges keyed by (lower, higher) vertex, with their triangle count.
+  std::unordered_map<std::uint64_t, std::uint32_t> edges;
+  for (const auto& t : mesh.triangles) {
+    for (std::size_t e = 0; e < 3; ++e) {
+      const std::uint64_t a = t[e];
+      const std::uint64_t b = t[(e + 1) % 3];
+      ++edges[(std::min(a, b) << 32U) | std::max(a, b)];
+    }
+  }
+  const std::size_t n = mesh.vertices.size();
+  std::vector<std::vector<std::uint32_t>> neighbours(n);
+  std::vector<std::uint32_t> hops(n, max_hops + 1);
+  std::vector<std::uint32_t> queue;
+  const auto seed = [&](std::uint32_t v) {
+    if (hops[v] != 0) {
+      hops[v] = 0;
+      queue.push_back(v);
+    }
+  };
+  for (const auto& [key, count] : edges) {
+    const auto a = static_cast<std::uint32_t>(key >> 32U);
+    const auto b = static_cast<std::uint32_t>(key & 0xFFFFFFFFU);
+    neighbours[a].push_back(b);
+    neighbours[b].push_back(a);
+    if (count == 1) {
+      seed(a);
+      seed(b);
+    }
+  }
+  // Breadth first from the boundary vertices, up to max_hops.
+  for (std::size_t i = 0; i < queue.size(); ++i) {
+    const std::uint32_t v = queue[i];
+    if (hops[v] == max_hops) {
+      continue;
+    }
+    for (const std::uint32_t w : neighbours[v]) {
+      if (hops[w] > hops[v] + 1) {
+        hops[w] = hops[v] + 1;
+        queue.push_back(w);
+      }
+    }
+  }
+  return hops;
 }
 
 bool PointLookup::near(Vec3 p) const {
