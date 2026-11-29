@@ -93,7 +93,8 @@ inline bool operator==(const PreviewBlock& a, const PreviewBlock& b) noexcept {
 }
 
 struct PreviewDelta {
-  // The newest posed frame whose points are included.
+  // The newest posed frame whose points are included, or (on a reset by a new world epoch)
+  // the frame that started the epoch, when that is newer.
   std::uint64_t frame = 0;
   std::uint32_t world_epoch = 0;
   // Drop every block before applying this delta.

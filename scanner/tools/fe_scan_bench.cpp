@@ -54,7 +54,7 @@
 #include "flowengine_scanner/simulator.h"
 #include "flowengine_scanner/stripes.h"
 #include "flowengine_scanner/tracking.h"
-#include <sys/resource.h>
+#include "platform/process_stats.h"
 
 namespace {
 
@@ -326,13 +326,10 @@ int ba_bench(const Options& o) {
     }
   }
   const std::size_t n = truth_seen.size();
-  rusage usage{};
-  getrusage(RUSAGE_SELF, &usage);
-#ifdef __APPLE__
-  const double rss_mib = static_cast<double>(usage.ru_maxrss) / (1024.0 * 1024.0);
-#else
-  const double rss_mib = static_cast<double>(usage.ru_maxrss) / 1024.0;
-#endif
+  // 0 where the platform cannot measure it.
+  const double rss_mib =
+      static_cast<double>(fe::platform::sample_process_stats().peak_rss_bytes.value_or(0)) /
+      (1024.0 * 1024.0);
   std::cout << std::fixed << std::setprecision(4) << "bundle adjustment: " << p.poses.size()
             << " keyframes, " << n << " observed markers, " << p.observations.size()
             << " observations\n  iterations " << s->iterations << " (" << s->accepted

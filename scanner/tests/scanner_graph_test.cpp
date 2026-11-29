@@ -557,11 +557,22 @@ fe::Packet patch_frame(std::uint64_t frame, fe::scanner::Vec3 at, TrackingStatus
   return packet;
 }
 
+// Waits until `flag` is set, for at most 10 s (the waits below hold an engine worker).
+void wait_bounded(const std::atomic<bool>& flag) {
+  const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!flag.load() && std::chrono::steady_clock::now() < give_up) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
 // A source that emits one packet every `period_us` microseconds (as a camera would), then ends.
+// With `resume`, it waits after the first packet until `*resume` is set, then paces the rest
+// from that moment.
 class PacedSource final : public fe::Node {
  public:
-  PacedSource(std::vector<fe::Packet> packets, int period_us)
-      : packets_(std::move(packets)), period_us_(period_us) {}
+  PacedSource(std::vector<fe::Packet> packets, int period_us,
+              const std::atomic<bool>* resume = nullptr)
+      : packets_(std::move(packets)), period_us_(period_us), resume_(resume) {}
 
   fe::Status start(fe::LifecycleContext& /*ctx*/) override {
     next_ = 0;
@@ -574,6 +585,10 @@ class PacedSource final : public fe::Node {
       ctx.source_done();
       return {};
     }
+    if (next_ == 1 && resume_ != nullptr) {
+      wait_bounded(*resume_);
+      t0_ = std::chrono::steady_clock::now() - std::chrono::microseconds(period_us_);
+    }
     std::this_thread::sleep_until(t0_ + std::chrono::microseconds(period_us_ * next_));
     return ctx.emit(0, packets_[next_++]);
   }
@@ -581,6 +596,7 @@ class PacedSource final : public fe::Node {
  private:
   std::vector<fe::Packet> packets_;
   long long period_us_;
+  const std::atomic<bool>* resume_;
   std::size_t next_ = 0;
   std::chrono::steady_clock::time_point t0_;
 };
@@ -630,22 +646,36 @@ std::vector<fe::scanner::PreviewVoxel> read_preview_ply(const std::string& path)
 // Runs test.posed (one frame every `period_us`) -> preview_fusion (DropOldest, 1 packet) ->
 // "preview" (Coalesce, 1 packet, preview_delta_coalesce(), as in the Main graph) with a consumer
 // that sleeps `delay_ms` per delta, then exports the snapshot (to `ply` when not empty).
+// With `delay_ms` > 0 the consumer also holds its first delta until a later one was merged into
+// the queued delta, and the source sends the frames after the first only once the consumer
+// holds it: the output coalesces however slow the fusion is on this machine (an unoptimized
+// build on a loaded CI runner takes about 10 ms per frame, longer than a fixed delay, and
+// fuses only a few of the frames).
 // `largest_pooled` > 0 shrinks the Coalesce function's largest pooled buffer.
 void run_preview_graph(const std::vector<fe::Packet>& frames, int period_us, int delay_ms,
                        const std::string& ply, PreviewRun& out, std::size_t largest_pooled = 0) {
+  const bool gated = delay_ms > 0;
+  std::atomic<bool> stalled{false};  // the consumer holds its first delta
+  std::atomic<bool> merged{false};   // a delta was merged into the queued one
   fe::NodeRegistry registry;
   REQUIRE(fe::scanner::register_all(registry).ok());
   REQUIRE(registry
-              .register_node(
-                  PacketSource::describe("test.posed", fe::scanner::kPosedFrameDataType),
-                  [frames, period_us] { return std::make_unique<PacedSource>(frames, period_us); })
+              .register_node(PacketSource::describe("test.posed", fe::scanner::kPosedFrameDataType),
+                             [frames, period_us, gated, &stalled] {
+                               return std::make_unique<PacedSource>(frames, period_us,
+                                                                    gated ? &stalled : nullptr);
+                             })
               .ok());
   fe::EdgeOptions coalesce = fe::EdgeOptions::with_policy(fe::QueueFullPolicy::Coalesce, 1);
   fe::Result<fe::CoalesceFunction> merge =
       largest_pooled > 0 ? fe::scanner::detail::preview_delta_coalesce(largest_pooled)
                          : fe::scanner::preview_delta_coalesce();
   REQUIRE(merge.ok());
-  coalesce.coalesce = *merge;
+  coalesce.coalesce = [merge = *merge, &merged](const fe::Packet& queued,
+                                                const fe::Packet& incoming) {
+    merged.store(true);
+    return merge(queued, incoming);
+  };
   fe::GraphBuilder builder("preview", registry);
   builder.add_node("posed", "test.posed")
       .add_node("fusion", std::string(fe::scanner::kPreviewFusionType))
@@ -662,6 +692,10 @@ void run_preview_graph(const std::vector<fe::Packet>& frames, int period_us, int
   options.mode = fe::RunMode::FiniteBatch;
   std::uint64_t last_frame = 0;
   options.on_output = [&](std::string_view /*output*/, const fe::PacketRef& packet) {
+    if (gated && out.deltas == 0) {
+      stalled.store(true);
+      wait_bounded(merged);
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
     const fe::scanner::PreviewDelta delta = decode_delta(*packet);
     if (out.deltas > 0 && delta.frame <= last_frame) {
@@ -769,6 +803,8 @@ TEST_CASE("a merged preview delta larger than the pooled buffers does not fail t
   }
   PreviewRun run;
   run_preview_graph(frames, 300, 4, "", run, std::size_t{16} << 10U);
+  MESSAGE("deltas " << run.deltas << ", coalesced " << run.coalesced << ", fused "
+                    << run.frames_fused);
   CHECK(run.coalesced > 0);
   CHECK(run.gaps == 0);
   CHECK(run.snapshot_digest == run.mirror.digest());
