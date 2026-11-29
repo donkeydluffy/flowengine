@@ -81,7 +81,7 @@
 #include "flowengine_scanner/scene.h"
 #include "flowengine_scanner/simulator.h"
 #include "flowengine_scanner/tracking.h"
-#include <sys/resource.h>
+#include "platform/process_stats.h"
 
 namespace {
 
@@ -185,14 +185,10 @@ int fail(const fe::Status& status) {
   return 1;
 }
 
+// 0 where the platform cannot measure it.
 double peak_rss_mib() {
-  rusage usage{};
-  getrusage(RUSAGE_SELF, &usage);
-#ifdef __APPLE__
-  return static_cast<double>(usage.ru_maxrss) / (1024.0 * 1024.0);  // bytes
-#else
-  return static_cast<double>(usage.ru_maxrss) / 1024.0;  // KiB
-#endif
+  const std::optional<std::uint64_t> peak = fe::platform::sample_process_stats().peak_rss_bytes;
+  return static_cast<double>(peak.value_or(0)) / (1024.0 * 1024.0);
 }
 
 double seconds_since(std::chrono::steady_clock::time_point t0) {

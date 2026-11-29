@@ -4,6 +4,7 @@
 // configuration layers, every refusal, and the Control API entry point (debug.repro).
 #include "flowengine/control/repro.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -298,6 +299,8 @@ std::string run_cli(std::vector<std::string> args) {
     }
     out.append(buffer.data(), *n);
   }
+  // The CLI's stdout is in text mode: \r\n line ends on Windows.
+  out.erase(std::remove(out.begin(), out.end(), '\r'), out.end());
   const fe::Result<fe::platform::ExitStatus> exited = cli->wait(-1);
   INFO(out);
   REQUIRE(exited.ok());

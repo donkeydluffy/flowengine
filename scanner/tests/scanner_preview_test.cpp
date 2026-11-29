@@ -349,6 +349,8 @@ TEST_CASE("preview fusion sends only changed blocks, skips lost frames and reset
   CHECK(delta.reset);
   CHECK(delta.blocks.empty());
   CHECK(delta.world_epoch == 1);
+  // The frame that reset it, after the previous delta's frame 3 (delta frames keep increasing).
+  CHECK(delta.frame == 4);
   REQUIRE(mirror.apply(delta).ok());
   CHECK(mirror.voxel_count() == 0);
   REQUIRE(

@@ -48,6 +48,9 @@ bool PreviewFusion::integrate(const FramePose& pose, const Points3D& points) {
   if (!has_epoch_ || pose.world_epoch != epoch_) {
     if (has_epoch_) {
       clear();
+      // The reset delta (even when this frame is lost) reports the frame that caused it, not
+      // the last frame of the old epoch, so delta frames keep increasing.
+      last_frame_ = pose.frame;
     }
     has_epoch_ = true;
     epoch_ = pose.world_epoch;

@@ -597,5 +597,18 @@ TEST_CASE("fan-out, triggers and cancel while recording (stress)") {
   CHECK(stats.queue_records == 0);
   const auto reader = fe_test::open_recording(dir.path());
   CHECK(!reader->info().truncated);
-  CHECK(!fe_test::read_entries(*reader).empty());
+  // Every chunk reads back, one at a time: read_all() holds every restored payload, more than
+  // the reader's pool holds when a fast machine records tens of MB here.
+  rec::RecordingCursor cursor = reader->cursor();
+  rec::RecordingEntry entry;
+  std::size_t entries = 0;
+  for (;;) {
+    const fe::Result<bool> next = cursor.next(entry);
+    REQUIRE_MESSAGE(next.ok(), next.status().to_string());
+    if (!*next) {
+      break;
+    }
+    ++entries;
+  }
+  CHECK(entries > 0);
 }
