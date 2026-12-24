@@ -180,7 +180,7 @@ Result<NodeSnapshot> InstanceCore::debug_snapshot(std::string_view node,
   const auto found = std::find_if(nodes_.begin(), nodes_.end(),
                                   [node](const auto& runtime) { return runtime->id == node; });
   if (found == nodes_.end()) {
-    return not_found_error("graph '" + graph_.name() + "' has no node '" + std::string(node) + "'");
+    return not_found_error("graph '" + graph_name_ + "' has no node '" + std::string(node) + "'");
   }
   const NodeRuntime& runtime = **found;
   NodeSnapshot out;
@@ -267,7 +267,7 @@ Result<std::size_t> InstanceCore::debug_input_edge_locked(std::size_t node,
   const auto found = std::find_if(edges_.begin(), edges_.end(),
                                   [edge](const auto& queue) { return queue->id() == edge; });
   if (found == edges_.end()) {
-    return not_found_error("graph '" + graph_.name() + "' has no edge '" + std::string(edge) + "'");
+    return not_found_error("graph '" + graph_name_ + "' has no edge '" + std::string(edge) + "'");
   }
   const auto e = static_cast<std::size_t>(found - edges_.begin());
   if (edge_consumer_[e] != node) {

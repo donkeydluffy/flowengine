@@ -584,7 +584,7 @@ void InstanceCore::resume_after_warm_locked(WarmResume resume) {
 Status InstanceCore::hold_for_domain(std::int64_t deadline, WarmResume& resume) {
   std::unique_lock lock(mutex_);
   const bool active = busy_ && run_active_ && !cancelled();
-  const std::string what = "graph '" + graph_.name() + "': a Domain update ";
+  const std::string what = "graph '" + graph_name_ + "': a Domain update ";
   if (reconfiguring_) {
     return failed_precondition_error(what + "waits for a Warm update or a cutover holding the run");
   }
