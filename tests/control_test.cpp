@@ -1373,7 +1373,9 @@ TEST_CASE("Artifacts through the Control API carry no absolute paths") {
       p, fe_test::as(Role::Operate), "artifacts.delete", parse(R"({"id": 4})"));
   REQUIRE_FALSE(stuck.ok());
   no_root(stuck.status().message());
-  CHECK(stuck.status().message().find("run-7/main/broken") != std::string::npos);
+  // In the platform's separators (run-7\main\broken on Windows).
+  CHECK(stuck.status().message().find(fs::path("run-7/main/broken").make_preferred().string()) !=
+        std::string::npos);
   call(p, fe_test::as(Role::Operate), "artifacts.delete", R"({"id": 3})");
   CHECK_FALSE(fs::exists(root / "run-7" / "main" / "model"));
   CHECK(fe::control::dispatch(p, kAdmin, "artifacts.get", parse(R"({"id": 3})")).status().code() ==

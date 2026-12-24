@@ -62,9 +62,23 @@ if(FE_NO_EXCEPTIONS)
   fe_disable_exceptions(fe_scan_sim)
 endif()
 
+# Peak RSS for fe_scan_bench and fe_scan_run: the platform's process accounting
+# (src/platform/process_stats_*.cpp), compiled into these tools as into tools/perf.
+if(WIN32)
+  set(FE_SCAN_PROCESS_STATS ${PROJECT_SOURCE_DIR}/src/platform/process_stats_windows.cpp)
+  set(FE_SCAN_PROCESS_STATS_LIBS psapi)
+elseif(APPLE)
+  set(FE_SCAN_PROCESS_STATS ${PROJECT_SOURCE_DIR}/src/platform/process_stats_darwin.cpp)
+elseif(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android)$")
+  set(FE_SCAN_PROCESS_STATS ${PROJECT_SOURCE_DIR}/src/platform/process_stats_linux.cpp)
+else()
+  set(FE_SCAN_PROCESS_STATS ${PROJECT_SOURCE_DIR}/src/platform/process_stats_generic.cpp)
+endif()
+
 # fe_scan_bench: per-frame time of the recognition, reconstruction and tracking functions.
-add_executable(fe_scan_bench tools/fe_scan_bench.cpp)
-target_link_libraries(fe_scan_bench PRIVATE fe_scanner)
+add_executable(fe_scan_bench tools/fe_scan_bench.cpp ${FE_SCAN_PROCESS_STATS})
+target_link_libraries(fe_scan_bench PRIVATE fe_scanner ${FE_SCAN_PROCESS_STATS_LIBS})
+target_include_directories(fe_scan_bench PRIVATE ${PROJECT_SOURCE_DIR}/src)
 fe_set_warnings(fe_scan_bench)
 if(FE_NO_EXCEPTIONS)
   fe_disable_exceptions(fe_scan_bench)
@@ -79,8 +93,9 @@ if(FE_NO_EXCEPTIONS)
 endif()
 
 # fe_scan_run: a whole scan through the laser_scan Run Plan, Finalize alone, and its accuracy.
-add_executable(fe_scan_run tools/fe_scan_run.cpp)
-target_link_libraries(fe_scan_run PRIVATE fe_scanner)
+add_executable(fe_scan_run tools/fe_scan_run.cpp ${FE_SCAN_PROCESS_STATS})
+target_link_libraries(fe_scan_run PRIVATE fe_scanner ${FE_SCAN_PROCESS_STATS_LIBS})
+target_include_directories(fe_scan_run PRIVATE ${PROJECT_SOURCE_DIR}/src)
 fe_set_warnings(fe_scan_run)
 if(FE_NO_EXCEPTIONS)
   fe_disable_exceptions(fe_scan_run)
