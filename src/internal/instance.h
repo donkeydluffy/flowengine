@@ -949,6 +949,8 @@ class InstanceCore : public std::enable_shared_from_this<InstanceCore> {
 #endif
 
   GraphRevision graph_;
+  // Kept after destroy_nodes() releases `graph_`, for weak_ptr callers (EngineCore, DebugCore).
+  std::string graph_name_;
   EngineEnvironment environment_;
   InstanceOptions options_;
   std::shared_ptr<StateStore> store_;

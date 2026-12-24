@@ -56,6 +56,11 @@ struct GraphAccess {
     return GraphRevision(std::move(data));
   }
   static const GraphData& data(const GraphRevision& revision) noexcept { return *revision.data_; }
+  // Releases `revision`'s GraphData reference (returning it so the caller can drop it outside
+  // of locks). Do not call methods on `revision` afterwards.
+  static std::shared_ptr<const GraphData> release(GraphRevision& revision) noexcept {
+    return std::exchange(revision.data_, nullptr);
+  }
   // The same revision (same revision number) with GraphData::document and device_templates
   // set.
   static GraphRevision with_document(const GraphRevision& revision, std::string document,
