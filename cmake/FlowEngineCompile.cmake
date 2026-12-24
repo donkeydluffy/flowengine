@@ -2,7 +2,10 @@
 
 function(fe_set_warnings target)
   if(MSVC)
-    target_compile_options(${target} PRIVATE /W4 /permissive-)
+    # C4324 (structure padded due to alignment specifier): alignas(64) members that keep
+    # counters on separate cache lines pad their class, and every class holding one, on
+    # purpose.
+    target_compile_options(${target} PRIVATE /W4 /permissive- /wd4324)
     # The portable C/C++ library calls (fopen, getenv, ...) are used on purpose; MSVC's
     # *_s replacements are not portable.
     target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)

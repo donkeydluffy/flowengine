@@ -116,8 +116,8 @@ __attribute__((target("sse4.2"))) inline std::uint32_t update_hardware(std::uint
   return crc;
 }
 inline bool have_hardware() noexcept {
-  static const bool supported = __builtin_cpu_supports("sse4.2") != 0;
-  return supported;
+  static const bool kSupported = __builtin_cpu_supports("sse4.2");
+  return kSupported;
 }
 #endif
 

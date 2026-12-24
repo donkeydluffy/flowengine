@@ -67,8 +67,7 @@ TransportChannelMetrics TransportCounters::snapshot(std::int64_t now_ns) const n
   out.deserialize_ns = deserialize_ns_.load(kRelaxed);
 
   if (rtt_samples_ > 0) {
-    const std::size_t n =
-        static_cast<std::size_t>(std::min<std::uint64_t>(rtt_samples_, kRttWindow));
+    const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(rtt_samples_, kRttWindow));
     std::int64_t sum = 0;
     out.rtt.min_ns = rtt_[0];
     out.rtt.max_ns = rtt_[0];

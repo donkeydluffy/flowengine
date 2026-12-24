@@ -107,7 +107,12 @@ TEST_CASE("An open files limit fails the plugin's opens past it") {
   many.set("open_files", std::int64_t{512});
 #ifdef _WIN32
   CHECK(any_line(info.limits_unsupported, "open files limit: Windows"));
-  CHECK(run_slow(*engine, plugins.registry, many, {1}).ok());
+  // Twice the limit, under the C runtime's own cap of 512 streams (stdin, stdout and stderr
+  // included) that 512 more fopen() calls would reach.
+  many.set("open_files", std::int64_t{256});
+  const auto past = run_slow(*engine, plugins.registry, many, {1});
+  INFO(past.status().to_string());
+  CHECK(past.ok());
 #else
   INFO(joined(info.limits_applied) << joined(info.limits_unsupported));
   CHECK(any_line(info.limits_applied, "open files 128 (RLIMIT_NOFILE)"));

@@ -923,7 +923,23 @@ class Slow : public sdk::Node {
   // What `escape` names; PermissionDenied with the OS error when it is refused.
   Status try_escape() const {
 #ifdef _WIN32
-    return sdk::error(FE_STATUS_UNIMPLEMENTED, "escape: not on Windows");
+    // Only the file escapes (an unconfined host's writes); the others are POSIX tests.
+    if (escape_ != "write" && escape_ != "read") {
+      return sdk::error(FE_STATUS_UNIMPLEMENTED, "escape " + escape_ + ": not on Windows");
+    }
+    const bool write = escape_ == "write";
+    std::FILE* file = std::fopen(path_.c_str(), write ? "wb" : "rb");
+    const bool done =
+        file != nullptr && (write ? std::fputc('x', file) != EOF : std::fgetc(file) != EOF);
+    const int code = errno;
+    if (file != nullptr && std::fclose(file) != 0 && done) {
+      return sdk::error(FE_STATUS_PERMISSION_DENIED, "escape " + escape_ + ": close failed");
+    }
+    if (!done) {
+      return sdk::error(FE_STATUS_PERMISSION_DENIED,
+                        "escape " + escape_ + ": " + std::strerror(code));
+    }
+    return {};
 #else
     int code = 0;
     if (escape_ == "write" || escape_ == "read") {

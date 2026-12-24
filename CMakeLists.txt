@@ -94,6 +94,9 @@ else()
   set(FE_TOOLS_DEFAULT OFF)
 endif()
 option(FE_BUILD_TOOLS "Build flowengine-soak and flowengine-bench (tools/perf)" ${FE_TOOLS_DEFAULT})
+# The 3D laser scanner pipeline (scanner/, docs/scanner-pipeline-design.md): fe_scanner, its
+# simulator and the fe_scan_sim tool. Needs only fe_core.
+option(FE_BUILD_SCANNER "Build the scanner pipeline (scanner/: fe_scanner, fe_scan_sim)" ${FE_IS_TOP_LEVEL})
 set(FE_SANITIZE "" CACHE STRING "Sanitizer for all targets: address, undefined, thread (empty = none)")
 set_property(CACHE FE_SANITIZE PROPERTY STRINGS "" address undefined thread)
 
@@ -600,6 +603,11 @@ endif()
 if(FE_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+endif()
+
+# After tests/: the scanner tests reuse its doctest main (fe_doctest_main).
+if(FE_BUILD_SCANNER)
+  add_subdirectory(scanner)
 endif()
 
 if(FE_BUILD_EXAMPLES)

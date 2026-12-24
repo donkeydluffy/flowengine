@@ -1,6 +1,6 @@
 # Static analysis configuration. CI runs clang-tidy (LLVM 22) over src/, tools/ and examples/ (headers under
-# include/flowengine/ and src/ are checked through HeaderFilterRegex) and treats every
-# finding as an error.
+# include/flowengine/, scanner/include/flowengine_scanner/ and src/ are checked through
+# HeaderFilterRegex) and treats every finding as an error.
 Checks:
   - -*
   - bugprone-*
@@ -36,7 +36,7 @@ Checks:
   # const getter [[nodiscard]] adds noise without catching real bugs.
   - -modernize-use-nodiscard
 WarningsAsErrors: '*'
-HeaderFilterRegex: '.*/(include/flowengine|src|tools|examples)/.*'
+HeaderFilterRegex: '.*/(include/flowengine|include/flowengine_scanner|src|tools|examples)/.*'
 FormatStyle: file
 CheckOptions:
   - key: readability-identifier-naming.NamespaceCase

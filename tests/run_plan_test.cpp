@@ -3,6 +3,7 @@
 // (FR-BIND-001) and artifact reference counting (FR-ART-004).
 #include "flowengine/run_plan.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <memory>

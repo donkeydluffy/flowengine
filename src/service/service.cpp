@@ -398,6 +398,24 @@ void ServiceCore::accept_loop() {
       continue;
     }
     if (open >= options_.max_connections) {
+      // Read the request's head first (bounded): closing a socket with unread data resets the
+      // connection on Windows, and the client then loses the 503.
+      std::array<char, 1024> head{};
+      std::string seen;
+      const auto give_up = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+      while (seen.find("\r\n\r\n") == std::string::npos && seen.size() < 8192) {
+        const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              give_up - std::chrono::steady_clock::now())
+                              .count();
+        if (left <= 0) {
+          break;
+        }
+        const Result<std::size_t> got = accepted->read_some(head.data(), head.size(), left);
+        if (!got.ok() || *got == 0) {
+          break;
+        }
+        seen.append(head.data(), *got);
+      }
       send(*accepted, error_response(503, "Unavailable", "too many connections"));
       continue;
     }

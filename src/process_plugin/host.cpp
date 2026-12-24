@@ -237,6 +237,8 @@ class Host {
   // plugin's code runs.
   static Status confine(const Hello& hello, HelloReply& reply, PluginLoaderOptions& options);
   Status start_workers(const Hello& hello, HelloReply& reply);
+  // The optional transport capabilities both ends have (shared memory, artifact reads).
+  void settle_transport_capabilities(const Hello& hello, HelloReply& reply);
   // The codecs both ends have (reply.codecs) and the coding of the connection.
   Status settle_codecs(const Hello& hello, HelloReply& reply);
   void worker(std::uint32_t index, const detail::PlacementPlan& plan);
@@ -813,17 +815,7 @@ Status Host::handshake(const Hello& hello, HelloReply& reply) {
   // Sent from version 2. The host has no message limit of its own yet: it accepts the
   // engine's. Payloads are copied unless both ends share memory (C13; never a remote host).
   reply.transport = channel_->transport_kind();
-#ifdef FE_WITH_SHM_IPC
-  if (!remote_ && (hello.transport_capabilities & kTransportSharedMemory) != 0 &&
-      shared_memory_offered(reply.transport)) {
-    reply.transport_capabilities |= kTransportSharedMemory;
-  }
-#endif
-  // Artifact reads (D8): every host of this version, over any transport.
-  if ((hello.transport_capabilities & kTransportArtifactRead) != 0) {
-    reply.transport_capabilities |= kTransportArtifactRead;
-    artifact_reads_ = true;
-  }
+  settle_transport_capabilities(hello, reply);
   reply.max_message_bytes = hello.max_message_bytes;
   reply.session = setup_.session;
 
@@ -856,6 +848,20 @@ Status Host::handshake(const Hello& hello, HelloReply& reply) {
     reply.types.push_back(RemoteType{std::move(descriptor), has_validator});
   }
   return settle_codecs(hello, reply);
+}
+
+void Host::settle_transport_capabilities(const Hello& hello, HelloReply& reply) {
+#ifdef FE_WITH_SHM_IPC
+  if (!remote_ && (hello.transport_capabilities & kTransportSharedMemory) != 0 &&
+      shared_memory_offered(reply.transport)) {
+    reply.transport_capabilities |= kTransportSharedMemory;
+  }
+#endif
+  // Artifact reads (D8): every host of this version, over any transport.
+  if ((hello.transport_capabilities & kTransportArtifactRead) != 0) {
+    reply.transport_capabilities |= kTransportArtifactRead;
+    artifact_reads_ = true;
+  }
 }
 
 Status Host::settle_codecs(const Hello& hello, HelloReply& reply) {
