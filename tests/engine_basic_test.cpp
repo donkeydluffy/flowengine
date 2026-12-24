@@ -766,3 +766,38 @@ TEST_CASE("domain and placement checks are available before an engine exists") {
   CHECK(fe::check_node_placement(dedicated, on_rt, domains).ok());
   CHECK(fe::check_node_placement(dedicated, on_io, domains).code() == fe::StatusCode::NotFound);
 }
+
+TEST_CASE("destroying a graph instance immediately releases factories and validators") {
+  // An engine worker finishing execute_activation() may briefly hold InstanceCore after
+  // run_single_shot() returns; ~GraphInstance() must still drop all factory, validator and
+  // GraphRevision references before returning so plugin unload and log sink teardown are safe.
+  const auto engine = fe_test::make_engine();
+  for (int i = 0; i < 50; ++i) {
+    auto sentinel = std::make_shared<int>(i);
+    const std::weak_ptr<int> watch = sentinel;
+    {
+      fe::NodeRegistry registry;
+      fe::NodeDescriptor desc = describe("t.sentinel", {"in"}, {"out"});
+      desc.validate_params = [sentinel](const fe::ParamSet&) { return fe::Status(); };
+      fe_test::NodeHooks hooks;
+      hooks.process = [](fe::ProcessContext& ctx) { return ctx.emit(0, ctx.input_ref(0)); };
+      REQUIRE(registry
+                  .register_node(std::move(desc),
+                                 [sentinel, hooks] {
+                                   return std::unique_ptr<fe::Node>(new fe_test::LambdaNode(hooks));
+                                 })
+                  .ok());
+      fe::GraphBuilder builder("sentinel", registry);
+      builder.add_node("n", "t.sentinel")
+          .add_input("in", {"n", "in"})
+          .add_output("out", {"n", "out"});
+      auto instance = engine->instantiate(fe_test::build(builder));
+      REQUIRE(instance.ok());
+      fe::SingleShotRequest request;
+      request.inputs["in"] = fe_test::seq_packets(4);
+      REQUIRE((*instance)->run_single_shot(std::move(request)).ok());
+    }
+    sentinel.reset();
+    CHECK(watch.expired());
+  }
+}

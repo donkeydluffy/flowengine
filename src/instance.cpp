@@ -142,6 +142,7 @@ void execute_activation(const std::shared_ptr<ActivationState>& state, std::int6
 InstanceCore::InstanceCore(GraphRevision graph, EngineEnvironment environment,
                            std::shared_ptr<PhaseServices> services, InstanceOptions options)
     : graph_(std::move(graph)),
+      graph_name_(graph_.name()),
       environment_(std::move(environment)),
       options_(std::move(options)),
       store_(report_store_errors(
@@ -523,6 +524,7 @@ Status InstanceCore::run_lifecycle_setup() {
     }
     if (node.role == NodeRole::User) {
       node.node = node.factory();
+      node.factory = {};
       if (node.node == nullptr) {
         created_.push_back(n);  // Its device queue, if any, is destroyed with the others.
         destroy_nodes_reverse();

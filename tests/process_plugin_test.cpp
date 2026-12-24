@@ -797,12 +797,12 @@ TEST_CASE("A crashing host: each failure policy, the engine survives, buffers ar
   // in the host, none is left referenced once the instance is gone.
   const fe::BufferPool inputs = fe_test::make_pool(4096, 64);
   const fe::BufferPool received = fe_test::make_pool(4096, 64);
+  fe_test::CapturingLogSink log;
   auto engine = fe_test::make_engine();
   fe::SubscribeOptions subscribe;
   subscribe.kinds = fe::event_kind_bit(fe::EventKind::PluginProcess);
   auto events = engine->subscribe(subscribe);
   REQUIRE(events.ok());
-  fe_test::CapturingLogSink log;
 
   const auto setup = [&](fe::PluginFailurePolicy policy) {
     fe::ProcessPluginOptions options = fe_test::process_options();

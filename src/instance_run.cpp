@@ -29,6 +29,7 @@
 #include "internal/domain.h"
 #include "internal/edge_queue.h"
 #include "internal/event_bus.h"
+#include "internal/graph_data.h"
 #include "internal/graph_io_nodes.h"
 #include "internal/input_group.h"
 #include "internal/instance.h"
@@ -279,6 +280,28 @@ void InstanceCore::destroy_nodes() noexcept {
     }
   }
   destroy_nodes_reverse();
+  // Drop factories, validators and the GraphRevision before ~GraphInstance() returns: an
+  // engine worker finishing execute_activation() may still briefly hold InstanceCore, and
+  // must not keep loaded plugins or modules (and their host threads) alive past destruction.
+  for (const auto& node : nodes_) {
+    node->factory = {};
+    node->descriptor.validate_params = {};
+  }
+#ifdef FE_HAVE_DEBUG
+  std::shared_ptr<DebugCore> attached;
+  {
+    const std::scoped_lock lock(mutex_);
+    attached = debug_;
+  }
+  if (attached != nullptr) {
+    detach_debug(attached.get());
+  }
+#endif
+  std::shared_ptr<const GraphData> dropped_graph;
+  {
+    const std::scoped_lock lock(mutex_);
+    dropped_graph = GraphAccess::release(graph_);
+  }
 }
 
 Status InstanceCore::start_nodes() {
@@ -1301,8 +1324,8 @@ void InstanceCore::shutdown_for_engine() noexcept {
   if (run_active_ && !cancelled()) {
     cancel_requested_ = true;
     stop_mode_ = StopMode::Immediate;
-    fail_locked(Status(StatusCode::Cancelled,
-                       "graph '" + graph_.name() + "': the engine is shutting down"));
+    fail_locked(
+        Status(StatusCode::Cancelled, "graph '" + graph_name_ + "': the engine is shutting down"));
   }
   idle_.wait(lock, [this] { return in_flight_ == 0; });
 }

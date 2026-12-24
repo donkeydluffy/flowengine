@@ -837,12 +837,12 @@ class Background {
 TEST_CASE("A lost connection is reconnected and the same session resumed") {
   RemoteHost host;
   Relay relay(host.endpoint());
+  fe_test::CapturingLogSink log;
   auto engine = fe_test::make_engine();
   fe::SubscribeOptions subscribe;
   subscribe.kinds = fe::event_kind_bit(fe::EventKind::PluginProcess);
   auto events = engine->subscribe(subscribe);
   REQUIRE(events.ok());
-  fe_test::CapturingLogSink log;
   RemotePeer peer(relay.endpoint(), reconnect_options(&log), engine.get());
   auto instance = engine->instantiate(counter_graph(peer.registry));
   REQUIRE(instance.ok());
