@@ -679,7 +679,9 @@ TEST_CASE("The remote host refuses a plugin node type with a GpuDevice port, nam
 }
 
 TEST_CASE("A remote host serves one session at a time and exits cleanly after its sessions") {
-  RemoteHost host({"--max-sessions", "2"});
+  // No resume window: the probe disconnects right after connecting, and a data-channel EOF
+  // arriving before Shutdown must not leave the host waiting 30 s for a resume.
+  RemoteHost host({"--max-sessions", "2", "--resume-window-ms", "0"});
   {
     RemotePeer first(host);
     // A second engine is refused while the first session lasts.

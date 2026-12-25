@@ -112,6 +112,19 @@ void wait_state(fe::control::ControlPlane& plane, std::uint64_t id, fe::RunState
   FAIL("deployment did not reach " << fe::run_state_name(state));
 }
 
+// Waits until deployment `id` has delivered at least `min_packets` to its sinks.
+void wait_packets(fe::control::ControlPlane& plane, std::uint64_t id, std::uint64_t min_packets) {
+  for (int i = 0; i < 5000; ++i) {
+    const fe::Result<fe::control::DeploymentInfo> info = plane.deployment(kAdmin, id);
+    REQUIRE(info.ok());
+    if (info->progress.sink_packets >= min_packets) {
+      return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  FAIL("deployment did not deliver " << min_packets << " packets in time");
+}
+
 std::vector<JsonValue> read_lines(const std::string& path) {
   std::ifstream in(path);
   std::vector<JsonValue> lines;
@@ -2308,14 +2321,15 @@ TEST_CASE("The timeline of a recording is paged by cursor and filtered by kind")
   const std::string target = R"({"id": )" + std::to_string(id);
   call(*plane, kAdmin, "deployments.start", target + "}");
   wait_state(*plane, id, fe::RunState::Running);
-  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  wait_packets(*plane, id, 5);
   const std::uint64_t epoch = plane->deployment(kAdmin, id)->progress.config_epoch;
   call(*plane, kAdmin, "deployments.config",
        target + R"(, "expectedEpoch": )" + std::to_string(epoch) +
            R"(, "set": {"source": {"gain": 2.0}}, "boundary": "NextFrameBarrier"})");
   call(*plane, kAdmin, "deployments.operation",
        target + R"(, "node": "source", "operation": "reset"})");
-  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  const std::uint64_t after_op = plane->deployment(kAdmin, id)->progress.sink_packets;
+  wait_packets(*plane, id, std::max<std::uint64_t>(15, after_op + 5));
   call(*plane, kAdmin, "deployments.stop", target + R"(, "mode": "Immediate"})");
   wait_state(*plane, id, fe::RunState::Cancelled);
 
