@@ -263,8 +263,9 @@ TEST_CASE("Abort completes pending asynchronous activations; Immediate waits for
   fe_test::Observed observed;
   fe_test::add_source_type(registry, "t.source", {}, observed);
   fe::GraphBuilder builder("abort", registry);
+  const int timeout_ms = fe_test::kSanitized ? 1000 : 400;
   fe::NodeOptions options;
-  options.activation_timeout_ns = 200 * kMs;  // bounds the Immediate case
+  options.activation_timeout_ns = timeout_ms * kMs;  // bounds the Immediate case
   builder.add_node("src", "t.source")
       .add_node("a", "t.async", options)
       .connect({"src", "out"}, {"a", "in"});
@@ -277,7 +278,8 @@ TEST_CASE("Abort completes pending asynchronous activations; Immediate waits for
     const auto started = std::chrono::steady_clock::now();
     REQUIRE(instance->stop(fe::StopRequest::abort()).ok());
     const fe::RunResult result = fe_test::wait_result(*instance);
-    CHECK(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(150));
+    CHECK(std::chrono::steady_clock::now() - started <
+          std::chrono::milliseconds(timeout_ms * 3 / 4));
     CHECK(result.state == RunState::Aborted);
     CHECK(result.stop_mode == fe::StopMode::Abort);
     for (fe::AsyncCompletion& handle : handles.take()) {
@@ -292,7 +294,7 @@ TEST_CASE("Abort completes pending asynchronous activations; Immediate waits for
     REQUIRE(instance->stop(fe::StopRequest::immediate()).ok());
     const fe::RunResult result = fe_test::wait_result(*instance);
     // The pending handles were waited for until their activation timeout.
-    CHECK(std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(100));
+    CHECK(std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(timeout_ms / 2));
     CHECK(result.state == RunState::Cancelled);
     CHECK(result.stats.activation_timeouts == 2);
     for (fe::AsyncCompletion& handle : handles.take()) {

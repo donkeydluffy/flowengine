@@ -714,7 +714,8 @@ if(TARGET fe_perf)
            COMMAND ${CMAKE_COMMAND} -DCLI=$<TARGET_FILE:fe_soak> "-DARGS=--duration|0"
                    -DEXPECT_CODE=2 "-DEXPECT_OUTPUT=--duration must be a number"
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/run_cli.cmake)
-  set_tests_properties(perf_soak_smoke perf_bench_smoke PROPERTIES LABELS perf TIMEOUT 180)
+  set_tests_properties(perf_soak_smoke perf_bench_smoke PROPERTIES LABELS perf TIMEOUT 180
+                       RUN_SERIAL TRUE)
 endif()
 
 # Release engineering scripts (tools/ci, E9): the plugin C ABI layout against its committed
@@ -728,3 +729,14 @@ if(Python3_Interpreter_FOUND)
                    --source-dir ${PROJECT_SOURCE_DIR} --build-dir ${PROJECT_BINARY_DIR}
                    --output ${CMAKE_CURRENT_BINARY_DIR}/flowengine-manifest.json)
 endif()
+
+# CI runs ctest in parallel (CTEST_PARALLEL_LEVEL). The stress tests load every core on
+# purpose, so they run alone instead of competing with other tests for the CPU.
+foreach(fe_stress_test refcount_stress_test async_stress_test input_group_stress_test
+                       stream_stress_test config_stress_test finalize_stress_test
+                       cpu_placement_stress_test plugin_stress_test recording_stress_test
+                       replay_stress_test)
+  if(TEST ${fe_stress_test})
+    set_tests_properties(${fe_stress_test} PROPERTIES RUN_SERIAL TRUE)
+  endif()
+endforeach()
